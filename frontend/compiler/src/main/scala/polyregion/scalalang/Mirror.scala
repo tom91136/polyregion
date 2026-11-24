@@ -1,51 +1,52 @@
-package polyregion.prism
+package polyregion.scalalang
 
 import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *, given}
 import polyregion.ast.MsgPack.Codec.given
-import polyregion.scalalang.*
 import polyregion.ast.Traversal.*
 
 import scala.annotation.{compileTimeOnly, tailrec}
 import scala.quoted.*
 
+final class MirrorWitness[A, B]
+
+final case class MirrorTables(
+    functions: Map[p.Signature, (p.Function, Set[p.StructDef])],
+    structDefs: Map[p.Sym, p.StructDef],
+    reshapes: Map[p.Sym, TwinReshape]
+)
+
+final case class TwinReshape(
+    write: (Quotes, Expr[Any]) => Expr[Any],
+    read: (Quotes, Expr[Any]) => Expr[Any]
+)
+
 @compileTimeOnly("This class only exists at compile-time for internal use")
-object compiletime {
+object Mirror {
   import Env.debug
 
-  inline def derivePackedMirrors[T <: Tuple](xs: T) = {
-    // XXX We are not in a macro context yet  so we don't have a quote context.
-    //  Everything we do here must be either a proper term/type and not a quoted q.Expr/q.Type.
+  inline def apply[A, B]: MirrorWitness[A, B] = new MirrorWitness
 
-    // We first extract the term propositions from the witness.
-    val termPrisms = xs.toList.map { case (w: WitnessK[_, _]) => w.unsafePrism }
-
-    // We then extract the type witnesses of the source and mirror type and map them into a tuple again at the type level
+  inline def derivePackedMirrors[T <: Tuple](xs: T): List[p.Mirror] = {
     type Witnesses[Xs <: Tuple, Ys <: Tuple] <: Tuple = Xs match {
-      case (WitnessK[x, y] *: ts) => Witnesses[ts, (x, y) *: Ys]
-      case EmptyTuple             => Ys
+      case (MirrorWitness[x, y] *: ts) => Witnesses[ts, (x, y) *: Ys]
+      case EmptyTuple                  => Ys
     }
 
-    derivePackedTypeMirrors[Witnesses[T, EmptyTuple]](termPrisms)
+    derivePackedTypeMirrors[Witnesses[T, EmptyTuple]]
   }
 
   private final val TopRefs =
     Set("scala.Any", classOf[java.lang.Object].getName) // classOf[Any].getName gives "java.lang.Object"
 
-  private final val IntrinsicName = polyregion.scalalang.intrinsics.getClass.getName
-
   private inline def simplifyTpe(using q: Quoted)(t: q.TypeRepr) = t.dealias.simplified.widenTermRefByName
 
-  private inline def derivePackedTypeMirrors[T <: Tuple](
-      inline termPrisms: List[TermPrism[Any, Any]]
-  ): List[Prism] = ${ derivePackedTypeMirrorsImpl[T]('termPrisms) }
+  private inline def derivePackedTypeMirrors[T <: Tuple]: List[p.Mirror] = ${ derivePackedTypeMirrorsImpl[T] }
 
   private def derivePackedTypeMirrorsImpl[T <: Tuple](using
       Q: Quotes,
       t: Type[T]
-  )(
-      termPrisms: Expr[List[TermPrism[Any, Any]]]
-  ): Expr[List[Prism]] = {
+  ): Expr[List[p.Mirror]] = {
     implicit val q = Quoted(Q)
 
     @tailrec def collectWitnesses[T <: Tuple: Type](
@@ -102,13 +103,10 @@ object compiletime {
         }.unzip
         val decodeExpr = '{
           import polyregion.ast.MsgPack.Codec.given
-          val data    = Array.concat[Byte](${ Varargs(refs) }*)
-          val mirrors = MsgPack.decode[List[p.Mirror]](data).fold(throw _, x => x)
-          val terms   = $termPrisms
-          assert(terms.size == mirrors.size, "Term prism size and mirror size mismatch")
-          mirrors.zip(terms)
+          val data = Array.concat[Byte](${ Varargs(refs) }*)
+          MsgPack.decode[List[p.Mirror]](data).fold(throw _, x => x)
         }
-        q.Block(vals, decodeExpr.asTerm).asExprOf[List[Prism]]
+        q.Block(vals, decodeExpr.asTerm).asExprOf[List[p.Mirror]]
     }
   }
 

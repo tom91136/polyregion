@@ -5,7 +5,6 @@ import polyregion.ast.generated.PolyPackageWireSchema
 import polyregion.ast.{MsgPack, PolyAST as p, *}
 import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.jvm.{compiler as ct, runtime as rt}
-import polyregion.prism.StdLib
 
 import java.util.concurrent.atomic.AtomicLong
 import scala.quoted.*
@@ -175,7 +174,7 @@ object LaunchMacro {
       index: Int,
       expr: Expr[Any]
   ): Result[Callable] =
-    Compiler.compileExpr(log, expr, StdLib.Tables, config, callable = true).flatMap { (captures, _, _, programs) =>
+    Compiler.compileExpr(log, expr, RangeMirror.Tables, config, callable = true).flatMap { (captures, _, _, programs) =>
       for {
         program <-
           if (programs.map(_._2).distinct.size == 1) programs.head._2.success

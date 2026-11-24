@@ -6,7 +6,6 @@ import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.twin.Marshal
 import polyregion.jvm.{compiler as ct, runtime as rt}
 import polyregion.twin.StructLayouts
-import polyregion.prism.StdLib
 import polyregion.scalalang as srt
 
 import java.nio.file.Paths
@@ -152,7 +151,7 @@ object compiletime {
       // Name actual => type actual
       // configs               <- reifyConfigFromTpe[C](using q.underlying)()
 
-      (captures, prismRefs, _, programs) <- Compiler.compileExpr(log, f, StdLib.Tables, config)
+      (captures, reshapeRefs, _, programs) <- Compiler.compileExpr(log, f, RangeMirror.Tables, config)
       prog0 = programs.head._2
 
       resolveStructDef = (s: p.Type.Struct) => prog0.defs.find(_.name == s.name)
@@ -299,7 +298,7 @@ object compiletime {
                   perConfigLayouts.zipWithIndex.map { case ((config, configLayouts), i) =>
                     val configDefs  = programFor(config.name).defs
                     val lut         = configDefs.map(s => s.name -> s).toMap
-                    val lutWithRefs = lut.map((s, sd) => s -> (sd, prismRefs.get(s)))
+                    val lutWithRefs = lut.map((s, sd) => s -> (sd, reshapeRefs.get(s)))
                     val layouts0    = configLayouts.map(l => p.Sym(l.name) -> l).toMap
 
                     val layouts = configDefs.flatMap { sd =>
@@ -309,7 +308,7 @@ object compiletime {
                           sd -> (
                             StructLayouts
                               .of(sd.copy(members = Devirtualise.hostMembers(sd)), layout, tag = tags.get(sd.name)),
-                            prismRefs.get(sd.name)
+                            reshapeRefs.get(sd.name)
                           )
                         )
                     }.toMap

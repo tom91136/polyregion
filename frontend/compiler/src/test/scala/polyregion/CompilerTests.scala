@@ -1,8 +1,7 @@
 package polyregion
 
 import polyregion.ast.*
-import polyregion.prism.StdLib
-import polyregion.scalalang.{Compiler, LaunchConfig, Quoted}
+import polyregion.scalalang.{Compiler, LaunchConfig, Quoted, RangeMirror}
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import scala.quoted.*
@@ -59,7 +58,7 @@ object CompilerTests {
           (_, _, _, _) <- Compiler.compileExpr(using Quoted(q))(
             l,
             expr,
-            StdLib.Tables,
+            RangeMirror.Tables,
             LaunchConfig.Default
           )
         } yield '{ () }

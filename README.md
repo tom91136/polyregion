@@ -137,7 +137,7 @@ sbt 'compiler-testsuite-scala/testOnly polyregion.GivenSuite'
 sbt 'compiler-testsuite-scala/testOnly polyregion.ControlFlowSuite -- *while-le-inc*'
 ```
 
-If you change anything in `compiler/` (macros) or `prism/StdLib.scala`, force a clean macro re-expansion as sbt's incremental compiler doesn't always track macro changes correctly:
+If you change anything in `compiler/` (macros) or `scalalang/RangeMirror.scala`, force a clean macro re-expansion as sbt's incremental compiler doesn't always track macro changes correctly:
 
 ```sh
 sbt 'compiler/clean ; compiler-testsuite-scala/clean ; compiler-testsuite-scala/testFull'

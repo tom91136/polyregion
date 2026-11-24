@@ -5,12 +5,11 @@ import polyregion.ast.pass.Devirtualise
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.runtime as rt
 import polyregion.jvm.twin.{FieldAccess, Layout, Marshal, TwinException}
-import polyregion.prism.{Prism, StdLib}
 
 import java.nio.{ByteBuffer, ByteOrder}
 import scala.annotation.tailrec
 import scala.quoted.*
-import polyregion.prism.StdLib.MutableSeq
+import RangeMirror.MutableSeq
 
 object Pickler {
 
@@ -69,8 +68,8 @@ object Pickler {
   private case class StructMapping[A](
       source: p.StructDef,
       sizeInBytes: Long,
-      write: Option[(p.Mirror, A => A)],
-      read: Option[(p.Mirror, A => A)],
+      write: Option[A => A],
+      read: Option[A => A],
       members: List[StructMapping.Member[A]],
       tagOffset: Int,
       tag: Int
@@ -84,9 +83,9 @@ object Pickler {
       q: Quoted
   )( //
       sdef: p.StructDef,
-      layouts: Map[p.StructDef, (Layout, Option[Prism])]
+      layouts: Map[p.StructDef, (Layout, Option[TwinReshape])]
   ): StructMapping[q.Term] = {
-    val (layout, maybePrism) =
+    val (layout, maybeReshape) =
       layouts.getOrElse(sdef, q.report.errorAndAbort(s"Unseen sdef ${sdef.repr}, known reprs: ${layouts}"))
     val layoutTable = layout.fields.map(f => f.name -> f).toMap
     val members = Devirtualise.hostMembers(sdef).map { named =>
@@ -96,10 +95,10 @@ object Pickler {
         .getOrElse(q.report.errorAndAbort(s"Layout $layout is missing ${named.repr} from ${sdef.repr}"))
     }
 
-    val (write, read) = maybePrism.map { case (mirror, (write, read, update)) =>
+    val (write, read) = maybeReshape.map { reshape =>
       (
-        (mirror, (root: q.Term) => write(q.underlying, root.asExpr).asTerm),
-        (mirror, (restored: q.Term) => read(q.underlying, restored.asExpr).asTerm)
+        (root: q.Term) => reshape.write(q.underlying, root.asExpr).asTerm,
+        (restored: q.Term) => reshape.read(q.underlying, restored.asExpr).asTerm
       )
     }.unzip
 
@@ -109,7 +108,7 @@ object Pickler {
   def deriveAllRepr(using
       q: Quoted
   )( //
-      lut: Map[p.Sym, (p.StructDef, Option[Prism])],
+      lut: Map[p.Sym, (p.StructDef, Option[TwinReshape])],
       sdef: p.StructDef,
       repr: q.TypeRepr,
       tags: Map[p.Sym, Int] = Map.empty
@@ -179,7 +178,7 @@ object Pickler {
       q: Quoted
   )(
       lut: Map[p.Sym, p.StructDef],
-      layouts: Map[p.StructDef, (Layout, Option[Prism])],
+      layouts: Map[p.StructDef, (Layout, Option[TwinReshape])],
       reprs: Map[p.StructDef, q.TypeRepr],
       residentPointer: Expr[Any => Long],
       tags: Map[p.Sym, Int] = Map.empty
@@ -310,7 +309,7 @@ object Pickler {
       case _                                            => tpeAsRuntimeTpe(comp).sizeInBytes()
     }
 
-    def writeArray[t: Type](expr: Expr[StdLib.MutableSeq[t]], comp: p.Type, m: Expr[Marshal]): Expr[Long] = {
+    def writeArray[t: Type](expr: Expr[MutableSeq[t]], comp: p.Type, m: Expr[Marshal]): Expr[Long] = {
       // Kernel ABI for arrays of structs: elements are stored INLINE (struct bytes packed into the
       // data buffer at `i * structSize`, no pointer indirection). The slot size must therefore
       // match the struct's layout size, not the pointer size.
@@ -423,7 +422,7 @@ object Pickler {
       mapping.members.map { member =>
         val memberOffset = '{ $base + ${ Expr(member.offsetInBytes.toInt) } }
         ((rootAfterPrism, member.tpe): @scala.unchecked) match {
-          case ('{ $seq: StdLib.MutableSeq[t] }, p.Type.Ptr(comp, _)) =>
+          case ('{ $seq: MutableSeq[t] }, p.Type.Ptr(comp, _)) =>
             val ptr = '{
               val resident = $residentPointer($root)
               if (resident != 0L) resident
@@ -466,7 +465,7 @@ object Pickler {
             // opaque to the kernel, no slot
             '{ () }
           case (_, p.Type.Ptr(_, _)) =>
-            // not a MutableSeq prism target and unused after intrinsification
+            // not a MutableSeq reshape target and unused after intrinsification
             '{ () }
           case (_, _) =>
             writePrim(buffer, memberOffset, member.tpe, readField(rootAfterPrism.asTerm, member).asExpr)
@@ -476,7 +475,7 @@ object Pickler {
     )
 
     def readArray[t: Type](
-        seq: Expr[StdLib.MutableSeq[t]],
+        seq: Expr[MutableSeq[t]],
         comp: p.Type,
         m: Expr[Marshal],
         memberOffset: Expr[Int],
@@ -590,7 +589,7 @@ object Pickler {
                 val array = '{ ${ readField(root.asTerm, member).asExpr }.asInstanceOf[AnyRef] }
                 '{ if ($array != null) ${ readBackArray(array, planArray(root.asTerm, mapping, member).get, m) } }
               case (_, p.Type.Ptr(comp, _)) =>
-                // Restore arrays only when root is a MutableSeq prism (parameterised type with
+                // Restore arrays only when root is a MutableSeq reshape (parameterised type with
                 // a write witness); other Ptr fields (e.g. opaque singleton members) skip.
                 (
                   mapping.write,
@@ -599,7 +598,7 @@ object Pickler {
                     case _                          => None
                   }
                 ) match {
-                  case (Some((_, write)), Some('[t])) =>
+                  case (Some(write), Some('[t])) =>
                     val seq = write(root.asTerm).asExprOf[MutableSeq[t]]
                     '{
                       if ($residentPointer($root) == 0L)
@@ -775,7 +774,7 @@ object Pickler {
         (
           (
             root.asExpr,
-            mapping.write.fold(root)((_, f) => f(root)).asExpr,
+            mapping.write.fold(root)(f => f(root)).asExpr,
             m.asExpr,
             buffer.asExpr,
             base.asExpr
@@ -823,9 +822,9 @@ object Pickler {
               else if (root == null) ${
                 // a nested inline struct or a var that was null has no earlier object to update
                 (mapping.write, mapping.read) match {
-                  case (Some((_, write)), Some((_, read))) => readThroughPrism('readPtr, write, read)
-                  case (_, None)                           => readMapping[t]('readPtr, m, mapping)
-                  case _                                   => ???
+                  case (Some(write), Some(read)) => readThroughPrism('readPtr, write, read)
+                  case (_, None)                 => readMapping[t]('readPtr, m, mapping)
+                  case _                         => ???
                 }
               }
               else if (writePtr == -1L) // object not previously written, fail
@@ -836,9 +835,9 @@ object Pickler {
                 ${
                   // If we have a prism, then a full read is required as we need a concrete instance.
                   (mapping.write, mapping.read) match {
-                    case (Some((_, write)), Some((_, read))) => readThroughPrism('readPtr, write, read)
-                    case (_, None) => '{ ${ updateMapping('root, 'readPtr, m, mapping) }; root }
-                    case _         => ???
+                    case (Some(write), Some(read)) => readThroughPrism('readPtr, write, read)
+                    case (_, None)                 => '{ ${ updateMapping('root, 'readPtr, m, mapping) }; root }
+                    case _                         => ???
                   }
                 }
               else { // object reassignment for var
@@ -852,7 +851,7 @@ object Pickler {
                   case null => // not seen yet
                     ${
                       (mapping.write, mapping.read) match {
-                        case (Some((_, write)), Some((_, read))) =>
+                        case (Some(write), Some(read)) =>
                           debug(s"sss = ${rootExpr.asTerm.tpe.widenTermRefByName.show}")
                           debug(s"sss = ${write(rootExpr.asTerm).tpe.widenTermRefByName.show}")
                           readThroughPrism('readPtr, write, read)

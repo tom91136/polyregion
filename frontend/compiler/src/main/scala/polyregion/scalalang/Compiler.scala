@@ -6,7 +6,6 @@ import polyregion.ast.pass.*
 import polyregion.ast.{PolyAST as p, *, given}
 import polyregion.intrinsic.IntrinsicTable
 import polyregion.javalang.BytecodeResolver
-import polyregion.prism.{Prism, PrismTables}
 
 import java.nio.file.Paths
 import scala.annotation.tailrec
@@ -738,27 +737,29 @@ object Compiler {
   )(
       sink: Log,
       expr: Expr[Any],
-      prisms: PrismTables,
+      mirrors: MirrorTables,
       config: LaunchConfig,
       callable: Boolean = false
   ): Result[
     (                             //
         List[(p.Named, q.Term)],  //
-        Map[p.Sym, Prism],        //
+        Map[p.Sym, TwinReshape],  //
         Map[p.Sym, p.Sym],        //
         List[(String, p.Program)] //
     )
   ] = {
     val targets = config.targetNames
-    compileExprFor(sink, expr, prisms, config, callable, targets.head).flatMap {
-      case (captures, prismRefs, monoMap, program, imported) =>
+    compileExprFor(sink, expr, mirrors, config, callable, targets.head).flatMap {
+      case (captures, reshapeRefs, monoMap, program, imported) =>
         val others =
           if (!imported) targets.tail.map(_ -> program.success)
           else
-            targets.tail.map(target => target -> compileExprFor(sink, expr, prisms, config, callable, target).map(_._4))
+            targets.tail.map(target =>
+              target -> compileExprFor(sink, expr, mirrors, config, callable, target).map(_._4)
+            )
         others
           .traverse((target, result) => result.map(target -> _))
-          .map(rest => (captures, prismRefs, monoMap, (targets.head -> program) :: rest))
+          .map(rest => (captures, reshapeRefs, monoMap, (targets.head -> program) :: rest))
     }
   }
 
@@ -767,17 +768,17 @@ object Compiler {
   )(
       sink: Log,
       expr: Expr[Any],
-      prisms: PrismTables,
+      mirrors: MirrorTables,
       config: LaunchConfig,
       callable: Boolean,
       target: String
   ): Result[
-    (                                       //
-        List[(p.Named, q.Term)],            //
-        Map[p.Sym, polyregion.prism.Prism], //
-        Map[p.Sym, p.Sym],                  //
-        p.Program,                          //
-        Boolean                             //
+    (                            //
+        List[(p.Named, q.Term)], //
+        Map[p.Sym, TwinReshape], //
+        Map[p.Sym, p.Sym],       //
+        p.Program,               //
+        Boolean                  //
     )
   ] = for {
     log <- sink.subLog("Expr compiler").success
@@ -897,7 +898,7 @@ object Compiler {
       exprDeps.functions.toList.flatMap { (method, ivks) =>
         val receivers = ivks.flatMap(_.receiver.flatMap(r => referent(r.tpe)))
         val arms      = Dispatch.classesOf(method, known)
-        Option.when(!receivers.exists(prisms.structDefs.contains) && Dispatch.isVirtual(method, arms))(
+        Option.when(!receivers.exists(mirrors.structDefs.contains) && Dispatch.isVirtual(method, arms))(
           (method, arms, receivers)
         )
       }
@@ -1018,14 +1019,14 @@ object Compiler {
       )
       .success
 
-    // The methods in a prism will have the receiver set to the mirrored class.
+    // The methods in a mirror will have the receiver set to the mirrored class.
     // So before we compile any dependent methods, we must first replace all struct types.
     // And since we are visiting all structures, we also compile the non-replaced ones as well.
     (rootFn, rootDependentFns, rootDependentStructs, rootDependentModuleSymbols) <- compileAndReplaceStructDependencies(
       log,
       exprFn,
       exprDeps
-    )(prisms.structDefs)
+    )(mirrors.structDefs)
 
     // We got a compiled fn now, now compile all dependencies. Pass the synthetic-name rename
     // map so anonymous-class overrides get distinct IR names per (class symbol, method).
@@ -1039,7 +1040,7 @@ object Compiler {
         rootFn :: Nil,
         config,
         target
-      )(prisms.functions, prisms.structDefs)
+      )(mirrors.functions, mirrors.structDefs)
 
     _ = log.info("A ", rootDependentFns.map(x => x.toString).toList*)
 
@@ -1054,7 +1055,7 @@ object Compiler {
     // captures = capturedNames.toList.distinctBy(_._2).sortBy((name, ref) => ref.symbol.pos.map(_.start) -> name.symbol)
     // log                 <- log.info(s"Expr+Deps Dependent vars   ", captures.map(_.toString)*)
 
-//    (sdefs, sdefLog) <- deriveAllStructs(deps)(StdLib.StructDefs)
+//    (sdefs, sdefLog) <- deriveAllStructs(deps)(RangeMirror.StructDefs)
 //    log              <- log ~+ sdefLog
 
     captureNameToModuleRefTable = (rootDependentModuleSymbols ++ allRootDependentModuleSymbols).map { symbol =>
@@ -1163,18 +1164,18 @@ object Compiler {
       monomorphicToPolymorphicSym.map((m, p) => s"$m => $p").toList*
     )
 
-    mirrorsBySource = prisms.mirrors.groupBy(_._1.source)
+    reshapesBySource = mirrors.reshapes
 
-    // List[(StructDef, Option[Prism])]
+    // List[(StructDef, Option[TwinReshape])]
   } yield (
     captured.map((arg, term) => arg.named -> term),
     // For each def, we find the original name before monomorphic specialisation and then resolve the term mirrors.
     // Some defs (LLVM-side opaque placeholders, abstract typeclasses) have no entry in the
-    // monomorphic-to-polymorphic table - those have no prism, so just skip them.
+    // monomorphic-to-polymorphic table - those have no reshape, so just skip them.
     opt.defs.flatMap { monomorphicDef =>
       monomorphicToPolymorphicSym.get(monomorphicDef.name) match {
         case Some(polymorphicSym) =>
-          mirrorsBySource.getOrElse(polymorphicSym, Nil).map(monomorphicDef.name -> _)
+          reshapesBySource.get(polymorphicSym).map(monomorphicDef.name -> _).toList
         case None => Nil
       }
     }.toMap,
