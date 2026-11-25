@@ -422,6 +422,7 @@ public:
     bool hostReadOnly = false;
     // the mirror patched a translated device pointer into this alloc; a raw copy-back would clobber it
     bool hasDevicePtrs = false;
+    bool writeWatched = false;
     size_t typedBegin = 0;
     RangedAllocation remote;
     // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -707,6 +708,30 @@ private:
     return !alloc.hasDevicePtrs && pointerFree(alloc.layout) && alloc.remote.sizeInBytes <= guard::MinGuardPages * guard::pageSize();
   }
 
+#ifdef _WIN32
+  static bool writeWatchBlock(const char *local) {
+    const auto address = reinterpret_cast<uintptr_t>(local);
+    if (address % guard::pageSize() != 0 || address < guard::pageSize()) return false;
+    const auto *header = local - guard::pageSize();
+    MEMORY_BASIC_INFORMATION info{};
+    if (::VirtualQuery(header, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE
+        || info.AllocationBase != header)
+      return false;
+    return reinterpret_cast<const guard::WriteWatchHeader *>(header)->magic == guard::WriteWatchMagic;
+  }
+  static bool writeWatchClean(const char *local, const size_t bytes) {
+    PVOID addresses[1]{};
+    ULONG_PTR count = 1;
+    ULONG granularity = 0;
+    return ::GetWriteWatch(WRITE_WATCH_FLAG_RESET, const_cast<char *>(local), bytes, addresses, &count, &granularity) == 0 && count == 0;
+  }
+  static void resetWriteWatch(const char *local, const size_t bytes) { ::ResetWriteWatch(const_cast<char *>(local), bytes); }
+#else
+  static bool writeWatchBlock(const char *) { return false; }
+  static bool writeWatchClean(const char *, const size_t) { return false; }
+  static void resetWriteWatch(const char *, const size_t) {}
+#endif
+
   // where a pointer-free block would copy back after a launch: leave the device copy authoritative instead
   void settle(const char *local, RemoteAllocation &alloc) {
     const std::scoped_lock lock(guardMutex);
@@ -714,6 +739,7 @@ private:
     if (!g && guardable(alloc)) g = guardFor(local, alloc.remote.sizeInBytes, alloc.remote.ptr, 0, /*arena*/ false);
     if (!g) {
       remoteRead(const_cast<char *>(local), alloc.remote.ptr, 0, alloc.remote.sizeInBytes);
+      if (alloc.writeWatched) resetWriteWatch(local, alloc.remote.sizeInBytes);
       if (shadowable(alloc)) alloc.deviceBytes.assign(local, local + alloc.remote.sizeInBytes);
       return;
     }
@@ -728,6 +754,7 @@ private:
       if (g->state == Guard::State::Open) writeBody(*g);
       return;
     }
+    if (alloc.writeWatched && writeWatchClean(local, alloc.remote.sizeInBytes)) return;
     if (alloc.deviceBytes.size() == alloc.remote.sizeInBytes && shadowable(alloc)
         && std::memcmp(local, alloc.deviceBytes.data(), alloc.deviceBytes.size()) == 0) {
       if (!alloc.hostReadOnly) alloc.deviceBytes.clear();
@@ -1027,6 +1054,9 @@ public:
     const uintptr_t remote = createDeviceAllocation(static_cast<const char *>(local), sizeInBytes, nullptr, hostReadOnly);
     localSyncVisited.insert(remote);
     remoteWrite(local, remote, 0, sizeInBytes);
+    auto &alloc = localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(local));
+    alloc.writeWatched = writeWatchBlock(static_cast<const char *>(local));
+    if (alloc.writeWatched) resetWriteWatch(static_cast<const char *>(local), sizeInBytes);
     return remote;
   }
 
@@ -1086,6 +1116,9 @@ public:
     const uintptr_t baseRemote = createDeviceAllocation(base, sz, scalarPointee ? &plainLayout : nullptr, meta.hostReadOnly || readOnly);
     localSyncVisited.insert(baseRemote);
     remoteWrite(base, baseRemote, 0, sz);
+    auto &alloc = localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(base));
+    alloc.writeWatched = writeWatchBlock(base);
+    if (alloc.writeWatched) resetWriteWatch(base, sz);
     if (superseded) supersede(*superseded, baseRemote, true);
     return std::pair{baseRemote, off};
   }
