@@ -52,6 +52,16 @@ public final class Context implements AutoCloseable {
 
   static native void releaseHost0(long context, long address);
 
+  static native long hostAlloc0(long bytes);
+
+  static native void hostFree0(long address);
+
+  static native boolean hostEager0(long address);
+
+  static native void prepareHost0(long context, long address, long bytes);
+
+  static native void readHost0(long context, long address);
+
   static native boolean sharedAddressSpace0(long context);
 
   static native long[] stats0(long context);
@@ -150,7 +160,7 @@ public final class Context implements AutoCloseable {
   }
 
   // Reference.reachabilityFence is JDK 9+, and this class loads on JDK 8
-  private static void reachable(Object o) {
+  public static void reachable(Object o) {
     if (Fence.HANDLE == null) {
       Fence.last = o;
       return;
@@ -247,6 +257,33 @@ public final class Context implements AutoCloseable {
   public static void recordHost(ByteBuffer buffer) {
     ensureLoaded();
     recordHost0(address0(buffer), buffer.capacity());
+  }
+
+  static long hostAlloc(long bytes) {
+    ensureLoaded();
+    return hostAlloc0(bytes);
+  }
+
+  static void hostFree(long address) {
+    ensureLoaded();
+    hostFree0(address);
+  }
+
+  static boolean hostEager(long address) {
+    ensureLoaded();
+    return hostEager0(address);
+  }
+
+  /** Opens a reflected host block for host access and drops the launch's mirror visit set. */
+  public void prepareHost(long address, long bytes) {
+    requireOpen();
+    prepareHost0(handle, address, bytes);
+  }
+
+  /** Marks a reflected host block Stale after a launch that may have written it. */
+  public void readHost(long address) {
+    requireOpen();
+    readHost0(handle, address);
   }
 
   /** Waits for this context's device work, then forgets one recording of {@link #recordHost}. */

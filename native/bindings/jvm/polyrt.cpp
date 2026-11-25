@@ -42,7 +42,10 @@ namespace {
 
 struct HostBlock {
   size_t bytes;
+  size_t mapped;
   size_t records;
+  bool heap;
+  bool eager;
 };
 
 struct HostBlocks {
@@ -73,7 +76,7 @@ const auto localReflect = [](const void *ptr) -> polyrt::PtrQuery {
   const auto upper = host.blocks.upper_bound(address);
   if (upper == host.blocks.begin()) return {0, 0};
   const auto &[base, block] = *std::prev(upper);
-  return address - base <= block.bytes ? polyrt::PtrQuery{.sizeInBytes = block.bytes, .offsetInBytes = address - base}
+  return address - base <= block.bytes ? polyrt::PtrQuery{.sizeInBytes = block.bytes, .offsetInBytes = address - base, .heap = block.heap}
                                        : polyrt::PtrQuery{0, 0};
 };
 
@@ -516,6 +519,100 @@ void Context::releaseHost0(JNIEnv *env, jclass, jlong context, jlong address) {
       hostForgets.fetch_add(1, std::memory_order_relaxed);
       polyrt::sma::forEachMarshal([&](auto &marshal) { marshal.forget(reinterpret_cast<const void *>(address), released); });
     }
+  });
+}
+
+static bool eagerHostBlocks() {
+#if defined(__APPLE__) || defined(_WIN32)
+  return true;
+#else
+  return false;
+#endif
+}
+
+static void *pageAlloc(const size_t bytes) {
+#ifdef _WIN32
+  return VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+  void *const p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? nullptr : p;
+#endif
+}
+
+static void pageFree(void *p, const size_t bytes) {
+#ifdef _WIN32
+  (void)bytes;
+  VirtualFree(p, 0, MEM_RELEASE);
+#else
+  munmap(p, bytes);
+#endif
+}
+
+jlong Context::hostAlloc0(JNIEnv *env, jclass, jlong bytes) {
+  return wrapException(env, EX, [&]() -> jlong {
+    if (bytes <= 0 || static_cast<uint64_t>(bytes) > std::numeric_limits<size_t>::max())
+      throw std::runtime_error("hostAlloc: invalid size");
+    const size_t page = polyrt::guard::pageSize();
+    const size_t size = (static_cast<size_t>(bytes) + page - 1) / page * page;
+    const size_t mapped = size + page;
+    void *const p = pageAlloc(mapped);
+    if (!p) throw std::runtime_error("hostAlloc: cannot allocate pages");
+    auto &host = hostBlocks();
+    {
+      const std::scoped_lock lock(host.mutex);
+      host.blocks[reinterpret_cast<uintptr_t>(p)] = HostBlock{size, mapped, 1, !eagerHostBlocks(), eagerHostBlocks()};
+    }
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(p));
+  });
+}
+
+void Context::hostFree0(JNIEnv *env, jclass, jlong address) {
+  wrapException(env, EX, [&] {
+    size_t bytes = 0, mapped = 0;
+    {
+      auto &host = hostBlocks();
+      const std::scoped_lock lock(host.mutex);
+      const auto found = host.blocks.find(static_cast<uintptr_t>(address));
+      if (found == host.blocks.end()) throw std::runtime_error("hostFree: block was not allocated here");
+      bytes = found->second.bytes;
+      mapped = found->second.mapped;
+      host.blocks.erase(found);
+    }
+    void *const p = reinterpret_cast<void *>(static_cast<uintptr_t>(address));
+    polyrt::sma::forEachMarshal([&](auto &marshal) { marshal.forget(p, bytes); });
+    pageFree(p, mapped);
+  });
+}
+
+jboolean Context::hostEager0(JNIEnv *env, jclass, jlong address) {
+  return wrapException(env, EX, [&]() -> jboolean {
+    auto &host = hostBlocks();
+    const std::scoped_lock lock(host.mutex);
+    const auto found = host.blocks.find(static_cast<uintptr_t>(address));
+    if (found == host.blocks.end()) throw std::runtime_error("hostEager: block was not allocated here");
+    return static_cast<jboolean>(found->second.eager);
+  });
+}
+
+void Context::prepareHost0(JNIEnv *env, jclass, jlong context, jlong address, jlong bytes) {
+  wrapException(env, EX, [&] {
+    if (bytes <= 0) throw std::runtime_error("prepareHost: empty block");
+    Transaction transaction(toHandle(context));
+    auto *const marshal = polyrt::sma::captureMarshal(polyrt::sma::activeContext());
+    if (!marshal) throw std::runtime_error("prepareHost: no capture marshal on this context");
+    marshal->visitClear();
+    marshal->reclaim(reinterpret_cast<const void *>(static_cast<uintptr_t>(address)), static_cast<size_t>(bytes), true);
+    transaction.end();
+  });
+}
+
+void Context::readHost0(JNIEnv *env, jclass, jlong context, jlong address) {
+  wrapException(env, EX, [&] {
+    Transaction transaction(toHandle(context));
+    auto *const marshal = polyrt::sma::captureMarshal(polyrt::sma::activeContext());
+    if (!marshal) throw std::runtime_error("readHost: no capture marshal on this context");
+    marshal->readAlloc(reinterpret_cast<const void *>(static_cast<uintptr_t>(address)));
+    transaction.end();
   });
 }
 
