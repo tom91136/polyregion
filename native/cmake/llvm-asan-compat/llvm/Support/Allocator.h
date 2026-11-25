@@ -4,8 +4,12 @@
 // Keep ASan instrumentation on our code; drop only this manual poisoning from the shared allocator definitions.
 #include <llvm/Support/Compiler.h>
 
+#pragma push_macro("__asan_poison_memory_region")
+#pragma push_macro("__asan_unpoison_memory_region")
+#undef __asan_poison_memory_region
+#undef __asan_unpoison_memory_region
 #define __asan_poison_memory_region(p, size) ((void)0)
 #define __asan_unpoison_memory_region(p, size) ((void)0)
 #include_next <llvm/Support/Allocator.h>
-#undef __asan_poison_memory_region
-#undef __asan_unpoison_memory_region
+#pragma pop_macro("__asan_poison_memory_region")
+#pragma pop_macro("__asan_unpoison_memory_region")
