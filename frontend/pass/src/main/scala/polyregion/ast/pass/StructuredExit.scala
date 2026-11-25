@@ -23,7 +23,7 @@ import polyregion.ast.{Log, PolyAST as p, *, given}
 // edge cases:
 //   value-returning entry        ->  drains to `return poison`; the host discards it once it reads the buffer
 //   string-literal message       ->  inlined as byte stores (rusticl's SPIR-V loader panics on a string global)
-//   assert in a barrier loop     ->  rejected: draining it would skip the barrier and hang the workgroup
+//   assert in a barrier loop     ->  no break; per-lane work is fenced, barriers and induction run on every lane
 // an element boundary (a `Try` whose only handler names `Conventions.ElementBoundary`, emitted around the user
 // functor invocation of a parallel algorithm) ends an exit there instead of at the entry: the flag clears after the
 // body, an escaping raise is reported and cleaned up, and the next element runs. a boundary holding a barrier is
@@ -407,13 +407,6 @@ object StructuredExit extends ProgramPass {
 
     def reportsRaise(s: p.Stmt): Boolean =
       s.collectFirst_[p.Stmt] { case t: p.Stmt.Try if swallows(t) && raised(t.body).nonEmpty => t }.isDefined
-
-    def hasBarrierEscape(s: p.Stmt): Boolean = s
-      .collectFirst_[p.Stmt] {
-        case l @ p.Stmt.While(_, b) if b.exists(escapes) && b.exists(containsBarrier)        => l
-        case l @ p.Stmt.ForRange(body = b) if b.exists(escapes) && b.exists(containsBarrier) => l
-      }
-      .isDefined
   }
 
   private def hasStorage(t: p.Type): Boolean = t != p.Type.Unit0 && t != p.Type.Nothing
@@ -971,10 +964,12 @@ object StructuredExit extends ProgramPass {
         lowerRaise(v, exceptionKind) ::: Option.when(breakOnRaise)(p.Stmt.Break).toList
       case p.Stmt.Rethrow =>
         throw IllegalStateException("rethrow reached structured-exit lowering outside a handler")
-      case t: p.Stmt.Try if swallows(t)      => guard(t.body) ::: settle(t.body)
-      case p.Stmt.Try(b, hs, f)              => lowerTry(b, hs, f)
-      case p.Stmt.While(c, b)                => List(p.Stmt.While(c, drainTop(b)))
-      case p.Stmt.ForRange(i, lb, ub, st, b) => List(p.Stmt.ForRange(i, lb, ub, st, drainTop(b)))
+      case t: p.Stmt.Try if swallows(t) => guard(t.body) ::: settle(t.body)
+      case p.Stmt.Try(b, hs, f)         => lowerTry(b, hs, f)
+      case p.Stmt.While(c, b) =>
+        List(p.Stmt.While(c, drainTop(b, !b.exists(containsBarrier))))
+      case p.Stmt.ForRange(i, lb, ub, st, b) =>
+        List(p.Stmt.ForRange(i, lb, ub, st, drainTop(b, !b.exists(containsBarrier))))
       case p.Stmt.Cond(c, t, f) =>
         List(p.Stmt.Cond(c, guard(t, canBreak, breakOnRaise), guard(f, canBreak, breakOnRaise)))
       case p.Stmt.Annotated(inner, pos, c) =>
@@ -982,15 +977,18 @@ object StructuredExit extends ProgramPass {
       case other => List(other)
     }
 
-    private def drainTop(body: List[p.Stmt]): List[p.Stmt] = {
-      val lowered = guard(body, canBreak = true, breakOnRaise = true)
-      if (body.exists(flow.escapes)) p.Stmt.Cond(asserted, List(p.Stmt.Break), Nil) :: lowered else lowered
-    }
+    private def drainTop(body: List[p.Stmt], breaking: Boolean): List[p.Stmt] =
+      if (breaking) {
+        val lowered = guard(body, canBreak = true, breakOnRaise = true)
+        if (body.exists(flow.escapes)) p.Stmt.Cond(asserted, List(p.Stmt.Break), Nil) :: lowered
+        else lowered
+      } else guard(body, loopDrain = true)
 
     def guard(
         stmts: List[p.Stmt],
         canBreak: Boolean = false,
-        breakOnRaise: Boolean = false
+        breakOnRaise: Boolean = false,
+        loopDrain: Boolean = false
     ): List[p.Stmt] = {
       val out = ListBuffer.empty[p.Stmt]
       @annotation.tailrec
@@ -998,24 +996,31 @@ object StructuredExit extends ProgramPass {
         case Nil => ()
         case s :: tail =>
           out ++= lower(s, canBreak, breakOnRaise)
-          if (flow.escapes(s)) out ++= fence(tail, canBreak, breakOnRaise)
+          if (flow.escapes(s)) out ++= fence(tail, canBreak, breakOnRaise, loopDrain)
           else go(tail)
       }
       go(stmts)
       out.toList
     }
 
-    private def fence(stmts: List[p.Stmt], canBreak: Boolean, breakOnRaise: Boolean): List[p.Stmt] = {
+    private def fence(
+        stmts: List[p.Stmt],
+        canBreak: Boolean,
+        breakOnRaise: Boolean,
+        loopDrain: Boolean = false
+    ): List[p.Stmt] = {
       val (free, rest) = stmts.span(s => !containsBarrier(s))
       rest match {
         case Nil if free.isEmpty => Nil
         case Nil if canBreak =>
           p.Stmt.Cond(asserted, List(p.Stmt.Break), Nil) :: guard(free, canBreak, breakOnRaise)
-        case Nil => List(p.Stmt.Cond(asserted, Nil, guard(free, canBreak, breakOnRaise)))
+        case Nil if loopDrain => guard(free, canBreak, breakOnRaise)
+        case Nil              => List(p.Stmt.Cond(asserted, Nil, guard(free, canBreak, breakOnRaise)))
         case barrier :: tail =>
-          guard(free, canBreak, breakOnRaise) :::
-            lower(barrier, canBreak, breakOnRaise) :::
-            fence(tail, canBreak, breakOnRaise)
+          val laneWork =
+            if (loopDrain) List(p.Stmt.Cond(asserted, Nil, guard(free, canBreak, breakOnRaise)))
+            else guard(free, canBreak, breakOnRaise)
+          laneWork ::: lower(barrier, canBreak, breakOnRaise) ::: fence(tail, canBreak, breakOnRaise, loopDrain)
       }
     }
 
@@ -1205,11 +1210,6 @@ object StructuredExit extends ProgramPass {
       }
       .isDefined
     if (!touched) source
-    else if (e.body.exists(flow.hasBarrierEscape))
-      throw RuntimeException(
-        "raise escaping a loop that also carries a collective barrier is unsupported: draining the loop would " +
-          "skip the barrier and deadlock the workgroup"
-      )
     else {
       val tags    = tagTable(e)
       val lower   = Lower(tags, flow, observesExceptionWhat(e.body), finallySymbols, exit != Exit.Buffer)

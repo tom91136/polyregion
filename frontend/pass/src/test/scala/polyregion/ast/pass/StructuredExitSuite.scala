@@ -1152,7 +1152,7 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(i32At(vm, o), 42L) // the asserting lane set base before the barrier region read it
   }
 
-  test("an assert inside a barrier-bearing loop is rejected") {
+  test("an assert inside a barrier-bearing loop keeps every barrier on every lane") {
     val i       = named("i", i32)
     val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
     val loop = p.Stmt.ForRange(
@@ -1162,7 +1162,47 @@ class StructuredExitSuite extends munit.FunSuite {
       p.Term.IntS32Const(1),
       List(barrier, assertStmt())
     )
-    intercept[RuntimeException](StructuredExit(program(entry(body = List(loop, ret))), NoopLog))
+    val out = lower(List.empty, List(loop, ret))
+    val vm  = Interpreter.Vm(out)
+    val err = vm.alloc(4L + limit)
+    vm.call(p.Conventions.EntryName, List(errT -> V.I(err)))
+    assertEquals(vm.barrierCount, 4L)
+    assertEquals(decode(vm, err)._1, p.Enums.AssertCode.Assert.value)
+  }
+
+  test("a store after an assert in a barrier loop is fenced on the asserting lane") {
+    val i       = named("i", i32)
+    val arr     = named("arr", p.Type.Ptr(i32, g))
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7)),
+        barrier
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def storedWhen(asserts: Boolean): Long = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(
+          errT               -> V.I(err),
+          p.Type.Ptr(i32, g) -> V.I(cell),
+          p.Type.Bool1       -> V.I(if (asserts) 1L else 0L)
+        )
+      )
+      i32At(vm, cell)
+    }
+    assertEquals(storedWhen(asserts = false), 7L)
+    assertEquals(storedWhen(asserts = true), 0L)
   }
 
   private def barrierStmt: p.Stmt =
@@ -1358,7 +1398,11 @@ class StructuredExitSuite extends munit.FunSuite {
       )
     )
     assertEquals(cells, List(0L))
-    val loop = elementLoop(2, _ => List(StructuredExit.elementBoundary(List(assertStmt(), barrierStmt))))
-    intercept[RuntimeException](StructuredExit(program(entry(body = List(loop, ret))), NoopLog))
+    val loop    = elementLoop(2, _ => List(StructuredExit.elementBoundary(List(assertStmt(), barrierStmt))))
+    val lowered = lower(List.empty, List(loop, ret))
+    val vm      = Interpreter.Vm(lowered)
+    val err     = vm.alloc(4L + limit)
+    vm.call(p.Conventions.EntryName, List(errT -> V.I(err)))
+    assertEquals(vm.barrierCount, 2L)
   }
 }
