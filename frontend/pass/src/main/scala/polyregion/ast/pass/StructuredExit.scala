@@ -418,16 +418,35 @@ object StructuredExit extends ProgramPass {
 
   private def hasStorage(t: p.Type): Boolean = t != p.Type.Unit0 && t != p.Type.Nothing
 
-  private final case class Raised(exceptionKind: p.ExceptionKind, cleanup: List[p.Stmt]) {
+  private final case class Raised(exceptionKind: p.ExceptionKind, cleanup: List[p.Stmt], carriesWhat: Boolean = false) {
     def thrown: p.ExceptionKind = exceptionKind
     def tpe: p.Type             = exceptionKind.tpe
   }
 
   // Canonical type ordering keeps the dense tags stable in emitted images.
-  private def tagTable(f: p.Function): List[Raised] =
-    f.collectWhere[p.Stmt] { case p.Stmt.Raise(_, exceptionKind, cleanup) => Raised(exceptionKind, cleanup) }
-      .distinctBy(_.thrown)
-      .sortBy(x => (x.tpe.canonicalName, x.exceptionKind.sourceName))
+  private def tagTable(f: p.Function): List[Raised] = {
+    val found = ListBuffer.empty[Raised]
+    def walk(body: List[p.Stmt], incomingWhat: Boolean): Unit = {
+      var what = incomingWhat
+      body.foreach {
+        case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == ExceptionWhatSym => what = true
+        case p.Stmt.Raise(_, kind, cleanup) =>
+          found += Raised(kind, cleanup, what)
+          what = false
+        case p.Stmt.Cond(_, taken, other) => walk(taken, what); walk(other, what)
+        case p.Stmt.While(_, loop)        => walk(loop, what)
+        case p.Stmt.ForRange(body = loop) => walk(loop, what)
+        case p.Stmt.Try(attempt, handlers, fin) =>
+          walk(attempt, what)
+          handlers.foreach(h => walk(h.body, what))
+          walk(fin, what)
+        case p.Stmt.Annotated(inner, _, _) => walk(List(inner), what)
+        case _                             => ()
+      }
+    }
+    walk(f.body, false)
+    found.toList.distinctBy(_.thrown).sortBy(x => (x.tpe.canonicalName, x.exceptionKind.sourceName))
+  }
 
   private def observesExceptionWhat(stmts: List[p.Stmt]): Boolean = {
     def termUsesWhat(s: p.Stmt): Boolean = s
@@ -438,7 +457,7 @@ object StructuredExit extends ProgramPass {
       }
       .isDefined
     stmts.exists {
-      case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == ExceptionWhatSym => false
+      case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == ExceptionWhatSym => true
       case p.Stmt.While(_, body)                                                         => observesExceptionWhat(body)
       case p.Stmt.ForRange(body = body)                                                  => observesExceptionWhat(body)
       case p.Stmt.Cond(_, ifTrue, ifFalse) => observesExceptionWhat(ifTrue) || observesExceptionWhat(ifFalse)
@@ -502,11 +521,18 @@ object StructuredExit extends ProgramPass {
         ifThen(p.Expr.IntrOp(p.Intr.LogicEq(subject, p.Term.IntS32Const(tagOf(tpe)))), taken, els)
       }
 
+    private def writeBytes(target: p.Term.Select, offset: Int, bytes: Array[Byte], limit: Int): List[p.Stmt] =
+      bytes
+        .take(math.max(0, math.min(limit, MessageLimit)))
+        .zipWithIndex
+        .map { (byte, k) =>
+          p.Stmt.Update(target, p.Term.IntU32Const(offset + k), p.Term.IntS8Const(byte))
+        }
+        .toList
+
     // the error buffer is a byte protocol, not a sequence of UTF-16 chars
     private def writeMessage(s: String): List[p.Stmt] =
-      s.getBytes(StandardCharsets.UTF_8).take(MessageLimit).toList.zipWithIndex.map { (byte, k) =>
-        p.Stmt.Update(error, p.Term.IntU32Const(CodeBytes + k), p.Term.IntS8Const(byte))
-      }
+      writeBytes(error, CodeBytes, s.getBytes(StandardCharsets.UTF_8), MessageLimit)
 
     private def slotOf(t: p.ExceptionKind): p.Named = p.Named(s"$SlotPrefix${tagOf(t)}", t.tpe)
 
@@ -526,14 +552,16 @@ object StructuredExit extends ProgramPass {
 
     def messageDecls: List[p.Stmt] =
       Option
-        .when(usesWhat)(
-          List(
-            p.Stmt.Var(messageBuffer, None, isMutable = true),
-            p.Stmt.Var(
-              p.Named(ExceptionWhatSym, ExceptionWhatPtr),
-              Some(messageRef(messageBuffer))
-            )
-          )
+        .when(tags.nonEmpty)(
+          p.Stmt.Var(messageBuffer, None, isMutable = true) ::
+            Option
+              .when(usesWhat)(
+                p.Stmt.Var(
+                  p.Named(ExceptionWhatSym, ExceptionWhatPtr),
+                  Some(messageRef(messageBuffer))
+                )
+              )
+              .toList
         )
         .toList
         .flatten
@@ -996,10 +1024,10 @@ object StructuredExit extends ProgramPass {
       val head = (0 until CodeBytes).toList.map { k =>
         p.Stmt.Update(error, p.Term.IntU32Const(k), p.Term.IntS8Const(((code >> (8 * k)) & 0xff).toByte))
       }
-      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((Raised(exceptionKind, _), i), els) =>
+      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((raised, i), els) =>
         ifThen(
           p.Expr.IntrOp(p.Intr.LogicEq(tagSel, p.Term.IntS32Const(i + 1))),
-          writeMessage(exceptionKind.sourceName),
+          writeExceptionMessage(error, CodeBytes, CodeBytes + MessageLimit, raised),
           els
         )
       }
@@ -1016,12 +1044,125 @@ object StructuredExit extends ProgramPass {
       if (report.isEmpty) Nil else List(p.Stmt.Cond(asserted, report, Nil))
     }
 
+    private def integralRep(tpe: p.Type): Option[(p.Type, Int)] = tpe match {
+      case p.Type.Bool1 | p.Type.IntU8 | p.Type.IntS8 => Some(p.Type.IntU8 -> 8)
+      case p.Type.IntU16 | p.Type.IntS16              => Some(p.Type.IntU16 -> 16)
+      case p.Type.IntU32 | p.Type.IntS32              => Some(p.Type.IntU32 -> 32)
+      case p.Type.IntU64 | p.Type.IntS64              => Some(p.Type.IntU64 -> 64)
+      case _                                          => None
+    }
+
+    private def numericConst(tpe: p.Type, value: Long): p.Term = tpe match {
+      case p.Type.IntU8  => p.Term.IntU8Const(value.toByte)
+      case p.Type.IntU16 => p.Term.IntU16Const(value.toChar)
+      case p.Type.IntU32 => p.Term.IntU32Const(value.toInt)
+      case p.Type.IntU64 => p.Term.IntU64Const(value)
+      case other         => throw IllegalStateException(s"not an unsigned integer type: ${other.repr}")
+    }
+
+    private def writeHexDigits(
+        target: p.Term.Select,
+        base: Int,
+        value: p.Term,
+        out: ListBuffer[p.Stmt],
+        count: Int
+    ): Unit =
+      integralRep(value.tpe).foreach { (unsigned, bits) =>
+        val v =
+          if (value.tpe == p.Type.Bool1) {
+            val coerced = fresh(p.Type.IntU8)
+            out += p.Stmt.Var(coerced, Some(p.Expr.Cast(value, p.Type.IntU8)))
+            val masked = fresh(p.Type.IntU8)
+            out += p.Stmt.Var(
+              masked,
+              Some(p.Expr.IntrOp(p.Intr.BAnd(sel(coerced), p.Term.IntU8Const(1), p.Type.IntU8)))
+            )
+            sel(masked)
+          } else if (value.tpe == unsigned) value
+          else {
+            val n = fresh(unsigned)
+            out += p.Stmt.Var(n, Some(p.Expr.Cast(value, unsigned)))
+            sel(n)
+          }
+        (0 until count).foreach { k =>
+          val shift   = bits - 4 * (k + 1)
+          val shifted = fresh(unsigned)
+          out += p.Stmt.Var(shifted, Some(p.Expr.IntrOp(p.Intr.BSR(v, numericConst(unsigned, shift.toLong), unsigned))))
+          val digit = fresh(unsigned)
+          out += p.Stmt.Var(
+            digit,
+            Some(p.Expr.IntrOp(p.Intr.BAnd(sel(shifted), numericConst(unsigned, 0xf), unsigned)))
+          )
+          val small = fresh(p.Type.Bool1)
+          out += p.Stmt.Var(small, Some(p.Expr.IntrOp(p.Intr.LogicLt(sel(digit), numericConst(unsigned, 10)))))
+          def branch(add: Long): List[p.Stmt] = {
+            val b     = ListBuffer.empty[p.Stmt]
+            val ascii = fresh(unsigned)
+            b += p.Stmt.Var(ascii, Some(p.Expr.IntrOp(p.Intr.Add(sel(digit), numericConst(unsigned, add), unsigned))))
+            val byte = fresh(p.Type.IntS8)
+            b += p.Stmt.Var(byte, Some(p.Expr.Cast(sel(ascii), p.Type.IntS8)))
+            b += p.Stmt.Update(target, p.Term.IntU32Const(base + k), sel(byte))
+            b.toList
+          }
+          out += p.Stmt.Cond(sel(small), branch(48), branch(87))
+        }
+      }
+
+    private def writeWhat(target: p.Term.Select, base: Int, capacity: Int): List[p.Stmt] = {
+      val out = ListBuffer.empty[p.Stmt]
+      out ++= copyCString(sel(messageBuffer), capacity) { (i, ch) =>
+        val off  = fresh(p.Type.IntU32)
+        val body = ListBuffer.empty[p.Stmt]
+        body += p.Stmt.Var(off, Some(p.Expr.IntrOp(p.Intr.Add(p.Term.IntU32Const(base), i, p.Type.IntU32))))
+        body += p.Stmt.Update(target, sel(off), ch)
+        body.toList
+      }
+      out += p.Stmt.Update(target, p.Term.IntU32Const(base + capacity - 1), p.Term.IntS8Const(0))
+      out.toList
+    }
+
+    private def writeExceptionMessage(target: p.Term.Select, base: Int, total: Int, raised: Raised): List[p.Stmt] = {
+      val out      = ListBuffer.empty[p.Stmt]
+      val name     = raised.thrown.sourceName.getBytes(StandardCharsets.UTF_8)
+      val integral = integralRep(raised.tpe)
+      val digits   = integral.map(_._2 / 4).getOrElse(0)
+      val payload  = integral.isDefined || raised.carriesWhat
+      val nameCap  = math.max(0, math.min(name.length, total - base - (if (payload) 3 + digits else 1)))
+      out ++= writeBytes(target, base, name, nameCap)
+      if (!payload) {
+        out += p.Stmt.Update(target, p.Term.IntU32Const(base + nameCap), p.Term.IntS8Const(0))
+        return out.toList
+      }
+      val start     = base + nameCap
+      val payloadAt = start + 2
+      out ++= writeBytes(target, start, Array(':'.toByte, ' '.toByte), total - start)
+      val capacity = math.max(0, total - payloadAt - 1)
+      integral match {
+        case Some((_, bits)) =>
+          val written = math.min(bits / 4, capacity)
+          writeHexDigits(target, payloadAt, sel(slotOf(raised.thrown)), out, written)
+          out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt + written), p.Term.IntS8Const(0))
+        case _ if raised.carriesWhat && capacity > 0 => out ++= writeWhat(target, payloadAt, capacity)
+        case _ => out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt), p.Term.IntS8Const(0))
+      }
+      out.toList
+    }
+
+    private def hostReportFor(raised: Raised, code: p.Term): List[p.Stmt] = {
+      val buf = p.Named(s"#exn_report${tagOf(raised.thrown)}", ExceptionWhatBuffer)
+      val out = ListBuffer.empty[p.Stmt]
+      out += p.Stmt.Var(buf, None, isMutable = true)
+      out ++= writeExceptionMessage(sel(buf), 0, MessageLimit, raised)
+      out ++= reportCall(code, let(ErrorPtr, messageRef(buf), out))
+      out.toList
+    }
+
     def hostEscapeReport: List[p.Stmt] = {
       val code = p.Term.IntU32Const(p.Enums.AssertCode.Exception.value)
-      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((Raised(exceptionKind, _), i), els) =>
+      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((raised, i), els) =>
         ifThen(
           p.Expr.IntrOp(p.Intr.LogicEq(tagSel, p.Term.IntS32Const(i + 1))),
-          reportCall(code, p.Term.StringConst(exceptionKind.sourceName)),
+          hostReportFor(raised, code),
           els
         )
       }

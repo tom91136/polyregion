@@ -305,15 +305,13 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(foreignCalls(out.functions.head).count(_ == "polyrt_remote_failed"), 1)
   }
 
-  private def reportedExceptions(f: p.Function): Int = {
-    val calls = f.collectWhere[p.Expr] {
+  private def reportedExceptions(f: p.Function): Int = f
+    .collectWhere[p.Expr] {
       case p.Expr.ForeignCall("__polyregion_builtin_assert", code :: _, _)
           if code == p.Term.IntU32Const(p.Enums.AssertCode.Exception.value) =>
         ()
     }
-    val messages = f.collectWhere[p.Expr] { case p.Expr.Cast(p.Term.StringConst("int"), _) => () }
-    if (calls.size == messages.size) calls.size else -1
-  }
+    .size
 
   test("a raise escaping a host helper after a remote operation is reported to the host") {
     val context = named("ctx", p.Spec.ContextType)
@@ -1246,6 +1244,80 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(out.entry.args.map(_.named), List(arr))
   }
 
+  test("an escaping scalar raise carries its value in the error message") {
+    val (_, (code, message)) = runOutBody(List(raise(p.Term.IntS32Const(7), "int")))
+    assertEquals(code, p.Enums.AssertCode.Exception.value)
+    assertEquals(message, "int: 00000007")
+  }
+
+  test("an escaping raise carries its what() text in the error message") {
+    val msgTpe  = errT
+    val msg     = named("msg", msgTpe)
+    val whatSym = named(p.Conventions.ExceptionWhat, msgTpe)
+    val body = List(
+      p.Stmt.Mut(p.Term.Select(whatSym, Nil, msgTpe), p.Expr.Alias(selectT(msg))),
+      raise(p.Term.NullPtrConst(i32, g, p.Region.Opaque), "std::runtime_error")
+    )
+    val lowered = lower(List(p.Arg(msg)), body :+ ret)
+    val vm      = Interpreter.Vm(lowered)
+    val text    = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val msgAddr = vm.alloc(text.length.toLong + 1L)
+    text.zipWithIndex.foreach((byte, k) => vm.store(msgAddr + k, V.I(byte & 0xff), p.Type.IntU8))
+    vm.store(msgAddr + text.length, V.I(0), p.Type.IntU8)
+    val err = vm.alloc(4L + limit)
+    val args = lowered.entry.args.map { arg =>
+      if (arg.named.symbol == p.Conventions.ErrorArg) errT -> V.I(err) else errT -> V.I(msgAddr)
+    }
+    vm.call(p.Conventions.EntryName, args)
+    assertEquals(decode(vm, err)._2, "std::runtime_error: boom")
+  }
+
+  test("an escaping bool raise carries its value in the error message") {
+    val (_, (code, message)) = runOutBody(List(raise(p.Term.Bool1Const(true), "bool")))
+    assertEquals(code, p.Enums.AssertCode.Exception.value)
+    assertEquals(message, "bool: 01")
+  }
+
+  test("a user class raised in a what() function keeps the bare name") {
+    val msgTpe  = errT
+    val msg     = named("msg", msgTpe)
+    val pick    = named("pick", i32)
+    val whatSym = named(p.Conventions.ExceptionWhat, msgTpe)
+    val useWhat = named("useWhat", p.Type.Bool1)
+    val body = List(
+      p.Stmt.Var(useWhat, Some(p.Expr.IntrOp(p.Intr.LogicEq(selectT(pick), p.Term.IntS32Const(1))))),
+      p.Stmt.Cond(
+        selectT(useWhat),
+        List(
+          p.Stmt.Mut(p.Term.Select(whatSym, Nil, msgTpe), p.Expr.Alias(selectT(msg))),
+          raise(p.Term.NullPtrConst(p.Type.IntS8, g, p.Region.Opaque), "std::runtime_error")
+        ),
+        List(raise(p.Term.NullPtrConst(p.Type.IntS8, g, p.Region.Opaque), "Err"))
+      ),
+      ret
+    )
+    val lowered = lower(List(p.Arg(outArg), p.Arg(pick), p.Arg(msg)), body)
+    val vm      = Interpreter.Vm(lowered)
+    val text    = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val msgAddr = vm.alloc(text.length.toLong + 1L)
+    text.zipWithIndex.foreach((byte, k) => vm.store(msgAddr + k, V.I(byte & 0xff), p.Type.IntU8))
+    vm.store(msgAddr + text.length, V.I(0), p.Type.IntU8)
+    def run(pickValue: Int): String = {
+      val err = vm.alloc(4L + limit)
+      val out = vm.alloc(4L)
+      val args = lowered.entry.args.map {
+        case arg if arg.named.symbol == p.Conventions.ErrorArg => errT       -> V.I(err)
+        case arg if arg.named.symbol == outArg.symbol          => outArg.tpe -> V.I(out)
+        case arg if arg.named.symbol == pick.symbol            => i32        -> V.I(pickValue.toLong)
+        case _                                                 => errT       -> V.I(msgAddr)
+      }
+      vm.call(p.Conventions.EntryName, args)
+      decode(vm, err)._2
+    }
+    assertEquals(run(1), "std::runtime_error: boom")
+    assertEquals(run(0), "Err")
+  }
+
   test("a raise escaping an element is reported, cleaned up, and the loop continues") {
     val c = named("c", p.Type.Bool1)
     val body = List(
@@ -1260,7 +1332,7 @@ class StructuredExitSuite extends munit.FunSuite {
           )
       )
     )
-    assertEquals(runOutBody(body), 272L -> (p.Enums.AssertCode.Exception.value, "int"))
+    assertEquals(runOutBody(body), 272L -> (p.Enums.AssertCode.Exception.value, "int: 00000001"))
   }
 
   test("a handled raise inside an element stays handled and reports nothing") {
