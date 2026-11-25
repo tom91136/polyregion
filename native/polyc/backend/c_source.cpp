@@ -991,6 +991,8 @@ std::string backend::CSource::mkStmt(const Stmt::Any &stmt) {
       },
       [&](const Stmt::While &x) {
         const auto body = x.body ^ mk_string("\n", [&](const auto &s) { return mkStmt(s); });
+        if (dialect == Dialect::MSL1_0)
+          return fmt::format("while(true) {{\n{}\n{}\n}}", fmt::format("if (!({})) break;", mkTerm(x.cond)) ^ indent(2), body ^ indent(2));
         return fmt::format("while({}) {{\n{}\n}}", mkTerm(x.cond), body ^ indent(2));
       },
       [&](const Stmt::ForRange &x) {
