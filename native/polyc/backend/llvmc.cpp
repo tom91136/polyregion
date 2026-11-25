@@ -1735,11 +1735,7 @@ static bool normaliseConstantAggregateAccesses(llvm::Function &F, const llvm::Da
       auto *value = B.CreateLoad(leaf.type, srcPtr);
       value->setAlignment(llvm::Align(1));
       llvm::Value *dstPtr = mc->getDest();
-      llvm::Type *dstTy = pointeeOf(mc->getDest());
-      llvm::SmallVector<llvm::Value *> dstIdxs{llvm::ConstantInt::get(i32, 0)};
-      if (dstTy && dstTy->isAggregateType() && pathToSubobject(dstTy, dl, leaf.offset - offset, leaf.type, dstIdxs))
-        dstPtr = B.CreateInBoundsGEP(dstTy, mc->getDest(), dstIdxs);
-      else if (const uint64_t delta = leaf.offset - offset; delta != 0)
+      if (const uint64_t delta = leaf.offset - offset; delta != 0)
         dstPtr = B.CreateGEP(B.getInt8Ty(), dstPtr, llvm::ConstantInt::get(i64, delta));
       B.CreateStore(value, dstPtr)->setAlignment(llvm::Align(1));
     }
@@ -1788,6 +1784,16 @@ static llvm::Value *lowerCtlz64(llvm::CallInst *call, llvm::IRBuilder<> &B) {
   return B.CreateSelect(B.CreateICmpEQ(original, llvm::ConstantInt::get(i64, 0)), llvm::ConstantInt::get(i64, 64), n);
 }
 
+static llvm::Value *lowerFunnelShift(llvm::CallInst *call, llvm::IRBuilder<> &B, bool right) {
+  llvm::Type *i64 = call->getType();
+  llvm::Value *a = call->getArgOperand(0), *b = call->getArgOperand(1), *amount = call->getArgOperand(2);
+  llvm::Value *shift = B.CreateURem(amount, llvm::ConstantInt::get(i64, 64));
+  llvm::Value *complement = B.CreateAnd(B.CreateNeg(shift), llvm::ConstantInt::get(i64, 63));
+  llvm::Value *first = right ? B.CreateLShr(a, shift) : B.CreateShl(a, shift);
+  llvm::Value *second = right ? B.CreateShl(b, complement) : B.CreateLShr(b, complement);
+  return B.CreateSelect(B.CreateICmpEQ(shift, llvm::ConstantInt::get(i64, 0)), a, B.CreateOr(first, second));
+}
+
 static void normaliseVulkanIntrinsics(llvm::Function &F) {
   llvm::SmallVector<llvm::CallInst *, 16> calls;
   for (auto &BB : F)
@@ -1797,6 +1803,8 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
           case llvm::Intrinsic::copysign:
           case llvm::Intrinsic::cttz:
           case llvm::Intrinsic::ctlz:
+          case llvm::Intrinsic::fshl:
+          case llvm::Intrinsic::fshr:
           case llvm::Intrinsic::umin:
           case llvm::Intrinsic::umax: calls.push_back(call); break;
           default: break;
@@ -1822,6 +1830,8 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
       result = lowerCttz64(call, B);
     } else if (id == llvm::Intrinsic::ctlz) {
       result = lowerCtlz64(call, B);
+    } else if (id == llvm::Intrinsic::fshl || id == llvm::Intrinsic::fshr) {
+      result = lowerFunnelShift(call, B, id == llvm::Intrinsic::fshr);
     } else {
       llvm::Value *a = call->getArgOperand(0), *b = call->getArgOperand(1);
       const auto pred = id == llvm::Intrinsic::umin ? llvm::ICmpInst::ICMP_ULT : llvm::ICmpInst::ICMP_UGT;
@@ -1946,6 +1956,11 @@ static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bo
   if (logical) {
     for (auto &G : llvm::make_early_inc_range(M.globals()))
       if (G.isConstant() && G.getAddressSpace() != 0 && G.use_empty()) G.eraseFromParent();
+    for (llvm::GlobalVariable &G : M.globals())
+      if (!G.isDeclaration() && !G.hasLocalLinkage()) {
+        G.setLinkage(llvm::GlobalValue::PrivateLinkage);
+        G.setComdat(nullptr);
+      }
   }
 }
 
