@@ -1,4 +1,7 @@
+#include <string>
+
 #include "polyinvoke/cl_platform.h"
+#include "polyregion/env.h"
 
 #include "polytest/test_case.hpp"
 
@@ -140,9 +143,31 @@ int runPlatformEnumerationFailure() {
   return ctx.failed ? 1 : 0;
 }
 
+int runPoclWorkGroupMethod() {
+  Context ctx;
+  constexpr const char *name = "POCL_WORK_GROUP_METHOD";
+  const char *initial = std::getenv(name);
+  const std::string saved = initial ? initial : "";
+
+  polyregion::env::unset(name);
+  (void)ClPlatform::create();
+  const char *after = std::getenv(name);
+  POLYTEST_CHECK(ctx, after && std::string(after) == "cbs");
+
+  polyregion::env::put(name, "wi-loops", true);
+  (void)ClPlatform::create();
+  after = std::getenv(name);
+  POLYTEST_CHECK(ctx, after && std::string(after) == "wi-loops");
+
+  if (initial) polyregion::env::put(name, saved.c_str(), true);
+  else polyregion::env::unset(name);
+  return ctx.failed ? 1 : 0;
+}
+
 std::vector<Task> discoverAll() {
   return {Task{"cl-launch-dimensions", "", &runLaunchDimensions}, Task{"cl-error-strings", "", &runErrorStrings},
-          Task{"cl-svm-ownership", "", &runSvmOwnership}, Task{"cl-platform-enumeration-failure", "", &runPlatformEnumerationFailure}};
+          Task{"cl-svm-ownership", "", &runSvmOwnership}, Task{"cl-platform-enumeration-failure", "", &runPlatformEnumerationFailure},
+          Task{"cl-pocl-work-group-method", "", &runPoclWorkGroupMethod}};
 }
 
 } // namespace

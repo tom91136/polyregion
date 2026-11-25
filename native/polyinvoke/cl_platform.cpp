@@ -311,6 +311,8 @@ std::variant<std::string, std::unique_ptr<Platform>> ClPlatform::create() {
   // we set it unless it's already defined with some other value
   env::put("OverrideDefaultFP64Settings", "1", false);
   env::put("IGC_EnableDPEmulation", "1", false);
+  // XXX pocl's WorkitemLoops crashes on our SPIR-V kernels
+  env::put("POCL_WORK_GROUP_METHOD", "cbs", false);
   // XXX Windows searches PATH last
   const char *oclLib = std::getenv(polyregion::env::PolyinvokeOpenclLib);
   void *lib = (oclLib && *oclLib) ? dl::open_first({oclLib}) : nullptr;
