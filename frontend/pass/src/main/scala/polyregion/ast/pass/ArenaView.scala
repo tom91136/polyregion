@@ -1349,7 +1349,14 @@ object ArenaView extends ProgramPass {
         }
         ._1
     }
-    def offsetTo(root: p.Named, steps: List[p.PathStep]): p.Term = { val (o, c) = base(root); offsetFrom(o, c, steps) }
+    def offsetTo(root: p.Named, steps: List[p.PathStep]): p.Term = {
+      val (o, c) = base(root)
+      val through = steps match {
+        case p.PathStep.Deref :: rest if retypedI64(root.symbol) => rest
+        case _                                                   => steps
+      }
+      offsetFrom(o, c, through)
+    }
 
     // first pointer field a later step dereferences - the local->arena crossing in a Select rooted at a
     // local (an iterator's `_M_node` read off the stack, then chased in). ORIGINAL member types drive this
@@ -1464,6 +1471,12 @@ object ArenaView extends ProgramPass {
         )
       }
     }
+    def arenaSubobject(t: p.Term): Boolean = t match {
+      case p.Term.Select(_, steps, _) => steps.nonEmpty
+      case _                          => false
+    }
+    def arenaAddressTarget(base: p.Term, comp: p.Type): Boolean =
+      arenaTerm(base) && (arenaSubobject(base) || isAgg(comp))
     // offset of an arena data lvalue whose address is taken (`&obj.field`, field non-pointer)
     def addrOffset(base: p.Term): p.Term = base match {
       case p.Term.Select(root, steps, _) => lvalueOffset(root, steps).getOrElse(asI64(rwTerm(base)))
@@ -1510,7 +1523,7 @@ object ArenaView extends ProgramPass {
         val v = ptrValue(from)
         if (isPtr(as) || as == I64) p.Expr.Alias(v) else p.Expr.Cast(v, as)
       case p.Expr.Cast(from, as) => p.Expr.Cast(rwTerm(from), as)
-      case p.Expr.RefTo(base, idx, comp, p.Type.Space.Private, r) =>
+      case p.Expr.RefTo(base, idx, comp, p.Type.Space.Private, r) if !arenaAddressTarget(base, comp) =>
         p.Expr.RefTo(rwTerm(base), idx.map(rwTerm), i64ify(comp), p.Type.Space.Private, r)
       case p.Expr.RefTo(base, idx, comp, sp, r) if arenaTerm(base) =>
         val off0 = if (isPtr(base.tpe)) ptrValue(base) else addrOffset(base)
