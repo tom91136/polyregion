@@ -1,6 +1,10 @@
 package polyregion;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
 import org.junit.Test;
 import polyregion.javalang.OffloadRunnable;
@@ -102,6 +106,40 @@ public class AllocationTest extends BaseSuite {
           for (int i = 0; i < n; i++) acc += scratch[i];
           return acc;
         });
+  }
+
+  @Test
+  public void reportsExhaustedDeviceHeapAsOutOfMemory() {
+    assumeTrue(
+        "a device malloc heap is only exhausted on CUDA",
+        System.getProperty("polyregion.platform", "").split("[@!]", 2)[0].equalsIgnoreCase("cuda"));
+    int n = 16 * 1024 * 1024;
+    OutOfMemoryError failure =
+        assertThrows(
+            OutOfMemoryError.class,
+            () ->
+                polyregion.javalang.Runtime.offload(
+                    () -> {
+                      int[] scratch = new int[n];
+                      for (int i = 0; i < n; i++) scratch[i] = i;
+                      int acc = 0;
+                      for (int i = 0; i < n; i++) acc += scratch[i];
+                      return acc;
+                    }));
+    assertTrue(String.valueOf(failure.getMessage()), failure.getMessage().contains("device heap exhausted"));
+    int small = 4;
+    assertEquals(
+        "the context remains usable and the error block is reused",
+        6,
+        (int)
+            polyregion.javalang.Runtime.offload(
+                () -> {
+                  int[] scratch = new int[small];
+                  for (int i = 0; i < small; i++) scratch[i] = i;
+                  int acc = 0;
+                  for (int i = 0; i < small; i++) acc += scratch[i];
+                  return acc;
+                }));
   }
 
   @Test

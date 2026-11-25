@@ -50,6 +50,7 @@ POLYREGION_EXPORT extern "C" void __polyregion_fc_assert_msg(const char *message
 }
 POLYREGION_EXPORT extern "C" void __polyregion_builtin_assert(uint32_t code, const char *message) { g_assert.record(code, message); }
 POLYREGION_EXPORT extern "C" int __polyregion_fc_assert_raised() { return g_assert.raised() ? 1 : 0; }
+POLYREGION_EXPORT extern "C" uint32_t __polyregion_fc_assert_take_code() { return g_assert.takeCode(); }
 
 namespace {
 const auto localReflect = [](const void *ptr) -> polyrt::PtrQuery {

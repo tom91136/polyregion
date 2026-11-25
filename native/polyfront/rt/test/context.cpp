@@ -11,11 +11,22 @@
 #include <thread>
 #include <vector>
 
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/raw_ostream.h"
+
 #include <catch2/catch_test_macros.hpp>
 
+#include "polyregion/conventions.h"
+#include "polyregion/enums.h"
 #include "polyrt/rt.h"
 #include "polyrt/sma_runtime.hpp"
 
+#include "ast.h"
+#include "generated/polyast_codec.h"
 #include "kernels/generated_cpu_reloc_fma.hpp"
 #include "kernels/generated_cuda_fma.hpp"
 
@@ -92,6 +103,80 @@ const std::vector<uint8_t> &cudaImage(const PolyrtDeviceInfo &info) {
   const auto found = generated::cuda::fma.find(key);
   REQUIRE(found != generated::cuda::fma.end());
   return found->second;
+}
+
+extern "C" uint32_t __polyregion_fc_assert_take_code();
+
+namespace pa = polyregion::polyast;
+
+pa::Function allocKernel() {
+  const pa::Named bytes("bytes", pa::Type::IntS64()), out("out", pa::Type::Ptr(pa::Type::IntS32(), pa::TypeSpace::Global()));
+  const pa::Named ptr("ptr", pa::Type::Ptr(pa::Type::IntS8(), pa::TypeSpace::Global()).widen()), done("done", pa::Type::Unit0());
+  return pa::Function(
+      pa::FunctionDecl(pa::Sym({"rb1_alloc"}), {}, {}, {pa::Arg(bytes, {}), pa::Arg(out, {})}, {}, {}, pa::Type::Unit0(),
+                       pa::FunctionAffinity::Offload()),
+      {pa::Stmt::Var(
+           ptr, pa::Expr::Alloc(pa::Type::IntS8(), pa::selectNamed(bytes).widen(), pa::TypeSpace::Global(), pa::Region::Opaque()).widen(),
+           false)
+           .widen(),
+       pa::Stmt::Update(pa::selectNamed(out), pa::Term::IntS32Const(0), pa::Term::IntS32Const(1)).widen(),
+       pa::Stmt::Var(done, pa::Expr::ForeignCall("free", {pa::selectNamed(ptr).widen()}, pa::Type::Unit0()).widen(), false).widen(),
+       pa::dsl::ret()},
+      pa::FunctionVisibility::Exported(), pa::FunctionFpMode::Relaxed(), pa::CallConvention::OffloadEntry().widen());
+}
+
+struct AllocKernel {
+  std::string image;
+  std::string entry;
+};
+
+AllocKernel compileAllocKernel() {
+  namespace fs = llvm::sys::fs;
+  llvm::SmallString<128> input, output;
+  REQUIRE_FALSE(fs::createTemporaryFile("rb1_alloc", "polyast", input));
+  REQUIRE_FALSE(fs::createTemporaryFile("rb1_alloc", "ptx", output));
+  const llvm::scope_exit cleanup([&] {
+    fs::remove(input);
+    fs::remove(output);
+  });
+  {
+    std::error_code error;
+    llvm::raw_fd_ostream stream(input, error);
+    REQUIRE_FALSE(error);
+    const auto encoded = pa::hashed_program_to_msgpack(pa::Program(allocKernel(), {}, {}, pa::PassPhase::Initial(), {}));
+    stream.write(reinterpret_cast<const char *>(encoded.data()), encoded.size());
+  }
+  const auto executable = llvm::sys::findProgramByName("polyc");
+  REQUIRE(executable);
+  std::vector<std::string> args{*executable,
+                                "--target=cuda",
+                                "--arch=sm_89",
+                                "--opt=0",
+                                "--passes=FullOpt(level=1);StructuredExit",
+                                "--out=" + std::string(output),
+                                std::string(input)};
+  std::vector<llvm::StringRef> refs;
+  for (const auto &arg : args)
+    refs.emplace_back(arg);
+  std::string error;
+  REQUIRE(llvm::sys::ExecuteAndWait(*executable, refs, std::nullopt, {}, 0, 0, &error) == 0);
+  auto buffer = llvm::MemoryBuffer::getFile(output);
+  REQUIRE(buffer);
+  const auto &bytes = (*buffer)->getBuffer();
+  const auto result =
+      pa::compileresult_from_msgpack(reinterpret_cast<const uint8_t *>(bytes.begin()), reinterpret_cast<const uint8_t *>(bytes.end()));
+  REQUIRE(result.binary);
+  bool asserting = false;
+  for (const auto &feature : result.features)
+    asserting |= feature == polyregion::conventions::ErrorArg;
+  REQUIRE(asserting);
+  const std::string image(result.binary->begin(), result.binary->end());
+  const auto entry = image.find(".visible .entry ");
+  REQUIRE(entry != std::string::npos);
+  const auto start = image.find_first_not_of(" \t", entry + std::string(".visible .entry ").size());
+  const auto end = image.find_first_of(" \t\n(", start);
+  REQUIRE((start != std::string::npos && end != std::string::npos));
+  return {.image = image, .entry = image.substr(start, end - start)};
 }
 
 std::optional<float> tryFma(void *context, const Selection &selection, const std::vector<uint8_t> &image, const char *module, const float a,
@@ -561,6 +646,45 @@ TEST_CASE("a created CUDA context launches a kernel") {
   Created created(cuda);
   CHECK(launchFma(created.context, cuda, cudaImage(cuda.info), "fma_cuda", 2.f, 3.f, 4.f) == 10.f);
   CHECK(polyrt_device_kind(created.context) == polyregion::polyrt::DeviceKind::GPU);
+}
+
+TEST_CASE("a CUDA device heap exhaustion raises and the context stays usable") {
+  const auto cuda = find(CudaBackend);
+  if (!cuda) SKIP("no CUDA device");
+  const auto kernel = compileAllocKernel();
+  Created created(cuda);
+  REQUIRE(polyrt_context_acquire(created.context));
+  std::array<const char *, 1> features{polyregion::conventions::ErrorArg};
+  REQUIRE(polyrt_remote_load(created.context, "rb1_alloc", cuda.info.platformKind, cuda.info.moduleFormat, features.size(), features.data(),
+                             kernel.image.size(), reinterpret_cast<const uint8_t *>(kernel.image.data())));
+
+  uintptr_t out = 0;
+  REQUIRE(polyrt_remote_malloc(created.context, sizeof(int32_t), &out));
+  const int32_t zero = 0;
+  const std::array<uint8_t, 2> types{static_cast<uint8_t>(Type::IntS64), static_cast<uint8_t>(Type::Ptr)};
+  int64_t bytes = 64 * 1024 * 1024;
+  std::array<void *, 2> arguments{&bytes, &out};
+  REQUIRE(polyrt_remote_memcpy(created.context, out, reinterpret_cast<uintptr_t>(&zero), sizeof(zero), 0));
+  const auto launch = [&] {
+    REQUIRE(polyrt_remote_launch(created.context, "rb1_alloc", kernel.entry.c_str(), 1, 1, 1, 0, 0, 0, 0, types.size(), types.data(),
+                                 arguments.data()));
+  };
+  const auto readOut = [&] {
+    int32_t value = -1;
+    REQUIRE(polyrt_remote_memcpy(created.context, reinterpret_cast<uintptr_t>(&value), out, sizeof(value), 1));
+    return value;
+  };
+
+  launch();
+  CHECK(__polyregion_fc_assert_take_code() == static_cast<uint32_t>(polyregion::invoke::AssertCode::Allocation));
+  CHECK(readOut() == 0);
+  REQUIRE(polyrt_remote_memcpy(created.context, out, reinterpret_cast<uintptr_t>(&zero), sizeof(zero), 0));
+
+  bytes = 8;
+  launch();
+  CHECK(__polyregion_fc_assert_take_code() == 0);
+  CHECK(readOut() == 1);
+  REQUIRE(polyrt_context_release(created.context));
 }
 
 TEST_CASE("a created CUDA context is released while the default context is live") {

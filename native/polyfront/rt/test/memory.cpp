@@ -252,6 +252,7 @@ static bool assertReported() { return __polyregion_fc_assert_raised() != 0; }
 #else
 static std::atomic<uint32_t> reportedAssertCode{0};
 extern "C" void __polyregion_builtin_assert(const uint32_t code, const char *) { reportedAssertCode = code; }
+extern "C" uint32_t __polyregion_fc_assert_take_code() { return reportedAssertCode.exchange(0); }
 static bool assertReported() { return reportedAssertCode.exchange(0) != 0; }
 #endif
 

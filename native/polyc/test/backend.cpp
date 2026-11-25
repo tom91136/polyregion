@@ -3838,7 +3838,8 @@ TEST_CASE("NVPTX accepts device malloc and free while other targets refuse them"
   const auto &ptx = eventDataOf(nvptx, "llvm_to_ptx");
   CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring(".extern .func  (.param .b64 func_retval0) malloc"));
   CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring(".extern .func free"));
-  CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring("trap;"));
+  CHECK_THAT(ptx, !Catch::Matchers::ContainsSubstring("trap;"));
+  CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring("1129073729"));
 
   CHECK_THROWS_WITH(polyregion::compiler::compile(p, {Target::Object_LLVM_AMDGCN, "gfx1036"}, OptLevel::O0),
                     Catch::Matchers::ContainsSubstring("unresolved kernel-side symbols for amdgpu-amd-amdhsa")
