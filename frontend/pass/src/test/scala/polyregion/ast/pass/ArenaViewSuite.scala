@@ -271,6 +271,134 @@ class ArenaViewSuite extends munit.FunSuite {
     assertEquals(loads, Nil, body)
   }
 
+  test("a private reference to an arena struct is bound as an i64 offset") {
+    val pointSym = sym("Point")
+    val pointTpe = p.Type.Struct(pointSym, Nil)
+    val refTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val ref      = named("pointRef", refTpe)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(
+            ref,
+            Some(
+              p.Expr.RefTo(
+                p.Term.Select(capArg.named, List(p.PathStep.Field("point")), pointTpe),
+                None,
+                pointTpe,
+                p.Type.Space.Private,
+                p.Region.Rooted(capArg.named)
+              )
+            )
+          ),
+          p.Stmt.Mut(
+            p.Term.Select(ref, List(p.PathStep.Deref, p.PathStep.Field("x")), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(2))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("point", pointTpe)), Nil),
+        p.StructDef(pointSym, Nil, List(named("x", p.Type.IntS32)), Nil)
+      )
+    )
+    val result = ArenaView(program, NoopLog)
+    val binding = result.entry.collectAll[p.Stmt].collectFirst {
+      case p.Stmt.Var(n, Some(e), _) if n.symbol == ref.symbol => n -> e
+    }
+    val body = result.entry.body.map(_.repr).mkString("\n")
+    assertEquals(binding.map(_._1.tpe), Some(p.Type.IntS64), body)
+    assertEquals(binding.map(_._2.tpe), Some(p.Type.IntS64), body)
+    val redundantDerefs = result.entry
+      .collectAll[p.Expr]
+      .collect {
+        case p.Expr.Index(p.Term.Select(v, Nil, _), idx, _) if v.symbol == viewSymbols(3) =>
+          val fromRef = idx.collectAll[p.Term].exists {
+            case p.Term.Select(root, _, _) => root.symbol == ref.symbol
+            case _                         => false
+          }
+          Option.when(fromRef)(idx)
+      }
+      .flatten
+    assertEquals(redundantDerefs, Nil, body)
+  }
+
+  test("a retyped pointer-to-pointer binding keeps the inner dereference of a double deref") {
+    val innerPtr = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val outerPtr = p.Type.Ptr(innerPtr, p.Type.Space.Global)
+    val field    = named("ptr", outerPtr)
+    val q        = named("q", outerPtr)
+    val cap      = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val program = PassTest.program(
+      entry(
+        args = List(cap),
+        body = List(
+          p.Stmt.Var(q, Some(p.Expr.Alias(p.Term.Select(cap.named, List(p.PathStep.Field("ptr")), outerPtr)))),
+          p.Stmt.Mut(
+            p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Deref), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(7))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(p.StructDef(capSym, Nil, List(field), Nil))
+    )
+    val result = ArenaView(program, NoopLog)
+    val body   = result.entry.body.map(_.repr).mkString("\n")
+    val pointerLoads = result.entry.collectAll[p.Expr].collect {
+      case p.Expr.Index(p.Term.Select(v, Nil, _), _, p.Type.IntS64) if v.symbol == viewSymbols(3) => v
+    }
+    assertEquals(pointerLoads.size, 2, body)
+  }
+
+  test("a private reference to an arena-backed object binding becomes an i64 offset") {
+    val pointSym = sym("BarePoint")
+    val pointTpe = p.Type.Struct(pointSym, Nil)
+    val ptrTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Global)
+    val refTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val obj      = named("obj", ptrTpe)
+    val ref      = named("bareRef", refTpe)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(
+            obj,
+            Some(p.Expr.Alias(p.Term.Select(capArg.named, List(p.PathStep.Field("point")), ptrTpe)))
+          ),
+          p.Stmt.Var(
+            ref,
+            Some(
+              p.Expr
+                .RefTo(p.Term.Select(obj, Nil, pointTpe), None, pointTpe, p.Type.Space.Private, p.Region.Rooted(obj))
+            )
+          ),
+          p.Stmt
+            .Mut(p.Term.Select(ref, List(p.PathStep.Field("x")), p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(2))),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("point", ptrTpe)), Nil),
+        p.StructDef(pointSym, Nil, List(named("x", p.Type.IntS32)), Nil)
+      )
+    )
+    val result = ArenaView(program, NoopLog)
+    val body   = result.entry.body.map(_.repr).mkString("\n")
+    val binding = result.entry.collectAll[p.Stmt].collectFirst {
+      case p.Stmt.Var(n, Some(e), _) if n.symbol == ref.symbol => n -> e
+    }
+    assertEquals(binding.map(_._1.tpe), Some(p.Type.IntS64), body)
+    assertEquals(binding.map(_._2.tpe), Some(p.Type.IntS64), body)
+  }
+
   test("a pointer cast from stack array storage keeps identity through a pointer field") {
     val selfSym    = p.Sym("SelfPointer")
     val selfTpe    = p.Type.Struct(selfSym, Nil)
