@@ -2322,6 +2322,46 @@ TEST_CASE("MSL qualifies min and max intrinsics", "[backend][metal][intrinsic]")
   CHECK(source ^ contains_slice("metal::max("));
 }
 
+TEST_CASE("MSL lowers a mutable flag loop through a constant condition", "[backend][metal]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named limit("limit", Type::IntS32(), Origin(SourcePosition("loop.cpp", 1, 1), std::string("limit"), Sym({"limit"})));
+  const Named skip("skip", Type::Bool1(), Origin(SourcePosition("loop.cpp", 1, 6), std::string("skip"), Sym({"skip"})));
+  const Named flag("flag", Type::Bool1(), Origin(SourcePosition("loop.cpp", 2, 3), std::string("flag"), Sym({"flag"})));
+  const Function entry = mkFn(
+      "kernel", {Arg(limit, {}), Arg(skip, {})}, Type::Unit0(),
+      {
+          Var(flag, Expr::IntrOp(LogicGt(selectNamed(limit), Term::IntS32Const(0).widen())).widen(), true).widen(),
+          Stmt::While(selectNamed(flag).widen(), {Stmt::Cond(selectNamed(skip).widen(), {Stmt::Cont().widen()}, {}).widen(),
+                                                  Mut(selectNamed(flag), Expr::Alias(Term::Bool1Const(false).widen()).widen()).widen()})
+              .widen(),
+          ret(),
+      },
+      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {}, PassPhase::Initial(), {});
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+
+  const auto source = [&](const Target target) {
+    polyregion::compiler::Options opts{target, ""};
+    opts.pipelineSpec = "Mirror";
+    const auto c = polyregion::compiler::compile(program, opts, OptLevel::O0);
+    INFO(repr(c));
+    REQUIRE(c.binary);
+    return std::string(c.binary->begin(), c.binary->end());
+  };
+
+  const auto metal = source(Target::Source_C_Metal1_0);
+  CHECK(metal ^ contains_slice("while(true) {"));
+  CHECK(metal ^ contains_slice("if (!(flag)) break;"));
+  CHECK(metal ^ contains_slice("continue;"));
+  CHECK_FALSE(metal ^ contains_slice("while(flag)"));
+
+  const auto opencl = source(Target::Source_C_OpenCL1_1);
+  CHECK(opencl ^ contains_slice("while(flag)"));
+  CHECK_FALSE(opencl ^ contains_slice("while(true) {"));
+}
+
 TEST_CASE("MSL rejects unsupported atomic types", "[backend][metal][atomic]") {
   polyregion::compiler::initialise();
   using namespace polyregion::polyast::dsl;
