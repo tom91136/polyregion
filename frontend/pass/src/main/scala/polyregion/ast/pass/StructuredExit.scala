@@ -199,6 +199,45 @@ object StructuredExit extends ProgramPass {
   private def isHost(f: p.Function): Boolean =
     f.affinity == p.Function.Affinity.Host && f.convention == p.CallConvention.RegularCall
 
+  private val allocationMessage = "device heap exhausted"
+
+  private def guardAllocations(program: p.Program): p.Program = {
+    def guardFunction(f: p.Function): p.Function = {
+      val fresh = Binders.freshNamer(f, "_alloc_guard_")
+      def guard(a: p.Expr.Alloc, ptr: p.Term): List[p.Stmt] = {
+        val code = p.Term.IntU32Const(p.Enums.AssertCode.Allocation.value)
+        val assertion =
+          p.Stmt.Var(
+            fresh(p.Type.Unit0),
+            Some(p.Expr.SpecOp(p.Spec.Assert(code, p.Term.StringConst(allocationMessage)))),
+            false
+          )
+        val size    = fresh(p.Type.IntS64)
+        val nonzero = fresh(p.Type.Bool1)
+        val isNull  = fresh(p.Type.Bool1)
+        val nullPtr = p.Term.NullPtrConst(a.comp, a.space, a.region)
+        List(
+          p.Stmt.Var(size, Some(p.Expr.Cast(a.size, p.Type.IntS64))),
+          p.Stmt.Var(nonzero, Some(p.Expr.IntrOp(p.Intr.LogicNeq(sel(size), p.Term.IntS64Const(0))))),
+          p.Stmt.Var(isNull, Some(p.Expr.IntrOp(p.Intr.LogicEq(ptr, nullPtr)))),
+          p.Stmt.Cond(sel(nonzero), List(p.Stmt.Cond(sel(isNull), List(assertion), Nil)), Nil)
+        )
+      }
+      val body = Binders.mapStmts(f.body) {
+        case s @ p.Stmt.Var(n, Some(a @ p.Expr.Alloc(_, _, p.Type.Space.Global, _)), _) => s :: guard(a, sel(n))
+        case p.Stmt.Mut(lhs, a @ p.Expr.Alloc(_, _, p.Type.Space.Global, _)) =>
+          val tmp = fresh(p.Type.Ptr(a.comp, a.space))
+          p.Stmt.Var(tmp, Some(a), false) :: guard(a, sel(tmp)) ::: List(p.Stmt.Mut(lhs, p.Expr.Alias(sel(tmp))))
+        case other => List(other)
+      }
+      f.copy(body = body)
+    }
+    program.copy(
+      entry = program.entry.map(guardFunction),
+      functions = program.functions.map(f => if (isHost(f)) guardFunction(f) else f)
+    )
+  }
+
   private def isRemote(s: p.Stmt): Boolean = s match {
     case p.Stmt.Var(_, Some(p.Expr.SpecOp(spec)), _) => isRemote(spec)
     case p.Stmt.Mut(_, p.Expr.SpecOp(spec))          => isRemote(spec)
@@ -1150,8 +1189,9 @@ object StructuredExit extends ProgramPass {
   }
 
   override def apply(program: p.Program, log: Log): p.Program = {
-    val flow                     = Flow(program.defs)
-    val (host, hostEntryLowered) = lowerHostExits(program, log)
+    val guarded                  = guardAllocations(program)
+    val flow                     = Flow(guarded.defs)
+    val (host, hostEntryLowered) = lowerHostExits(guarded, log)
     val functions = host.functions.map { function =>
       val hasStructuredExit = function
         .collectFirst_[p.Stmt] { case s @ (_: p.Stmt.Raise | _: p.Stmt.Try) => s }

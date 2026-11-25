@@ -188,6 +188,8 @@ void raiseAssert(JNIEnv *env) {
   else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::JvmException)) throwJvmException(env, raised.message);
   else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Runtime))
     throwGeneric(env, EX, raised.message.empty() ? "unknown runtime failure" : raised.message);
+  else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Allocation))
+    throwGeneric(env, "java/lang/OutOfMemoryError", raised.message);
   else throwGeneric(env, EX, "Device assertion failed (code " + codeName(raised.code) + "): " + raised.message);
 }
 

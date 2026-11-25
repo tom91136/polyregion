@@ -638,7 +638,7 @@ llvm::Function *CodeGen::resolveExtFn(const Type::Any &rtn, const std::string &n
 
 ValPtr CodeGen::invokeMalloc(ValPtr size) {
   auto *call = B.CreateCall(resolveExtFn(Type::Ptr(Type::IntS8(), TypeSpace::Global()), "malloc", {Type::IntS64()}), size);
-  if (C.isNVPTX()) {
+  if (C.isNVPTX() && !stackVarPtrs.contains(conventions::ErrorArg)) {
     auto *fn = B.GetInsertBlock()->getParent();
     auto *cont = llvm::BasicBlock::Create(M.getContext(), "malloc.cont", fn);
     auto *fail = llvm::BasicBlock::Create(M.getContext(), "malloc.fail", fn);

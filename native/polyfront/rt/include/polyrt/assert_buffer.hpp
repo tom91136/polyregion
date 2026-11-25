@@ -48,6 +48,12 @@ public:
     const std::scoped_lock guard(mutex);
     return last;
   }
+  uint32_t takeCode() {
+    const std::scoped_lock guard(mutex);
+    const uint32_t code = last.code;
+    last.code = 0;
+    return code;
+  }
 };
 
 inline AssertReason decodeAssertBuffer(const uint8_t *buf) {

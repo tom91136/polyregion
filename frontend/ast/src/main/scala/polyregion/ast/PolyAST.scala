@@ -893,6 +893,7 @@ object PolyAST {
       case Arithmetic        extends AssertCode(fourCC('A', 'R', 'I', 'T'))
       case JvmException      extends AssertCode(fourCC('J', 'E', 'X', 'C'))
       case Runtime           extends AssertCode(fourCC('R', 'N', 'T', 'M'))
+      case Allocation        extends AssertCode(fourCC('A', 'L', 'L', 'C'))
       case Unknown(raw: Int) extends AssertCode(raw)
     }
 
@@ -1024,7 +1025,8 @@ object PolyAST {
           AssertCode.Exception,
           AssertCode.Arithmetic,
           AssertCode.JvmException,
-          AssertCode.Runtime
+          AssertCode.Runtime,
+          AssertCode.Allocation
         )
   }
 

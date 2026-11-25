@@ -33,6 +33,7 @@ enum class POLYREGION_EXPORT AssertCode : uint32_t {
   Arithmetic = 1414091329,
   JvmException = 1129858378,
   Runtime = 1297370706,
+  Allocation = 1129073729,
 };
 
 } // namespace polyregion::invoke
