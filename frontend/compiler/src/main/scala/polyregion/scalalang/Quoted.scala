@@ -11,6 +11,9 @@ class Quoted(val underlying: scala.quoted.Quotes) {
   export underlying.reflect.*
   given quotes: scala.quoted.Quotes = underlying
 
+  def rangeRepr: TypeRepr     = TypeRepr.of[scala.collection.immutable.Range]
+  def rangeInfoRepr: TypeRepr = TypeRepr.of[RangeOps.Info]
+
   // // TODO rename to FnScope
   // case class FnDependencies(
   //     clss: Map[p.Sym, p.StructDef] = Map.empty,  // external class defs

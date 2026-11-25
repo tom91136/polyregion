@@ -130,6 +130,9 @@ object Remapper {
   private def isMethod(using q: Quoted)(sym: q.Symbol, owner: String, name: String): Boolean =
     sym.name == name && sym.owner.fullName.stripSuffix("$") == owner
 
+  private def isScalaRange(using q: Quoted)(tpe: q.TypeRepr): Boolean =
+    tpe.widen.dealias <:< q.rangeRepr
+
   @tailrec private def isStringLiteral(using q: Quoted)(term: q.Term): Boolean = term match {
     case q.Literal(q.StringConstant(_)) => true
     case q.Inlined(_, _, x)             => isStringLiteral(x)
@@ -233,6 +236,11 @@ object Remapper {
                       s"Class generic type arity mismatch calling $calleeName: ${termArgs.size} != ${execArgs.size} ".fail
                     else ().success
                   } else if (structConforms(termSym, execSym)) ().success
+                  else if (
+                    termSym.fqn.mkString(".").contains("SeqInfo") &&
+                    execSym.fqn.mkString(".").contains("IndexedSeq")
+                  )
+                    "a range map or filter result may not escape an offload region".fail
                   else s"Class type mismatch calling $calleeName from $rootName: $termSym != $execSym ".fail
                 case (t, u) if isFnTpe(t, u) || isFnTpe(u, t)                         => t.success
                 case (t @ (p.Type.FnRef(_) | p.Type.Var(_, _)), p.Type.Exec(_, _, _)) => t.success
@@ -299,6 +307,15 @@ object Remapper {
     }
 
     def mapTree(tree: q.Tree): Result[(p.Expr, q.RemapContext)] = tree match {
+      case q.ValDef(name, tpeTree, Some(rhs)) if isScalaRange(tpeTree.tpe) =>
+        for {
+          (name, c)     <- c.down(tree).mkName(tree.symbol).success
+          (_ -> tpe, c) <- c.typerAndWitness(q.rangeInfoRepr)
+          (ref, c)      <- c.mapTerm(rhs, Some(tpe))
+        } yield (
+          p.Expr.Alias(p.Term.Unit0Const),
+          c.copy(refs = c.refs.updated(tree.symbol, ref)) ::= p.Stmt.Var(p.Named(name, tpe), Some(ref))
+        )
       case q.ValDef(name, tpeTree, Some(rhs)) =>
         for {
           (name, c)        <- c.down(tree).mkName(tree.symbol).success
@@ -892,320 +909,337 @@ object Remapper {
       val c1      = c // c.withDefs(term)
       val termTpe = term.tpe
 
-      def typedVar(source: q.TypeRepr) = c1.typerAndWitness(source).map { case (_ -> tpe, c) =>
-        val name = c.named(tpe)
-        (selectExpr(Nil, name), c.down(term) ::= p.Stmt.Var(name, None))
-      }
+      val lowered =
+        if (tpeArgs.isEmpty && termArgss.isEmpty)
+          RangeRewrite(using q.underlying)(term).map(r => (c1 !! term).mapTerm(r))
+        else None
 
-      // Short-circuit: scala.reflect.ClassTag[T] construction. When Array.ofDim[T](n) summons
-      // an implicit ClassTag, Scala 3.7's stdlib inlines `ClassTag.apply` into the call site,
-      // producing a Block(If(WeakReference cache lookup)) that the term mapper can't traverse
-      // (and shouldn't: the kernel never reads ClassTag fields). Replace any sub-expression of
-      // ClassTag[T] type with an empty ClassTag struct, which matches the mirror.
-      val isClassTagTpe = termTpe.widenTermRefByName.dealias match {
-        case q.AppliedType(ctor, _) => ctor.typeSymbol.fullName == "scala.reflect.ClassTag"
-        case _                      => false
-      }
-      // Stdlib Numeric instances (`Numeric.IntIsIntegral`) are opaque dictionaries the mirrors ignore, and reflecting on
-      // their module struct fails on the library's pickles, so they are replaced with an empty `Numeric[T]` struct.
-      val numericEvidence = term match {
-        case r: q.Ref if tpeArgs.isEmpty && termArgss.isEmpty && r.symbol.flags.is(q.Flags.Module) =>
-          termTpe.baseType(q.Symbol.requiredClass("scala.math.Numeric")) match {
-            case evidence @ q.AppliedType(_, _) => Some(evidence)
-            case _                              => None
-          }
-        case _ => None
-      }
-      val shortCircuit = if (isClassTagTpe && tpeArgs.isEmpty && termArgss.isEmpty) Some(termTpe) else numericEvidence
-      if (shortCircuit.isDefined) {
-        return typedVar(shortCircuit.get)
-      }
+      lowered.getOrElse {
 
-      (tpeArgs, termArgss, term) match {
-        case (Nil, Nil, q.Return(expr, from)) =>
-          if (from != c1.root) c1.fail(s"Non-local return from ${from.fullName} is unsupported")
-          else
-            c1.down(term).mapTerm(expr).map { case (value, c) =>
-              (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c ::= p.Stmt.Return(value))
+        def typedVar(source: q.TypeRepr) = c1.typerAndWitness(source).map { case (_ -> tpe, c) =>
+          val name = c.named(tpe)
+          (selectExpr(Nil, name), c.down(term) ::= p.Stmt.Var(name, None))
+        }
+
+        // Short-circuit: scala.reflect.ClassTag[T] construction. When Array.ofDim[T](n) summons
+        // an implicit ClassTag, Scala 3.7's stdlib inlines `ClassTag.apply` into the call site,
+        // producing a Block(If(WeakReference cache lookup)) that the term mapper can't traverse
+        // (and shouldn't: the kernel never reads ClassTag fields). Replace any sub-expression of
+        // ClassTag[T] type with an empty ClassTag struct, which matches the mirror.
+        val isClassTagTpe = termTpe.widenTermRefByName.dealias match {
+          case q.AppliedType(ctor, _) => ctor.typeSymbol.fullName == "scala.reflect.ClassTag"
+          case _                      => false
+        }
+        // Stdlib Numeric instances (`Numeric.IntIsIntegral`) are opaque dictionaries the mirrors ignore, and reflecting on
+        // their module struct fails on the library's pickles, so they are replaced with an empty `Numeric[T]` struct.
+        val numericEvidence = term match {
+          case r: q.Ref if tpeArgs.isEmpty && termArgss.isEmpty && r.symbol.flags.is(q.Flags.Module) =>
+            termTpe.baseType(q.Symbol.requiredClass("scala.math.Numeric")) match {
+              case evidence @ q.AppliedType(_, _) => Some(evidence)
+              case _                              => None
             }
-        case (Nil, Nil, q.Apply(fn, raised :: Nil)) if fn.symbol.name == "throw" =>
-          raised match {
-            case q.Apply(q.Select(q.New(tpt), _), message :: Nil) =>
+          case _ => None
+        }
+        val shortCircuit = if (isClassTagTpe && tpeArgs.isEmpty && termArgss.isEmpty) Some(termTpe) else numericEvidence
+        if (shortCircuit.isDefined) typedVar(shortCircuit.get)
+        else {
+          (tpeArgs, termArgss, term) match {
+            case (Nil, Nil, q.Return(expr, from)) =>
+              if (from != c1.root) c1.fail(s"Non-local return from ${from.fullName} is unsupported")
+              else
+                c1.down(term).mapTerm(expr).map { case (value, c) =>
+                  (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c ::= p.Stmt.Return(value))
+                }
+            case (Nil, Nil, q.Apply(fn, raised :: Nil)) if fn.symbol.name == "throw" =>
+              raised match {
+                case q.Apply(q.Select(q.New(tpt), _), message :: Nil) =>
+                  exceptionClassName(tpt.tpe) match {
+                    case Left(error) => error.fail
+                    case Right(name) =>
+                      (constantMessage(message), isStringLiteral(message)) match {
+                        case (Some(_), true) =>
+                          val raise = q.Select.unique(
+                            q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")),
+                            "raiseNamed"
+                          )
+                          for {
+                            (args, cArgs) <- c1.down(term).mapTerms(message :: Nil)
+                            (expr, cExpr) <- (cArgs !! term).mapTerm(
+                              raise,
+                              termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
+                            )
+                            (varName, cFinal) = cExpr.mkName(fn.symbol)
+                          } yield (
+                            p.Expr.Alias(p.Term.Unit0Const),
+                            cFinal ::= p.Stmt.Var(p.Named(varName, p.Type.Unit0), Some(expr))
+                          )
+                        case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
+                      }
+                  }
+                case q.Apply(q.Select(q.New(_), _), _) => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
+                case _: q.Ref                          => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
+                case q.Apply(fn, _)
+                    if fn.symbol.fullName.startsWith("scala.") || fn.symbol.fullName.startsWith("java.") =>
+                  (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c1).success
+                case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
+              }
+            case (Nil, Nil, q.NamedArg(name, rhs)) => (c1 !! term).mapTerm(rhs) // named argument: `$name = $rhs`
+            case (ta, ts, q.Typed(x, _)) =>
+              (c1 !! term).mapTerm(x, tpeArgs = ta, termArgss = ts) // type ascription: `value : T`
+            case (ta, ts, q.Inlined(Some(call: q.Term), _, _)) if Compiler.interfaceIdentity(call.symbol).isDefined => // launch stub reached inside a region
+              (c1 !! term).mapTerm(call, tpeArgs = ta, termArgss = ts)
+            case (ta, ts, q.Inlined(call, bindings, expansion)) => // inlined DefDef
+              for {
+                // For non-inlined args, bindings will contain all relevant arguments with rhs.
+                // TODO I think call is safe to ignore here? It looks like a subtree from the expansion...
+                (_, c) <- (c1 !! term).mapTrees(bindings)
+                (v, c) <- (c !! term).mapTerm(expansion, tpeArgs = ta, termArgss = ts)
+              } yield (v, c)
+            case (Nil, Nil, q.Literal(q.BooleanConstant(v))) => (p.Expr.Alias(p.Term.Bool1Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.IntConstant(v)))     => (p.Expr.Alias(p.Term.IntS32Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.FloatConstant(v)))   => (p.Expr.Alias(p.Term.Float32Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.DoubleConstant(v)))  => (p.Expr.Alias(p.Term.Float64Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.LongConstant(v)))    => (p.Expr.Alias(p.Term.IntS64Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.ShortConstant(v)))   => (p.Expr.Alias(p.Term.IntS16Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.ByteConstant(v)))    => (p.Expr.Alias(p.Term.IntS8Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.CharConstant(v)))    => (p.Expr.Alias(p.Term.IntU16Const(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.UnitConstant()))     => (p.Expr.Alias(p.Term.Unit0Const), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.StringConstant(v))) =>
+              (p.Expr.Alias(p.Term.StringConst(v)), c1 !! term).pure
+            case (Nil, Nil, q.Literal(q.ClassOfConstant(_))) => typedVar(termTpe)
+            case (Nil, Nil, q.Literal(q.NullConstant())) =>
+              val (comp, space) = eventualTpe
+                .collect { case p.Type.Ptr(comp, space) => (comp, space) }
+                .getOrElse((p.Type.Nothing, p.Type.Space.Global))
+              (p.Expr.Alias(p.Term.NullPtrConst(comp, space, p.Region.Opaque)), c1 !! term).pure
+            case (Nil, Nil, q.This(_)) => // reference to the current class: `this.???`
+              // XXX Don't use typerAndWitness here, we need to record the witnessing of `this` separately.
+              (c1 !! term).typerAndWitness(termTpe).flatMap {
+                case (None -> (s @ p.Type.Struct(_, _)), c) =>
+                  // There may be more than one
+                  termTpe.classSymbol.map(_.tree) match {
+                    case Some(clsDef: q.ClassDef) =>
+                      c.bindThis(clsDef, s).map(c => (selectExpr(Nil, p.Named("this", s)), c !! term))
+                    case Some(bad) => s"`this` type symbol points to a non-ClassDef tree: $bad".fail
+                    case None      => "`this` does not contain a class symbol".fail
+                  }
+                case (Some(value) -> tpe, _) => "`this` isn't supposed to have a value".fail /*(value, c).success*/
+                case (None -> illegal, _)    => "`this` isn't typed as a struct type".fail
+              }
+            case (
+                  tpeArgs,
+                  termArgss,
+                  q.TypeApply(term, args)
+                ) => // *single* application of some types: `$term[$args...]`
+              for {
+                (args, c) <- c1.typerNAndWitness(args.map(_.tpe))
+                (term, c) <- c.mapTerm(term, tpeArgs = args.map(_._2), termArgss = termArgss)
+              } yield (term, c)
+            case (tpeArgs, termArgs, r: q.Ref) =>
+              c1.refs.get(r.symbol) match {
+                case Some(term) =>
+                  val repr = if (isScalaRange(r.tpe)) q.rangeInfoRepr else r.tpe
+                  c1.typerAndWitness(repr).flatMap { case (_ -> tpe, c) =>
+                    if (term.tpe != tpe) s"Ref type mismatch (${term.tpe} != $tpe)".fail
+                    else (term, c !! r).success
+                  }
+                case None => (c !! r).mapRef0(r, tpeArgs, termArgs)
+              }
+            case (Nil, Nil, q.New(tpt)) => // new instance *without* arg application: `new $tpt`
+              typedVar(tpt.tpe)
+            case (Nil, Nil, ap @ q.Apply(q.TypeApply(r: q.Ref, tpt :: Nil), message :: Nil))
+                if isIntrinsicRaise(r.symbol) =>
               exceptionClassName(tpt.tpe) match {
                 case Left(error) => error.fail
                 case Right(name) =>
-                  (constantMessage(message), isStringLiteral(message)) match {
-                    case (Some(_), true) =>
-                      val raise = q.Select.unique(
-                        q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")),
-                        "raiseNamed"
-                      )
-                      for {
-                        (args, cArgs) <- c1.down(term).mapTerms(message :: Nil)
-                        (expr, cExpr) <- (cArgs !! term).mapTerm(
-                          raise,
-                          termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
-                        )
-                        (varName, cFinal) = cExpr.mkName(fn.symbol)
-                      } yield (
-                        p.Expr.Alias(p.Term.Unit0Const),
-                        cFinal ::= p.Stmt.Var(p.Named(varName, p.Type.Unit0), Some(expr))
-                      )
-                    case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
+                  val named = r match {
+                    case q.Select(qualifier, _) => q.Select.unique(qualifier, "raiseNamed")
+                    case _ =>
+                      q.Select.unique(q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")), "raiseNamed")
                   }
+                  for {
+                    (args, c) <- c1.down(ap).mapTerms(message :: Nil)
+                    (res, c) <- (c !! ap).mapTerm(
+                      named,
+                      termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
+                    )
+                  } yield (res, c)
               }
-            case q.Apply(q.Select(q.New(_), _), _) => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
-            case _: q.Ref                          => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
-            case q.Apply(fn, _) if fn.symbol.fullName.startsWith("scala.") || fn.symbol.fullName.startsWith("java.") =>
-              (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c1).success
-            case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
-          }
-        case (Nil, Nil, q.NamedArg(name, rhs)) => (c1 !! term).mapTerm(rhs) // named argument: `$name = $rhs`
-        case (ta, ts, q.Typed(x, _)) =>
-          (c1 !! term).mapTerm(x, tpeArgs = ta, termArgss = ts) // type ascription: `value : T`
-        case (ta, ts, q.Inlined(Some(call: q.Term), _, _)) if Compiler.interfaceIdentity(call.symbol).isDefined => // launch stub reached inside a region
-          (c1 !! term).mapTerm(call, tpeArgs = ta, termArgss = ts)
-        case (ta, ts, q.Inlined(call, bindings, expansion)) => // inlined DefDef
-          for {
-            // For non-inlined args, bindings will contain all relevant arguments with rhs.
-            // TODO I think call is safe to ignore here? It looks like a subtree from the expansion...
-            (_, c) <- (c1 !! term).mapTrees(bindings)
-            (v, c) <- (c !! term).mapTerm(expansion, tpeArgs = ta, termArgss = ts)
-          } yield (v, c)
-        case (Nil, Nil, q.Literal(q.BooleanConstant(v))) => (p.Expr.Alias(p.Term.Bool1Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.IntConstant(v)))     => (p.Expr.Alias(p.Term.IntS32Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.FloatConstant(v)))   => (p.Expr.Alias(p.Term.Float32Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.DoubleConstant(v)))  => (p.Expr.Alias(p.Term.Float64Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.LongConstant(v)))    => (p.Expr.Alias(p.Term.IntS64Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.ShortConstant(v)))   => (p.Expr.Alias(p.Term.IntS16Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.ByteConstant(v)))    => (p.Expr.Alias(p.Term.IntS8Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.CharConstant(v)))    => (p.Expr.Alias(p.Term.IntU16Const(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.UnitConstant()))     => (p.Expr.Alias(p.Term.Unit0Const), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.StringConstant(v))) =>
-          (p.Expr.Alias(p.Term.StringConst(v)), c1 !! term).pure
-        case (Nil, Nil, q.Literal(q.ClassOfConstant(_))) => typedVar(termTpe)
-        case (Nil, Nil, q.Literal(q.NullConstant())) =>
-          val (comp, space) = eventualTpe
-            .collect { case p.Type.Ptr(comp, space) => (comp, space) }
-            .getOrElse((p.Type.Nothing, p.Type.Space.Global))
-          (p.Expr.Alias(p.Term.NullPtrConst(comp, space, p.Region.Opaque)), c1 !! term).pure
-        case (Nil, Nil, q.This(_)) => // reference to the current class: `this.???`
-          // XXX Don't use typerAndWitness here, we need to record the witnessing of `this` separately.
-          (c1 !! term).typerAndWitness(termTpe).flatMap {
-            case (None -> (s @ p.Type.Struct(_, _)), c) =>
-              // There may be more than one
-              termTpe.classSymbol.map(_.tree) match {
-                case Some(clsDef: q.ClassDef) =>
-                  c.bindThis(clsDef, s).map(c => (selectExpr(Nil, p.Named("this", s)), c !! term))
-                case Some(bad) => s"`this` type symbol points to a non-ClassDef tree: $bad".fail
-                case None      => "`this` does not contain a class symbol".fail
+            case (Nil, Nil, ap @ q.Apply(r: q.Ref, args))
+                if isMethod(r.symbol, "scala.runtime.Scala3RunTime", "assertFailed") =>
+              failureText("assert", "assertion failed", args) match {
+                case Left(error) => error.fail
+                case Right(text) =>
+                  (c1 !! ap).mapTerm(
+                    q.Select.unique(q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")), "assertFailed"),
+                    termArgss = (p.Expr.Alias(p.Term.StringConst(text)) :: Nil) :: Nil
+                  )
               }
-            case (Some(value) -> tpe, _) => "`this` isn't supposed to have a value".fail /*(value, c).success*/
-            case (None -> illegal, _)    => "`this` isn't typed as a struct type".fail
-          }
-        case (tpeArgs, termArgss, q.TypeApply(term, args)) => // *single* application of some types: `$term[$args...]`
-          for {
-            (args, c) <- c1.typerNAndWitness(args.map(_.tpe))
-            (term, c) <- c.mapTerm(term, tpeArgs = args.map(_._2), termArgss = termArgss)
-          } yield (term, c)
-        case (tpeArgs, termArgs, r: q.Ref) =>
-          c1.refs.get(r.symbol) match {
-            case Some(term) =>
-              c1.typerAndWitness(r.tpe).flatMap { case (_ -> tpe, c) =>
-                if (term.tpe != tpe) s"Ref type mismatch (${term.tpe} != $tpe)".fail
-                else (term, c !! r).success
+            case (Nil, Nil, ap @ q.Apply(r: q.Ref, requirement :: message))
+                if isMethod(r.symbol, "scala.Predef", "require") =>
+              failureText("require", "requirement failed", message) match {
+                case Left(error) => error.fail
+                case Right(text) =>
+                  val intrinsicsRef = q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics"))
+                  val raise = q.Apply(
+                    q.Select.unique(intrinsicsRef, "raiseNamed"),
+                    List(
+                      q.Literal(q.StringConstant("java.lang.IllegalArgumentException")),
+                      q.Literal(q.StringConstant(text))
+                    )
+                  )
+                  (c1 !! ap).mapTerm(q.If(requirement, q.Literal(q.UnitConstant()), raise))
               }
-            case None => (c !! r).mapRef0(r, tpeArgs, termArgs)
-          }
-        case (Nil, Nil, q.New(tpt)) => // new instance *without* arg application: `new $tpt`
-          typedVar(tpt.tpe)
-        case (Nil, Nil, ap @ q.Apply(q.TypeApply(r: q.Ref, tpt :: Nil), message :: Nil))
-            if isIntrinsicRaise(r.symbol) =>
-          exceptionClassName(tpt.tpe) match {
-            case Left(error) => error.fail
-            case Right(name) =>
-              val named = r match {
-                case q.Select(qualifier, _) => q.Select.unique(qualifier, "raiseNamed")
-                case _ =>
-                  q.Select.unique(q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")), "raiseNamed")
+            case (
+                  tpeArgs,
+                  termArgs0,
+                  ap @ q.Apply(fun, args)
+                ) => // *single* application of some terms: `$fun($args...)`
+              val closure = fun match {
+                case r: q.Ref => c1.closures.get(r.symbol).orElse(closureDefOf(fun))
+                case _        => closureDefOf(fun)
               }
+              closure match {
+                case Some(dd) =>
+                  for {
+                    (_, c)        <- (c1 !! ap).mapTerm(fun)
+                    (args, c)     <- c.down(ap).mapTerms(args)
+                    (_ -> tpe, c) <- c.typerAndWitness(fun.tpe)
+                    (res, c)      <- invokeClosureDef(c, dd, tpe, tpeArgs, args :: termArgs0)
+                  } yield (res, c)
+                case None =>
+                  for {
+                    (args, c) <- c1.down(ap).mapTerms(args)
+                    (fun, c)  <- (c !! ap).mapTerm(fun, tpeArgs = tpeArgs, termArgss = args :: termArgs0)
+                  } yield (fun, c)
+              }
+            case (_, _, q.Block(stat, expr)) => // block expression: `{ $stmts...; $expr }`
+              // Type/term args may carry through when an inlined polymorphic call (e.g. ClassTag.apply
+              // for an Array.ofDim implicit) lands as a Block result. Pass them down to the result expr.
               for {
-                (args, c) <- c1.down(ap).mapTerms(message :: Nil)
-                (res, c) <- (c !! ap).mapTerm(
-                  named,
-                  termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
+                (_, c)   <- (c1 !! term).mapTrees(stat)
+                (ref, c) <- c.mapTerm(expr, tpeArgs = tpeArgs, termArgss = termArgss)
+              } yield (ref, c)
+            case (Nil, Nil, q.Assign(lhs, rhs)) => // simple assignment: `$lhs = $rhs`
+              for {
+                (lhsRef, c) <- c1.down(term).mapTerm(lhs) // go down here
+                (rhsRef, c) <- (c !! term).mapTerm(rhs)
+                r <- (lhsRef, rhsRef) match {
+                  case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), rhs) =>
+                    val (xs, c0) = c.mkMut(term, s, rhs)
+                    (p.Expr.Alias(p.Term.Unit0Const), c0.::=(xs*)).success
+                  case (lhs, rhs) => c.fail(s"Illegal assign LHS,RHS: lhs=${lhs.repr} rhs=$rhs")
+                }
+              } yield r
+            case (Nil, Nil, q.If(cond, thenTerm, elseTerm)) => // conditional: `if($cond) then $thenTerm else $elseTerm`
+              for {
+                (_ -> tpe, c) <- c1.typerAndWitness(termTpe) // TODO  return term value if already known at type-level
+                (condTerm, ifCtx)   <- c.down(term).mapTerm(cond)
+                (thenTerm, thenCtx) <- ifCtx.noStmts.down(thenTerm).mapTerm(thenTerm)
+                (elseTerm, elseCtx) <- thenCtx.noStmts.down(elseTerm).mapTerm(elseTerm)
+
+                _ <-
+                  if (condTerm.tpe != p.Type.Bool1) s"Cond must be a Bool ref, got ${condTerm}".fail
+                  else ().success
+
+                mkCondStmts = (tpe: p.Type) => {
+                  val c      = elseCtx.down(term)
+                  val name   = c.named(tpe)
+                  val result = p.Stmt.Var(name, None)
+
+                  val (thenStmts, c0) = c.mkMut(term, selectExpr(Nil, name), thenTerm)
+                  val (elseStmts, c1) = c0.mkMut(term, selectExpr(Nil, name), elseTerm)
+
+                  val cond = p.Stmt.Cond(
+                    asTerm(condTerm),
+                    thenCtx.stmts ++ thenStmts,
+                    elseCtx.stmts ++ elseStmts
+                  )
+                  (selectExpr(Nil, name), c1.down(term).replaceStmts(ifCtx.stmts :+ result :+ cond)).success
+                }
+
+                // See https://dotty.epfl.ch/docs/reference/new-types/union-types-spec.html#erasure
+                // If we encounter a union type on the RHS and a struct on the LHS, use the struct type
+                // TODO synthesise coproduct proxy on the spot for unions
+                cond <- (thenTerm.tpe, elseTerm.tpe, eventualTpe) match {
+                  case (`tpe`, `tpe`, _) => // Same on both side, perfect
+                    mkCondStmts(tpe)
+                  case (p.Type.Nothing, `tpe`, _) =>
+                    mkCondStmts(tpe)
+                  case (`tpe`, p.Type.Nothing, _) =>
+                    mkCondStmts(tpe)
+                  case (p.Type.Nothing, other, _) =>
+                    mkCondStmts(other)
+                  case (other, p.Type.Nothing, _) =>
+                    mkCondStmts(other)
+
+                  case (
+                        p.Type.Struct(_, _),
+                        p.Type.Struct(_, _),
+                        Some(widened @ p.Type.Struct(_, _))
+                      ) =>
+                    // We got a something like:
+                    // `val a : Base = if(???) ClassA() else ClassB() # ClassA <: Base, ClassB <: Base`
+                    // Where the eventual type is widened by the Scala compiler.
+                    // Without parents on Type.Struct we can't verify the subtype relation here; defer
+                    // to the verifier downstream.
+                    mkCondStmts(widened)
+                  case _ =>
+                    s"condition unification failure, then=${thenTerm.repr} else=${elseTerm.repr}, expr tpe=${tpe.repr} actual=${termTpe.widen.simplified.show}".fail
+                }
+              } yield cond
+            case (Nil, Nil, q.While(cond, body)) => // loop: `while($cond) {$body...}`
+              for {
+                (condTerm, condCtx) <- c1.noStmts.down(term).mapTerm(cond)
+                (_, bodyCtx)        <- condCtx.noStmts.mapTerm(body)
+              } yield {
+                // ANF: hoist the cond compute -- condCtx.stmts holds Var bindings (and Cond branches
+                // for short-circuit `&&`/`||`) that produce condTerm. To re-evaluate against
+                // body-mutated state we declare every Var up front with mutable=true (one alloca per
+                // slot) and re-emit the sequence as Muts inside the body each iteration. Without
+                // hoisting, declaring Vars inside Cond branches every iteration creates a fresh
+                // alloca and the loop test reads stale state.
+                def hoistDecls(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
+                  case p.Stmt.Var(n, _, _)  => List(p.Stmt.Var(n, None, isMutable = true))
+                  case p.Stmt.Cond(c, t, f) => hoistDecls(t) ++ hoistDecls(f)
+                  case _                    => Nil
+                }
+                def varsToMuts(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
+                  case p.Stmt.Var(n, Some(e), _) => List(p.Stmt.Mut(p.Term.Select(n, Nil, n.tpe), e))
+                  case p.Stmt.Var(_, None, _)    => Nil // already declared in hoistedDecls
+                  case p.Stmt.Cond(c, t, f)      => List(p.Stmt.Cond(c, varsToMuts(t), varsToMuts(f)))
+                  case other                     => List(other)
+                }
+                val hoistedDecls = hoistDecls(condCtx.stmts).distinctBy {
+                  case p.Stmt.Var(n, _, _) => n.symbol
+                  case other               => other.toString
+                }
+                val condBody = varsToMuts(condCtx.stmts)
+                (
+                  p.Expr.Alias(p.Term.Unit0Const),
+                  bodyCtx.replaceStmts(
+                    c.stmts ++ hoistedDecls ++ condBody :+ p.Stmt.While(asTerm(condTerm), bodyCtx.stmts ++ condBody)
+                  )
                 )
-              } yield (res, c)
-          }
-        case (Nil, Nil, ap @ q.Apply(r: q.Ref, args))
-            if isMethod(r.symbol, "scala.runtime.Scala3RunTime", "assertFailed") =>
-          failureText("assert", "assertion failed", args) match {
-            case Left(error) => error.fail
-            case Right(text) =>
-              (c1 !! ap).mapTerm(
-                q.Select.unique(q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")), "assertFailed"),
-                termArgss = (p.Expr.Alias(p.Term.StringConst(text)) :: Nil) :: Nil
+              }
+            case (ta, ts, closure: q.Closure) if ts.nonEmpty =>
+              closureDefOf(closure) match {
+                case Some(dd) =>
+                  for {
+                    (_, c)        <- (c1 !! term).mapTerm(closure)
+                    (_ -> tpe, c) <- c.typerAndWitness(closure.tpe)
+                    (res, c)      <- invokeClosureDef(c, dd, tpe, ta, ts)
+                  } yield (res, c)
+                case None => c1.fail(s"Unapplied closure ${q.safeShow(closure)}")
+              }
+            case (Nil, Nil, closure: q.Closure) =>
+              (p.Expr.Alias(p.Term.Poison(p.Type.FnRef(c1.fnSym(closure.meth.symbol)))), c1 !! term).pure
+            case _ =>
+              c1.fail(
+                s"Unhandled: <${tpeArgs.map(_.repr)}>`$term`($termArgss), show=`${q.safeShow(term)}`\nSymbol:\n${term.symbol}"
               )
           }
-        case (Nil, Nil, ap @ q.Apply(r: q.Ref, requirement :: message))
-            if isMethod(r.symbol, "scala.Predef", "require") =>
-          failureText("require", "requirement failed", message) match {
-            case Left(error) => error.fail
-            case Right(text) =>
-              val intrinsicsRef = q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics"))
-              val raise = q.Apply(
-                q.Select.unique(intrinsicsRef, "raiseNamed"),
-                List(
-                  q.Literal(q.StringConstant("java.lang.IllegalArgumentException")),
-                  q.Literal(q.StringConstant(text))
-                )
-              )
-              (c1 !! ap).mapTerm(q.If(requirement, q.Literal(q.UnitConstant()), raise))
-          }
-        case (tpeArgs, termArgs0, ap @ q.Apply(fun, args)) => // *single* application of some terms: `$fun($args...)`
-          val closure = fun match {
-            case r: q.Ref => c1.closures.get(r.symbol).orElse(closureDefOf(fun))
-            case _        => closureDefOf(fun)
-          }
-          closure match {
-            case Some(dd) =>
-              for {
-                (_, c)        <- (c1 !! ap).mapTerm(fun)
-                (args, c)     <- c.down(ap).mapTerms(args)
-                (_ -> tpe, c) <- c.typerAndWitness(fun.tpe)
-                (res, c)      <- invokeClosureDef(c, dd, tpe, tpeArgs, args :: termArgs0)
-              } yield (res, c)
-            case None =>
-              for {
-                (args, c) <- c1.down(ap).mapTerms(args)
-                (fun, c)  <- (c !! ap).mapTerm(fun, tpeArgs = tpeArgs, termArgss = args :: termArgs0)
-              } yield (fun, c)
-          }
-        case (_, _, q.Block(stat, expr)) => // block expression: `{ $stmts...; $expr }`
-          // Type/term args may carry through when an inlined polymorphic call (e.g. ClassTag.apply
-          // for an Array.ofDim implicit) lands as a Block result. Pass them down to the result expr.
-          for {
-            (_, c)   <- (c1 !! term).mapTrees(stat)
-            (ref, c) <- c.mapTerm(expr, tpeArgs = tpeArgs, termArgss = termArgss)
-          } yield (ref, c)
-        case (Nil, Nil, q.Assign(lhs, rhs)) => // simple assignment: `$lhs = $rhs`
-          for {
-            (lhsRef, c) <- c1.down(term).mapTerm(lhs) // go down here
-            (rhsRef, c) <- (c !! term).mapTerm(rhs)
-            r <- (lhsRef, rhsRef) match {
-              case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), rhs) =>
-                val (xs, c0) = c.mkMut(term, s, rhs)
-                (p.Expr.Alias(p.Term.Unit0Const), c0.::=(xs*)).success
-              case (lhs, rhs) => c.fail(s"Illegal assign LHS,RHS: lhs=${lhs.repr} rhs=$rhs")
-            }
-          } yield r
-        case (Nil, Nil, q.If(cond, thenTerm, elseTerm)) => // conditional: `if($cond) then $thenTerm else $elseTerm`
-          for {
-            (_ -> tpe, c)       <- c1.typerAndWitness(termTpe) // TODO  return term value if already known at type-level
-            (condTerm, ifCtx)   <- c.down(term).mapTerm(cond)
-            (thenTerm, thenCtx) <- ifCtx.noStmts.down(thenTerm).mapTerm(thenTerm)
-            (elseTerm, elseCtx) <- thenCtx.noStmts.down(elseTerm).mapTerm(elseTerm)
-
-            _ <-
-              if (condTerm.tpe != p.Type.Bool1) s"Cond must be a Bool ref, got ${condTerm}".fail
-              else ().success
-
-            mkCondStmts = (tpe: p.Type) => {
-              val c      = elseCtx.down(term)
-              val name   = c.named(tpe)
-              val result = p.Stmt.Var(name, None)
-
-              val (thenStmts, c0) = c.mkMut(term, selectExpr(Nil, name), thenTerm)
-              val (elseStmts, c1) = c0.mkMut(term, selectExpr(Nil, name), elseTerm)
-
-              val cond = p.Stmt.Cond(
-                asTerm(condTerm),
-                thenCtx.stmts ++ thenStmts,
-                elseCtx.stmts ++ elseStmts
-              )
-              (selectExpr(Nil, name), c1.down(term).replaceStmts(ifCtx.stmts :+ result :+ cond)).success
-            }
-
-            // See https://dotty.epfl.ch/docs/reference/new-types/union-types-spec.html#erasure
-            // If we encounter a union type on the RHS and a struct on the LHS, use the struct type
-            // TODO synthesise coproduct proxy on the spot for unions
-            cond <- (thenTerm.tpe, elseTerm.tpe, eventualTpe) match {
-              case (`tpe`, `tpe`, _) => // Same on both side, perfect
-                mkCondStmts(tpe)
-              case (p.Type.Nothing, `tpe`, _) =>
-                mkCondStmts(tpe)
-              case (`tpe`, p.Type.Nothing, _) =>
-                mkCondStmts(tpe)
-              case (p.Type.Nothing, other, _) =>
-                mkCondStmts(other)
-              case (other, p.Type.Nothing, _) =>
-                mkCondStmts(other)
-
-              case (
-                    p.Type.Struct(_, _),
-                    p.Type.Struct(_, _),
-                    Some(widened @ p.Type.Struct(_, _))
-                  ) =>
-                // We got a something like:
-                // `val a : Base = if(???) ClassA() else ClassB() # ClassA <: Base, ClassB <: Base`
-                // Where the eventual type is widened by the Scala compiler.
-                // Without parents on Type.Struct we can't verify the subtype relation here; defer
-                // to the verifier downstream.
-                mkCondStmts(widened)
-              case _ =>
-                s"condition unification failure, then=${thenTerm.repr} else=${elseTerm.repr}, expr tpe=${tpe.repr} actual=${termTpe.widen.simplified.show}".fail
-            }
-          } yield cond
-        case (Nil, Nil, q.While(cond, body)) => // loop: `while($cond) {$body...}`
-          for {
-            (condTerm, condCtx) <- c1.noStmts.down(term).mapTerm(cond)
-            (_, bodyCtx)        <- condCtx.noStmts.mapTerm(body)
-          } yield {
-            // ANF: hoist the cond compute -- condCtx.stmts holds Var bindings (and Cond branches
-            // for short-circuit `&&`/`||`) that produce condTerm. To re-evaluate against
-            // body-mutated state we declare every Var up front with mutable=true (one alloca per
-            // slot) and re-emit the sequence as Muts inside the body each iteration. Without
-            // hoisting, declaring Vars inside Cond branches every iteration creates a fresh
-            // alloca and the loop test reads stale state.
-            def hoistDecls(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
-              case p.Stmt.Var(n, _, _)  => List(p.Stmt.Var(n, None, isMutable = true))
-              case p.Stmt.Cond(c, t, f) => hoistDecls(t) ++ hoistDecls(f)
-              case _                    => Nil
-            }
-            def varsToMuts(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
-              case p.Stmt.Var(n, Some(e), _) => List(p.Stmt.Mut(p.Term.Select(n, Nil, n.tpe), e))
-              case p.Stmt.Var(_, None, _)    => Nil // already declared in hoistedDecls
-              case p.Stmt.Cond(c, t, f)      => List(p.Stmt.Cond(c, varsToMuts(t), varsToMuts(f)))
-              case other                     => List(other)
-            }
-            val hoistedDecls = hoistDecls(condCtx.stmts).distinctBy {
-              case p.Stmt.Var(n, _, _) => n.symbol
-              case other               => other.toString
-            }
-            val condBody = varsToMuts(condCtx.stmts)
-            (
-              p.Expr.Alias(p.Term.Unit0Const),
-              bodyCtx.replaceStmts(
-                c.stmts ++ hoistedDecls ++ condBody :+ p.Stmt.While(asTerm(condTerm), bodyCtx.stmts ++ condBody)
-              )
-            )
-          }
-        case (ta, ts, closure: q.Closure) if ts.nonEmpty =>
-          closureDefOf(closure) match {
-            case Some(dd) =>
-              for {
-                (_, c)        <- (c1 !! term).mapTerm(closure)
-                (_ -> tpe, c) <- c.typerAndWitness(closure.tpe)
-                (res, c)      <- invokeClosureDef(c, dd, tpe, ta, ts)
-              } yield (res, c)
-            case None => c1.fail(s"Unapplied closure ${q.safeShow(closure)}")
-          }
-        case (Nil, Nil, closure: q.Closure) =>
-          (p.Expr.Alias(p.Term.Poison(p.Type.FnRef(c1.fnSym(closure.meth.symbol)))), c1 !! term).pure
-        case _ =>
-          c1.fail(
-            s"Unhandled: <${tpeArgs.map(_.repr)}>`$term`($termArgss), show=`${q.safeShow(term)}`\nSymbol:\n${term.symbol}"
-          )
+        }
       }
     }
   }
