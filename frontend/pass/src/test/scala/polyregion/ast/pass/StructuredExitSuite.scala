@@ -1123,7 +1123,7 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(barriersWhen(at = 1), barriersWhen(at = -1))
   }
 
-  test("a barrier region's setup runs on an asserting lane too") {
+  test("a barrier region's setup runs on an asserting lane but its store is fenced") {
     val out     = named("out", p.Type.Ptr(i32, g))
     val flag    = named("flag", p.Type.Bool1)
     val base    = named("base", i32)
@@ -1145,11 +1145,19 @@ class StructuredExitSuite extends munit.FunSuite {
         ret
       )
     )
-    val vm  = Interpreter.Vm(prog)
-    val o   = vm.alloc(4L)
-    val err = vm.alloc(4L + limit)
-    vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(1L)))
-    assertEquals(i32At(vm, o), 42L) // the asserting lane set base before the barrier region read it
+    def storedWhen(asserts: Boolean): Long = {
+      val vm  = Interpreter.Vm(prog)
+      val o   = vm.alloc(4L)
+      val err = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      i32At(vm, o)
+    }
+    // base is set on both lanes; the store inside the barrier loop is fenced on the asserting lane
+    assertEquals(storedWhen(asserts = false), 42L)
+    assertEquals(storedWhen(asserts = true), 0L)
   }
 
   test("an assert inside a barrier-bearing loop keeps every barrier on every lane") {
@@ -1203,6 +1211,127 @@ class StructuredExitSuite extends munit.FunSuite {
     }
     assertEquals(storedWhen(asserts = false), 7L)
     assertEquals(storedWhen(asserts = true), 0L)
+  }
+
+  test("induction before a barrier stays unfenced and the while loop terminates") {
+    val i       = named("i", i32)
+    val cond    = named("cond", p.Type.Bool1)
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.While(
+      selectT(cond),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Mut(selectT(i), p.Expr.IntrOp(p.Intr.Add(selectT(i), p.Term.IntS32Const(1), i32))),
+        p.Stmt.Mut(selectT(cond), p.Expr.IntrOp(p.Intr.LogicLt(selectT(i), p.Term.IntS32Const(3)))),
+        barrier
+      )
+    )
+    val out = lower(
+      List(p.Arg(flag)),
+      List(
+        p.Stmt.Var(i, Some(p.Expr.Alias(p.Term.IntS32Const(0))), isMutable = true),
+        p.Stmt.Var(cond, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+        loop,
+        ret
+      )
+    )
+    def barriers(asserts: Boolean): Long = {
+      val vm  = Interpreter.Vm(out)
+      val err = vm.alloc(4L + limit)
+      vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L)))
+      vm.barrierCount
+    }
+    assertEquals(barriers(asserts = false), 3L)
+    assertEquals(barriers(asserts = true), 3L)
+  }
+
+  test("a store after the last barrier is fenced on the asserting lane") {
+    val i       = named("i", i32)
+    val arr     = named("arr", p.Type.Ptr(i32, g))
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        barrier,
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7))
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def run(asserts: Boolean): (Long, Long) = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(cell), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      (i32At(vm, cell), vm.barrierCount)
+    }
+    assertEquals(run(asserts = false), 7L -> 2L)
+    assertEquals(run(asserts = true), 0L  -> 2L)
+  }
+
+  test("a store between two barriers is fenced on the asserting lane") {
+    val i    = named("i", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        barrierStmt,
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7)),
+        barrierStmt
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def run(asserts: Boolean): (Long, Long) = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(cell), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      (i32At(vm, cell), vm.barrierCount)
+    }
+    assertEquals(run(asserts = false), 7L -> 4L)
+    assertEquals(run(asserts = true), 0L  -> 4L)
+  }
+
+  test("a later raise does not overwrite the first error record") {
+    val i    = named("i", i32)
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt(msg = "first")), Nil),
+        barrierStmt,
+        p.Stmt.Cond(selectT(flag), List(assertStmt(msg = "second")), Nil),
+        barrierStmt
+      )
+    )
+    val out = lower(List(p.Arg(flag)), List(loop, ret))
+    def message(asserts: Boolean): (String, Long) = {
+      val vm  = Interpreter.Vm(out)
+      val err = vm.alloc(4L + limit)
+      vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L)))
+      decode(vm, err)._2 -> vm.barrierCount
+    }
+    assertEquals(message(asserts = false), ""     -> 4L)
+    assertEquals(message(asserts = true), "first" -> 4L)
   }
 
   private def barrierStmt: p.Stmt =
