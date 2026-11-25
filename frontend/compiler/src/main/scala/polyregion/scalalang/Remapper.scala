@@ -901,7 +901,7 @@ object Remapper {
       // an implicit ClassTag, Scala 3.7's stdlib inlines `ClassTag.apply` into the call site,
       // producing a Block(If(WeakReference cache lookup)) that the term mapper can't traverse
       // (and shouldn't: the kernel never reads ClassTag fields). Replace any sub-expression of
-      // ClassTag[T] type with an empty ClassTag struct, which matches the StdLib mirror.
+      // ClassTag[T] type with an empty ClassTag struct, which matches the mirror.
       val isClassTagTpe = termTpe.widenTermRefByName.dealias match {
         case q.AppliedType(ctor, _) => ctor.typeSymbol.fullName == "scala.reflect.ClassTag"
         case _                      => false

@@ -39,7 +39,7 @@ class CollectionLengthSuite extends BaseSuite {
 
   // FIXME `scala.Array` operations (`xs.length`, `xs.size`, indexed update in a loop body)
   // produce kernel-side Invokes of `scala.Array.length` etc. that aren't in the kernel fnLUT.
-  // Wire `Array` through StdLib (or extend Intrinsify) before re-enabling.
+  // Wire `Array` through a mirror (or extend Intrinsify) before re-enabling.
   // {
   //   val xs = Array[Int](1, 2, 3)
   //   testExpr {
@@ -53,7 +53,7 @@ class CollectionLengthSuite extends BaseSuite {
   //   }
   // }
 
-  // FIXME ArrayBuffer mirror is currently disabled in StdLib (see comment there).
+  // FIXME ArrayBuffer mirror is disabled: `size`/`length` reach private `size0` and have no kernel body.
   // {
   //   val xs = ArrayBuffer[Int](1, 2, 3)
   //   testExpr(xs.size)

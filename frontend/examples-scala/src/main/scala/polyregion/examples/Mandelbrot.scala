@@ -1,15 +1,12 @@
 //package polyregion.examples
 //
-//import polyregion.scala.{Buffer, NativeStruct}
 //
 //import java.nio.ByteBuffer
 //import scala.reflect.ClassTag
 //
 //object Mandelbrot {
 //
-////  given NativeStruct[Colour] = polyregion.scala.compiletime.nativeStructOf
 //
-////  given NativeStruct[Complex] = polyregion.scala.compiletime.nativeStructOf
 //
 //  final val Palette = Array[Colour](
 //    Colour(66, 30, 15),
@@ -128,8 +125,6 @@
 ////      1+1
 //    }
 //  }
-//  // given NativeStruct[Complex] = polyregion.compiletime.nativeStructOf
-//  // given NativeStruct[ItResult] = polyregion.compiletime.nativeStructOf
 //
 //  val out = 1
 //  object FooProper {
@@ -149,13 +144,6 @@
 ////    val x = polyregion.scala.compiletime.offload(1 + 1)
 //
 ////    println(s"Go! ${x} w = ${width} + ${height}")
-//
-//    val image = Buffer.ofZeroed[Colour](width * height)(using new NativeStruct[Colour] {
-//      override def name = ???
-//      override def sizeInBytes = ???
-//      override def encode(buffer: ByteBuffer, index: Int, a: Colour): Unit = ???
-//      override def decode(buffer: ByteBuffer, index: Int) = ???
-//    })
 //
 //    object A {
 //      final val Const: Int                      = ???

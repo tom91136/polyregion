@@ -5,6 +5,8 @@ import polyregion.scalalang.compiletime.*
 
 import scala.compiletime.*
 
+class CudaAliasCell(var v: Int)
+
 class CudaIntrinsicSuite extends CudaIntrinsicBase {
 
   {
@@ -146,6 +148,27 @@ class CudaIntrinsicSuite extends CudaIntrinsicBase {
     testExpr[Boolean](java.lang.Double.isFinite(nd))
     testExpr[Int](java.lang.Math.round(nf))
     testExpr[Long](java.lang.Math.round(nd))
+  }
+
+  test("two captures alias one object on CUDA") {
+    assume(hasCuda)
+    val expected = {
+      val c = CudaAliasCell(1)
+      val a = c
+      val b = c
+      a.v += 5
+      b.v
+    }
+    assertEquals(
+      onCuda {
+        val c = CudaAliasCell(1)
+        val a = c
+        val b = c
+        a.v += 5
+        b.v
+      },
+      expected
+    )
   }
 
 }

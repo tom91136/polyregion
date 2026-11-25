@@ -104,7 +104,7 @@ class StructSuite extends BaseSuite {
   {
     // Top-level `Array[Float3]` captures aren't accepted by bindWrite ("Top level arrays at
     // parameter boundary is illegal") and `Buffer` holds primitives only. Use a
-    // `scala.collection.mutable.ListBuffer` - it's wired through the StdLib prism as a
+    // `scala.collection.mutable.ListBuffer` - it is reshaped into a MutableSeq as a
     // MutableSeq and marshals as a sized struct capture.
     val xs = scala.collection.mutable.ListBuffer.tabulate[Float3](10)(x =>
       Float3(

@@ -15,7 +15,7 @@ object FullOpt {
     Vector(PartialEval(), DeadArgElimination, DeadStructElimination)
 
   // XXX Intrinsify runs once to recognise direct `intrinsics.X` calls, then again after
-  // FnInline so calls revealed by inlining a prism replacement (e.g. `StdLib.math.abs`
+  // FnInline so calls revealed by inlining a mirror replacement (e.g. `Math.abs`
   // body is `intrinsics.abs(x)`) also get folded into Intr/Math nodes.
   def children(level: Int, stackDepth: Int): Vector[ProgramPass] =
     if (level <= 0) Vector.empty
