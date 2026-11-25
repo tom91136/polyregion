@@ -32,6 +32,9 @@ public class Jdk8RuntimeTest {
           "import polyregion.javalang.OffloadFunction;",
           "import polyregion.javalang.OffloadRunnable;",
           "import polyregion.javalang.Runtime;",
+          "import polyregion.jvm.runtime.Context;",
+          "import polyregion.jvm.runtime.HostArray;",
+          "import polyregion.jvm.runtime.IntHostArray;",
           "import polyregion.jvm.twin.FieldAccess;",
           "",
           "public final class " + PROBE + " {",
@@ -52,11 +55,16 @@ public class Jdk8RuntimeTest {
           "    FieldAccess secret = FieldAccess.of(Hidden.class, \"secret\", \"I\");",
           "    Hidden hidden = new Hidden();",
           "    secret.set(hidden, (Integer) secret.get(hidden) + 1);",
+          "    IntHostArray host = HostArray.ofInt(Context.current(), 4);",
+          "    for (int i = 0; i < 4; i++) host.set(i, i + 10);",
+          "    StringBuilder hs = new StringBuilder();",
+          "    for (int i = 0; i < 4; i++) hs.append(host.getInt(i)).append(',');",
+          "    host.close();",
           "    StringBuilder sb = new StringBuilder();",
           "    for (int i = 0; i < xs.length; i++) sb.append(i == 0 ? \"\" : \",\").append(xs[i]);",
           "    System.out.println(\"probe scalar=\" + Runtime.offload(scalar)",
           "        + \" nested=\" + Runtime.offload(nested) + \" written=\" + sb",
-          "        + \" objects=\" + hidden.secret + \",\" + open.a);",
+          "        + \" objects=\" + hidden.secret + \",\" + open.a + \" host=\" + hs);",
           "  }",
           "}",
           "");
@@ -127,6 +135,6 @@ public class Jdk8RuntimeTest {
     String output = run(command);
     assertTrue(
         "Java 8 run did not produce the expected values:\n" + output,
-        output.contains("probe scalar=13 nested=5 written=0,2,4,6 objects=4,10"));
+        output.contains("probe scalar=13 nested=5 written=0,2,4,6 objects=4,10 host=10,11,12,13,"));
   }
 }

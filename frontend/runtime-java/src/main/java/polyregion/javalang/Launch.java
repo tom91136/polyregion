@@ -35,6 +35,7 @@ import polyregion.jvm.runtime.LoadOutcome;
 import polyregion.jvm.runtime.ModuleImage;
 import polyregion.jvm.runtime.Platforms;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
+import polyregion.jvm.runtime.ReflectedArray;
 import polyregion.jvm.runtime.Type;
 import polyregion.jvm.twin.Layout;
 import polyregion.jvm.twin.Marshal;
@@ -456,7 +457,7 @@ public final class Launch {
       Object arg = args[i];
       if (arg == null)
         throw new IllegalArgumentException("Argument " + i + " of `" + identity + "` is null");
-      String code = LaunchSite.codeOf(arg.getClass());
+      String code = LaunchSite.codeOf(arg);
       if (!code.isEmpty()) parts.add(code);
       else {
         lambdas[i] = serialised(arg);
@@ -658,6 +659,7 @@ public final class Launch {
 
     List<Long> pointers = new ArrayList<>();
     List<StaticBinding> statics = new ArrayList<>();
+    java.util.Map<Long, ReflectedArray> reflected = new java.util.LinkedHashMap<>();
     ByteBuffer cell = null;
     ByteBuffer regionCell = null;
     try (Marshal m =
@@ -670,6 +672,10 @@ public final class Launch {
                 return Natives.PLATFORMS.directBufferFromPointer(pointer, size);
               }
             })) {
+      for (Object arg : args) collectReflected(arg, ctx, reflected);
+      for (Object[] captureGroup : captured)
+        if (captureGroup != null) for (Object value : captureGroup) collectReflected(value, ctx, reflected);
+      for (ReflectedArray array : reflected.values()) ctx.prepareHost(array.address(), array.bytes());
       for (int i = 0; i < plan.specs.length; i++) {
         Spec spec = plan.specs[i];
         switch (spec.shape) {
@@ -682,7 +688,7 @@ public final class Launch {
               break;
             }
           case 'A':
-            pointers.add(m.array(args[i]));
+            pointers.add(args[i] instanceof ReflectedArray ? ((ReflectedArray) args[i]).address() : m.array(args[i]));
             break;
           default:
             if (spec.size > 0) {
@@ -696,13 +702,19 @@ public final class Launch {
                   case 'a':
                     {
                       Object value = captured[i][field.capture()];
-                      env.putLong(field.offset, value == null ? 0L : pointerOf(m, value));
+                      env.putLong(field.offset, value == null ? 0L : pointerOf(m, value, ctx));
                       break;
                     }
                   case 'l':
                     {
                       Object value = captured[i][field.capture()];
-                      env.putInt(field.offset, value == null ? 0 : Array.getLength(value));
+                      env.putInt(
+                          field.offset,
+                          value == null
+                              ? 0
+                              : value instanceof ReflectedArray
+                                  ? ((ReflectedArray) value).length()
+                                  : Array.getLength(value));
                       break;
                     }
                   case 'R':
@@ -738,15 +750,33 @@ public final class Launch {
       ByteBuffer data = ByteBuffer.allocate(8 * types.length).order(ByteOrder.nativeOrder());
       for (long pointer : pointers) data.putLong(pointer);
       if (afterPack != null) afterPack.run();
-      ctx.callHost(group.modules, group.program, plan.entry, types, data.array());
-      m.settle();
+      try {
+        ctx.callHost(group.modules, group.program, plan.entry, types, data.array());
+        m.settle();
+        for (ReflectedArray array : reflected.values()) ctx.readHost(array.address());
+      } finally {
+        for (ReflectedArray array : reflected.values()) Context.reachable(array);
+      }
       for (StaticBinding binding : statics) binding.writeBack();
     }
     if (regionCell != null) return get(regionCell, plan.regionResult);
     return cell == null ? null : get(cell, plan.result);
   }
 
-  private static long pointerOf(Marshal m, Object value) {
+  private static void collectReflected(Object value, Context context, java.util.Map<Long, ReflectedArray> into) {
+    if (value instanceof ReflectedArray) {
+      ReflectedArray array = (ReflectedArray) value;
+      array.requireContext(context);
+      into.putIfAbsent(array.address(), array);
+    }
+  }
+
+  private static long pointerOf(Marshal m, Object value, Context context) {
+    if (value instanceof ReflectedArray) {
+      ReflectedArray array = (ReflectedArray) value;
+      array.requireContext(context);
+      return array.address();
+    }
     return value.getClass().isArray() ? m.array(value) : m.instance(value);
   }
 

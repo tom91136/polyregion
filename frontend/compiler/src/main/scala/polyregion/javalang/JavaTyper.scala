@@ -11,6 +11,58 @@ import scala.jdk.CollectionConverters.*
 
 object JavaTyper {
 
+  private val ReflectedArrayName = "polyregion.jvm.runtime.ReflectedArray"
+
+  private val BoxedPrims: Map[String, p.Type] = Map(
+    "java.lang.Boolean"   -> p.Type.Bool1,
+    "java.lang.Byte"      -> p.Type.IntS8,
+    "java.lang.Short"     -> p.Type.IntS16,
+    "java.lang.Integer"   -> p.Type.IntS32,
+    "java.lang.Long"      -> p.Type.IntS64,
+    "java.lang.Character" -> p.Type.IntU16,
+    "java.lang.Float"     -> p.Type.Float32,
+    "java.lang.Double"    -> p.Type.Float64
+  )
+
+  def reflectedArray(m: TypeMirror): Boolean = m match {
+    case declared: DeclaredType =>
+      declared.asElement match {
+        case elem: TypeElement =>
+          elem.getQualifiedName.toString == ReflectedArrayName || elem.getInterfaces.asScala.exists(reflectedArray) ||
+          reflectedArray(elem.getSuperclass)
+        case _ => false
+      }
+    case _ => false
+  }
+
+  private val ReflectedPrims: Map[String, p.Type] = Map(
+    "polyregion.jvm.runtime.IntHostArray"    -> p.Type.IntS32,
+    "polyregion.jvm.runtime.LongHostArray"   -> p.Type.IntS64,
+    "polyregion.jvm.runtime.FloatHostArray"  -> p.Type.Float32,
+    "polyregion.jvm.runtime.DoubleHostArray" -> p.Type.Float64
+  )
+
+  def reflectedElement(m: TypeMirror): Option[p.Type] = m match {
+    case declared: DeclaredType =>
+      declared.asElement match {
+        case elem: TypeElement =>
+          ReflectedPrims
+            .get(elem.getQualifiedName.toString)
+            .orElse(
+              declared.getTypeArguments.asScala.headOption.flatMap {
+                case arg: DeclaredType =>
+                  arg.asElement match {
+                    case argElem: TypeElement => BoxedPrims.get(argElem.getQualifiedName.toString)
+                    case _                    => None
+                  }
+                case _ => None
+              }
+            )
+        case _ => None
+      }
+    case _ => None
+  }
+
   // a local or anonymous class has no qualified name, the flat name is unique per compilation
   def structName(elem: TypeElement): String = (elem.getNestingKind, elem) match {
     case (NestingKind.LOCAL | NestingKind.ANONYMOUS, c: JSymbol.ClassSymbol) => c.flatName.toString
@@ -109,10 +161,15 @@ object JavaTyper {
     case TypeKind.DECLARED =>
       m match {
         case declared: DeclaredType =>
-          declared.asElement match {
-            case elem: TypeElement => declaredType(elem)
-            case _                 => unlowerable(m)
-          }
+          if (reflectedArray(declared))
+            reflectedElement(declared)
+              .map(p.Type.Ptr(_, p.Type.Space.Global))
+              .toRight(CompilerException(s"Cannot lower the element type of `$m`"))
+          else
+            declared.asElement match {
+              case elem: TypeElement => declaredType(elem)
+              case _                 => unlowerable(m)
+            }
         case _ => unlowerable(m)
       }
     case _ => unlowerable(m)

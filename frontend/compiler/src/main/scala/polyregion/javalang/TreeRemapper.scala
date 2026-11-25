@@ -1480,15 +1480,34 @@ object TreeRemapper {
       case _ => None
     }
 
+  private def reflectedGet(
+      scope: Scope,
+      buf: mutable.ListBuffer[p.Stmt],
+      mi: MethodInvocationTree
+  ): Option[Result[p.Expr]] =
+    mi.getMethodSelect match {
+      case fa: MemberSelectTree
+          if (fa.getIdentifier.toString == "get" || fa.getIdentifier.toString == "getInt") && mi.getArguments.size == 1
+            && JavaTyper.reflectedArray(jcType(fa.getExpression)) =>
+        Some(
+          for {
+            arr  <- mapExpr(scope, buf, fa.getExpression).map(bind(scope, buf, _))
+            idx  <- mapExpr(scope, buf, mi.getArguments.get(0)).map(bind(scope, buf, _))
+            comp <- JavaTyper.typer(jcType(mi))
+          } yield p.Expr.Index(arr, idx, comp)
+        )
+      case _ => None
+    }
+
   private def invoke(scope: Scope, buf: mutable.ListBuffer[p.Stmt], mi: MethodInvocationTree): Result[p.Expr] =
-    dynamicSym(mi) match {
+    reflectedGet(scope, buf, mi).getOrElse(dynamicSym(mi) match {
       case Some(d) if metafactoryImpl(d).isDefined =>
         ("A functional value has no device representation, so it only lowers where it is called " +
           "directly in the region; it cannot be stored in a field, returned, or handed to a method " +
           "whose body is not available").fail
       case Some(d) => s"Unsupported dynamic call site `${d.name}` (bootstrapped by ${Option(d.bsm).orNull})".fail
       case None    => samCall(scope, buf, mi).getOrElse(plainInvoke(scope, buf, mi))
-    }
+    })
 
   private def candidateClasses(deps: DepCollector, owner: TypeElement): List[TypeElement] = {
     val ownerTpe = deps.types.erasure(owner.asType)

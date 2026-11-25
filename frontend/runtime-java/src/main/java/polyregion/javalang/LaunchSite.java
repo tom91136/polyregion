@@ -35,6 +35,12 @@ public abstract class LaunchSite {
     return PACKAGE + "." + name;
   }
 
+  public static String codeOf(Object arg) {
+    if (arg instanceof polyregion.jvm.runtime.ReflectedArray)
+      return "[" + ((polyregion.jvm.runtime.ReflectedArray) arg).elementCode();
+    return codeOf(arg.getClass());
+  }
+
   public static String codeOf(Class<?> cls) {
     if (cls == Integer.class || cls == int.class) return "I";
     if (cls == Long.class || cls == long.class) return "J";

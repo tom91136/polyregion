@@ -37,6 +37,7 @@ object LaunchSites {
     case Context
     case Scalar(prim: Prim)
     case Array(prim: Prim)
+    case Collection(prim: Prim)
     case Callable
   }
 
@@ -115,6 +116,9 @@ object LaunchSites {
 
   def callables(site: SugarSite): List[JSymbol.MethodSymbol] = callablesIn(site.call)
 
+  private def elementPrim(tpe: TypeMirror): Option[Prim] =
+    JavaTyper.reflectedElement(tpe).flatMap(PrimOfType.get)
+
   private def classify(tpe: TypeMirror): Result[Kind] = {
     val unsupported = CompilerException(s"launch argument of type `$tpe` is not supported")
     tpe match {
@@ -126,6 +130,11 @@ object LaunchSites {
           case elem: TypeElement =>
             val name = elem.getQualifiedName.toString
             if (name == ContextType) Kind.Context.success
+            else if (JavaTyper.reflectedArray(declared))
+              declared.getTypeArguments.asScala.headOption
+                .flatMap(elementPrim)
+                .map(Kind.Collection(_))
+                .toRight(unsupported)
             else
               Boxed
                 .get(name)
@@ -158,8 +167,9 @@ object LaunchSites {
   }
 
   private def partOf(argument: Argument): Result[String] = argument match {
-    case Argument(_, Kind.Scalar(prim)) => prim.code.toString.success
-    case Argument(_, Kind.Array(prim))  => s"[${prim.code}".success
+    case Argument(_, Kind.Scalar(prim))     => prim.code.toString.success
+    case Argument(_, Kind.Array(prim))      => s"[${prim.code}".success
+    case Argument(_, Kind.Collection(prim)) => s"[${prim.code}".success
     case Argument(tree, Kind.Callable) =>
       lambdaOf(tree)
         .toRight(CompilerException("a launch callable must be a lambda expression or a static method reference"))
@@ -303,18 +313,21 @@ object LaunchSites {
       }
       byIndex = lowered.toMap
       specs = arguments.zipWithIndex.map {
-        case (Argument(_, Kind.Scalar(prim)), _) => s"P${prim.code}"
-        case (Argument(_, Kind.Array(prim)), _)  => s"A${prim.code}"
-        case (_, i)                              => specOf(byIndex.get(i).flatMap(_.environment))
+        case (Argument(_, Kind.Scalar(prim)), _)     => s"P${prim.code}"
+        case (Argument(_, Kind.Array(prim)), _)      => s"A${prim.code}"
+        case (Argument(_, Kind.Collection(prim)), _) => s"A${prim.code}"
+        case (_, i)                                  => specOf(byIndex.get(i).flatMap(_.environment))
       }
       argumentTypes = arguments.zipWithIndex.map {
-        case (Argument(_, Kind.Scalar(prim)), _) => prim.tpe
-        case (Argument(_, Kind.Array(prim)), _)  => p.Type.Ptr(prim.tpe, p.Type.Space.Global)
-        case (_, i)                              => callableType(byIndex(i))
+        case (Argument(_, Kind.Scalar(prim)), _)     => prim.tpe
+        case (Argument(_, Kind.Array(prim)), _)      => p.Type.Ptr(prim.tpe, p.Type.Space.Global)
+        case (Argument(_, Kind.Collection(prim)), _) => p.Type.Ptr(prim.tpe, p.Type.Space.Global)
+        case (_, i)                                  => callableType(byIndex(i))
       }
       sizes = arguments.collect {
-        case Argument(_, Kind.Scalar(prim)) => p.Program.TypeSize(prim.tpe, prim.size)
-        case Argument(_, Kind.Array(prim))  => p.Program.TypeSize(prim.tpe, prim.size)
+        case Argument(_, Kind.Scalar(prim))     => p.Program.TypeSize(prim.tpe, prim.size)
+        case Argument(_, Kind.Array(prim))      => p.Program.TypeSize(prim.tpe, prim.size)
+        case Argument(_, Kind.Collection(prim)) => p.Program.TypeSize(prim.tpe, prim.size)
       }
       executable <- assemble(
         Assembly(config, fqcn, identity, rtn, rtnCode, argumentTypes, sizes, specs, lowered.map(_._2), 'V'),
@@ -401,8 +414,9 @@ object LaunchSites {
       ks                              <- kinds
       (wrapper, wrapperSym, captured) <- wrapperOf(sources, rest(site.map), site.rank)
       parts <- ks.zipWithIndex.traverse {
-        case (Kind.Scalar(prim), _) => prim.code.toString.success
-        case (Kind.Array(prim), _)  => s"[${prim.code}".success
+        case (Kind.Scalar(prim), _)     => prim.code.toString.success
+        case (Kind.Array(prim), _)      => s"[${prim.code}".success
+        case (Kind.Collection(prim), _) => s"[${prim.code}".success
         case (Kind.Callable, i) if i == site.map =>
           s"@${wrapperSym.owner.flatName.toString.replace('.', '/')}.${wrapperSym.name}".success
         case (Kind.Callable, i) =>
@@ -435,19 +449,22 @@ object LaunchSites {
         }
       byIndex = lowered.toMap
       argumentTypes = (p.Type.IntS64: p.Type) :: ks.zipWithIndex.map {
-        case (Kind.Scalar(prim), _) => prim.tpe: p.Type
-        case (Kind.Array(prim), _)  => p.Type.Ptr(prim.tpe, p.Type.Space.Global): p.Type
-        case (_, i)                 => callableType(byIndex(i + 1))
+        case (Kind.Scalar(prim), _)     => prim.tpe: p.Type
+        case (Kind.Array(prim), _)      => p.Type.Ptr(prim.tpe, p.Type.Space.Global): p.Type
+        case (Kind.Collection(prim), _) => p.Type.Ptr(prim.tpe, p.Type.Space.Global): p.Type
+        case (_, i)                     => callableType(byIndex(i + 1))
       }
       sizes = p.Program.TypeSize(p.Type.IntS64, 8) :: ks.collect {
-        case Kind.Scalar(prim) => p.Program.TypeSize(prim.tpe, prim.size)
-        case Kind.Array(prim)  => p.Program.TypeSize(prim.tpe, prim.size)
+        case Kind.Scalar(prim)     => p.Program.TypeSize(prim.tpe, prim.size)
+        case Kind.Array(prim)      => p.Program.TypeSize(prim.tpe, prim.size)
+        case Kind.Collection(prim) => p.Program.TypeSize(prim.tpe, prim.size)
       }
       specs = "PJ" :: ks.zipWithIndex.map {
-        case (Kind.Scalar(prim), _) => s"P${prim.code}"
-        case (Kind.Array(prim), _)  => s"A${prim.code}"
-        case (Kind.Callable, i)     => specOf(byIndex(i + 1).environment)
-        case (Kind.Context, _)      => ""
+        case (Kind.Scalar(prim), _)     => s"P${prim.code}"
+        case (Kind.Array(prim), _)      => s"A${prim.code}"
+        case (Kind.Collection(prim), _) => s"A${prim.code}"
+        case (Kind.Callable, i)         => specOf(byIndex(i + 1).environment)
+        case (Kind.Context, _)          => ""
       }
       executable <- assemble(
         Assembly(config, name, identity, rtn, rtnCode, argumentTypes, sizes, specs, lowered.map(_._2), 'V'),
