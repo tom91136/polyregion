@@ -2,7 +2,7 @@
 #pragma region offload-only
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=0 -o {output} {input}
 #pragma region do: {output}
-#pragma region requires: 1 [EXCP] [int] 0
+#pragma region requires: 1 [EXCP] [int: 00000003] 0
 
 #pragma region case: uncaught-struct
 #pragma region offload-only
@@ -39,37 +39,40 @@ struct Err {
 int main() {
   int data[4] = {1, 0, 3, 4};
   int *p = data;
+  try {
 #if CHECK_KIND == 0
-  __polyregion_offload_f1__([=]() {
-    if (p[0] == 1) throw p[2];
-    p[1] = 5;
-    return 0;
-  });
+    __polyregion_offload_f1__([=]() {
+      if (p[0] == 1) throw p[2];
+      p[1] = 5;
+      return 0;
+    });
 #elif CHECK_KIND == 1
-  __polyregion_offload_f1__([=]() {
-    if (p[0] == 1) throw Err{p[2], p[3]};
-    p[1] = 5;
-    return 0;
-  });
-#elif CHECK_KIND == 2
-  __polyregion_offload_f1__([=]() {
-    try {
+    __polyregion_offload_f1__([=]() {
       if (p[0] == 1) throw Err{p[2], p[3]};
-    } catch (int e) {
-      p[1] = e;
-    }
-    p[1] = 5;
-    return 0;
-  });
+      p[1] = 5;
+      return 0;
+    });
+#elif CHECK_KIND == 2
+    __polyregion_offload_f1__([=]() {
+      try {
+        if (p[0] == 1) throw Err{p[2], p[3]};
+      } catch (int e) {
+        p[1] = e;
+      }
+      p[1] = 5;
+      return 0;
+    });
 #elif CHECK_KIND == 3
-  __polyregion_offload_f1__([=]() {
-    if (p[0] == 99) throw p[2];
-    p[1] = 5;
-    return 0;
-  });
+    __polyregion_offload_f1__([=]() {
+      if (p[0] == 99) throw p[2];
+      p[1] = 5;
+      return 0;
+    });
 #else
   #error "CHECK_KIND undefined"
 #endif
+  } catch (...) {
+  }
   const auto a = polyregion::polystl::details::lastAssert();
   const char cc[5] = {char(a.code), char(a.code >> 8), char(a.code >> 16), char(a.code >> 24), 0};
   std::printf("%d [%s] [%s] %d", a.raised ? 1 : 0, cc, a.message.c_str(), data[1]);

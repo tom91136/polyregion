@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <exception>
 #include <string>
 
 #include "polyinvoke/runtime.h"
@@ -38,7 +39,20 @@ struct AssertRecord {
   bool truncated;
 };
 
+struct POLYREGION_EXPORT DeviceException : std::exception {
+  std::string typeName;
+  std::string detail;
+  std::string text;
+  DeviceException(std::string type, std::string payload);
+  const char *what() const noexcept override;
+};
+
 POLYREGION_RT_PROTECT POLYREGION_EXPORT AssertRecord lastAssert();
+
+// Decodes an Exception record: exact scalar for known integral names, runtime_error for std:: names,
+// DeviceException for everything else. Enums arrive as their underlying hex, floats, doubles, pointers
+// and wide characters carry no payload, and any std:: name collapses to runtime_error.
+POLYREGION_RT_PROTECT POLYREGION_EXPORT void rethrowIfDeviceException(const AssertRecord &record);
 
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void dispatchHostThreaded(size_t global, void *functorData, const char *moduleId, bool asserts);
 

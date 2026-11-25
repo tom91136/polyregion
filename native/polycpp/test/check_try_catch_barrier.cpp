@@ -15,6 +15,11 @@
 #pragma region do: {output}
 #pragma region requires: 2 2
 
+#pragma region case: catch-inside-barrier-loop-matches-host
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=2 -o {output} {input}
+#pragma region do: {output}
+#pragma region requires: 2 2 2 2
+
 #ifndef CHECK_KIND
   #define CHECK_KIND 0
 #endif
@@ -53,6 +58,25 @@ int main() {
     p[lid] = hits;
   });
   std::printf("%d %d", caught[0], caught[1]);
+#elif CHECK_KIND == 2
+  auto body = [](uint32_t lid, int *out) {
+    int hits = 0;
+    for (int i = 0; i < 4; i++) {
+      try {
+        if (i == 2) throw i;
+      } catch (int e) {
+        hits = e;
+      }
+      __polyregion_gpu_barrier_global();
+    }
+    out[lid] = hits;
+  };
+  int native[2] = {-1, -1};
+  body(0, native);
+  body(1, native);
+  int *p = native;
+  __polyregion_offload_workgroup__(2, [=](uint32_t lid) { body(lid, p); });
+  std::printf("%d %d %d %d", native[0], native[1], p[0], p[1]);
 #else
   #error "CHECK_KIND undefined"
 #endif

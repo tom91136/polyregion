@@ -1,5 +1,9 @@
 #include "polystl/polystl.h"
 
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "polyregion/conventions.h"
@@ -81,6 +85,33 @@ POLYREGION_EXPORT extern "C" void __polyregion_builtin_assert(uint32_t code, con
 
 POLYREGION_EXPORT polystl::details::AssertRecord polystl::details::lastAssert() { return toRecord(g_assert.reason()); }
 
+polystl::details::DeviceException::DeviceException(std::string type, std::string payload)
+    : typeName(std::move(type)), detail(std::move(payload)), text(detail.empty() ? typeName : typeName + ": " + detail) {}
+
+const char *polystl::details::DeviceException::what() const noexcept { return text.c_str(); }
+
+POLYREGION_EXPORT void polystl::details::rethrowIfDeviceException(const AssertRecord &record) {
+  if (!record.raised || record.code != static_cast<uint32_t>(invoke::AssertCode::Exception)) return;
+  const auto split = record.message.find(": ");
+  const auto type = split == std::string::npos ? record.message : record.message.substr(0, split);
+  const auto detail = split == std::string::npos ? std::string{} : record.message.substr(split + 2);
+  const auto value = static_cast<unsigned long long>(std::strtoull(detail.c_str(), nullptr, 16));
+  if (type == "int") throw static_cast<int>(value);
+  if (type == "unsigned int") throw static_cast<unsigned int>(value);
+  if (type == "long" || type == "long int") throw static_cast<long>(value);
+  if (type == "unsigned long" || type == "unsigned long int") throw static_cast<unsigned long>(value);
+  if (type == "long long" || type == "long long int") throw static_cast<long long>(value);
+  if (type == "unsigned long long" || type == "unsigned long long int") throw static_cast<unsigned long long>(value);
+  if (type == "short" || type == "short int") throw static_cast<short>(value);
+  if (type == "unsigned short" || type == "unsigned short int") throw static_cast<unsigned short>(value);
+  if (type == "char") throw static_cast<char>(value);
+  if (type == "signed char") throw static_cast<signed char>(value);
+  if (type == "unsigned char") throw static_cast<unsigned char>(value);
+  if (type == "bool" || type == "_Bool") throw value != 0;
+  if (type.rfind("std::", 0) == 0) throw std::runtime_error(detail.empty() ? type : detail);
+  throw DeviceException(type, detail);
+}
+
 POLYREGION_EXPORT void polystl::details::dispatchHostThreaded(const size_t global, void *functorData, const char *moduleId,
                                                               const bool asserts) {
   using namespace invoke;
@@ -98,7 +129,11 @@ POLYREGION_EXPORT void polystl::details::dispatchHostThreaded(const size_t globa
   polyrt::appendArgTerminator(buffer);
   polyrt::currentQueue->enqueueInvokeAsync(moduleId, conventions::EntryName, buffer, Policy{.global = Dim3{global, 1, 1}}, {});
   polyrt::currentQueue->enqueueWaitBlocking();
-  if (asserts) polyrt::reportAssert(polyrt::decodeAssertBuffer(errorBuf.data()), g_assert, __func__, moduleId);
+  if (asserts) {
+    const auto reason = polyrt::decodeAssertBuffer(errorBuf.data());
+    polyrt::reportAssert(reason, g_assert, __func__, moduleId);
+    rethrowIfDeviceException(toRecord(reason));
+  }
   log(DebugLevel::Debug, "<%s:%s:%zu> Done", __func__, moduleId, global);
 }
 
@@ -113,6 +148,7 @@ POLYREGION_EXPORT void polystl::details::dispatchManaged(const size_t global, co
 
   g_assert.reset();
   uintptr_t errDev = asserts ? polyrt::allocAssertBuffer(*polyrt::currentContext()) : 0;
+  std::optional<AssertRecord> pending;
   const auto newBuffer = [] {
     return polyrt::currentPlatform->kind() == PlatformKind::HostThreaded ? ArgBuffer{{Type::IntS64, nullptr}} : ArgBuffer{};
   };
@@ -126,7 +162,11 @@ POLYREGION_EXPORT void polystl::details::dispatchManaged(const size_t global, co
         {});
     log(DebugLevel::Debug, "<%s:%s:%zu> Submitted", __func__, moduleId, global);
     polyrt::currentQueue->enqueueWaitBlocking();
-    if (asserts) polyrt::reportAssert(polyrt::readAssertBuffer(*polyrt::currentContext(), errDev), g_assert, __func__, moduleId);
+    if (asserts) {
+      const auto reason = polyrt::readAssertBuffer(*polyrt::currentContext(), errDev);
+      polyrt::reportAssert(reason, g_assert, __func__, moduleId);
+      pending = toRecord(reason);
+    }
   };
 
   const auto mode = polyrt::sma::mirrorModeFor(polyrt::currentDevice->moduleFormat(), polyrt::currentPlatform->kind());
@@ -137,10 +177,7 @@ POLYREGION_EXPORT void polystl::details::dispatchManaged(const size_t global, co
     buffer.append(Type::Ptr, &functorData);
     launch(buffer);
     log(DebugLevel::Debug, "<%s:%s:%zu> Done (usm)", __func__, moduleId, global);
-    return;
-  }
-
-  if (mode == polyrt::sma::MirrorMode::Arena) {
+  } else if (mode == polyrt::sma::MirrorMode::Arena) {
     // lay the whole capture graph into one device arena (pointers -> arena offsets); the
     // arena-lowered kernel takes the arena base and derefs arena[off + i]
     const polyrt::sma::ContextTransaction transaction;
@@ -153,23 +190,23 @@ POLYREGION_EXPORT void polystl::details::dispatchManaged(const size_t global, co
     launch(buffer);
     allocations().genArenaReadback();
     log(DebugLevel::Debug, "<%s:%s:%zu> Done (arena)", __func__, moduleId, global);
-    return;
+  } else {
+    const bool useGenerated = mode == polyrt::sma::MirrorMode::Compiletime && prelude;
+    const uintptr_t preludeResult = useGenerated ? prelude(functorData, layout->sizeInBytes) : 0;
+    polyrt::sma::dumpAllocationTable(allocations());
+
+    auto *functorDevicePtr = useGenerated ? reinterpret_cast<void *>(preludeResult)
+                                          : reinterpret_cast<void *>(allocations().syncLocalToRemote(functorData, *layout));
+    auto buffer = newBuffer();
+    bindError(buffer);
+    if (localMemBytes > 0) buffer.append(Type::Scratch, nullptr);
+    buffer.append(Type::Ptr, &functorDevicePtr);
+    launch(buffer);
+    // sync device-side writes to captured pointer-targets back before the device alloc is freed
+    if (useGenerated && postlude) postlude(functorData, layout->sizeInBytes);
+    else allocations().syncRemoteToLocalAfterLaunch(functorData);
+    allocations().disassociate(functorData);
+    log(DebugLevel::Debug, "<%s:%s:%zu> Done", __func__, moduleId, global);
   }
-
-  const bool useGenerated = mode == polyrt::sma::MirrorMode::Compiletime && prelude;
-  const uintptr_t preludeResult = useGenerated ? prelude(functorData, layout->sizeInBytes) : 0;
-  polyrt::sma::dumpAllocationTable(allocations());
-
-  auto *functorDevicePtr = useGenerated ? reinterpret_cast<void *>(preludeResult)
-                                        : reinterpret_cast<void *>(allocations().syncLocalToRemote(functorData, *layout));
-  auto buffer = newBuffer();
-  bindError(buffer);
-  if (localMemBytes > 0) buffer.append(Type::Scratch, nullptr);
-  buffer.append(Type::Ptr, &functorDevicePtr);
-  launch(buffer);
-  // sync device-side writes to captured pointer-targets back before the device alloc is freed
-  if (useGenerated && postlude) postlude(functorData, layout->sizeInBytes);
-  else allocations().syncRemoteToLocalAfterLaunch(functorData);
-  allocations().disassociate(functorData);
-  log(DebugLevel::Debug, "<%s:%s:%zu> Done", __func__, moduleId, global);
+  if (pending) rethrowIfDeviceException(*pending);
 }
