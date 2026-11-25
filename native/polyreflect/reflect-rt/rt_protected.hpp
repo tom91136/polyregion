@@ -72,17 +72,70 @@ extern "C" inline void __interposed_free(void *ptr) {
 #else
 
 // XXX HeapAlloc bypasses InterposePass; std::malloc would recurse via _rt_record during init.
+  #include <algorithm>
+  #include <cstring>
+
   #include <windows.h>
-extern "C" inline void *__interposed_malloc(const size_t size) { return ::HeapAlloc(::GetProcessHeap(), 0, size); }
+
+  #include <polyrt/page_guard.hpp>
+
+extern "C" inline void __interposed_free(void *ptr);
+
+namespace details {
+inline size_t writeWatchPage() { return polyregion::polyrt::guard::pageSize(); }
+inline size_t writeWatchLimit() { return polyregion::polyrt::guard::MinGuardPages * writeWatchPage(); }
+inline const polyregion::polyrt::guard::WriteWatchHeader *writeWatchHeader(const void *ptr) {
+  return reinterpret_cast<const polyregion::polyrt::guard::WriteWatchHeader *>(static_cast<const char *>(ptr) - writeWatchPage());
+}
+inline bool isWriteWatchBlock(const void *ptr) {
+  const auto address = reinterpret_cast<uintptr_t>(ptr);
+  if (address % writeWatchPage() != 0 || address < writeWatchPage()) return false;
+  const auto *header = static_cast<const char *>(ptr) - writeWatchPage();
+  MEMORY_BASIC_INFORMATION info{};
+  if (::VirtualQuery(header, &info, sizeof(info)) != sizeof(info) || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE
+      || info.AllocationBase != header)
+    return false;
+  return writeWatchHeader(ptr)->magic == polyregion::polyrt::guard::WriteWatchMagic;
+}
+inline void *writeWatchAlloc(const size_t bytes) {
+  if (bytes > SIZE_MAX - 3 * writeWatchPage()) return nullptr;
+  const size_t span = (bytes + writeWatchPage() - 1) / writeWatchPage() * writeWatchPage();
+  auto *base = ::VirtualAlloc(nullptr, span + 2 * writeWatchPage(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+  if (!base) return nullptr;
+  const polyregion::polyrt::guard::WriteWatchHeader header{polyregion::polyrt::guard::WriteWatchMagic, bytes};
+  std::memcpy(base, &header, sizeof(header));
+  ::ResetWriteWatch(base, span + 2 * writeWatchPage());
+  return static_cast<char *>(base) + writeWatchPage();
+}
+inline size_t writeWatchSize(const void *ptr) { return writeWatchHeader(ptr)->bytes; }
+} // namespace details
+
+extern "C" inline void *__interposed_malloc(const size_t size) {
+  if (size > details::writeWatchLimit())
+    if (auto *p = details::writeWatchAlloc(size)) return p;
+  return ::HeapAlloc(::GetProcessHeap(), 0, size);
+}
 extern "C" inline void *__interposed_calloc(const size_t nmemb, const size_t size) {
-  return ::HeapAlloc(::GetProcessHeap(), HEAP_ZERO_MEMORY, nmemb * size);
+  const size_t bytes = nmemb * size;
+  if (bytes > details::writeWatchLimit())
+    if (auto *p = details::writeWatchAlloc(bytes)) return p;
+  return ::HeapAlloc(::GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
 }
 extern "C" inline void *__interposed_realloc(void *ptr, const size_t size) {
-  if (!ptr) return ::HeapAlloc(::GetProcessHeap(), 0, size);
+  if (!ptr) return __interposed_malloc(size);
+  if (details::isWriteWatchBlock(ptr)) {
+    const size_t old = details::writeWatchSize(ptr);
+    void *p = __interposed_malloc(size);
+    if (!p) return nullptr;
+    std::memcpy(p, ptr, std::min(old, size));
+    __interposed_free(ptr);
+    return p;
+  }
   return ::HeapReAlloc(::GetProcessHeap(), 0, ptr, size);
 }
 extern "C" inline void *__interposed_memalign(const size_t alignment, const size_t size) {
   const size_t align = alignment < sizeof(void *) ? sizeof(void *) : alignment;
+  if (align <= details::writeWatchPage() && size > details::writeWatchLimit()) return details::writeWatchAlloc(size);
   auto *raw = static_cast<char *>(::HeapAlloc(::GetProcessHeap(), 0, size + align + sizeof(void *)));
   if (!raw) return nullptr;
   const auto aligned = (reinterpret_cast<uintptr_t>(raw) + sizeof(void *) + align - 1) & ~(static_cast<uintptr_t>(align) - 1);
@@ -90,10 +143,17 @@ extern "C" inline void *__interposed_memalign(const size_t alignment, const size
   return reinterpret_cast<void *>(aligned);
 }
 extern "C" inline void __interposed_aligned_free(void *ptr) {
-  if (ptr) ::HeapFree(::GetProcessHeap(), 0, static_cast<void **>(ptr)[-1]);
+  if (!ptr) return;
+  if (details::isWriteWatchBlock(ptr)) {
+    ::VirtualFree(static_cast<char *>(ptr) - details::writeWatchPage(), 0, MEM_RELEASE);
+    return;
+  }
+  ::HeapFree(::GetProcessHeap(), 0, static_cast<void **>(ptr)[-1]);
 }
 extern "C" inline void __interposed_free(void *ptr) {
-  if (ptr) ::HeapFree(::GetProcessHeap(), 0, ptr);
+  if (!ptr) return;
+  if (details::isWriteWatchBlock(ptr)) ::VirtualFree(static_cast<char *>(ptr) - details::writeWatchPage(), 0, MEM_RELEASE);
+  else ::HeapFree(::GetProcessHeap(), 0, ptr);
 }
 
 #endif

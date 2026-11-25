@@ -44,6 +44,12 @@ using FaultHandler = Resolution (*)(void *address);
 
 inline constexpr size_t MinGuardPages = 16;
 
+inline constexpr uint64_t WriteWatchMagic = 0x5057524954544348ull;
+struct WriteWatchHeader {
+  uint64_t magic;
+  size_t bytes;
+};
+
 inline size_t pageSize() {
 #ifdef _WIN32
   static const size_t size = [] {
