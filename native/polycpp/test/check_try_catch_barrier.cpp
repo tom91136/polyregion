@@ -4,6 +4,12 @@
 #pragma region do: {output}
 #pragma region requires: 2 0 1 -1 -1
 
+#pragma region case: fenced-load-barrier-loop
+#pragma region offload-only
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=3 -o {output} {input}
+#pragma region do: {output}
+#pragma region requires: 1 -1 8 lane 0 tripped
+
 #pragma region case: catch-inside-barrier-loop
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=1 -o {output} {input}
 #pragma region do: {output}
@@ -27,6 +33,8 @@
 
 #include <cstdint>
 #include <cstdio>
+
+#include "polyregion/enums.h"
 
 #include "test_utils.h"
 
@@ -85,6 +93,18 @@ int main() {
   int *p = native;
   __polyregion_offload_workgroup__(2, [=](uint32_t lid) { body(lid, p); });
   std::printf("%d %d %d %d", native[0], native[1], p[0], p[1]);
+#elif CHECK_KIND == 3
+  int slot[2] = {4, 7};
+  int out[2] = {-1, -1};
+  __polyregion_offload_workgroup__(2, [=, &slot, &out](uint32_t lid) {
+    if (lid == 0)
+      __polyregion_builtin_assert(static_cast<uint32_t>(polyregion::invoke::AssertCode::Assert), "lane 0 tripped");
+    int t = slot[lid] + 1;
+    __polyregion_gpu_barrier_global();
+    out[lid] = t;
+  });
+  const auto a = polyregion::polystl::details::lastAssert();
+  std::printf("%d %d %d %s", a.raised ? 1 : 0, out[0], out[1], a.message.c_str());
 #else
   #error "CHECK_KIND undefined"
 #endif

@@ -233,6 +233,78 @@ object StructuredExit extends ProgramPass {
     case _                             => false
   }
 
+  private def defined(s: p.Stmt): Option[String] = s match {
+    case p.Stmt.Var(n, _, _)                        => Some(n.symbol)
+    case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => Some(root.symbol)
+    case p.Stmt.Annotated(inner, _, _)              => defined(inner)
+    case _                                          => None
+  }
+
+  private def used(s: p.Stmt): Set[String] = {
+    val terms = s match {
+      case p.Stmt.Var(_, expr, _)          => expr.collectAll[p.Term]
+      case p.Stmt.Mut(target, expr)        => target :: expr.collectAll[p.Term]
+      case p.Stmt.Update(lhs, idx, value)  => List(lhs, idx, value)
+      case p.Stmt.Raise(v, _, _)           => List(v)
+      case p.Stmt.Return(v)                => List(v)
+      case p.Stmt.Cond(c, _, _)            => List(c)
+      case p.Stmt.While(c, _)              => List(c)
+      case p.Stmt.ForRange(_, l, u, st, _) => List(l, u, st)
+      case _                               => Nil
+    }
+    terms.collect { case p.Term.Select(n, _, _) => n.symbol }.toSet
+  }
+
+  private def tainted(body: List[p.Stmt]): Set[String] = {
+    val stmts   = body.collectAll[p.Stmt]
+    var names   = stmts.filter(effectful).flatMap(defined).toSet
+    var changed = true
+    while (changed) {
+      val implicitTaint = stmts.flatMap {
+        case c: p.Stmt.Cond if used(c).exists(names) =>
+          (c.trueBr ::: c.falseBr).flatMap(s => s.collectAll[p.Stmt].flatMap(defined))
+        case l: p.Stmt.While if used(l).exists(names)    => l.body.collectAll[p.Stmt].flatMap(defined)
+        case l: p.Stmt.ForRange if used(l).exists(names) => l.body.collectAll[p.Stmt].flatMap(defined)
+        case _                                           => Nil
+      }
+      val next = names ++ implicitTaint ++ stmts.filter(s => used(s).exists(names)).flatMap(defined)
+      changed = next.size != names.size
+      names = next
+    }
+    names
+  }
+
+  private def diverges(ss: List[p.Stmt]): Boolean = ss.exists {
+    case p.Stmt.Break | p.Stmt.Cont    => true
+    case s if containsBarrier(s)       => true
+    case p.Stmt.Cond(_, t, f)          => diverges(t) || diverges(f)
+    case p.Stmt.While(_, b)            => diverges(b)
+    case p.Stmt.ForRange(body = b)     => diverges(b)
+    case p.Stmt.Annotated(inner, _, _) => diverges(List(inner))
+    case p.Stmt.Try(b, hs, fin)        => diverges(b) || hs.exists(h => diverges(h.body)) || diverges(fin)
+    case _                             => false
+  }
+
+  private def hasDivergentDrain(body: List[p.Stmt], flagNeeded: Boolean): Boolean = {
+    def control(ss: List[p.Stmt], taint: Set[String]): Boolean = ss.exists {
+      case c: p.Stmt.Cond if diverges(c.trueBr) || diverges(c.falseBr) => used(c).exists(taint)
+      case l: p.Stmt.While                                             => used(l).exists(taint)
+      case l: p.Stmt.ForRange                                          => used(l).exists(taint)
+      case _                                                           => false
+    }
+    if (!flagNeeded) false
+    else
+      body.collectAll[p.Stmt].exists {
+        case l @ p.Stmt.While(_, b) if b.exists(containsBarrier) =>
+          val taint = tainted(b)
+          used(l).exists(taint) || control(b, taint)
+        case l @ p.Stmt.ForRange(body = b) if b.exists(containsBarrier) =>
+          val taint = tainted(b)
+          used(l).exists(taint) || control(b, taint)
+        case _ => false
+      }
+  }
+
   private def isHost(f: p.Function): Boolean =
     f.affinity == p.Function.Affinity.Host && f.convention == p.CallConvention.RegularCall
 
@@ -1041,8 +1113,16 @@ object StructuredExit extends ProgramPass {
         case Nil => ()
         case s :: tail =>
           val lowered = lower(s, canBreak, breakOnRaise, loopDrain)
-          out ++=
-            (if (loopDrain && hasFlag && effectful(s)) List(p.Stmt.Cond(asserted, Nil, lowered)) else lowered)
+          val emitted =
+            if (!loopDrain || !hasFlag || !effectful(s)) lowered
+            else
+              s match {
+                case p.Stmt.Var(n, Some(init), _) if !isAssert(s) && !flow.callsRaising(s) =>
+                  p.Stmt.Var(n, None, isMutable = true) ::
+                    List(p.Stmt.Cond(asserted, Nil, List(p.Stmt.Mut(sel(n), init))))
+                case _ => List(p.Stmt.Cond(asserted, Nil, lowered))
+              }
+          out ++= emitted
           if (!loopDrain && flow.escapes(s)) out ++= fence(tail, canBreak, breakOnRaise)
           else go(tail)
       }
@@ -1248,16 +1328,22 @@ object StructuredExit extends ProgramPass {
         case s @ (_: p.Stmt.Raise | _: p.Stmt.Try) => s
       }
       .isDefined
+    val tags       = tagTable(e)
+    val flagNeeded = tags.nonEmpty || e.body.exists(flow.mayExit)
     if (!touched) source
+    else if (hasDivergentDrain(e.body, flagNeeded))
+      throw RuntimeException(
+        "raise escaping a loop that also carries a collective barrier is unsupported: draining the loop would " +
+          "skip the barrier and deadlock the workgroup"
+      )
     else {
-      val tags = tagTable(e)
       val lower = Lower(
         tags,
         flow,
         observesExceptionWhat(e.body),
         finallySymbols,
         exit != Exit.Buffer,
-        tags.nonEmpty || e.body.exists(flow.mayExit)
+        flagNeeded
       )
       val lowered = lower.guard(e.body)
       // the deferred path predicts the #error arg before lowering, so pure try/finally must not change the ABI

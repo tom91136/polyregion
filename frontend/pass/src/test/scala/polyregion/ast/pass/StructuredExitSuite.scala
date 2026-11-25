@@ -1517,6 +1517,179 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(runOutBody(body), 12L -> (0, ""))
   }
 
+  test("a fenced load declares its name outside the guard") {
+    val i    = named("i", i32)
+    val t    = named("t", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), i32))),
+        barrierStmt,
+        p.Stmt.Update(selectT(out), p.Term.IntS32Const(0), selectT(t))
+      )
+    )
+    val stmts = lower(List(p.Arg(arr), p.Arg(out), p.Arg(flag)), List(loop, ret)).collectAll[p.Stmt]
+    val decls = stmts.collect {
+      case p.Stmt.Var(n, init, mutable) if n.symbol == t.symbol => (init, mutable)
+    }
+    assertEquals(decls, List((None, true)))
+    val fenced = stmts.exists {
+      case p.Stmt.Cond(_, Nil, falseBr) =>
+        falseBr.exists {
+          case p.Stmt.Mut(p.Term.Select(n, _, _), _) => n.symbol == t.symbol
+          case _                                     => false
+        }
+      case _ => false
+    }
+    assert(fenced)
+  }
+
+  test("a barrier loop controlled by a fenced load is rejected") {
+    val x    = named("x", p.Type.Bool1)
+    val t    = named("t", p.Type.Bool1)
+    val arr  = named("arr", p.Type.Ptr(p.Type.Bool1, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.While(
+      selectT(x),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), p.Type.Bool1))),
+        barrierStmt,
+        p.Stmt.Mut(selectT(x), p.Expr.Alias(selectT(t)))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(List(p.Arg(x), p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("a scan-shaped barrier loop with pure induction is accepted") {
+    val i    = named("i", i32)
+    val t    = named("t", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(1), i32))),
+        barrierStmt,
+        p.Stmt.Update(selectT(out), p.Term.IntU32Const(0), selectT(t))
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(out), p.Arg(flag)), List(loop, ret))
+    val vm      = Interpreter.Vm(lowered)
+    val a       = vm.alloc(8L)
+    val o       = vm.alloc(4L)
+    val err     = vm.alloc(4L + limit)
+    vm.store(a + 4, V.I(9L), i32)
+    vm.call(
+      p.Conventions.EntryName,
+      List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(a), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(0L))
+    )
+    assertEquals(vm.barrierCount, 2L)
+    assertEquals(i32At(vm, o), 9L)
+  }
+
+  test("a barrier loop reached after an assert with tainted control is rejected") {
+    val c   = named("c", p.Type.Bool1)
+    val t   = named("t", p.Type.Bool1)
+    val arr = named("arr", p.Type.Ptr(p.Type.Bool1, g))
+    val loop = p.Stmt.While(
+      selectT(c),
+      List(
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), p.Type.Bool1))),
+        barrierStmt,
+        p.Stmt.Mut(selectT(c), p.Expr.Alias(selectT(t)))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(
+        List(p.Arg(arr)),
+        List(
+          p.Stmt.Var(c, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+          assertStmt(),
+          loop,
+          ret
+        )
+      )
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("implicit flow from a fenced load into loop control is rejected") {
+    val x    = named("x", i32)
+    val t    = named("t", i32)
+    val go   = named("go", p.Type.Bool1)
+    val gt   = named("gt", p.Type.Bool1)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.While(
+      selectT(go),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), i32))),
+        p.Stmt.Mut(selectT(gt), p.Expr.IntrOp(p.Intr.LogicGt(selectT(t), p.Term.IntS32Const(0)))),
+        p.Stmt.Cond(
+          selectT(gt),
+          List(p.Stmt.Mut(selectT(x), p.Expr.Alias(p.Term.IntS32Const(1)))),
+          List(p.Stmt.Mut(selectT(x), p.Expr.Alias(p.Term.IntS32Const(2))))
+        ),
+        barrierStmt,
+        p.Stmt.Mut(selectT(go), p.Expr.IntrOp(p.Intr.LogicNeq(selectT(x), p.Term.IntS32Const(0))))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(
+        List(p.Arg(arr), p.Arg(flag)),
+        List(
+          p.Stmt.Var(x, Some(p.Expr.Alias(p.Term.IntS32Const(1))), isMutable = true),
+          p.Stmt.Var(go, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+          p.Stmt.Var(gt, Some(p.Expr.Alias(p.Term.Bool1Const(false))), isMutable = true),
+          loop,
+          ret
+        )
+      )
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("a pure-induction barrier loop after an assert is accepted") {
+    val i    = named("i", i32)
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(barrierStmt, p.Stmt.Update(selectT(out), p.Term.IntU32Const(0), selectT(i)))
+    )
+    val lowered =
+      lower(List(p.Arg(out), p.Arg(flag)), List(p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil), loop, ret))
+    val vm  = Interpreter.Vm(lowered)
+    val o   = vm.alloc(4L)
+    val err = vm.alloc(4L + limit)
+    vm.call(
+      p.Conventions.EntryName,
+      List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(0L))
+    )
+    assertEquals(vm.barrierCount, 2L)
+    assertEquals(i32At(vm, o), 1L)
+  }
+
   test("an element body holding a barrier is not a boundary") {
     val arr = named("arr", p.Type.Ptr(i32, g))
     val (cells, _) = runArray(
