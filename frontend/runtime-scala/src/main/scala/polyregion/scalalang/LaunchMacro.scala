@@ -174,7 +174,7 @@ object LaunchMacro {
       index: Int,
       expr: Expr[Any]
   ): Result[Callable] =
-    Compiler.compileExpr(log, expr, RangeMirror.Tables, config, callable = true).flatMap { (captures, _, programs) =>
+    Compiler.compileExpr(log, expr, StdLibMirrors.Tables, config, callable = true).flatMap { (captures, _, programs) =>
       for {
         program <-
           if (programs.map(_._2).distinct.size == 1) programs.head._2.success

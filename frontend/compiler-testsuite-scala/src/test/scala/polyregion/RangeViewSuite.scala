@@ -22,7 +22,7 @@ class RangeViewSuite extends RangeSuiteBase {
       val holder = new Array[scala.collection.immutable.IndexedSeq[Int]](1)
       compiletime.offload0(blocking.Host.context, _ => ())({ holder(0) = (0 until 4).map(_ + 1); () })
     """)
-    assert(errors.contains("may not let an allocation escape"), errors)
+    assert(errors.contains("a range map or filter result may not escape an offload region"), errors)
   }
 
   test("a filtered range stored into a capture is refused") {
@@ -30,6 +30,6 @@ class RangeViewSuite extends RangeSuiteBase {
       val holder = new Array[scala.collection.immutable.IndexedSeq[Int]](1)
       compiletime.offload0(blocking.Host.context, _ => ())({ holder(0) = (0 until 4).filter(_ > 1); () })
     """)
-    assert(errors.contains("may not let an allocation escape"), errors)
+    assert(errors.contains("a range map or filter result may not escape an offload region"), errors)
   }
 }

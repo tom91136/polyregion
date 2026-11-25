@@ -310,7 +310,7 @@ object compiletime {
       config <- LaunchConfig.fromSettings(LaunchConfig.macroSettings(using q.underlying)).leftMap(CompilerException(_))
       jit = config.jit
 
-      (captures, monoMap, programs) <- Compiler.compileExpr(log, f, RangeMirror.Tables, config)
+      (captures, monoMap, programs) <- Compiler.compileExpr(log, f, StdLibMirrors.Tables, config)
       prog0 = programs.head._2
 
       tags = Dispatch.tagsFrom(prog0)
