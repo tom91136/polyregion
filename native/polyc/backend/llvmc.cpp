@@ -1507,9 +1507,10 @@ static llvm::Value *respaceChain(llvm::Value *p, llvm::Value *from, llvm::Value 
       llvm::SmallVector<llvm::Value *> idxs{llvm::ConstantInt::get(llvm::Type::getInt32Ty(p->getContext()), 0)};
       if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))) {
         llvm::Type *leaf = nullptr;
-        if (!descendPath(baseTy, dl, ci->getZExtValue() * scale, idxs, leaf)
-            && !descendPathFloor(baseTy, dl, ci->getZExtValue() * scale, idxs, leaf))
-          return nullptr;
+        const uint64_t offset = ci->getZExtValue() * scale;
+        llvm::SmallVector<llvm::Value *> exact(idxs);
+        if (descendPath(baseTy, dl, offset, exact, leaf)) idxs = exact;
+        else if (!descendPathFloor(baseTy, dl, offset, idxs, leaf)) return nullptr;
       } else {
         llvm::Type *walk = baseTy;
         uint64_t inner = 0;
@@ -1677,6 +1678,7 @@ static bool normaliseConstantAggregateAccesses(llvm::Function &F, const llvm::Da
   auto *i32 = llvm::Type::getInt32Ty(ctx);
   auto *i64 = llvm::Type::getInt64Ty(ctx);
   FlatConstants clones;
+  changed |= rewriteByteGepsToTyped(F, module, dl, clones);
 
   for (llvm::Instruction &I : llvm::make_early_inc_range(llvm::instructions(F))) {
     auto *load = llvm::dyn_cast<llvm::LoadInst>(&I);
@@ -1733,15 +1735,17 @@ static bool normaliseConstantAggregateAccesses(llvm::Function &F, const llvm::Da
       auto *value = B.CreateLoad(leaf.type, srcPtr);
       value->setAlignment(llvm::Align(1));
       llvm::Value *dstPtr = mc->getDest();
-      if (const uint64_t delta = leaf.offset - offset; delta != 0)
+      llvm::Type *dstTy = pointeeOf(mc->getDest());
+      llvm::SmallVector<llvm::Value *> dstIdxs{llvm::ConstantInt::get(i32, 0)};
+      if (dstTy && dstTy->isAggregateType() && pathToSubobject(dstTy, dl, leaf.offset - offset, leaf.type, dstIdxs))
+        dstPtr = B.CreateInBoundsGEP(dstTy, mc->getDest(), dstIdxs);
+      else if (const uint64_t delta = leaf.offset - offset; delta != 0)
         dstPtr = B.CreateGEP(B.getInt8Ty(), dstPtr, llvm::ConstantInt::get(i64, delta));
       B.CreateStore(value, dstPtr)->setAlignment(llvm::Align(1));
     }
     mc->eraseFromParent();
     changed = true;
   }
-
-  changed |= rewriteByteGepsToTyped(F, module, dl, clones);
 
   llvm::SmallVector<llvm::GlobalVariable *> obsolete;
   for (auto &[g, flat] : clones)
@@ -1768,6 +1772,22 @@ static llvm::Value *lowerCttz64(llvm::CallInst *call, llvm::IRBuilder<> &B) {
   return n;
 }
 
+static llvm::Value *lowerCtlz64(llvm::CallInst *call, llvm::IRBuilder<> &B) {
+  llvm::Type *i64 = call->getType();
+  llvm::Value *original = call->getArgOperand(0);
+  llvm::Value *x = original;
+  llvm::Value *n = llvm::ConstantInt::get(i64, 0);
+  const uint64_t masks[] = {0xffffffff00000000ULL, 0xffff000000000000ULL, 0xff00000000000000ULL,
+                            0xf000000000000000ULL, 0xc000000000000000ULL, 0x8000000000000000ULL};
+  const uint64_t shifts[] = {32, 16, 8, 4, 2, 1};
+  for (unsigned i = 0; i < 6; ++i) {
+    llvm::Value *zero = B.CreateICmpEQ(B.CreateAnd(x, llvm::ConstantInt::get(i64, masks[i])), llvm::ConstantInt::get(i64, 0));
+    n = B.CreateAdd(n, B.CreateSelect(zero, llvm::ConstantInt::get(i64, shifts[i]), llvm::ConstantInt::get(i64, 0)));
+    x = B.CreateSelect(zero, B.CreateShl(x, llvm::ConstantInt::get(i64, shifts[i])), x);
+  }
+  return B.CreateSelect(B.CreateICmpEQ(original, llvm::ConstantInt::get(i64, 0)), llvm::ConstantInt::get(i64, 64), n);
+}
+
 static void normaliseVulkanIntrinsics(llvm::Function &F) {
   llvm::SmallVector<llvm::CallInst *, 16> calls;
   for (auto &BB : F)
@@ -1776,6 +1796,7 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
         switch (call->getIntrinsicID()) {
           case llvm::Intrinsic::copysign:
           case llvm::Intrinsic::cttz:
+          case llvm::Intrinsic::ctlz:
           case llvm::Intrinsic::umin:
           case llvm::Intrinsic::umax: calls.push_back(call); break;
           default: break;
@@ -1799,6 +1820,8 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
       result = B.CreateBitCast(B.CreateOr(mag, sign), ty);
     } else if (id == llvm::Intrinsic::cttz) {
       result = lowerCttz64(call, B);
+    } else if (id == llvm::Intrinsic::ctlz) {
+      result = lowerCtlz64(call, B);
     } else {
       llvm::Value *a = call->getArgOperand(0), *b = call->getArgOperand(1);
       const auto pred = id == llvm::Intrinsic::umin ? llvm::ICmpInst::ICMP_ULT : llvm::ICmpInst::ICMP_UGT;

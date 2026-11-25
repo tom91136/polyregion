@@ -5581,6 +5581,41 @@ attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
   CHECK(ir.find("[4 x double], ptr @t, i32 0, i64 3") == std::string::npos);
 }
 
+TEST_CASE("Vulkan maps byte offsets inside scalar fields to the containing field", "[backend][spirv][vulkan][aggregate]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+%S = type { i8, i32, i64 }
+@v = internal global i32 0
+define void @k() #0 {
+entry:
+  %p = alloca %S, align 8
+  %a = getelementptr i8, ptr %p, i64 4
+  store i8 1, ptr %a, align 1
+  %b = getelementptr i8, ptr %p, i64 5
+  store i8 2, ptr %b, align 1
+  %c = getelementptr i8, ptr %p, i64 8
+  store i8 3, ptr %c, align 1
+  %x = load i32, ptr @v, align 4
+  store i32 %x, ptr @v, align 4
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseConstantAggregateForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("getelementptr %S, ptr %p, i32 0, i32 1") != std::string::npos);
+  CHECK(ir.find("getelementptr %S, ptr %p, i32 0, i32 1, i32 1") == std::string::npos);
+  llvm::LLVMContext reparseContext;
+  llvm::SMDiagnostic reparseDiagnostic;
+  const auto reparsed = llvm::parseAssemblyString(ir, reparseDiagnostic, reparseContext);
+  REQUIRE(reparsed != nullptr);
+}
+
 TEST_CASE("Vulkan rewrites f64 copysign without G_FCOPYSIGN", "[backend][spirv][vulkan][intrinsics]") {
   llvm::LLVMContext context;
   llvm::SMDiagnostic diagnostic;
