@@ -1,6 +1,7 @@
 package polyregion;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
 import java.util.OptionalDouble;
@@ -9,6 +10,7 @@ import java.util.stream.LongStream;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
+import polyregion.jvm.runtime.Context;
 
 public class StreamMemoryPathsTest {
 
@@ -72,9 +74,19 @@ public class StreamMemoryPathsTest {
     long limit = Math.min(SPAN, Integer.MAX_VALUE - 1L);
     long count = (limit - 1) / step + 1;
     double expected = ((count - 1) * step) / 2.0;
-    assertEquals(
-        OptionalDouble.of((double) expected),
-        IntStream.range(0, (int) limit).parallel().filter(x -> x % step == 0).average());
+    long before = Context.current().stats().launches;
+    OptionalDouble average = IntStream.range(0, (int) limit).parallel().filter(x -> x % step == 0).average();
+    assertTrue("the filtered int average ran on the JDK", Context.current().stats().launches > before);
+    assertEquals(OptionalDouble.of(expected), average);
+  }
+
+  @Test
+  public void filteredIntAverageOffloads() {
+    int step = 8;
+    long before = Context.current().stats().launches;
+    OptionalDouble average = IntStream.range(0, 1024).parallel().filter(x -> x % step == 0).average();
+    assertTrue("the filtered int average ran on the JDK", Context.current().stats().launches > before);
+    assertEquals(OptionalDouble.of(508.0), average);
   }
 
   private static long[] filtered() {
