@@ -91,13 +91,15 @@ object Devirtualise {
 class Devirtualise(candidates: Map[p.Sym, List[Devirtualise.Candidate]]) extends ProgramPass {
   import Devirtualise.*
 
-  override def apply(program: p.Program, log: Log): p.Program =
-    if (candidates.isEmpty) program
+  override def apply(program: p.Program, log: Log): p.Program = {
+    val canonical = CellCanonicalise.receivers(program)
+    if (candidates.isEmpty) canonical
     else
-      program.copy(
-        entry = program.entry.map(rewrite(_, program.defs)),
-        functions = program.functions.map(rewrite(_, program.defs))
+      canonical.copy(
+        entry = canonical.entry.map(rewrite(_, canonical.defs)),
+        functions = canonical.functions.map(rewrite(_, canonical.defs))
       )
+  }
 
   private val tagged: Map[p.Sym, Int] = candidates.values.flatten.map(c => c.receiver.name -> c.tag).toMap
 

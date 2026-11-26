@@ -739,12 +739,45 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
     )
   }
 
+  private def resolveCellAliases(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
+    val aliases = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+      s match {
+        case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, steps, _))), false)
+            if !reassigned(root.symbol) && !reassigned(n.symbol) &&
+              steps.lastOption.contains(p.PathStep.Field(CellPointer.SlotField)) =>
+          m + (n.symbol -> (root, steps))
+        case _ => m
+      }
+    }
+    if (aliases.isEmpty) (f, 0)
+    else {
+      def resolve(t: p.Term): p.Term = t match {
+        case p.Term.Select(n, p.PathStep.Deref :: rest, tpe) if aliases.contains(n.symbol) =>
+          val (root, path) = aliases(n.symbol)
+          p.Term.Select(root, path ::: rest, tpe)
+        case p.Term.Select(n, Nil, tpe) if aliases.contains(n.symbol) =>
+          val (root, path) = aliases(n.symbol)
+          p.Term.Select(root, path, tpe)
+        case other => other
+      }
+      val rewritten  = f.modifyAll[p.Term](resolve)
+      val referenced = selectRoots(rewritten.body).map(_.symbol)
+      val gone       = aliases.keySet -- referenced
+      val body = mapStmtsRec(rewritten.body) {
+        case p.Stmt.Var(n, _, _) if gone(n.symbol) => Nil
+        case s                                     => List(s)
+      }
+      (rewritten.copy(body = body), aliases.size - gone.size)
+    }
+  }
+
   private def canonicaliseFn(f: p.Function): (p.Function, Int) = {
     val reassigned    = AddressRefinement.reassignedIn(f)
     val (f1, aliased) = resolveFieldAliases(f, reassigned)
-    val (f2, arrFlds) = resolveArrayFieldIndex(f1, reassigned)
+    val (f1c, cells)  = resolveCellAliases(f1, reassigned)
+    val (f2, arrFlds) = resolveArrayFieldIndex(f1c, reassigned)
     val (f3, locals)  = resolveLocalArray(f2, reassigned)
-    (f3, aliased + arrFlds + locals)
+    (f3, aliased + cells + arrFlds + locals)
   }
 
 }
