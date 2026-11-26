@@ -66,20 +66,40 @@ object Remapper {
     case _               => None
   }
 
-  private def bodyWrites(using q: Quoted)(body: q.Tree, targets: Set[q.Symbol], seen: Set[q.Symbol]): Boolean = {
-    def aliasTargets(t: Set[q.Symbol]): Set[q.Symbol] = {
+  private def callArgss(using q: Quoted)(app: q.Apply): List[List[q.Term]] = {
+    def go(term: q.Term): List[List[q.Term]] = term match {
+      case inner: q.Apply => go(inner.fun) :+ inner.args
+      case _              => Nil
+    }
+    go(app)
+  }
+
+  private def bodyWrites(using
+      q: Quoted
+  )(body: q.Tree, targets: Set[q.Symbol], seen: Set[(q.Symbol, Set[q.Symbol])]): Boolean = {
+    def aliasSymbols(t: Set[q.Symbol], acc: Set[q.Symbol]): Set[q.Symbol] = {
       val added = q
         .collectTree[q.Symbol](body) {
           case vd: q.ValDef if vd.rhs.exists(aliasesElement(t)) => List(vd.symbol)
-          case _                                                => Nil
+          case assign: q.Assign if aliasesElement(t)(assign.rhs) =>
+            assign.lhs match {
+              case id: q.Ident => List(id.symbol)
+              case _           => Nil
+            }
+          case _ => Nil
         }
-        .toSet
-      if (added.subsetOf(t)) t else aliasTargets(t ++ added)
+        .toSet -- acc
+      if (added.isEmpty) acc else aliasSymbols(t ++ added, acc ++ added)
     }
-    val tracked = aliasTargets(targets)
+    val aliases = aliasSymbols(targets, Set.empty)
+    val tracked = targets ++ aliases
     val direct = q.collectTree(body) {
       case assign: q.Assign =>
-        val rootWritten  = writtenRoot(tracked)(assign.lhs)
+        val aliasAssign = assign.lhs match {
+          case id: q.Ident => aliases.contains(id.symbol)
+          case _           => false
+        }
+        val rootWritten  = !aliasAssign && writtenRoot(tracked)(assign.lhs)
         val fieldWritten = assign.lhs.symbol.isValDef && tracked.contains(assign.lhs.symbol.maybeOwner)
         val storedInField = assign.lhs match {
           case _: q.Select => aliasesElement(tracked)(assign.rhs)
@@ -93,41 +113,49 @@ object Remapper {
         case app: q.Apply =>
           calleeOf(app.fun).toList.map { sym =>
             val recv = callReceiver(app.fun).filter(aliasesElement(tracked)).flatMap(_ => Option(sym.maybeOwner)).toSet
-            val args = app.args.zipWithIndex.collect { case (arg, i) if aliasesElement(tracked)(arg) => i }.toSet
+            val args = callArgss(app).flatten.zipWithIndex.collect {
+              case (arg, i) if aliasesElement(tracked)(arg) => i
+            }.toSet
             (sym, recv, args)
           }
         case _ => Nil
       }
       .exists { case (sym, recv, args) =>
-        if (seen.contains(sym) || (recv.isEmpty && args.isEmpty)) false
+        if (recv.isEmpty && args.isEmpty) false
         else
           sym.tree match {
             case dd: q.DefDef =>
               val params = dd.termParamss.flatMap(_.params).map(_.symbol)
               val next   = recv ++ args.flatMap(i => params.lift(i))
-              if (next.isEmpty) true
-              else defWrites(dd, next, seen + sym)
+              if (args.exists(_ >= params.size)) true
+              else if (next.isEmpty || seen.contains((sym, next))) false
+              else defWrites(dd, next, seen + ((sym, next)))
             case _ => true
           }
       }
   }
 
-  private def defWrites(using q: Quoted)(fn: q.DefDef, targets: Set[q.Symbol], seen: Set[q.Symbol]): Boolean = {
+  private def defWrites(using
+      q: Quoted
+  )(fn: q.DefDef, targets: Set[q.Symbol], seen: Set[(q.Symbol, Set[q.Symbol])]): Boolean = {
     val sym         = fn.symbol
     val primaryCtor = sym.name == "<init>" && Try(sym.maybeOwner.primaryConstructor == sym).getOrElse(false)
     val impls       = Try(Dispatch.classesOf(sym, Dispatch.compilationUnit)).getOrElse(Nil)
     val ownWrites = fn.rhs match {
-      case Some(rhs) => bodyWrites(rhs, targets, seen + sym)
+      case Some(rhs) => bodyWrites(rhs, targets, seen + ((sym, targets)))
       case None      => impls.isEmpty
     }
+    val staticParams = fn.termParamss.flatMap(_.params).map(_.symbol)
     (primaryCtor || ownWrites) || impls.exists { case (cls, impl) =>
-      if (seen.contains(impl)) false
-      else
-        impl.tree match {
-          case dd: q.DefDef =>
-            dd.rhs.exists(rhs => bodyWrites(rhs, targets ++ Set(cls, impl.maybeOwner), seen + impl))
-          case _ => true
-        }
+      impl.tree match {
+        case dd: q.DefDef =>
+          val implParams  = dd.termParamss.flatMap(_.params).map(_.symbol)
+          val mapped      = staticParams.zip(implParams).collect { case (s, i) if targets.contains(s) => i }.toSet
+          val implTargets = targets ++ Set(cls, impl.maybeOwner) ++ mapped
+          if (seen.contains((impl, implTargets))) false
+          else dd.rhs.exists(rhs => bodyWrites(rhs, implTargets, seen + ((impl, implTargets))))
+        case _ => true
+      }
     }
   }
 
@@ -140,10 +168,12 @@ object Remapper {
   ): Boolean = {
     val recvTargets = receiver.filter(isWholeElement(c, _)).flatMap(_ => Option(fn.symbol.maybeOwner)).toSet
     val params      = fn.termParamss.flatMap(_.params).map(_.symbol)
-    val argTargets =
-      argss.flatten.zip(params).collect { case (arg, param) if isWholeElement(c, arg) => param }.toSet
-    val targets = recvTargets ++ argTargets
-    targets.nonEmpty && defWrites(fn, targets, Set.empty)
+    val args        = argss.flatten
+    val argTargets  = args.zip(params).collect { case (arg, param) if isWholeElement(c, arg) => param }.toSet
+    val targets     = recvTargets ++ argTargets
+    if (targets.isEmpty) false
+    else if (args.size > params.size) true
+    else defWrites(fn, targets, Set.empty)
   }
 
   private def isClassLazyVal(using q: Quoted)(v: q.ValDef): Boolean = {
@@ -703,12 +733,14 @@ object Remapper {
           sym.name == "apply" && receiver.nonEmpty && args.size == 1 && rtnTpe.isInstanceOf[p.Type.Struct] &&
             (sym.maybeOwner.fullName.contains("collection") || sym.maybeOwner.fullName == "scala.Array" ||
               sym.maybeOwner.fullName.contains("Buffer"))
+        val returnedElement =
+          rtnTpe.isInstanceOf[p.Type.Struct] && (receiver.toList ::: args).exists(isWholeElement(c, _))
         val c0 = cFresh
           .down(fn)
           .updateDeps(_.witness(fn, ivk)) ::= p.Stmt.Var(named, Some(ivk))
         (
           selectExpr(Nil, named),
-          if (objectElement) c0.copy(elementLocals = c0.elementLocals + named.symbol) else c0
+          if (objectElement || returnedElement) c0.copy(elementLocals = c0.elementLocals + named.symbol) else c0
         ).success
     }
 
