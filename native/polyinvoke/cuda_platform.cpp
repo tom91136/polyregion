@@ -52,6 +52,9 @@ std::variant<std::string, std::unique_ptr<Platform>> CudaPlatform::create() {
 #endif
   if (!lib) return "CUDA: failed to open libcuda dynamic library, no CUDA driver present?";
   cuew_cuda_resolve(dl::lookup, lib);
+#ifdef _WIN32
+  if (!cuMemAllocHost) cuMemAllocHost = reinterpret_cast<decltype(cuMemAllocHost)>(dl::lookup(lib, "cuMemAllocHost"));
+#endif
   if (const auto result = cuInit(0); result != CUDA_SUCCESS) {
     auto name = "(unknown)", desc = "(unknown)";
     cuGetErrorName(result, &name);
@@ -260,7 +263,9 @@ std::optional<void *> CudaDevice::mallocShared(size_t size, Access access) {
   // with STATUS_IN_PAGE_ERROR). Use pinned host memory which is permanently mapped on both
   // sides via UVA.
   void *ptr = nullptr;
-  CHECKED(cuMemAllocHost(&ptr, size));
+  const CUresult result = cuMemAllocHost(&ptr, size);
+  if (result == CUDA_ERROR_NOT_FOUND) return std::nullopt;
+  CHECKED(result);
   return ptr;
 #else
   CUdeviceptr ptr = {};
