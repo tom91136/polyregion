@@ -3,7 +3,7 @@ package polyregion.scalalang
 import cats.syntax.all.*
 import polyregion.ast.pass.Devirtualise
 import polyregion.ast.{PolyAST as p, *}
-import polyregion.jvm.twin.Marshal
+import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.jvm.{compiler as ct, runtime as rt}
 import polyregion.twin.StructLayouts
 import polyregion.scalalang as srt
@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import scala.annotation.{compileTimeOnly, tailrec}
 import scala.collection.immutable.VectorMap
 import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters.*
 import scala.quoted.*
 import scala.util.Try
 
@@ -134,6 +135,149 @@ object compiletime {
   )
 
   private val ProgramCounter = AtomicLong(0)
+  private final case class HostInfo(name: String, mutable: Set[String])
+
+  private def binaryName(using q: Quoted)(sym: q.Symbol): String = {
+    val owner      = sym.maybeOwner
+    val ownerFlags = owner.flags
+    val ownerName  = owner.fullName
+    val base       = sym.name.stripSuffix("$")
+    val self       = if (sym.flags.is(q.Flags.Module)) "$" else ""
+    if (owner.isNoSymbol) base + self
+    else if (ownerFlags.is(q.Flags.Package))
+      (if (ownerName.startsWith("<")) base else s"$ownerName.$base") + self
+    else if (sym.isClassDef && ownerFlags.is(q.Flags.Module)) {
+      val o = binaryName(using q)(owner)
+      (if (o.endsWith("$")) o + base else s"$o$$$base") + self
+    } else binaryName(using q)(owner) + "$" + base + self
+  }
+
+  /** The struct graph reachable from the captures, with each node's host class information. */
+  private def structGraph(using
+      q: Quoted
+  )(
+      lut: Map[p.Sym, p.StructDef],
+      captures: List[(p.Named, Option[p.StructDef], q.Term)],
+      tags: Map[p.Sym, Int]
+  ): Map[p.Sym, StructInfo[q.TypeRepr]] = {
+    def go(sdef: p.StructDef, repr: q.TypeRepr, added: Set[p.Sym]): List[(p.Sym, StructInfo[q.TypeRepr])] = {
+      val added0 = added + sdef.name
+      def descend(name: p.Sym, member: String) =
+        if (added0.contains(name)) Nil
+        else lut.get(name).toList.flatMap(target => go(target, q.TermRef(repr, member), added0))
+      def descendArrayElement(name: p.Sym) =
+        if (added0.contains(name)) Nil
+        else {
+          val elem = repr.widenTermRefByName match {
+            case q.AppliedType(_, head :: _) => Some(head)
+            case _                           => None
+          }
+          (lut.get(name), elem) match {
+            case (Some(target), Some(elemRepr)) => go(target, elemRepr, added0)
+            case _                              => Nil
+          }
+        }
+      def candidates =
+        if (Dispatch.isRoot(sdef, tags))
+          Dispatch.candidateReprs(repr, tags).flatMap { (name, candidate) =>
+            lut.get(name).filterNot(d => added0.contains(d.name)).toList.flatMap(d => go(d, candidate, added0))
+          }
+        else Nil
+      (sdef.name -> (sdef, repr.widenTermRefByName)) :: candidates ::: sdef.members.flatMap {
+        case p.Named(member, p.Type.Struct(name, _), _)           => descend(name, member)
+        case p.Named(_, p.Type.Ptr(p.Type.Struct(name, _), _), _) => descendArrayElement(name)
+        case _                                                    => Nil
+      }
+    }
+    captures.flatMap {
+      case (_, Some(sdef), term) => go(sdef, term.tpe, Set.empty)
+      case _                     => Nil
+    }.toMap
+  }
+
+  private def constructFactories(using
+      q: Quoted
+  )(
+      reprs: Map[p.Sym, (p.StructDef, q.TypeRepr)],
+      layouts: Seq[Layout]
+  ): List[(String, Expr[polyregion.jvm.twin.TwinFactory])] = {
+    given Quotes = q.underlying
+    val byName   = layouts.map(l => l.name -> l).toMap
+    reprs.toList.flatMap { case (name, (sdef, repr)) =>
+      byName.get(name.fqcn).flatMap { layout =>
+        val tpe = repr.widenTermRefByName
+        val sym = tpe.typeSymbol
+        val params = sym.primaryConstructor.tree match {
+          case q.DefDef("<init>", ps, _, None) => ps.collect { case q.TermParamClause(xs) => xs }.flatten
+          case _                               => Nil
+        }
+        val members = Devirtualise.hostMembers(sdef)
+        val fields  = layout.fields
+        if (
+          params.nonEmpty && params.size == members.size && fields.size == members.size &&
+          fields.forall(_.kind == Layout.Kind.PRIM) && !sym.flags.is(q.Flags.Trait)
+        ) {
+          val create: Expr[polyregion.jvm.twin.TwinFactory] = '{
+            new polyregion.jvm.twin.TwinFactory {
+              def create(src: ByteBuffer, at: Int): AnyRef = ${
+                val srcExpr: Expr[ByteBuffer] = 'src
+                val atExpr: Expr[Int]         = 'at
+                val args = params.zip(members).zip(fields).map { case ((param, member), field) =>
+                  val offset = '{ $atExpr + ${ Expr(field.offset) } }
+                  param.tpt.tpe.asType match {
+                    case '[t] => Pickler.readPrim(srcExpr, offset, member.tpe).asExprOf[t].asTerm
+                  }
+                }
+                q.Apply(q.Select.unique(q.New(q.TypeIdent(sym)), "<init>"), args).asExpr
+              }.asInstanceOf[AnyRef]
+            }
+          }
+          Some(layout.name -> create)
+        } else None
+      }
+    }
+  }
+
+  private def captureWrites(using
+      q: Quoted
+  )(
+      ctx: Expr[rt.Context],
+      marshal: Expr[Marshal],
+      fnValues: Expr[ByteBuffer],
+      captures: List[(p.Named, Option[p.StructDef], q.Term)]
+  ): List[Expr[Any]] = {
+    given Quotes = q.underlying
+    val (_, stmts) = captures.zipWithIndex.foldLeft((0, List.empty[Expr[Any]])) {
+      case ((offset, acc), ((name, structDef, ref), _)) =>
+        val expr = ((name.tpe, structDef): @scala.unchecked) match {
+          case (p.Type.Ptr(_, _), None) =>
+            q.report.errorAndAbort(s"Top level arrays at parameter boundary is illegal: name=${name.repr}")
+          case (p.Type.Struct(_, _), None) =>
+            q.report.errorAndAbort(
+              s"Struct type without definition at parameter boundary is illegal: name=${name.repr}"
+            )
+          case (p.Type.Struct(_, _), Some(sdef)) =>
+            (ref.asExpr: @scala.unchecked) match {
+              case '{ $r: u } =>
+                val layoutName = Expr(sdef.name.fqcn)
+                Pickler.writePrim(
+                  fnValues,
+                  Expr(offset),
+                  p.Type.IntS64,
+                  '{ $marshal.instance($r.asInstanceOf[AnyRef], $layoutName) }
+                )
+            }
+          case (t, None) =>
+            (ref.asExpr: @scala.unchecked) match {
+              case '{ $r: u } => Pickler.writePrim(fnValues, Expr(offset), t, r)
+            }
+          case (t, _) => q.report.errorAndAbort(s"Unexpected type ${t.repr} at parameter boundary: ${name.repr}")
+        }
+        (offset + Pickler.tpeAsRuntimeTpe(name.tpe).sizeInBytes, expr :: acc)
+    }
+    stmts.reverse
+  }
+
   @SuppressWarnings(Array("bonsai:invariant-in-loop"))
   private def generate(using
       q: Quoted
@@ -148,16 +292,11 @@ object compiletime {
       config <- LaunchConfig.fromSettings(LaunchConfig.macroSettings(using q.underlying)).leftMap(CompilerException(_))
       jit = config.jit
 
-      // Name actual => type actual
-      // configs               <- reifyConfigFromTpe[C](using q.underlying)()
-
-      (captures, reshapeRefs, _, programs) <- Compiler.compileExpr(log, f, RangeMirror.Tables, config)
+      (captures, monoMap, programs) <- Compiler.compileExpr(log, f, RangeMirror.Tables, config)
       prog0 = programs.head._2
 
-      resolveStructDef = (s: p.Type.Struct) => prog0.defs.find(_.name == s.name)
-      tags             = Dispatch.tagsFrom(prog0)
+      tags = Dispatch.tagsFrom(prog0)
 
-      // Match up the struct types from the capture args so that we know how to copy the structs during argument pickling.
       capturesWithStructDefs <- captures.traverse {
         case (n @ p.Named(_, p.Type.Struct(name, _), _), term) =>
           prog0.defs
@@ -228,8 +367,6 @@ object compiletime {
         tpe.value -> tpe.sizeInBytes
       }.unzip
 
-      debug(s"Prog defs: ${prog.defs}")
-
       val modulesExpr: Expr[Array[rt.ModuleImage]] =
         if (jit) {
           val distinctAsts = configs.map(c => serialisedAstFor(c.name).toList).distinct
@@ -274,7 +411,6 @@ object compiletime {
 
         val outcome: Either[Throwable, Unit] =
           try {
-            marshal = Marshal($ctx.queue, null, Platforms.directBufferFromPointer(_, _))
             val found = $ctx.select(modules)
             if (found < 0)
               Left(
@@ -286,63 +422,92 @@ object compiletime {
             else {
 
               val fnTpeOrdinals = ${ Expr(captureTpeOrdinals.toArray) }
-              var fnValues =
-                ByteBuffer
-                  .allocate(${ Expr(captureTpeSizes.sum) })
-                  .order(ByteOrder.nativeOrder)
 
               ${
-
                 q.Match(
                   'found.asTerm,
                   perConfigLayouts.zipWithIndex.map { case ((config, configLayouts), i) =>
-                    val configDefs  = programFor(config.name).defs
-                    val lut         = configDefs.map(s => s.name -> s).toMap
-                    val lutWithRefs = lut.map((s, sd) => s -> (sd, reshapeRefs.get(s)))
-                    val layouts0    = configLayouts.map(l => p.Sym(l.name) -> l).toMap
-
-                    val layouts = configDefs.flatMap { sd =>
-                      layouts0
-                        .get(sd.name)
-                        .map(layout =>
-                          sd -> (
-                            StructLayouts
-                              .of(sd.copy(members = Devirtualise.hostMembers(sd)), layout, tag = tags.get(sd.name)),
-                            reshapeRefs.get(sd.name)
-                          )
-                        )
-                    }.toMap
-                    val allReprsInCaptures = capturesWithStructDefs
-                      .collect { case (_, Some(sdef), term) =>
-                        Pickler.deriveAllRepr(lutWithRefs, sdef, term.tpe, tags)
+                    val configDefs = programFor(config.name).defs
+                    val lut        = configDefs.map(s => s.name -> s).toMap
+                    val layouts0   = configLayouts.map(l => p.Sym(l.name) -> l).toMap
+                    val graph      = structGraph(lut, capturesWithStructDefs, tags)
+                    graph.values.foreach { info =>
+                      info.sdef.members.foreach {
+                        case p.Named(member, p.Type.Ptr(p.Type.Struct(name, _), _), _) =>
+                          val hostArray =
+                            try {
+                              val owner = info.repr.widenTermRefByName.typeSymbol
+                              val sym   = owner.fieldMember(member)
+                              !owner.isNoSymbol && !sym.isNoSymbol &&
+                              info.repr
+                                .memberType(sym)
+                                .widenTermRefByName
+                                .dealias
+                                .simplified
+                                .typeSymbol == q.defn.ArrayClass
+                            } catch case _: Throwable => false
+                          if (hostArray && lut.get(name).exists(_.members.nonEmpty))
+                            q.report.errorAndAbort(
+                              s"Array member `$member` of `${info.sdef.name.fqcn}` holds struct elements, " +
+                                "only arrays of primitives and arrays of such arrays can be captured"
+                            )
+                        case _ =>
                       }
-                      .reduceLeftOption(_ ++ _)
-                      .getOrElse(Map.empty)
-                      .filter((sd, _) => layouts.contains(sd) || !tags.contains(sd.name))
-
-                    val (defs, write, read, update) = Pickler.generateAll(
-                      lut,
-                      layouts,
-                      allReprsInCaptures,
-                      '{ polyregion.scalalang.Residents.pointerOf($ctx, _) },
-                      tags
-                    )
-
+                    }
+                    val hostNames = graph.view.mapValues(_.host).toMap
+                    val layouts = configDefs.flatMap { sd =>
+                      layouts0.get(sd.name).map { l =>
+                        StructLayouts.of(
+                          sd.copy(members = Devirtualise.hostMembers(sd)),
+                          l,
+                          className = hostNames.get(sd.name).fold("")(_.name),
+                          tag = tags.get(sd.name),
+                          nameOf = _.fqcn,
+                          descriptors = _ => "",
+                          readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field))
+                        )
+                      }
+                    }
+                    val candidateTags = graph.values.toList.flatMap { info =>
+                      if (!Dispatch.isRoot(info.sdef, tags)) Nil
+                      else
+                        Dispatch.candidateReprs(info.repr, tags).map { (name, repr) =>
+                          binaryName(using q)(repr.typeSymbol) -> tags(name)
+                        }
+                    }.distinct
+                    val candidateTagsExpr = Expr.ofList(candidateTags.map { case (cls, tag) =>
+                      '{ (${ Expr(cls) }, ${ Expr(tag) }) }
+                    })
+                    val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
+                    val factoryPairs = constructFactories(allReprs(lut, capturesWithStructDefs, tags), layouts)
+                    val factoriesExpr = Expr.ofList(factoryPairs.map { case (layoutName, factory) =>
+                      '{ (${ Expr(layoutName) }, $factory) }
+                    })
                     q.CaseDef(
                       q.Literal(q.IntConstant(i)),
                       None,
                       q.Block(
-                        defs,
+                        Nil,
                         '{
-                          ${
-                            bindWrite(
-                              0,
-                              write(_, _, 'marshal),
-                              'fnValues,
-                              capturesWithStructDefs
-                            )
+                          import scala.jdk.CollectionConverters.*
+                          val twins = polyregion.jvm.twin.Twins.decodeLenient($layoutsExpr)
+                          ${ factoriesExpr }.foreach { case (layoutName, factory) =>
+                            twins.addFactory(layoutName, factory)
                           }
-
+                          ${ candidateTagsExpr }.foreach { case (className, tag) =>
+                            twins.addTag(className, tag)
+                          }
+                          marshal = Marshal(
+                            $ctx.queue,
+                            twins,
+                            Platforms.directBufferFromPointer(_, _),
+                            (root: AnyRef) => Residents.pointerOf($ctx, root)
+                          )
+                          val fnValues =
+                            ByteBuffer
+                              .allocate(${ Expr(captureTpeSizes.sum) })
+                              .order(ByteOrder.nativeOrder)
+                          ${ Expr.block(captureWrites(ctx, 'marshal, 'fnValues, capturesWithStructDefs), '{ () }) }
                           if (sys.env.contains(Env.PolyregionDebug)) {
                             println("Dispatch tid=" + Thread.currentThread.getId)
                             println(s"fnTpeOrdinals=${fnTpeOrdinals.toList}")
@@ -358,34 +523,16 @@ object compiletime {
                               rt.Policy($dim)
                             )
                           )
-                          marshal.sync()
-
+                          marshal.settle()
                           if (sys.env.contains(Env.PolyregionDebug))
                             println("Kernel completed, tid=" + Thread.currentThread.getId + " cb=" + cb_)
-
-                          try {
-                            ${
-                              bindRead(
-                                0,
-                                read(_, _, _, 'marshal),
-                                update(_, _, _, 'marshal),
-                                'fnValues,
-                                capturesWithStructDefs
-                              )
-                            }
-                            if (sys.env.contains(Env.PolyregionDebug)) println("Restore complete")
-                            Right(())
-                          } catch {
-                            case e: Throwable => Left(Exception("Cannot sync", e))
-                          }
-
+                          Right(())
                         }.asTerm
                       )
                     )
                   } :+ q.CaseDef(q.Wildcard(), None, '{ ??? }.asTerm)
                 ).asExprOf[Either[Throwable, Unit]]
               }
-
             }
           } catch {
             case e: Throwable => Left(e)
@@ -410,127 +557,4 @@ object compiletime {
     }
     result
   }
-
-  // Basic steps:
-  // 1. Creating struct mapping
-  // 2. Find the associated prism if we have one and apply the root for `from` and `to`
-  // 2. If we see any nested struct types (including array),
-  // We treat arrays differently
-  // Rules:
-  //  To:
-  //  - (val|var) ${inst.a} == null => 0
-  //  - (val|var) ${inst.a} != null => toPtr(   f(q, ${inst.a}: A ): A  )
-  //  From:
-  //  - (val) // no-op
-  //  - (var) $ptr == nullptr => ${inst.a} := null
-  //  - (var) $ptr != nullptr => ${inst.a} := f(q, ${inst.a} ?, fromPtr($ptr)) : A
-
-  def bindWrite(using
-      q: Quoted
-  )(
-      offset: Int,
-      write: (p.Sym, Expr[Any]) => Expr[Long],
-      target: Expr[ByteBuffer],
-      capturesWithStructDefs: List[(p.Named, Option[p.StructDef], q.Term)]
-  ) = {
-    given Quotes = q.underlying
-    val (_, stmts) = capturesWithStructDefs.zipWithIndex.foldLeft((offset, List.empty[Expr[Any]])) {
-      case ((byteOffset, exprs), ((name, structDef, ref), idx)) =>
-        lazy val refRepr = ref.show
-        debug(s"[Bind] [$idx, offset=${byteOffset}]  repr=${refRepr} name=${name.repr} (${structDef.map(_.repr)})")
-
-        val mutable = ref.symbol.flags.is(q.Flags.Mutable)
-
-        // Split the deep tuple match: dotc's patmat exhaustiveness blows up when the scrutinee is
-        // (deep-Type-ADT, Option, Expr-with-quote-pattern) - the GADT type maximizer chases
-        // every Type variant. Test the simple parts first, then the quoted ref.
-        val expr = ((name.tpe, structDef): @scala.unchecked) match {
-          case (p.Type.Ptr(_, _), None) =>
-            throw RuntimeException(
-              s"Top level arrays at parameter boundary is illegal: repr=${refRepr} name=${name.repr}"
-            )
-          case (p.Type.Struct(_, _), None) =>
-            throw RuntimeException(
-              s"Struct type without definition at parameter boundary is illegal: repr=${refRepr} name=${name.repr}"
-            )
-          case (p.Type.Struct(_, _), Some(sdef)) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: t } =>
-                debug(s"$r = " + r.asTerm.symbol.flags.show)
-                val rtn = write(sdef.name, r)
-                Pickler.writePrim(target, Expr(byteOffset), p.Type.IntS64, rtn)
-            }
-          case (t, None) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: u } => Pickler.writePrim(target, Expr(byteOffset), t, r)
-            }
-          case (t, _) =>
-            throw RuntimeException(
-              s"Unexpected type ${t.repr} at parameter boundary: repr=${refRepr} name=${name.repr}"
-            )
-        }
-        (byteOffset + Pickler.tpeAsRuntimeTpe(name.tpe).sizeInBytes, expr :: exprs)
-    }
-    Expr.block(stmts.reverse, '{ () })
-  }
-
-  def bindRead(using
-      q: Quoted
-  )(
-      offset: Int,
-      read: (p.Sym, Expr[Any], Expr[Long]) => Expr[Any],
-      update: (p.Sym, Expr[Any], Expr[Long]) => Expr[Unit],
-      target: Expr[ByteBuffer],
-      capturesWithStructDefs: List[(p.Named, Option[p.StructDef], q.Term)]
-  ) = {
-    given Quotes = q.underlying
-    val (_, stmts) = capturesWithStructDefs.zipWithIndex.foldLeft((offset, List.empty[Expr[Any]])) {
-      case ((byteOffset, exprs), ((name, structDef, ref), idx)) =>
-        lazy val refRepr = ref.show
-        debug(s"[Bind] <-  [$idx, offset=${byteOffset}]  repr=${refRepr} name=${name.repr} (${structDef.map(_.repr)})")
-
-        val mutable = ref.symbol.flags.is(q.Flags.Mutable)
-
-        val expr = ((name.tpe, structDef): @scala.unchecked) match {
-          case (p.Type.Ptr(_, _), None) =>
-            throw RuntimeException(
-              s"Top level arrays at parameter boundary is illegal: repr=${refRepr} name=${name.repr}"
-            )
-          case (p.Type.Struct(_, _), None) =>
-            throw RuntimeException(
-              s"Struct type without definition at parameter boundary is illegal: repr=${refRepr} name=${name.repr}"
-            )
-          case (p.Type.Struct(_, _), Some(sdef)) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: t } =>
-                debug(s"$r = " + r.asTerm.symbol.flags.show)
-                val ptr = Pickler.readPrim(target, Expr(byteOffset), p.Type.IntS64).asExprOf[Long]
-                '{
-                  if (sys.env.contains(Env.PolyregionDebug)) println(s"Restore ${$r}")
-                  ${
-                    if (mutable) {
-                      q.Assign(r.asTerm, read(sdef.name, r, ptr).asTerm).asExprOf[Unit]
-                    } else {
-                      update(sdef.name, r, ptr)
-                    }
-                  }
-                }
-            }
-          case (_, None) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: u } =>
-                '{
-                  if (sys.env.contains(Env.PolyregionDebug)) println(s"[Bind] skipping primitive ${$r}")
-                }
-            }
-          case (t, _) =>
-            throw RuntimeException(
-              s"Unexpected type ${t.repr} at parameter boundary: repr=${refRepr} name=${name.repr}"
-            )
-        }
-        (byteOffset + Pickler.tpeAsRuntimeTpe(name.tpe).sizeInBytes, expr :: exprs)
-    }
-    Expr.block(stmts.reverse, '{ () })
-  }
-
 }

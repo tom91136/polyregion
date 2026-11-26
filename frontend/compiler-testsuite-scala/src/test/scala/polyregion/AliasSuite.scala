@@ -3,6 +3,7 @@ package polyregion
 import polyregion.scalalang.*
 
 class AliasCell(var v: Int)
+class CapturedAliasCell(var v: Int)
 
 class AliasSuite extends BaseSuite {
 
@@ -30,5 +31,17 @@ class AliasSuite extends BaseSuite {
       },
       6
     )
+  }
+
+  test("two captured references alias one object") {
+    val c = new CapturedAliasCell(1)
+    val a = c
+    val b = c
+    val got = offload1(using AssertTarget.Offload) {
+      a.v += 5
+      b.v
+    }
+    assertEquals(got, 6)
+    assertEquals(c.v, 6)
   }
 }

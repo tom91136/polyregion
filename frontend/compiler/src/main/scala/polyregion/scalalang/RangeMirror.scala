@@ -585,6 +585,7 @@ object RangeMirror {
     def onDim[T](N: Int): MutableSeq[T] = new MutableSeq[T](N, intrinsics.array[T](N))
   }
   class MutableSeq[A](val length_ : Int, val data: intrinsics.TypedBuffer[A]) {
+    def size: Int                  = length_
     def length: Int                = length_
     def apply(i: Int): A           = data.apply(i)
     def update(i: Int, x: A): Unit = data.update(i, x)
@@ -603,6 +604,7 @@ object RangeMirror {
       Mirror.apply[scala.collection.ArrayOps[?], ArrayOps[?]],
       Mirror.apply[polyregion.scalalang.Buffer[?], MutableSeq[?]],
       Mirror.apply[scala.collection.mutable.ListBuffer[?], MutableSeq[?]],
+      Mirror.apply[scala.collection.mutable.ArrayBuffer[?], MutableSeq[?]],
       Mirror.apply[scala.collection.immutable.IndexedSeq[?], IndexedSeq[?]],
       Mirror.apply[scala.math.Numeric[?], Numeric[?]],
       Mirror.apply[scala.collection.immutable.Range, Range],
@@ -612,7 +614,7 @@ object RangeMirror {
     )
   )
 
-  final def Tables: MirrorTables = MirrorTables(Functions, StructDefs, CollectionReshapes.all)
+  final def Tables: MirrorTables = MirrorTables(Functions, StructDefs)
 
   final def Functions: Map[p.Signature, (p.Function, Set[p.StructDef])] =
     Mirrors

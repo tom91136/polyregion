@@ -743,23 +743,22 @@ object Compiler {
   ): Result[
     (                             //
         List[(p.Named, q.Term)],  //
-        Map[p.Sym, TwinReshape],  //
         Map[p.Sym, p.Sym],        //
         List[(String, p.Program)] //
     )
   ] = {
     val targets = config.targetNames
     compileExprFor(sink, expr, mirrors, config, callable, targets.head).flatMap {
-      case (captures, reshapeRefs, monoMap, program, imported) =>
+      case (captures, monoMap, program, imported) =>
         val others =
           if (!imported) targets.tail.map(_ -> program.success)
           else
             targets.tail.map(target =>
-              target -> compileExprFor(sink, expr, mirrors, config, callable, target).map(_._4)
+              target -> compileExprFor(sink, expr, mirrors, config, callable, target).map(_._3)
             )
         others
           .traverse((target, result) => result.map(target -> _))
-          .map(rest => (captures, reshapeRefs, monoMap, (targets.head -> program) :: rest))
+          .map(rest => (captures, monoMap, (targets.head -> program) :: rest))
     }
   }
 
@@ -775,7 +774,6 @@ object Compiler {
   ): Result[
     (                            //
         List[(p.Named, q.Term)], //
-        Map[p.Sym, TwinReshape], //
         Map[p.Sym, p.Sym],       //
         p.Program,               //
         Boolean                  //
@@ -1163,21 +1161,8 @@ object Compiler {
       monomorphicToPolymorphicSym.map((m, p) => s"$m => $p").toList*
     )
 
-    reshapesBySource = mirrors.reshapes
-
-    // List[(StructDef, Option[TwinReshape])]
   } yield (
     captured.map((arg, term) => arg.named -> term),
-    // For each def, we find the original name before monomorphic specialisation and then resolve the term mirrors.
-    // Some defs (LLVM-side opaque placeholders, abstract typeclasses) have no entry in the
-    // monomorphic-to-polymorphic table - those have no reshape, so just skip them.
-    opt.defs.flatMap { monomorphicDef =>
-      monomorphicToPolymorphicSym.get(monomorphicDef.name) match {
-        case Some(polymorphicSym) =>
-          reshapesBySource.get(polymorphicSym).map(monomorphicDef.name -> _).toList
-        case None => Nil
-      }
-    }.toMap,
     monomorphicToPolymorphicSym,
     opt,
     imported

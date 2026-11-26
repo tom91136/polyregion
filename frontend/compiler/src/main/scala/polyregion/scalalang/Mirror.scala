@@ -12,13 +12,7 @@ final class MirrorWitness[A, B]
 
 final case class MirrorTables(
     functions: Map[p.Signature, (p.Function, Set[p.StructDef])],
-    structDefs: Map[p.Sym, p.StructDef],
-    reshapes: Map[p.Sym, TwinReshape]
-)
-
-final case class TwinReshape(
-    write: (Quotes, Expr[Any]) => Expr[Any],
-    read: (Quotes, Expr[Any]) => Expr[Any]
+    structDefs: Map[p.Sym, p.StructDef]
 )
 
 @compileTimeOnly("This class only exists at compile-time for internal use")

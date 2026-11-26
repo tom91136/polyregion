@@ -211,7 +211,7 @@ class ArrayMemberSuite extends munit.FunSuite {
       val h = Points(Array(Point(1, 2)))
       compiletime.offload0(rt.Context.create(host.get), _ => ())(h.ps(0) = Point(3, 4))
     """)
-    assert(errors.contains("`ps`"), errors)
+    assert(errors.contains("`ps`") && errors.contains("only arrays of primitives"), errors)
   }
 
   cases("host", host)

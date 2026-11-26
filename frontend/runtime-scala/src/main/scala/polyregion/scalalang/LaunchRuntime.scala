@@ -65,7 +65,7 @@ object LaunchRuntime {
   class Site(val entry: String, groups: Array[Group], layouts: String) {
     private val ordered = groups.sortBy(_.hostOnly)
 
-    val twins: Twins = Twins.decode(layouts)
+    val twins: Twins = Twins.decodeLenient(layouts)
 
     def select(ctx: rt.Context): Group = {
       val refusals = List.newBuilder[rt.LoadOutcome]

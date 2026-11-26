@@ -53,17 +53,16 @@ class CollectionLengthSuite extends BaseSuite {
   //   }
   // }
 
-  // FIXME ArrayBuffer mirror is disabled: `size`/`length` reach private `size0` and have no kernel body.
-  // {
-  //   val xs = ArrayBuffer[Int](1, 2, 3)
-  //   testExpr(xs.size)
-  //   testExpr(xs.length)
-  //   testExpr(xs.length + xs.size + 10)
-  //   testExpr {
-  //     var i = 0;
-  //     while (i < xs.length) { xs(0) = i; i += 1 }
-  //   }
-  // }
+  {
+    val xs = ArrayBuffer[Int](1, 2, 3)
+    testExpr(xs.size)
+    testExpr(xs.length)
+    testExpr(xs.length + xs.size + 10)
+    testExpr {
+      var i = 0;
+      while (i < xs.length) { xs(0) = i; i += 1 }
+    }
+  }
 
   trait Base(val a: Int) {
     def foo(n: Int): Int // = a + n

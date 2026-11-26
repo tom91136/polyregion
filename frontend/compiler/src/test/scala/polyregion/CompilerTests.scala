@@ -55,7 +55,7 @@ object CompilerTests {
     val compiled =
       try
         for {
-          (_, _, _, _) <- Compiler.compileExpr(using Quoted(q))(
+          (_, _, _) <- Compiler.compileExpr(using Quoted(q))(
             l,
             expr,
             RangeMirror.Tables,

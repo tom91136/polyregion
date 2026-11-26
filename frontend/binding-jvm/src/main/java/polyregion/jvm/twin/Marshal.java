@@ -32,6 +32,12 @@ public final class Marshal implements AutoCloseable {
     ByteBuffer view(long pointer, long size);
   }
 
+  /** Device pointer of an object already resident in this context, or zero when it is copied. */
+  @FunctionalInterface
+  public interface ResidentPointer {
+    long pointerOf(Object root);
+  }
+
   private static final class Staged {
     final ByteBuffer buffer;
     final long pointer;
@@ -52,6 +58,7 @@ public final class Marshal implements AutoCloseable {
   private boolean closed;
   private final Twins twins;
   private final HostView foreign;
+  private final ResidentPointer residentPointer;
   private final List<Staged> staged = new ArrayList<>();
   private final TreeMap<Long, Staged> byPointer = new TreeMap<>();
   private final IdentityHashMap<Object, Long> pointers = new IdentityHashMap<>();
@@ -63,27 +70,33 @@ public final class Marshal implements AutoCloseable {
   private final IdentityHashMap<Object, Map<String, Object>> children = new IdentityHashMap<>();
 
   public Marshal(Queue queue) {
-    this(queue, queue.context(), null, null);
+    this(queue, queue.context(), null, null, null);
   }
 
   public Marshal(Queue queue, Twins twins) {
-    this(queue, queue.context(), twins, null);
+    this(queue, queue.context(), twins, null, null);
   }
 
   public Marshal(Queue queue, Twins twins, HostView foreign) {
-    this(queue, queue.context(), twins, foreign);
+    this(queue, queue.context(), twins, foreign, null);
   }
 
-  private Marshal(Queue queue, Context context, Twins twins, HostView foreign) {
+  public Marshal(Queue queue, Twins twins, HostView foreign, ResidentPointer residentPointer) {
+    this(queue, queue.context(), twins, foreign, residentPointer);
+  }
+
+  private Marshal(
+      Queue queue, Context context, Twins twins, HostView foreign, ResidentPointer residentPointer) {
     this.queue = queue;
     this.context = context;
     this.twins = twins;
     this.foreign = foreign;
+    this.residentPointer = residentPointer;
   }
 
   /** A marshal whose pointers are host addresses: nothing is uploaded and no queue is involved. */
   public static Marshal inPlace(Context context, Twins twins, HostView foreign) {
-    Marshal m = new Marshal(null, context, twins, foreign);
+    Marshal m = new Marshal(null, context, twins, foreign, null);
     m.shared = Boolean.TRUE;
     return m;
   }
@@ -225,9 +238,14 @@ public final class Marshal implements AutoCloseable {
     objects.put(pointer, root);
   }
 
-  private Twins twins() {
+  public Twins twins() {
     if (twins == null) throw new TwinException("This marshal was created without twins");
     return twins;
+  }
+
+  /** Device pointer of a resident object, or zero when it must be copied for this launch. */
+  public long residentPointer(Object root) {
+    return residentPointer == null ? 0L : residentPointer.pointerOf(root);
   }
 
   private void enter(Object o, String where) {
@@ -268,7 +286,7 @@ public final class Marshal implements AutoCloseable {
    * identity of its own, so it may be written once per marshal, through one path.
    */
   public void inline(Object child, Twin twin, ByteBuffer dst, int at, String where) {
-    claimInline(child, where);
+    claimInline(child, twin, where);
     enter(child, where);
     try {
       twin.write(this, child, dst, at);
@@ -277,8 +295,13 @@ public final class Marshal implements AutoCloseable {
     }
   }
 
-  /** Records that {@code child} is written by value inside its parent, once per marshal. */
-  public void claimInline(Object child, String where) {
+  /**
+   * Records that {@code child} is written by value inside its parent, once per marshal. A reshape
+   * twin carries a pointer to shared element storage, so several struct fields can hold its image
+   * without making several copies of the elements.
+   */
+  public void claimInline(Object child, Twin twin, String where) {
+    if (twin instanceof ReshapeTwin) return;
     if (pointers.containsKey(child) || inlined.put(child, Boolean.TRUE) != null)
       throw new TwinException(
           "Object "
@@ -296,12 +319,23 @@ public final class Marshal implements AutoCloseable {
   }
 
   /** Stages the image of a captured object as a buffer of its own. */
+  public long instance(Object root, String layoutName) {
+    if (layoutName.isEmpty()) return instance(root);
+    return stageInstance(root, twins().of(root, layoutName));
+  }
+
   public long instance(Object root) {
     requireOpen();
     Long known = pointers.get(root);
     if (known != null) return known;
-    requireNotInlined(root);
-    final Twin twin = twins().of(root.getClass());
+    return stageInstance(root, twins().of(root));
+  }
+
+  private long stageInstance(Object root, Twin twin) {
+    requireOpen();
+    Long known = pointers.get(root);
+    if (known != null) return known;
+    if (!(twin instanceof ReshapeTwin)) requireNotInlined(root);
     final ByteBuffer buffer = allocate(twin.layout().size);
     enter(root, "the capture of " + root.getClass().getName());
     try {
