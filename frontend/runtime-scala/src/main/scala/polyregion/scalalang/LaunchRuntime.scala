@@ -13,6 +13,14 @@ object LaunchRuntime {
 
   private[polyregion] var afterPack: () => Unit = () => ()
 
+  private val active = new ThreadLocal[Twins]
+
+  def activeTwins: Twins = active.get()
+
+  def setActiveTwins(twins: Twins): Unit = active.set(twins)
+
+  def clearActiveTwins(): Unit = active.remove()
+
   sealed trait Arg {
     def address: Long
     def reflected: List[rt.ReflectedArray] = Nil

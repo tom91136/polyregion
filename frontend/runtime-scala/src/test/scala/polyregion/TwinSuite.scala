@@ -72,6 +72,10 @@ object TwinSuite {
     }
   }
 
+  class Good(var x: Int, var y: Int)
+  class Bad(var z: Long, var w: Long)
+  class DriftHolder(var inner: Object)
+
   def prim(name: String, offset: Int, size: Int, descriptor: String) =
     Field(name, descriptor, Kind.PRIM, offset, size, "")
 
@@ -152,6 +156,15 @@ object TwinSuite {
   val wideLayout: Layout  = layout("Wide", classOf[Wide], 8, Field("xs", "[I", Kind.ARRAY, 0, 8, ""))
   val beaconLayout: Layout =
     Layout("Beacon", classOf[Beacon].getName, 12, 4, 8, 42, Array(prim("code", 0, 4, "I"), prim("lit", 4, 1, "Z")))
+
+  val goodLayout: Layout = layout("Good", classOf[Good], 8, prim("x", 0, 4, "I"), prim("y", 4, 4, "I"))
+  val badLayout: Layout  = layout("Bad", classOf[Bad], 16, prim("z", 0, 8, "J"), prim("w", 8, 8, "J"))
+  val driftHolderLayout: Layout = layout(
+    "DriftHolder",
+    classOf[DriftHolder],
+    8,
+    Field("inner", "", Kind.STRUCT, 0, 8, "Good")
+  )
 
   val all: List[Layout] = List(primsLayout, innerLayout, outerLayout, holderLayout, gridLayout, taggedLayout)
 }
@@ -557,6 +570,20 @@ class TwinSuite extends munit.FunSuite {
   private def mismatch(layout: Layout, cls: Class[?], expect: String): Unit = {
     val e = intercept[TwinException](ReflectiveTwin(layout, cls, Twins(java.util.HashMap())))
     assert(e.getMessage.contains(expect), e.getMessage)
+  }
+
+  test("a struct field holding a different layout is refused in strict mode") {
+    withRow(rows.head) { fx =>
+      val layouts = List(goodLayout, badLayout, driftHolderLayout)
+      val twins   = Twins.decodeLenient(Layout.encodeAll(layouts.asJava))
+      val holder  = new DriftHolder(new Bad(1L, 2L))
+      val m       = Marshal.inPlace(fx.ctx, twins, null)
+      try {
+        val dst     = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder)
+        val failure = intercept[TwinException](twins.of(classOf[DriftHolder]).write(m, holder, dst, 0))
+        assert(failure.getMessage.contains("declares Good but holds a"), failure.getMessage)
+      } finally m.close()
+    }
   }
 
   test("a layout that has drifted from the class fails on load") {

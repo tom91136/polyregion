@@ -510,6 +510,7 @@ object compiletime {
                         '{
                           import scala.jdk.CollectionConverters.*
                           val twins = polyregion.jvm.twin.Twins.decodeLenient($layoutsExpr)
+                          polyregion.scalalang.LaunchRuntime.setActiveTwins(twins)
                           ${ factoriesExpr }.foreach { case (layoutName, factory) =>
                             twins.addFactory(layoutName, factory)
                           }
@@ -566,11 +567,13 @@ object compiletime {
           } catch { case e: Throwable => Left(e) }
           finally if (residents != null) residents.fence()
 
-        cb_((outcome, released) match {
-          case (Left(failure), Left(closing)) => failure.addSuppressed(closing); outcome
-          case (Left(_), _)                   => outcome
-          case _                              => released
-        })
+        try
+          cb_((outcome, released) match {
+            case (Left(failure), Left(closing)) => failure.addSuppressed(closing); outcome
+            case (Left(_), _)                   => outcome
+            case _                              => released
+          })
+        finally polyregion.scalalang.LaunchRuntime.clearActiveTwins()
       }
       given q.Printer[q.Tree] = q.Printer.TreeAnsiCode
       debug("Code=" + code.asTerm.show)
