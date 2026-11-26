@@ -156,3 +156,25 @@ TEST_CASE("interval index agrees with a linear scan over overlapping intervals")
     if (!expectedContaining) REQUIRE(index.endingAt(point, visited) == expectedEnding);
   }
 }
+
+TEST_CASE("a block released inside the release hook is forgotten") {
+  static void *const outer = reinterpret_cast<void *>(Origin);
+  static void *const inner = reinterpret_cast<void *>(Origin + Stride);
+  static void *const fresh = reinterpret_cast<void *>(Origin + 2 * Stride);
+  static std::vector<void *> hooked;
+  _rt_record(outer, Extent, Type::HeapCXXNew);
+  _rt_record(inner, Extent, Type::HeapCXXNew);
+  _rt_set_release_cb(+[](void *p, size_t) {
+    hooked.push_back(p);
+    if (p != outer) return;
+    _rt_record(fresh, Extent, Type::HeapCXXNew);
+    _rt_release(inner, Type::HeapCXXDelete);
+  });
+  _rt_release(outer, Type::HeapCXXDelete);
+  _rt_set_release_cb(nullptr);
+  CHECK(hooked == std::vector<void *>{outer});
+  CHECK(_rt_reflect_p(outer).type == Type::Unknown);
+  CHECK(_rt_reflect_p(inner).type == Type::Unknown);
+  CHECK(_rt_reflect_p(fresh).type == Type::HeapCXXNew);
+  _rt_release(fresh, Type::HeapCXXDelete);
+}
