@@ -63,7 +63,7 @@ object TwinSuite {
       val b = root.asInstanceOf[Beacon]
       dst.putInt(at + offsets(0), b.code)
       dst.put(at + offsets(1), if (b.lit) 1.toByte else 0.toByte)
-      putTag(dst, at)
+      putTag(root, dst, at)
     }
     def read(m: Marshal, root: AnyRef, src: ByteBuffer, at: Int): Unit = {
       val b = root.asInstanceOf[Beacon]
@@ -75,6 +75,7 @@ object TwinSuite {
   class Good(var x: Int, var y: Int)
   class Bad(var z: Long, var w: Long)
   class DriftHolder(var inner: Object)
+  class WrongPrim(var x: Float)
 
   def prim(name: String, offset: Int, size: Int, descriptor: String) =
     Field(name, descriptor, Kind.PRIM, offset, size, "")
@@ -575,15 +576,34 @@ class TwinSuite extends munit.FunSuite {
   test("a struct field holding a different layout is refused in strict mode") {
     withRow(rows.head) { fx =>
       val layouts = List(goodLayout, badLayout, driftHolderLayout)
-      val twins   = Twins.decodeLenient(Layout.encodeAll(layouts.asJava))
+      val twins   = Twins.decode(Layout.encodeAll(layouts.asJava))
       val holder  = new DriftHolder(new Bad(1L, 2L))
       val m       = Marshal.inPlace(fx.ctx, twins, null)
       try {
-        val dst     = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder)
+        val dst = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder)
+        java.util.Arrays.fill(dst.array(), 0x7f.toByte)
         val failure = intercept[TwinException](twins.of(classOf[DriftHolder]).write(m, holder, dst, 0))
         assert(failure.getMessage.contains("declares Good but holds a"), failure.getMessage)
+        assert(dst.array().forall(_ == 0x7f.toByte), "the drifted field was written")
+        m.child(holder, "inner", new Bad(3L, 4L))
+        val readFailure = intercept[TwinException](twins.of(classOf[DriftHolder]).read(m, holder, dst, 0))
+        assert(readFailure.getMessage.contains("declares Good but holds a"), readFailure.getMessage)
       } finally m.close()
     }
+  }
+
+  test("a generated twin stamps the dispatch tag of the runtime class") {
+    val tw = twins(List(beaconLayout))
+    tw.addTag(classOf[Beacon].getName, 99)
+    val dst = ByteBuffer.allocate(12).order(ByteOrder.nativeOrder)
+    new BeaconTwin(beaconLayout, tw).write(null, Beacon(1, true), dst, 0)
+    assertEquals(dst.getInt(8), 99)
+  }
+
+  test("a same-size type drift is refused") {
+    val layout = Layout("WrongPrim", classOf[WrongPrim].getName, 4, 4, -1, -1, Array(prim("x", 0, 4, "I")))
+    val e      = intercept[TwinException](new ReflectiveTwin(layout, classOf[WrongPrim], Twins(java.util.HashMap())))
+    assert(e.getMessage.contains("has type F but the layout expects I"), e.getMessage)
   }
 
   test("a layout that has drifted from the class fails on load") {

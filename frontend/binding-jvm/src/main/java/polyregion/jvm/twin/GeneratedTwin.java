@@ -37,25 +37,7 @@ public abstract class GeneratedTwin extends Twin {
       Marshal m, Object root, Object value, ByteBuffer dst, int at, int field) {
     Layout.Field f = layout.fields[field];
     String label = layout.name + "." + f.name;
-    if (value == null)
-      throw new TwinException(
-          "Field `"
-              + f.name
-              + "` of "
-              + layout.name
-              + " is null; a nested object travels by value and has no null to stand for");
-    Twin nested = twins.of(value.getClass());
-    if (!f.element.isEmpty() && !nested.layout().name.equals(f.element))
-      throw new TwinException(
-          "Field `"
-              + f.name
-              + "` of "
-              + layout.name
-              + " declares "
-              + f.element
-              + " but holds a "
-              + value.getClass().getName()
-              + "; a nested object travels by value at the declared class's layout");
+    Twin nested = twins.nested(layout, f, value);
     m.child(root, f.name, value);
     m.inline(value, nested, dst, at + f.offset, label);
   }
@@ -63,11 +45,12 @@ public abstract class GeneratedTwin extends Twin {
   protected final void readStruct(Marshal m, Object root, ByteBuffer src, int at, int field) {
     Layout.Field f = layout.fields[field];
     Object child = m.child(root, f.name);
-    twins.of(child.getClass()).read(m, child, src, at + f.offset);
+    twins.nested(layout, f, child).read(m, child, src, at + f.offset);
   }
 
-  protected final void putTag(ByteBuffer dst, int at) {
-    if (layout.tagOffset >= 0) dst.putInt(at + layout.tagOffset, layout.tag);
+  protected final void putTag(Object root, ByteBuffer dst, int at) {
+    if (layout.tagOffset >= 0)
+      dst.putInt(at + layout.tagOffset, twins.tagOf(root.getClass().getName(), layout.tag));
   }
 
   protected static boolean getBool(ByteBuffer src, int at) {

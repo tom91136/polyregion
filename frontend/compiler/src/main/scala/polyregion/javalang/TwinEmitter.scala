@@ -15,7 +15,15 @@ import java.nio.ByteBuffer
 
 object TwinEmitter {
 
-  case class HostField(owner: String, name: String, descriptor: String, reachable: Boolean, readOnly: Boolean)
+  case class HostField(
+      owner: String,
+      name: String,
+      descriptor: String,
+      reachable: Boolean,
+      readOnly: Boolean,
+      accessor: String = "",
+      mutator: String = ""
+  )
 
   case class Emitted(fqcn: String, bytes: Array[Byte])
 
@@ -63,25 +71,63 @@ object TwinEmitter {
     'D' -> Access("putDouble", "getDouble", "D")
   )
 
-  private def generatable(layout: Layout, host: Map[String, HostField]): Boolean =
-    layout.fields.forall { f =>
-      host.get(f.name).exists { h =>
-        h.reachable && h.descriptor == f.descriptor && (f.kind match {
-          case Kind.PRIM   => f.descriptor.length == 1 && Prims.contains(f.descriptor.head)
-          case Kind.ARRAY  => f.descriptor.startsWith("[")
-          case Kind.STRUCT => f.descriptor.startsWith("L")
-        })
+  private def fieldIssue(f: Layout.Field, h: Option[HostField]): Option[String] =
+    if (!h.exists(x => x.accessor.nonEmpty || x.reachable))
+      Some("no public field or accessor")
+    else {
+      val typed = h.exists { host =>
+        f.kind match {
+          case Kind.PRIM =>
+            host.descriptor.length == 1 && Prims.contains(host.descriptor.head) &&
+            f.descriptor == host.descriptor
+          case Kind.ARRAY =>
+            host.descriptor.startsWith("[") && (f.descriptor.isEmpty || f.descriptor == host.descriptor)
+          case Kind.STRUCT =>
+            host.descriptor.startsWith("L") && (f.descriptor.isEmpty || f.descriptor == host.descriptor)
+        }
       }
+      if (!typed) Some("no public field or accessor of a matching type")
+      else if (!f.readOnly && !h.exists(x => x.mutator.nonEmpty || x.reachable))
+        Some("no public setter or writable field for a field the kernel changes")
+      else None
     }
 
-  // the twin sits in the host class's package so package-private fields stay reachable; anything else goes through a reflective twin
+  /** Reasons a frontend cannot emit a twin, one per field, for the expansion message. */
+  def ungeneratable(
+      layout: Layout,
+      host: Map[String, HostField],
+      hostPublic: Boolean = true
+  ): List[String] =
+    if (!hostPublic) List("host class is not public")
+    else layout.fields.toList.flatMap(f => fieldIssue(f, host.get(f.name)).map(f.name + ": " + _))
+
+  private def generatable(layout: Layout, host: Map[String, HostField], hostPublic: Boolean): Boolean =
+    ungeneratable(layout, host, hostPublic).isEmpty
+
+  private def loadValue(mv: MethodVisitor, h: HostField): Unit = {
+    mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
+    if (h.accessor.nonEmpty)
+      mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, internal(h.owner), h.accessor, s"()${h.descriptor}", false)
+    else mv.visitFieldInsn(Opcodes.GETFIELD, internal(h.owner), h.name, h.descriptor)
+  }
+
+  private def storeValue(mv: MethodVisitor, h: HostField)(load: MethodVisitor => Unit): Unit = {
+    mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
+    load(mv)
+    if (h.mutator.nonEmpty)
+      mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, internal(h.owner), h.mutator, s"(${h.descriptor})V", false)
+    else mv.visitFieldInsn(Opcodes.PUTFIELD, internal(h.owner), h.name, h.descriptor)
+  }
+
+  // Only public members of public host classes can be reached from a twin defined by another loader.
   def emit(
       fqcn: String,
       layout: Layout,
       host: Map[String, HostField],
-      constructors: List[List[String]] = Nil
+      constructors: List[List[String]] = Nil,
+      hostPublic: Boolean = true
   ): Option[Emitted] =
-    Option.when(layout.className.nonEmpty && generatable(layout, host)) {
+    Option.when(layout.className.nonEmpty && generatable(layout, host, hostPublic)) {
       val hostInternal = internal(layout.className)
       val self         = internal(fqcn)
       def offset(mv: MethodVisitor, at: Int, i: Int): Unit = {
@@ -103,10 +149,7 @@ object TwinEmitter {
         mv.visitVarInsn(Opcodes.ALOAD, 0)
         mv.visitVarInsn(Opcodes.ALOAD, 1)
         if (root) mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
-        value.foreach { h =>
-          mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
-          mv.visitFieldInsn(Opcodes.GETFIELD, internal(h.owner), h.name, h.descriptor)
-        }
+        value.foreach(h => loadValue(mv, h))
         mv.visitVarInsn(Opcodes.ALOAD, 3)
         mv.visitVarInsn(Opcodes.ILOAD, 4)
         mv.visitLdcInsn(i)
@@ -137,10 +180,9 @@ object TwinEmitter {
             case Kind.PRIM =>
               mv.visitVarInsn(Opcodes.ALOAD, 3)
               offset(mv, 4, i)
-              mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
-              mv.visitFieldInsn(Opcodes.GETFIELD, internal(h.owner), h.name, h.descriptor)
-              val a = Prims(f.descriptor.head)
-              val putDesc = f.descriptor.head match {
+              loadValue(mv, h)
+              val a = Prims(h.descriptor.head)
+              val putDesc = h.descriptor.head match {
                 case 'Z' => "B"
                 case c   => c.toString
               }
@@ -151,9 +193,10 @@ object TwinEmitter {
           }
         }
         mv.visitVarInsn(Opcodes.ALOAD, 0)
+        mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
         mv.visitVarInsn(Opcodes.ALOAD, 3)
         mv.visitVarInsn(Opcodes.ILOAD, 4)
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, self, "putTag", s"(${BufDesc}I)V", false)
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, self, "putTag", s"(${ObjectD}${BufDesc}I)V", false)
         mv.visitInsn(Opcodes.RETURN)
       }
       val read = Body(8) { mv =>
@@ -164,18 +207,18 @@ object TwinEmitter {
           val h = host(f.name)
           f.kind match {
             case Kind.PRIM if !f.readOnly =>
-              mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
-              if (f.descriptor == "Z") {
-                mv.visitVarInsn(Opcodes.ALOAD, 3)
-                offset(mv, 4, i)
-                mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
-              } else {
-                val a = Prims(f.descriptor.head)
-                mv.visitVarInsn(Opcodes.ALOAD, 3)
-                offset(mv, 4, i)
-                mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)${a.getDesc}", false)
+              storeValue(mv, h) { mv =>
+                if (h.descriptor == "Z") {
+                  mv.visitVarInsn(Opcodes.ALOAD, 3)
+                  offset(mv, 4, i)
+                  mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
+                } else {
+                  val a = Prims(h.descriptor.head)
+                  mv.visitVarInsn(Opcodes.ALOAD, 3)
+                  offset(mv, 4, i)
+                  mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)${a.getDesc}", false)
+                }
               }
-              mv.visitFieldInsn(Opcodes.PUTFIELD, internal(h.owner), h.name, h.descriptor)
             case Kind.STRUCT => helper(mv, "readStruct", ReadStruct, i, root = true, value = None)
             case _           =>
           }

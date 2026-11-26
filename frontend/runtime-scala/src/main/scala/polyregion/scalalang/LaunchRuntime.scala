@@ -13,14 +13,6 @@ object LaunchRuntime {
 
   private[polyregion] var afterPack: () => Unit = () => ()
 
-  private val active = new ThreadLocal[Twins]
-
-  def activeTwins: Twins = active.get()
-
-  def setActiveTwins(twins: Twins): Unit = active.set(twins)
-
-  def clearActiveTwins(): Unit = active.remove()
-
   sealed trait Arg {
     def address: Long
     def reflected: List[rt.ReflectedArray] = Nil
@@ -85,7 +77,7 @@ object LaunchRuntime {
   class Site(val entry: String, groups: Array[Group], layouts: String) {
     private val ordered = groups.sortBy(_.hostOnly)
 
-    val twins: Twins = Twins.decodeLenient(layouts)
+    val twins: Twins = Twins.decode(layouts)
 
     def select(ctx: rt.Context): Group = {
       val refusals = List.newBuilder[rt.LoadOutcome]

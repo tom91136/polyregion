@@ -4,6 +4,7 @@ import cats.syntax.all.*
 import polyregion.ast.pass.Devirtualise
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.twin.{Layout, Marshal}
+import polyregion.javalang.TwinEmitter
 import polyregion.jvm.{compiler as ct, runtime as rt}
 import polyregion.twin.StructLayouts
 import polyregion.scalalang as srt
@@ -153,6 +154,51 @@ object compiletime {
     } else binaryName(using q)(owner) + "$" + base + self
   }
 
+  private def jvmDescriptor(using q: Quoted)(tpe: q.TypeRepr): String = {
+    val t   = tpe.widenTermRefByName.dealias.simplified
+    val sym = t.typeSymbol
+    val desc =
+      if (sym == q.defn.IntClass) "I"
+      else if (sym == q.defn.LongClass) "J"
+      else if (sym == q.defn.ShortClass) "S"
+      else if (sym == q.defn.ByteClass) "B"
+      else if (sym == q.defn.CharClass) "C"
+      else if (sym == q.defn.BooleanClass) "Z"
+      else if (sym == q.defn.FloatClass) "F"
+      else if (sym == q.defn.DoubleClass) "D"
+      else if (sym == q.defn.ArrayClass) "[" + jvmDescriptor(t.typeArgs.head)
+      else "L" + binaryName(sym).replace('.', '/') + ";"
+    if (desc.exists(c => c == '<' || c == '>' || c.isWhitespace)) "" else desc
+  }
+
+  private def memberDescriptor(using q: Quoted)(repr: q.TypeRepr, name: String): String = {
+    given Quotes = q.underlying
+    repr.typeSymbol.declarations
+      .find(_.name == name)
+      .map(_.tree)
+      .map {
+        case q.ValDef(_, tpt, _)    => jvmDescriptor(tpt.tpe)
+        case q.DefDef(_, _, ret, _) => jvmDescriptor(ret.tpe)
+        case _                      => ""
+      }
+      .getOrElse("")
+  }
+
+  private def descriptorOfClass(cls: Class[?]): String =
+    if (cls == java.lang.Integer.TYPE) "I"
+    else if (cls == java.lang.Long.TYPE) "J"
+    else if (cls == java.lang.Short.TYPE) "S"
+    else if (cls == java.lang.Byte.TYPE) "B"
+    else if (cls == java.lang.Character.TYPE) "C"
+    else if (cls == java.lang.Boolean.TYPE) "Z"
+    else if (cls == java.lang.Float.TYPE) "F"
+    else if (cls == java.lang.Double.TYPE) "D"
+    else if (cls.isArray) "[" + descriptorOfClass(cls.getComponentType)
+    else "L" + cls.getName.replace('.', '/') + ";"
+
+  private def publicHost(using q: Quoted)(sym: q.Symbol): Boolean =
+    !sym.flags.is(q.Flags.Private) && !sym.flags.is(q.Flags.Protected) && !sym.flags.is(q.Flags.Local)
+
   /** The struct graph reachable from the captures, with each node's host class information. */
   private def structGraph(using
       q: Quoted
@@ -252,6 +298,117 @@ object compiletime {
           }
           Some(layout.name -> create)
         } else None
+      }
+    }
+  }
+
+  private def hostFields(using
+      q: Quoted
+  )(
+      info: StructInfo[q.TypeRepr],
+      layout: Layout
+  ): Map[String, TwinEmitter.HostField] = {
+    val host    = info.repr.typeSymbol
+    val owner   = binaryName(host)
+    val cls     = if (host.flags.is(q.Flags.Module)) host.moduleClass else host
+    val decls   = cls.declarations.toList
+    val members = (decls ++ cls.methodMembers.toList).distinct
+    def getterOf(name: String): Option[(q.Symbol, String)] =
+      members.collectFirst {
+        case sym
+            if sym.name == name && !sym.flags.is(q.Flags.JavaDefined) && !sym.flags.is(q.Flags.Private) &&
+              !sym.flags.is(q.Flags.Protected) =>
+          val flags = sym.flags
+          val accessor = sym.tree match {
+            case q.ValDef(_, _, _) =>
+              host.flags.is(q.Flags.Module) || flags.is(q.Flags.CaseAccessor) ||
+              flags.is(q.Flags.FieldAccessor) || flags.is(q.Flags.ParamAccessor)
+            case q.DefDef(_, ps, _, _) =>
+              ps.collect { case q.TermParamClause(xs) => xs }.flatten.isEmpty
+            case _ => false
+          }
+          if (!accessor) None
+          else {
+            val desc = sym.tree match {
+              case v: q.ValDef => jvmDescriptor(v.tpt.tpe)
+              case d: q.DefDef => jvmDescriptor(d.returnTpt.tpe)
+            }
+            Option(desc).filter(_.nonEmpty).map(sym -> _)
+          }
+      }.flatten
+    def setterOf(name: String): Option[(q.Symbol, String)] =
+      decls.collectFirst {
+        case sym
+            if sym.name == name && sym.isDefDef && !sym.flags.is(q.Flags.Private) &&
+              !sym.flags.is(q.Flags.Protected) =>
+          sym.tree match {
+            case q.DefDef(_, ps, _, _) =>
+              val params = ps.collect { case q.TermParamClause(xs) => xs }.flatten
+              Option
+                .when(params.size == 1)(jvmDescriptor(params.head.tpt.tpe))
+                .filter(_.nonEmpty)
+                .map(sym -> _)
+            case _ => None
+          }
+      }.flatten
+    layout.fields.map { f =>
+      val symbolGetter = getterOf(f.name).map { case (sym, d) =>
+        sym.name.replace("_=", "_$eq") -> d
+      }
+      val moduleGetter =
+        if (symbolGetter.nonEmpty || !host.flags.is(q.Flags.Module)) None
+        else
+          Try(Class.forName(owner, false, Thread.currentThread().getContextClassLoader)).toOption.flatMap { cls =>
+            cls.getMethods
+              .find { m =>
+                m.getName == f.name && m.getParameterCount == 0 &&
+                !java.lang.reflect.Modifier.isStatic(m.getModifiers) && m.getReturnType != java.lang.Void.TYPE
+              }
+              .map(m => m.getName -> descriptorOfClass(m.getReturnType))
+          }
+      val getter = symbolGetter.orElse(moduleGetter)
+      val setter = setterOf(f.name + "_=")
+      val desc   = getter.map(_._2).getOrElse(f.descriptor)
+      f.name -> TwinEmitter.HostField(
+        owner = owner,
+        name = f.name,
+        descriptor = desc,
+        reachable = false,
+        readOnly = f.readOnly,
+        accessor = getter.fold("")(_._1),
+        mutator = if (f.readOnly) "" else setter.fold("")(_._1.name.replace("_=", "_$eq"))
+      )
+    }.toMap
+  }
+
+  private def emittedTwins(using
+      q: Quoted
+  )(
+      graph: Map[p.Sym, StructInfo[q.TypeRepr]],
+      layouts: Seq[Layout]
+  ): List[TwinEmitter.Emitted] = {
+    val byClass = layouts.map(l => l.className -> l).toMap
+    graph.values.toList.flatMap { info =>
+      byClass.get(info.host.name).flatMap { layout =>
+        val reshape = layout.fields.exists(_.name == "length_") && layout.fields.exists(_.name == "data")
+        if (reshape) None
+        else {
+          val fields     = hostFields(using q)(info, layout)
+          val accessible = publicHost(info.repr.typeSymbol)
+          val issues     = TwinEmitter.ungeneratable(layout, fields, accessible)
+          if (issues.nonEmpty)
+            q.report.info(
+              s"Cannot generate a twin for ${info.host.name}: ${issues.mkString("; ")}; using the reflective twin",
+              q.Position.ofMacroExpansion
+            )
+          val label = info.host.name.replaceAll("[^A-Za-z0-9_$]", "_")
+          TwinEmitter.emit(
+            s"polyregion.generated.Twin$$$label",
+            layout,
+            fields,
+            hostPublic = accessible
+          )
+        }
       }
     }
   }
@@ -474,6 +631,9 @@ object compiletime {
                       }
                     }
                     val hostNames = graph.view.mapValues(_.host).toMap
+                    val descriptorsByName = graph.values.flatMap { info =>
+                      info.sdef.members.map(m => (info.sdef.name, m.symbol) -> memberDescriptor(info.repr, m.symbol))
+                    }.toMap
                     val layouts = configDefs.flatMap { sd =>
                       layouts0.get(sd.name).map { l =>
                         StructLayouts.of(
@@ -482,7 +642,7 @@ object compiletime {
                           className = hostNames.get(sd.name).fold("")(_.name),
                           tag = tags.get(sd.name),
                           nameOf = _.fqcn,
-                          descriptors = _ => "",
+                          descriptors = field => descriptorsByName.getOrElse((sd.name, field), ""),
                           readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field))
                         )
                       }
@@ -497,7 +657,12 @@ object compiletime {
                     val candidateTagsExpr = Expr.ofList(candidateTags.map { case (cls, tag) =>
                       '{ (${ Expr(cls) }, ${ Expr(tag) }) }
                     })
-                    val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
+                    val layoutsExpr = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
+                    val emitted     = emittedTwins(using q)(graph, layouts)
+                    val twinNames   = Expr(emitted.map(_.fqcn).toArray)
+                    val twinBytes = Expr(
+                      emitted.map(e => java.util.Base64.getEncoder.encodeToString(e.bytes)).toArray
+                    )
                     val factoryPairs = constructFactories(graph, layouts)
                     val factoriesExpr = Expr.ofList(factoryPairs.map { case (layoutName, factory) =>
                       '{ (${ Expr(layoutName) }, $factory) }
@@ -509,8 +674,11 @@ object compiletime {
                         Nil,
                         '{
                           import scala.jdk.CollectionConverters.*
-                          val twins = polyregion.jvm.twin.Twins.decodeLenient($layoutsExpr)
-                          polyregion.scalalang.LaunchRuntime.setActiveTwins(twins)
+                          val twins = polyregion.jvm.twin.Twins.decodeGenerated(
+                            $layoutsExpr,
+                            $twinNames,
+                            $twinBytes
+                          )
                           ${ factoriesExpr }.foreach { case (layoutName, factory) =>
                             twins.addFactory(layoutName, factory)
                           }
@@ -567,13 +735,11 @@ object compiletime {
           } catch { case e: Throwable => Left(e) }
           finally if (residents != null) residents.fence()
 
-        try
-          cb_((outcome, released) match {
-            case (Left(failure), Left(closing)) => failure.addSuppressed(closing); outcome
-            case (Left(_), _)                   => outcome
-            case _                              => released
-          })
-        finally polyregion.scalalang.LaunchRuntime.clearActiveTwins()
+        cb_((outcome, released) match {
+          case (Left(failure), Left(closing)) => failure.addSuppressed(closing); outcome
+          case (Left(_), _)                   => outcome
+          case _                              => released
+        })
       }
       given q.Printer[q.Tree] = q.Printer.TreeAnsiCode
       debug("Code=" + code.asTerm.show)
