@@ -389,6 +389,118 @@ class StructSuite extends BaseSuite {
     }
   """)
 
+  testRefusal("recursive-element-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      swapWrite(bag(0), RC(9), 1)
+      ()
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("recursive-element-read") {
+      swapRead(bag(0), RC(9), 1)
+    }
+  }
+
+  testRefusal("curried-element-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      curryCaller(bag(0), RC(9))
+      ()
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("curried-element-read") {
+      curryReadCaller(bag(0), RC(9))
+    }
+  }
+
+  testRefusal("override-element-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val bs  = scala.collection.mutable.ListBuffer.tabulate[Bump](2)(_ => BumpSq())
+      bs(0).bump(bag(0))
+      ()
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    val rs  = scala.collection.mutable.ListBuffer.tabulate[Read](2)(_ => ReadSq())
+    testExpr("override-element-read") {
+      rs(0).read(bag(0))
+    }
+  }
+
+  testRefusal("returned-alias-element-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val c  = id(bag(0))
+      c.x = 1
+      ()
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("returned-alias-element-read") {
+      id(bag(0)).x
+    }
+  }
+
+  test("vararg-element-call-is-refused") {
+    val errors = typeCheckErrors("""
+      import polyregion.scalalang.*
+      import polyregion.scalalang.blocking.Host
+      import polyregion.StructSuiteRefusals.*
+      compiletime.offload0(Host.context, _ => ()) {
+        val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+        varWrite(bag(0), bag(1))
+        ()
+      }
+    """)
+    assert(errors.nonEmpty, errors.toString)
+  }
+
+  testRefusal("local-var-element-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      bumpVar(bag(0), RC(9))
+      ()
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("local-var-element-read") {
+      readVar(bag(0), RC(9))
+    }
+  }
+
   // Vec3/Vec33 helpers aren't defined; skip the speculative nested-return drafts.
 
   case class NestedResult(inner: Float3, tag: Int)
@@ -413,4 +525,42 @@ object StructSuiteRefusals {
   def bumpBox(b: RB): Unit = b.c.x += 1
   def fresh(n: Int): RC    = RC(n)
   def h(c: RC): Int        = c.x
+
+  def swapWrite(a: RC, b: RC, n: Int): Unit =
+    if (n == 0) b.x = 2 else swapWrite(b, a, n - 1)
+  def swapRead(a: RC, b: RC, n: Int): Int =
+    if (n == 0) b.x else swapRead(b, a, n - 1)
+  def curryWrite(p: RC)(q: RC): Unit         = q.x = 1
+  def curryCaller(e: RC, other: RC): Unit    = curryWrite(other)(e)
+  def curryRead(p: RC)(q: RC): Int           = q.x
+  def curryReadCaller(e: RC, other: RC): Int = curryRead(other)(e)
+
+  trait Bump {
+    def bump(k: RC): Unit
+  }
+  case class BumpSq() extends Bump {
+    def bump(k: RC): Unit = k.x += 1
+  }
+  trait Read {
+    def read(k: RC): Int
+  }
+  case class ReadSq() extends Read {
+    def read(k: RC): Int = k.x
+  }
+
+  def id(c: RC): RC = c
+  def varWrite(es: RC*): Unit = {
+    es(0).x = 1
+    es(1).x = 2
+  }
+  def bumpVar(e: RC, other: RC): Unit = {
+    var c: RC = other
+    c = e
+    c.x = 1
+  }
+  def readVar(e: RC, other: RC): Int = {
+    var c: RC = other
+    c = e
+    c.x
+  }
 }
