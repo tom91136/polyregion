@@ -664,6 +664,7 @@ lazy val cudaSuiteSupport =
     "HostArrayBase.scala",
     "ParCases.scala",
     "RangeSuiteBase.scala",
+    "RuntimeLoweringSuite.scala",
     "Toggles.scala"
   ) ++
     spectraSuiteBase
