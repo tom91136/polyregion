@@ -540,8 +540,26 @@ public final class Launch {
 
   static final AtomicLong LOWERINGS = new AtomicLong();
 
+  private static String descriptorOf(Class<?> cls) {
+    if (cls == boolean.class) return "Z";
+    if (cls == byte.class) return "B";
+    if (cls == char.class) return "C";
+    if (cls == short.class) return "S";
+    if (cls == int.class) return "I";
+    if (cls == long.class) return "J";
+    if (cls == float.class) return "F";
+    if (cls == double.class) return "D";
+    if (cls.isArray()) return "[" + descriptorOf(cls.getComponentType());
+    return "L" + cls.getName().replace('.', '/') + ";";
+  }
+
+  private static String captureOf(Object value) {
+    if (value instanceof ReflectedArray) return "R" + ((ReflectedArray) value).elementCode();
+    return value == null ? "<null>" : descriptorOf(value.getClass());
+  }
+
   private static String digestOf(
-      RuntimeLowering lowering, SerializedLambda lambda, byte[] implClass) {
+      RuntimeLowering lowering, SerializedLambda lambda, byte[] implClass, Object[] captured) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
       for (String part :
@@ -556,6 +574,11 @@ public final class Launch {
         digest.update((byte) 0);
       }
       digest.update(implClass);
+      digest.update((byte) 0);
+      for (Object value : captured) {
+        digest.update(captureOf(value).getBytes(StandardCharsets.UTF_8));
+        digest.update((byte) 0);
+      }
       StringBuilder hex = new StringBuilder();
       for (byte b : digest.digest()) hex.append(String.format("%02x", b));
       return hex.toString();
@@ -616,7 +639,7 @@ public final class Launch {
               + " lower it at run time");
     }
     ClassLoader scope = loader != null ? loader : defaultLoader();
-    String key = digestOf(lowering, lambda, classBytes(scope, lambda.getImplClass()));
+    String key = digestOf(lowering, lambda, classBytes(scope, lambda.getImplClass()), captured);
     Object entry =
         LOWERED.computeIfAbsent(
             key,
