@@ -19,6 +19,26 @@ class CodeGenSuite extends munit.FunSuite {
     )
   }
 
+  test("host ABI export list covers every polyrt runtime call in JIT host images") {
+    val exports = ConventionsCodeGen.hostAbiCmake
+    val calls = List(
+      "polyrt_device_compute_units",
+      "polyrt_device_cuda_architecture_major",
+      "polyrt_device_cuda_architecture_minor",
+      "polyrt_device_global_memory_bytes",
+      "polyrt_device_kind",
+      "polyrt_device_local_memory_bytes",
+      "polyrt_device_max_threads_per_block_u64",
+      "polyrt_device_memset",
+      "polyrt_device_subgroup_size",
+      "polyrt_device_usm_host_acquire",
+      "polyrt_device_usm_host_release",
+      "polyrt_host_free",
+      "polyrt_host_new"
+    )
+    calls.foreach(symbol => assert(exports.contains(s"  $symbol\n"), s"host ABI export missing: $symbol"))
+  }
+
   test("semantic names do not depend on repr") {
     val symbol = PolyAST.Sym(List("vendor", "algorithm"))
     val tpe = PolyAST.Type.Ptr(

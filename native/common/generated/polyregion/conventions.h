@@ -32,7 +32,20 @@
   X(RemoteSync, polyrt_remote_sync)                                                                                                        \
   X(RemoteExtent, polyrt_remote_extent)                                                                                                    \
   X(RemoteFailed, polyrt_remote_failed)                                                                                                    \
-  X(ErrorMessage, polyrt_error_message)
+  X(ErrorMessage, polyrt_error_message)                                                                                                    \
+  X(DeviceComputeUnits, polyrt_device_compute_units)                                                                                       \
+  X(DeviceCudaMajor, polyrt_device_cuda_architecture_major)                                                                                \
+  X(DeviceCudaMinor, polyrt_device_cuda_architecture_minor)                                                                                \
+  X(DeviceGlobalMemory, polyrt_device_global_memory_bytes)                                                                                 \
+  X(DeviceKind, polyrt_device_kind)                                                                                                        \
+  X(DeviceLocalMemory, polyrt_device_local_memory_bytes)                                                                                   \
+  X(DeviceMaxThreads, polyrt_device_max_threads_per_block_u64)                                                                             \
+  X(DeviceMemset, polyrt_device_memset)                                                                                                    \
+  X(DeviceSubgroupSize, polyrt_device_subgroup_size)                                                                                       \
+  X(DeviceUsmAcquire, polyrt_device_usm_host_acquire)                                                                                      \
+  X(DeviceUsmRelease, polyrt_device_usm_host_release)                                                                                      \
+  X(HostFree, polyrt_host_free)                                                                                                            \
+  X(HostNew, polyrt_host_new)
 
 namespace polyregion::conventions {
 

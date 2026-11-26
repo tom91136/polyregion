@@ -10,4 +10,17 @@ set(POLYREGION_HOST_ABI_SYMBOLS
   polyrt_remote_extent
   polyrt_remote_failed
   polyrt_error_message
+  polyrt_device_compute_units
+  polyrt_device_cuda_architecture_major
+  polyrt_device_cuda_architecture_minor
+  polyrt_device_global_memory_bytes
+  polyrt_device_kind
+  polyrt_device_local_memory_bytes
+  polyrt_device_max_threads_per_block_u64
+  polyrt_device_memset
+  polyrt_device_subgroup_size
+  polyrt_device_usm_host_acquire
+  polyrt_device_usm_host_release
+  polyrt_host_free
+  polyrt_host_new
 )
