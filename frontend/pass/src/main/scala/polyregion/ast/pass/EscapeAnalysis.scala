@@ -422,18 +422,64 @@ object EscapeAnalysis {
     val plain = f.collectWhere[p.Stmt] { case p.Stmt.Var(n, None, _) => n.symbol }.toSet
     val copies = f.collectWhere[p.Stmt] {
       case p.Stmt.Var(y, Some(p.Expr.Alias(p.Term.Select(x, Nil, _))), _) if structMembers(defs, y.tpe).isDefined =>
-        x.symbol
+        (y, x)
     }
     val wholeUses =
       terms.collect { case p.Term.Select(root, Nil, _) => root.symbol }.groupMapReduce(identity)(_ => 1)(_ + _)
-    val copyCounts = copies.groupMapReduce(identity)(_ => 1)(_ + _)
-    val sources = copies.distinct.filter { x =>
-      plain(x) && decls.get(x).contains(1) && !addressed(x) && wholeUses.getOrElse(x, 0) == copyCounts(x)
-    }.toSet
-    if (sources.isEmpty) f
+    val copyCounts = copies.groupMapReduce(_._2.symbol)(_ => 1)(_ + _)
+    val wholeWrites = f
+      .collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) =>
+        root.symbol
+      }
+      .toSet
+    val termParams = f.receiver.toList ::: f.moduleCaptures ::: f.termCaptures ::: f.args
+    val params     = termParams.map(_.named.symbol).toSet
+
+    // a struct alias is a reference; forwarding it keeps writes visible through every binding
+    val namedBy = (copies.map(_._2) ::: termParams.map(_.named) ::: f.collectWhere[p.Stmt] {
+      case p.Stmt.Var(n, None, _) => n
+    }).map(n => n.symbol -> n).toMap
+    val chain = copies.collect {
+      case (y, x) if decls.getOrElse(y.symbol, 0) == 1 && !wholeWrites(y.symbol) => y.symbol -> x.symbol
+    }.toMap
+    def rootOf(s: String, seen: Set[String] = Set.empty): Option[String] =
+      if (seen(s)) None
+      else
+        chain.get(s) match {
+          case Some(next) => rootOf(next, seen + s)
+          case None       => Option.when((plain(s) && decls.get(s).contains(1)) || params(s))(s)
+        }
+    val forwarded = copies.flatMap { case (y, _) =>
+      rootOf(y.symbol)
+        .filter(root => namedBy.contains(root) && !addressed(root) && !wholeWrites(root))
+        .map(root => y.symbol -> namedBy(root))
+    }.toMap
+    val rewritten =
+      if (forwarded.isEmpty) f
+      else {
+        val r = f.modifyAll[p.Term] {
+          case p.Term.Select(root, steps, tpe) if forwarded.contains(root.symbol) =>
+            p.Term.Select(forwarded(root.symbol), steps, tpe)
+          case other => other
+        }
+        r.copy(body = Binders.mapStmts(r.body) {
+          case p.Stmt.Var(n, _, _) if forwarded.contains(n.symbol) => Nil
+          case other                                               => List(other)
+        })
+      }
+
+    val keptSources = copies
+      .map(_._2.symbol)
+      .distinct
+      .filter { x =>
+        plain(x) && decls.get(x).contains(1) && !addressed(x) &&
+        wholeUses.getOrElse(x, 0) == copyCounts.getOrElse(x, 0) && !forwarded.values.exists(_.symbol == x)
+      }
+      .toSet
+    if (keptSources.isEmpty) rewritten
     else
-      f.copy(body = Binders.mapStmts(f.body) {
-        case p.Stmt.Var(y, Some(p.Expr.Alias(p.Term.Select(x, Nil, _))), m) if sources(x.symbol) =>
+      rewritten.copy(body = Binders.mapStmts(rewritten.body) {
+        case p.Stmt.Var(y, Some(p.Expr.Alias(p.Term.Select(x, Nil, _))), m) if keptSources(x.symbol) =>
           val members = structMembers(defs, y.tpe).get
           p.Stmt.Var(y, None, m) :: members.map { case (name, tpe) =>
             p.Stmt.Mut(
