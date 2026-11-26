@@ -328,7 +328,17 @@ _test-jvm target command:
     cd frontend
     {{ sbt }} '{{ command }}' 2>&1 | tee "$log"
     rc=${PIPESTATUS[0]}
-    if [ "$rc" -eq 0 ] && ! grep -Eq 'Passed: Total [1-9]' "$log"; then echo "_test-jvm: no tests ran for {{ command }}" >&2; rc=1; fi
+    if [ "$rc" -eq 0 ] && ! grep -Eq 'Passed: Total [1-9]' "$log"; then
+        gaps=$(grep -c 'Test assumption in test .* failed: org.junit.AssumptionViolatedException: No compiled variant .* accepts ' "$log")
+        assumptions=$(grep -c 'Test assumption in test .* failed:' "$log")
+        if [ "$gaps" -gt 0 ] && [ "$gaps" -eq "$assumptions" ]; then
+            echo "_test-jvm: no tests ran for {{ command }}: all $gaps cases skipped on a device capability gap (${POLYRT_PLATFORM:-$row})" >&2
+            grep -m 1 'Test assumption in test .* failed:' "$log" >&2
+        else
+            echo "_test-jvm: no tests ran for {{ command }}" >&2
+            rc=1
+        fi
+    fi
     exit "$rc"
 
 # Run the javalang suites; the annotation processor compiles each offload region during javac.
