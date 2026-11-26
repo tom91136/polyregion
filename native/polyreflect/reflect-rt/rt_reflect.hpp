@@ -300,6 +300,7 @@ inline auto _ = [] {
 
 // XXX TLS re-entry flag: a throw inside a service call mallocs an exception, which would
 // re-enter _rt_record on the same mutex; same for internal HashMap rehash/emplace.
+enum class Reentry : uint8_t { None, Service, ReleaseHook };
   #if defined(__APPLE__) && defined(__RT_SANITIZER_HOOKS)
 __RT_ODR inline pthread_key_t _rt_service_key() {
   static const pthread_key_t key = [] {
@@ -309,22 +310,23 @@ __RT_ODR inline pthread_key_t _rt_service_key() {
   }();
   return key;
 }
-__RT_ODR inline bool _rt_in_service() { return pthread_getspecific(_rt_service_key()) != nullptr; }
-__RT_ODR inline void _rt_set_in_service(const bool inService) {
-  pthread_setspecific(_rt_service_key(), inService ? &serviceInit : nullptr);
+__RT_ODR inline Reentry _rt_reentry() { return static_cast<Reentry>(reinterpret_cast<uintptr_t>(pthread_getspecific(_rt_service_key()))); }
+__RT_ODR inline void _rt_set_reentry(const Reentry state) {
+  pthread_setspecific(_rt_service_key(), reinterpret_cast<void *>(static_cast<uintptr_t>(state)));
 }
   #else
-__RT_ODR inline bool &_rt_in_service_flag() {
-  thread_local bool inService = false;
-  return inService;
+__RT_ODR inline Reentry &_rt_reentry_flag() {
+  thread_local Reentry state = Reentry::None;
+  return state;
 }
-__RT_ODR inline bool _rt_in_service() { return _rt_in_service_flag(); }
-__RT_ODR inline void _rt_set_in_service(const bool inService) { _rt_in_service_flag() = inService; }
+__RT_ODR inline Reentry _rt_reentry() { return _rt_reentry_flag(); }
+__RT_ODR inline void _rt_set_reentry(const Reentry state) { _rt_reentry_flag() = state; }
   #endif
-struct _rt_service_guard {
-  bool prev;
-  __RT_ODR _rt_service_guard() : prev(_rt_in_service()) { _rt_set_in_service(true); }
-  __RT_ODR ~_rt_service_guard() { _rt_set_in_service(prev); }
+__RT_ODR inline bool _rt_in_service() { return _rt_reentry() == Reentry::Service; }
+struct _rt_reentry_guard {
+  Reentry prev;
+  __RT_ODR explicit _rt_reentry_guard(const Reentry state) : prev(_rt_reentry()) { _rt_set_reentry(state); }
+  __RT_ODR ~_rt_reentry_guard() { _rt_set_reentry(prev); }
 };
 
 __RT_ODR inline std::atomic<void (*)(void *, size_t)> &_rt_release_cb() {
@@ -356,27 +358,33 @@ extern "C" __RT_ODR __RT_EXPORTED void _rt_reclaim(const void *ptr, const size_t
 extern "C" __RT_ODR __RT_EXPORTED void _rt_record(const void *ptr, const size_t size, const Type type) {
   if (!details::serviceInit.load()) return;
   if (details::_rt_in_service()) return;
-  const details::_rt_service_guard guard;
+  const details::_rt_reentry_guard guard(details::Reentry::Service);
   details::_rt_get()->blockingRecord(details::PtrInfo{reinterpret_cast<uintptr_t>(ptr), size, type});
 }
 extern "C" __RT_ODR __RT_EXPORTED void _rt_release(void *ptr, const Type type) {
   if (!ptr) return;
   if (!details::serviceInit.load()) return;
   if (details::_rt_in_service()) return;
-  const details::_rt_service_guard guard;
-  const auto released = details::_rt_get()->blockingRelease(reinterpret_cast<uintptr_t>(ptr), type);
+  const auto released = [&] {
+    const details::_rt_reentry_guard guard(details::Reentry::Service);
+    return details::_rt_get()->blockingRelease(reinterpret_cast<uintptr_t>(ptr), type);
+  }();
+  if (details::_rt_reentry() == details::Reentry::ReleaseHook) return;
   if (type == Type::HeapFree || type == Type::HeapCXXDelete || (type == Type::HeapSanitizer && released))
-    if (const auto cb = details::_rt_release_cb().load(std::memory_order_acquire)) cb(ptr, released ? released->size : 0);
+    if (const auto cb = details::_rt_release_cb().load(std::memory_order_acquire)) {
+      const details::_rt_reentry_guard guard(details::Reentry::ReleaseHook);
+      cb(ptr, released ? released->size : 0);
+    }
 }
 
 extern "C" __RT_ODR __RT_EXPORTED PtrMeta _rt_reflect_p(const void *ptr) {
   if (details::_rt_in_service()) return PtrMeta{0, 0, Type::Unknown};
-  const details::_rt_service_guard guard;
+  const details::_rt_reentry_guard guard(details::Reentry::Service);
   return details::_rt_get()->blockingQuery(ptr);
 }
 extern "C" __RT_ODR __RT_EXPORTED PtrMeta _rt_reflect_v(const uintptr_t ptrValue) {
   if (details::_rt_in_service()) return PtrMeta{0, 0, Type::Unknown};
-  const details::_rt_service_guard guard;
+  const details::_rt_reentry_guard guard(details::Reentry::Service);
   return details::_rt_get()->blockingQuery(ptrValue);
 }
 
