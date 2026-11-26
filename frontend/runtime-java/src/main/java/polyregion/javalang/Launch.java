@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.Serializable;
 import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -47,6 +48,14 @@ public final class Launch {
 
   private Launch() {
     throw new AssertionError();
+  }
+
+  public interface Function<R> extends Serializable {
+    R apply();
+  }
+
+  public interface Action extends Serializable {
+    void run();
   }
 
   private static final class Natives {
@@ -320,7 +329,7 @@ public final class Launch {
     }
   }
 
-  private static SerializedLambda serialised(Object callable) {
+  public static SerializedLambda serialised(Object callable) {
     MethodHandle handle = REPLACE.get(callable.getClass());
     try {
       Object replaced = handle.invoke(callable);
@@ -619,7 +628,23 @@ public final class Launch {
     }
   }
 
-  static Object runtime(SerializedLambda lambda, ClassLoader loader, Object[] captured) {
+  public static Object runtime(Object callable, ClassLoader loader) {
+    SerializedLambda lambda = serialised(callable);
+    Object[] captured = new Object[lambda.getCapturedArgCount()];
+    for (int i = 0; i < captured.length; i++) captured[i] = lambda.getCapturedArg(i);
+    return runtime(lambda, loader, captured);
+  }
+
+  @SuppressWarnings("unchecked")
+  public static <R> R runtime(Function<R> callable, ClassLoader loader) {
+    return (R) runtime((Object) callable, loader);
+  }
+
+  public static void runtime(Action callable, ClassLoader loader) {
+    runtime((Object) callable, loader);
+  }
+
+  public static Object runtime(SerializedLambda lambda, ClassLoader loader, Object[] captured) {
     RuntimeLowering lowering = Lowerings.INSTANCE;
     if (lowering == null) {
       String what =
