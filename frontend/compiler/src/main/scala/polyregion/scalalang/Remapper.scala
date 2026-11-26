@@ -25,6 +25,127 @@ object Remapper {
   private def isWholeElement(using q: Quoted)(c: q.RemapContext, expr: p.Expr): Boolean =
     elementAlias(c, expr).exists(_._2.isEmpty)
 
+  private def aliasesElement(using q: Quoted)(targets: Set[q.Symbol])(term: q.Term): Boolean = {
+    given scala.quoted.Quotes = q.quotes
+    term match {
+      case id: q.Ident => targets.contains(id.symbol)
+      case th: q.This  => targets.contains(th.symbol)
+      case sel: q.Select =>
+        !(sel.tpe.widenTermRefByName <:< q.TypeRepr.of[AnyVal]) && aliasesElement(targets)(sel.qualifier)
+      case typed: q.Typed => aliasesElement(targets)(typed.expr)
+      case inl: q.Inlined => aliasesElement(targets)(inl.body)
+      case _              => false
+    }
+  }
+
+  private def writtenRoot(using q: Quoted)(targets: Set[q.Symbol])(term: q.Term): Boolean = term match {
+    case id: q.Ident    => targets.contains(id.symbol)
+    case th: q.This     => targets.contains(th.symbol)
+    case sel: q.Select  => writtenRoot(targets)(sel.qualifier)
+    case typed: q.Typed => writtenRoot(targets)(typed.expr)
+    case inl: q.Inlined => writtenRoot(targets)(inl.body)
+    case _              => false
+  }
+
+  private def calleeOf(using q: Quoted)(fun: q.Term): Option[q.Symbol] = fun match {
+    case sel: q.Select   => Some(sel.symbol)
+    case id: q.Ident     => Some(id.symbol)
+    case ap: q.Apply     => calleeOf(ap.fun)
+    case ta: q.TypeApply => calleeOf(ta.fun)
+    case typed: q.Typed  => calleeOf(typed.expr)
+    case inl: q.Inlined  => calleeOf(inl.body)
+    case _               => None
+  }
+
+  private def callReceiver(using q: Quoted)(fun: q.Term): Option[q.Term] = fun match {
+    case sel: q.Select   => Some(sel.qualifier)
+    case ap: q.Apply     => callReceiver(ap.fun)
+    case ta: q.TypeApply => callReceiver(ta.fun)
+    case typed: q.Typed  => callReceiver(typed.expr)
+    case inl: q.Inlined  => callReceiver(inl.body)
+    case _               => None
+  }
+
+  private def bodyWrites(using q: Quoted)(body: q.Tree, targets: Set[q.Symbol], seen: Set[q.Symbol]): Boolean = {
+    def aliasTargets(t: Set[q.Symbol]): Set[q.Symbol] = {
+      val added = q
+        .collectTree[q.Symbol](body) {
+          case vd: q.ValDef if vd.rhs.exists(aliasesElement(t)) => List(vd.symbol)
+          case _                                                => Nil
+        }
+        .toSet
+      if (added.subsetOf(t)) t else aliasTargets(t ++ added)
+    }
+    val tracked = aliasTargets(targets)
+    val direct = q.collectTree(body) {
+      case assign: q.Assign =>
+        val rootWritten  = writtenRoot(tracked)(assign.lhs)
+        val fieldWritten = assign.lhs.symbol.isValDef && tracked.contains(assign.lhs.symbol.maybeOwner)
+        val storedInField = assign.lhs match {
+          case _: q.Select => aliasesElement(tracked)(assign.rhs)
+          case _           => false
+        }
+        List(rootWritten || fieldWritten || storedInField)
+      case _ => Nil
+    }
+    direct.exists(identity) || q
+      .collectTree[(q.Symbol, Set[q.Symbol], Set[Int])](body) {
+        case app: q.Apply =>
+          calleeOf(app.fun).toList.map { sym =>
+            val recv = callReceiver(app.fun).filter(aliasesElement(tracked)).flatMap(_ => Option(sym.maybeOwner)).toSet
+            val args = app.args.zipWithIndex.collect { case (arg, i) if aliasesElement(tracked)(arg) => i }.toSet
+            (sym, recv, args)
+          }
+        case _ => Nil
+      }
+      .exists { case (sym, recv, args) =>
+        if (seen.contains(sym) || (recv.isEmpty && args.isEmpty)) false
+        else
+          sym.tree match {
+            case dd: q.DefDef =>
+              val params = dd.termParamss.flatMap(_.params).map(_.symbol)
+              val next   = recv ++ args.flatMap(i => params.lift(i))
+              if (next.isEmpty) true
+              else defWrites(dd, next, seen + sym)
+            case _ => true
+          }
+      }
+  }
+
+  private def defWrites(using q: Quoted)(fn: q.DefDef, targets: Set[q.Symbol], seen: Set[q.Symbol]): Boolean = {
+    val sym         = fn.symbol
+    val primaryCtor = sym.name == "<init>" && Try(sym.maybeOwner.primaryConstructor == sym).getOrElse(false)
+    val impls       = Try(Dispatch.classesOf(sym, Dispatch.compilationUnit)).getOrElse(Nil)
+    val ownWrites = fn.rhs match {
+      case Some(rhs) => bodyWrites(rhs, targets, seen + sym)
+      case None      => impls.isEmpty
+    }
+    (primaryCtor || ownWrites) || impls.exists { case (cls, impl) =>
+      if (seen.contains(impl)) false
+      else
+        impl.tree match {
+          case dd: q.DefDef =>
+            dd.rhs.exists(rhs => bodyWrites(rhs, targets ++ Set(cls, impl.maybeOwner), seen + impl))
+          case _ => true
+        }
+    }
+  }
+
+  private def elementIsWritten(using
+      q: Quoted
+  )(c: q.RemapContext)(
+      fn: q.DefDef,
+      receiver: Option[p.Expr],
+      argss: List[List[p.Expr]]
+  ): Boolean = {
+    val recvTargets = receiver.filter(isWholeElement(c, _)).flatMap(_ => Option(fn.symbol.maybeOwner)).toSet
+    val params      = fn.termParamss.flatMap(_.params).map(_.symbol)
+    val argTargets =
+      argss.flatten.zip(params).collect { case (arg, param) if isWholeElement(c, arg) => param }.toSet
+    val targets = recvTargets ++ argTargets
+    targets.nonEmpty && defWrites(fn, targets, Set.empty)
+  }
+
   private def isClassLazyVal(using q: Quoted)(v: q.ValDef): Boolean = {
     val sym = v.symbol
     sym.flags.is(q.Flags.Lazy) && sym.owner.isClassDef
@@ -230,12 +351,7 @@ object Remapper {
     val rootName    = ctx.root.fullName
     val termParamss = fn.termParamss
     for {
-      _ <- (receiver.toList ::: termArgss.flatten).collectFirst {
-        case expr if isWholeElement(ctx, expr) => expr
-      } match {
-        case Some(_) => ObjectElementRefusal.fail
-        case None    => ().success
-      }
+      _ <- if (elementIsWritten(ctx)(fn, receiver, termArgss)) ObjectElementRefusal.fail else ().success
       // First we validate the application by checking whether types of the positional arguments line up.
       _ <- (termParamss.isEmpty, termTpess, execTpess) match {
         case (true, Nil, (Nil :: Nil) | Nil) =>

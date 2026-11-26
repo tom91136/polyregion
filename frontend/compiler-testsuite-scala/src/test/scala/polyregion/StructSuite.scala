@@ -312,6 +312,14 @@ class StructSuite extends BaseSuite {
     }
   }
 
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("non-mutating-object-element-receiver") {
+      bag(0).scaled(3) + bag(1).scaled(5)
+    }
+  }
+
   testRefusal("object-element-mutating-receiver")("""
     import polyregion.scalalang.*
     import polyregion.scalalang.blocking.Host
@@ -391,7 +399,8 @@ class StructSuite extends BaseSuite {
 
 object StructSuiteRefusals {
   case class RC(var x: Int) {
-    def bumpSelf(): Unit = x += 1
+    def bumpSelf(): Unit    = x += 1
+    def scaled(k: Int): Int = x * k
   }
   case class RB(var c: RC)
   case class Holder(c: RC)
