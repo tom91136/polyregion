@@ -637,6 +637,7 @@ lazy val cudaSuites =
     "ClosureDeviceSuite.scala",
     "CudaAliasSuite.scala",
     "CudaExactIntrinsicSuite.scala",
+    "CudaHostArraySuite.scala",
     "CudaIntrinsicBase.scala",
     "CudaIntrinsicSuite.scala",
     "DevirtSuite.scala",
@@ -660,6 +661,7 @@ lazy val cudaSuiteSupport =
     "ClosureFixtures.scala",
     "CudaProbe.scala",
     "DevirtFixtures.scala",
+    "HostArrayBase.scala",
     "ParCases.scala",
     "RangeSuiteBase.scala",
     "Toggles.scala"
