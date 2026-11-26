@@ -66,7 +66,7 @@ object IsolatedBindings {
       finally close(platforms)
     }
 
-    def compilerTriplet(): String = withCompiler(hostTriplet)
+    def compilerTriplet(): String = withCompiler(hostTriplet(_))
 
     def platformsAddress(): Long =
       withPlatforms { p =>

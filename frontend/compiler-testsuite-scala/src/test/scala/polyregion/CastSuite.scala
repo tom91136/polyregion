@@ -81,7 +81,7 @@ class CastSuite extends BaseSuite {
     testExpr(s"${x.getClass}-to-byte-$x=${x.toByte}") { val y = x; val z = y.toByte; x.toByte }
   }
 
-  testExpr(s"literal-to-prim") {
+  testExpr("literal-to-prim") {
 
     // Scala's L/F/D literals
     // TODO support scala.language.experimental.genericNumberLiterals when it takes off
@@ -135,7 +135,7 @@ class CastSuite extends BaseSuite {
   {
     val out = 42
 
-    testExpr(s"boom") {
+    testExpr("boom") {
       math.atan(out)
     }
   }

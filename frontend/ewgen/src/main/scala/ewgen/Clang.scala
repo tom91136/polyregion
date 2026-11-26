@@ -229,8 +229,8 @@ object Clang {
       case (Some(b), Some(e), tok) => (d.sourceFile, b, e, tok)
       case _                       => (d.sourceFile, d.span.beginLine, d.span.endLine)
     }
-    val distinct = types.distinctBy(key)
-    val ranges   = distinct.flatMap(rangeOf)
+    val distinct = types.distinctBy(key(_))
+    val ranges   = distinct.flatMap(rangeOf(_))
     distinct.filterNot { d =>
       rangeOf(d).exists { case (b, e) =>
         ranges.exists { case (cb, ce) => cb <= b && e <= ce && (cb < b || e < ce) }

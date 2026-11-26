@@ -28,7 +28,9 @@ object JavaTyper {
     case declared: DeclaredType =>
       declared.asElement match {
         case elem: TypeElement =>
-          elem.getQualifiedName.toString == ReflectedArrayName || elem.getInterfaces.asScala.exists(reflectedArray) ||
+          elem.getQualifiedName.toString == ReflectedArrayName || elem.getInterfaces.asScala.exists(
+            reflectedArray(_)
+          ) ||
           reflectedArray(elem.getSuperclass)
         case _ => false
       }

@@ -25,7 +25,7 @@ trait ParChain {
     })(_.to)
   }
 
-  final case class Peeled(term: Term, definitions: List[Definition], wrap: Term => Term)
+  case class Peeled(term: Term, definitions: List[Definition], wrap: Term => Term)
 
   object Call {
     def unapply(term: Term): Option[(Symbol, List[TypeTree], List[Term])] = term match {

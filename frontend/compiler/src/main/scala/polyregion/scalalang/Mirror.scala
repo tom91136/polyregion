@@ -4,13 +4,14 @@ import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *, given}
 import polyregion.ast.MsgPack.Codec.given
 import polyregion.ast.Traversal.*
+import polyregion.scalalang.Compiler
 
 import scala.annotation.{compileTimeOnly, tailrec}
 import scala.quoted.*
 
-final class MirrorWitness[A, B]
+class MirrorWitness[A, B]
 
-final case class MirrorTables(
+case class MirrorTables(
     functions: Map[p.Signature, (p.Function, Set[p.StructDef])],
     structDefs: Map[p.Sym, p.StructDef]
 )
@@ -37,10 +38,7 @@ object Mirror {
 
   private inline def derivePackedTypeMirrors[T <: Tuple]: List[p.Mirror] = ${ derivePackedTypeMirrorsImpl[T] }
 
-  private def derivePackedTypeMirrorsImpl[T <: Tuple](using
-      Q: Quotes,
-      t: Type[T]
-  ): Expr[List[p.Mirror]] = {
+  private def derivePackedTypeMirrorsImpl[T <: Tuple](using Q: Quotes)(using Type[T]): Expr[List[p.Mirror]] = {
     implicit val q = Quoted(Q)
 
     @tailrec def collectWitnesses[T <: Tuple: Type](
@@ -53,7 +51,7 @@ object Mirror {
 
     val witnesses = collectWitnesses[T]().map((a, b) => (simplifyTpe(a), simplifyTpe(b)))
 
-    given l: RenderedLog = RenderedLog("Derive packed mirrors")
+    given RenderedLog = RenderedLog("Derive packed mirrors")
     (for {
       typeLUT <- witnesses.traverse { (s, m) =>
         for {
@@ -61,7 +59,7 @@ object Mirror {
           (_ -> mt, _) <- Retyper.typer0(m)
           st <- st match {
             case p.Type.Struct(sym, _) =>
-              debug(s"???> Go ${sym} ==  ${m.show}")
+              debug(s"???> Go $sym ==  ${m.show}")
               sym.success
             case bad => s"source class ${s.show} (mirror is ${m.show}) is not a class type, got repr: ${bad.repr}".fail
           }
@@ -106,7 +104,7 @@ object Mirror {
 
   private def extractMethodTypes(using q: Quoted) //
   (clsTpe: q.TypeRepr): Result[(q.Symbol, List[(q.Symbol, q.DefDef)])] =
-    clsTpe.classSymbol.failIfEmpty(s"No class symbol for ${clsTpe}").flatMap { sym =>
+    clsTpe.classSymbol.failIfEmpty(s"No class symbol for $clsTpe").flatMap { sym =>
       val methodMembers = sym.methodMembers
       debug(s"$sym $methodMembers")
       methodMembers
@@ -140,11 +138,11 @@ object Mirror {
   (sourceMethodSym: q.Symbol, mirrorMethodSym: q.Symbol)       //
   (mirrorToSourceTable: Map[p.Sym, p.Sym]): Result[(p.Function, q.Dependencies)] = for {
 
-    log <- sink.subLog(s"Mirror for ${sourceMethodSym} -> ${mirrorMethodSym}").success
-    _ = debug(s"Do ${sourceMethodSym} -> ${mirrorMethodSym}")
+    log <- sink.subLog(s"Mirror for $sourceMethodSym -> $mirrorMethodSym").success
+    _ = debug(s"Do $sourceMethodSym -> $mirrorMethodSym")
 
     sourceSignature <- sourceMethodSym.tree match {
-      case d: q.DefDef => polyregion.scalalang.Compiler.deriveSignature(d)
+      case d: q.DefDef => Compiler.deriveSignature(d)
       case unsupported => s"Unsupported source tree: ${unsupported.show} ".fail
     }
     _ = debug(s"SIG=${sourceSignature.repr}")
@@ -154,7 +152,7 @@ object Mirror {
         debug(d.show)
         for {
 
-          (fn, fnDeps) <- polyregion.scalalang.Compiler.compileFn(log, d, Map.empty, intrinsify = true)
+          (fn, fnDeps) <- Compiler.compileFn(log, d, Map.empty, intrinsify = true)
 
           rewrittenMirror =
             fn.copy(
@@ -218,7 +216,7 @@ object Mirror {
       (mirrorSym, mirrorMethods) <- extractMethodTypes(mirror)
       sourceFullName = sourceSym.fullName
       _ = debug(
-        s">>## ${sourceFullName}(m=${sourceMethods.size})  -> ${mirrorSym.fullName}(m=${mirrorMethods.size}) "
+        s">>## $sourceFullName(m=${sourceMethods.size})  -> ${mirrorSym.fullName}(m=${mirrorMethods.size}) "
       )
       mirrorStruct <- Retyper.structDef0(mirrorSym)
       sourceMethodTable = sourceMethods.groupBy(_._1.name)
@@ -229,14 +227,14 @@ object Mirror {
           case None => // Extra method on mirror, check that it's private.
             if (reflectedSym.flags.is(q.Flags.Private)) Nil.success
             else
-              s"Method ${reflectedSym} from ${mirrorSym} does not exists in source (${sourceSym}) and is not marked private".fail
+              s"Method $reflectedSym from $mirrorSym does not exists in source ($sourceSym) and is not marked private".fail
           case Some(sources) => // We got matches with potential overloads, resolve them.
             for {
               sourceName <- sources
                 .map(_._1.fullName)
                 .distinct
                 .failIfNotSingleton(
-                  s"Expected all method name matching ${reflectedName} from ${sourceSym} to be the same"
+                  s"Expected all method name matching $reflectedName from $sourceSym to be the same"
                 )
               reflectedSig <- Compiler.deriveSignature(reflectedDef)
               // Map the mirrored method to use the source types first, otherwise we're comparing different classes entirely.
@@ -280,14 +278,14 @@ object Mirror {
                   debug(sourceSigs.head._2.copy(receiver = None))
                   debug(reflectedSigWithSourceTpes.copy(receiver = None).copy(receiver = None))
 
-                  (s"Overload resolution for ${reflectedSym} with resulted in no match, the following signatures were considered (mirror is the requirement):" +
+                  (s"Overload resolution for $reflectedSym with resulted in no match, the following signatures were considered (mirror is the requirement):" +
                     s"\n\t(mirror)    ${reflectedSig.repr}" +
                     s"\n\t(reflected) ${reflectedSigWithSourceTpes.repr}" +
-                    s"\n${considered}" +
-                    s"\n == Available struct mappings == " +
+                    s"\n$considered" +
+                    "\n == Available struct mappings == " +
                     s"\n${mirrorToSourceTable.map((m, s) => s"${m.repr} => ${s.repr}").mkString("\n")}").fail
                 case xs =>
-                  s"Overload resolution for ${reflectedSym} resulted in multiple matches (the program should not compile): $xs".fail
+                  s"Overload resolution for $reflectedSym resulted in multiple matches (the program should not compile): $xs".fail
               }
             } yield r
 

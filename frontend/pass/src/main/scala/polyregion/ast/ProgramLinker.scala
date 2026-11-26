@@ -912,8 +912,8 @@ private[polyregion] object ProgramLinker {
                   case p.Arg.Extent.Elements(size) => size
                 }
                 val width = boundary.extent match {
-                  case _: p.Arg.Extent.Bytes => None
-                  case _: p.Arg.Extent.Elements =>
+                  case p.Arg.Extent.Bytes(_) => None
+                  case p.Arg.Extent.Elements(_) =>
                     typeSizes.get(pointer.comp) match {
                       case None =>
                         errors += s"has no layout for `${pointer.comp.repr}`"
@@ -937,7 +937,7 @@ private[polyregion] object ProgramLinker {
                 val bound = extent(size)
                 val count = scaled(s"bytes$index", bound, body += _)
                 size match {
-                  case _: p.Arg.SizeExpr.Result =>
+                  case p.Arg.SizeExpr.Result(_) =>
                     val returned = p.Named(s"returned$index", concreteResult)
                     val widened  = p.Named(s"returnedExtent$index", p.Type.IntU64)
                     val clamped  = p.Named(s"returnedBound$index", p.Type.IntU64)
@@ -1246,8 +1246,9 @@ private[polyregion] object ProgramLinker {
         function
           .collectFirst_[p.Expr] {
             case p.Expr.SpecOp(
-                  _: p.Spec.RemoteLaunch | _: p.Spec.RemoteAlloc | _: p.Spec.RemoteTempAlloc | _: p.Spec.RemoteFree |
-                  _: p.Spec.RemoteMemcpy | _: p.Spec.RemoteSync
+                  p.Spec.RemoteLaunch(_, _, _, _, _, _, _, _, _, _, _) | p.Spec.RemoteAlloc(_, _) |
+                  p.Spec.RemoteTempAlloc(_, _) | p.Spec.RemoteFree(_, _) | p.Spec.RemoteMemcpy(_, _, _, _, _) |
+                  p.Spec.RemoteSync(_)
                 ) =>
               true
           }

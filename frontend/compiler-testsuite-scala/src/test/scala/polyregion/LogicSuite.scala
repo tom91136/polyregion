@@ -9,7 +9,7 @@ import scala.reflect.ClassTag
 class LogicSuite extends BaseSuite {
 
   private inline def testExpr[A](inline r: => A) = if (Toggles.LogicSuite) {
-    test(s"${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
+    test(s"${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
   // Test both normal and inverse of any expr to weed out any false negatives

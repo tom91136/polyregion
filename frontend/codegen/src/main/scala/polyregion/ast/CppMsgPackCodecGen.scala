@@ -39,10 +39,10 @@ private[polyregion] object CppMsgPackCodecGen {
   case class Reachable(standalone: Set[String], fields: Set[String])
 
   def reachable(structs: List[StructNode], roots: List[Root]): Reachable = {
-    def flatten(s: StructNode): List[StructNode] = s :: s.variants.flatMap(flatten)
+    def flatten(s: StructNode): List[StructNode] = s :: s.variants.flatMap(flatten(_))
     def refs(t: CppType): List[String] =
-      if (t.kind == CppType.Kind.StdLib) t.ctors.flatMap(refs) else t.ref() :: Nil
-    val nodes = structs.flatMap(flatten).map(n => n.tpe.ref() -> n).toMap
+      if (t.kind == CppType.Kind.StdLib) t.ctors.flatMap(refs(_)) else t.ref() :: Nil
+    val nodes = structs.flatMap(flatten(_)).map(n => n.tpe.ref() -> n).toMap
     @tailrec def go(pending: List[String], acc: Reachable): Reachable = pending match {
       case Nil                                         => acc
       case key :: rest if acc.standalone.contains(key) => go(rest, acc)
@@ -74,7 +74,7 @@ private[polyregion] object CppMsgPackCodecGen {
         (tpe.namespace ::: tpe.name :: Nil, tpe.ctors) match {
           case ("std" :: "optional" :: Nil, x :: Nil) =>
             s"${tpe.ref()} $name;" ::
-              s"if(!r_.tryReadNil()) {" ::
+              "if(!r_.tryReadNil()) {" ::
               readValue(x, s"${name}_value").map("  " + _) :::
               s"  $name = ${consume(x, s"${name}_value")};" ::
               "}" :: Nil
@@ -262,7 +262,7 @@ private[polyregion] object CppMsgPackCodecGen {
       case Envelope.Raw => Nil
       case Envelope.Versioned(schema, payloadLabel, hashLabel) =>
         val hash = schemaHash(schema)
-        s"const auto n_ = r_.readArrayHeader();" ::
+        "const auto n_ = r_.readArrayHeader();" ::
           s"if(n_ != 2) throw std::runtime_error(\"Expected versioned $payloadLabel array of size 2\");" ::
           "const auto hash_ = r_.readString();" ::
           s"if(hash_ != $hash) throw std::runtime_error(\"Expecting $hashLabel hash to be \" + std::string($hash) + \", but was \" + hash_);" :: Nil

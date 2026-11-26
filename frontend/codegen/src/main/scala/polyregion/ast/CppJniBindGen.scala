@@ -49,7 +49,7 @@ object CppJniBindGen {
     case x if x.equals(java.lang.Boolean.TYPE)             => "jboolean"
     case x if x.equals(java.lang.Byte.TYPE)                => "jbyte"
     case x if x.equals(java.lang.Void.TYPE)                => "void"
-    case x if x.isArray && !x.getComponentType.isPrimitive => s"jobjectArray" // jstringArray is not a thing
+    case x if x.isArray && !x.getComponentType.isPrimitive => "jobjectArray" // jstringArray is not a thing
     case x if x.isArray                                    => s"${jniTypeName(x.getComponentType)}Array"
     case x if x.getName == StringClass                     => "jstring"
     case _                                                 => "jobject"
@@ -127,9 +127,9 @@ object CppJniBindGen {
 
     val metaStructMembers =
       "jclass" -> "clazz"
-        :: publicFields.map { case (name, _) => s"jfieldID" -> s"${name}Field" }
-        ::: ctors.zipWithIndex.map { case (_, i) => s"jmethodID" -> s"ctor${i}Method" }
-        ::: publicMethods.map(f => s"jmethodID" -> s"${descriptorSafe(f)}Method")
+        :: publicFields.map { case (name, _) => "jfieldID" -> s"${name}Field" }
+        ::: ctors.zipWithIndex.map { case (_, i) => "jmethodID" -> s"ctor${i}Method" }
+        ::: publicMethods.map(f => "jmethodID" -> s"${descriptorSafe(f)}Method")
 
     val metaStructMemberInits =
       ("clazz", "reinterpret_cast<jclass>(env->NewGlobalRef(found))", cls.getName)
@@ -271,7 +271,7 @@ object CppJniBindGen {
          |$clsName::$clsName(JNIEnv *env, jclass found)
          |    : ${metaStructMemberInits
           .map { case (m, v, comment) => s"$m($v)" }
-          .mkString(s",\n      ")} { };
+          .mkString(",\n      ")} { };
          |thread_local std::vector<std::unique_ptr<$clsName>> $clsName::cached = {};
          |$clsName& $clsName::of(JNIEnv *env) {
          |  jclass found = env->FindClass("$jniName");

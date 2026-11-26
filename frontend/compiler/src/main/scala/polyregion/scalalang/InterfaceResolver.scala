@@ -2,13 +2,15 @@ package polyregion.scalalang
 
 import cats.syntax.all.*
 import polyregion.ast.{MsgPack, PolyAST as p, ProgramLinker, calleeName, given}
+import polyregion.jvm.compiler.Compiler
+import polyregion.jvm.compiler.PolyregionCompilerException
 import polyregion.scalalang.generated.PolyASTWireSchema
 
 private[scalalang] object InterfaceResolver {
 
-  final case class Import(packageName: String, declaration: String, target: p.Expr.Invoke)
+  case class Import(packageName: String, declaration: String, target: p.Expr.Invoke)
 
-  private lazy val compiler = polyregion.jvm.compiler.Compiler.create()
+  private lazy val compiler = Compiler.create()
 
   def capabilitiesFor(capabilities: Set[String], target: String): Set[String] =
     compiler.capabilitiesFor(capabilities.toList.sorted.mkString(","), target).split(',').filter(_.nonEmpty).toSet
@@ -22,7 +24,7 @@ private[scalalang] object InterfaceResolver {
       bytes <-
         try Right(compiler.loadPackage(packageName, roots, capabilities.mkString(",")))
         catch {
-          case error: polyregion.jvm.compiler.PolyregionCompilerException =>
+          case error: PolyregionCompilerException =>
             Left(error.getMessage.linesIterator.toList)
         }
       versioned <- MsgPack
@@ -80,7 +82,9 @@ private[scalalang] object InterfaceResolver {
       typeSizes: Map[p.Type, Int]
   ): Either[List[String], (List[p.Function], Set[p.StructDef])] = {
     val layouts =
-      imports.flatMap(value => (value.target.args.map(_.tpe) :+ value.target.rtn).flatMap(layoutsOf)).toMap ++ typeSizes
+      imports
+        .flatMap(value => (value.target.args.map(_.tpe) :+ value.target.rtn).flatMap(layoutsOf(_)))
+        .toMap ++ typeSizes
     val roots = imports.map(value => root(value.declaration, value.target))
     val signatures = imports.map { value =>
       value.target.calleeName -> ProgramLinker.CallSignature(

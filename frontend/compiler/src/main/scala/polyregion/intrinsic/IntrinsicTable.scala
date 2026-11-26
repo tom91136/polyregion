@@ -1,5 +1,7 @@
 package polyregion.intrinsic
 
+import scala.collection.mutable
+
 import polyregion.ast.PolyAST as p
 import polyregion.ast.signature
 
@@ -519,7 +521,7 @@ object IntrinsicTable {
       if (group.distinct.size != 1)
         throw IllegalStateException(s"Intrinsic helpers share the signature ${signature.repr} but differ in body")
     }
-    val seen = scala.collection.mutable.Set.empty[p.Signature]
+    val seen = mutable.Set.empty[p.Signature]
     fns.filter(fn => !helperNames.contains(fn.name) || seen.add(fn.signature))
   }
 
@@ -528,7 +530,7 @@ object IntrinsicTable {
     (params, rtn) <- Descriptor.parse(key.descriptor)
   } yield {
     val named   = params.zipWithIndex.map((t, i) => p.Named(s"a$i", t))
-    val builder = Emit(named.map(builderSelect))
+    val builder = Emit(named.map(builderSelect(_)))
     val result = lowering match {
       case Lowering.Op(f)   => f(builder.params, rtn)
       case Lowering.Body(f) => f(builder, rtn)

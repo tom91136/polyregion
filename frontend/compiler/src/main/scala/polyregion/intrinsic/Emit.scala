@@ -2,11 +2,11 @@ package polyregion.intrinsic
 
 import polyregion.ast.{PolyAST as p, *}
 
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable
 
-final class Emit(val params: List[p.Term.Select]) {
+class Emit(val params: List[p.Term.Select]) {
 
-  private var scopes = List(ListBuffer.empty[p.Stmt])
+  private var scopes = List(mutable.ListBuffer.empty[p.Stmt])
   private var next   = 0
 
   def statements: List[p.Stmt] = scopes.head.toList
@@ -33,7 +33,7 @@ final class Emit(val params: List[p.Term.Select]) {
 
   def branch(cond: p.Term)(onTrue: => Unit)(onFalse: => Unit): Unit = {
     def scoped(f: => Unit): List[p.Stmt] = {
-      val inner = ListBuffer.empty[p.Stmt]
+      val inner = mutable.ListBuffer.empty[p.Stmt]
       scopes = inner :: scopes
       f
       scopes = scopes.tail

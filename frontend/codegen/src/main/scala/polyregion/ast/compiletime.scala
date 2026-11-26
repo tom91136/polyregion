@@ -113,7 +113,7 @@ private[polyregion] object compiletime {
     } else {
       tpe.typeSymbol.tree match {
         case ClassDef(name, _, ctors, _, _) => ctors.collectFirst(Function.unlift(matchCtor(_, None)))
-        case _                              => report.errorAndAbort(s"Not a classdef")
+        case _                              => report.errorAndAbort("Not a classdef")
       }
     }
   }
@@ -166,12 +166,12 @@ private[polyregion] object compiletime {
               val singleton = r.typeSymbol.caseFields.isEmpty
 
               if (isBase && singleton) s"$cppName::Any"
-              else if (singleton) s"${cppName}::${r.termSymbol.name}"
+              else if (singleton) s"$cppName::${r.termSymbol.name}"
               else s"${fqcnTail.map(_.name.replace("$", "")).mkString("::")}"
           }
 
       }
-      if (const) s"const ${mapped}&" else mapped
+      if (const) s"const $mapped&" else mapped
     }
 
     @SuppressWarnings(Array("bonsai:repeated-subexpression"))
@@ -263,7 +263,7 @@ private[polyregion] object compiletime {
             tree match { // ident/select happens last as it could point to methods
               case i @ Ident(name)        => scope.getOrElse(name, normalise(name))
               case s @ Select(term, name) => s"${remap(term, scope, depth + 1)}.${normalise(name)}"
-              case _                      => s"/*failed ${x}*/"
+              case _                      => s"/*failed $x*/"
             }
         }
     }
@@ -382,7 +382,7 @@ private[polyregion] object compiletime {
         }
       case x =>
         pprint.pprintln(term)
-        report.errorAndAbort(s"Can't handle expr: ${term}\n${term.show}")
+        report.errorAndAbort(s"Can't handle expr: $term\n${term.show}")
     }
 
     findPrimaryCtorParams[T].fold(Expr(Nil)) { case (primaryCtor, _) =>

@@ -1,16 +1,18 @@
 package polyregion.scalalang
 
 import polyregion.ast.{PolyAST as p, *}
+import polyregion.scalalang.Buffer
 
 import scala.Predef as _
+import scala.collection.mutable
 
 object StdLibMirrors {
 
   class Numeric[T]
 
   class RichInt(val x: Int) {
-    def min(that: Int) = java.lang.Math.min(x, that)
-    def max(that: Int) = java.lang.Math.max(x, that)
+    def min(that: Int): Int = java.lang.Math.min(x, that)
+    def max(that: Int): Int = java.lang.Math.max(x, that)
   }
 
   class ArrayOps[A](val xs: scala.Array[A]) {
@@ -35,9 +37,9 @@ object StdLibMirrors {
   final def Mirrors: List[p.Mirror] = Mirror.derivePackedMirrors(
     (
       Mirror.apply[scala.collection.ArrayOps[?], ArrayOps[?]],
-      Mirror.apply[polyregion.scalalang.Buffer[?], MutableSeq[?]],
-      Mirror.apply[scala.collection.mutable.ListBuffer[?], MutableSeq[?]],
-      Mirror.apply[scala.collection.mutable.ArrayBuffer[?], MutableSeq[?]],
+      Mirror.apply[Buffer[?], MutableSeq[?]],
+      Mirror.apply[mutable.ListBuffer[?], MutableSeq[?]],
+      Mirror.apply[mutable.ArrayBuffer[?], MutableSeq[?]],
       Mirror.apply[scala.math.Numeric[?], Numeric[?]],
       Mirror.apply[scala.runtime.RichInt, RichInt],
       Mirror.apply[scala.Predef.type, Predef]

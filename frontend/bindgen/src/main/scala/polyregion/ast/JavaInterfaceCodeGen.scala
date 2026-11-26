@@ -335,7 +335,7 @@ private[ast] object JavaInterfaceCodeGen {
         )
       }
     }
-    val shapes = (stubs ++ sugars).flatMap(_.callables.map(_.shape)).distinct.sortBy(_.name).map(functionalInterface)
+    val shapes = (stubs ++ sugars).flatMap(_.callables.map(_.shape)).distinct.sortBy(_.name).map(functionalInterface(_))
     val body   = (shapes ++ stubs.map(_.source) ++ sugars.map(_.source)).mkString("\n\n")
     val imports =
       if (config.region.nonEmpty) s"import $Annotation;\nimport $Sugar;\nimport polyregion.javalang.Launch;"

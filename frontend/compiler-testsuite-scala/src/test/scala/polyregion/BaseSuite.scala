@@ -86,7 +86,7 @@ trait BaseSuite extends munit.FunSuite {
     val expected =
       try f(using AssertTarget.JDK)
       catch {
-        case e: Throwable => fail(s"offload reference expression failed to execute", e)
+        case e: Throwable => fail("offload reference expression failed to execute", e)
       }
     // Use bit-level self-equality so NaN doesn't trip the precheck (NaN != NaN by IEEE-754).
     assertValEquals(expected, expected)
@@ -96,7 +96,7 @@ trait BaseSuite extends munit.FunSuite {
   inline def assertOffloadEffect(inline f: AssertTarget ?=> Unit): Unit = {
     try f(using AssertTarget.JDK)
     catch {
-      case e: Throwable => throw AssertionError(s"offload reference expression failed to execute", e)
+      case e: Throwable => throw AssertionError("offload reference expression failed to execute", e)
     }
     if (!Toggles.NoOffload) {
       f(using AssertTarget.Offload)
@@ -158,7 +158,7 @@ trait BaseSuite extends munit.FunSuite {
     val expected =
       try f(using AssertTarget.JDK)
       catch {
-        case e: Throwable => fail(s"offload reference expression failed to execute", e)
+        case e: Throwable => fail("offload reference expression failed to execute", e)
       }
     actual.foreach { a =>
       inline (a.asMatchable, expected.asMatchable) match {

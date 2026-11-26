@@ -24,7 +24,7 @@ implicit class RI(val i: Int) {
 class ExtensionSuite extends BaseSuite {
 
   private inline def testExpr[A](inline r: A)(using C: ClassTag[A]) = if (Toggles.ExtensionSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
+    test(s"${C.runtimeClass}=${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
 //  extension (i : Int){

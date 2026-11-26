@@ -149,9 +149,9 @@ object Offloader {
       .toMap
 
   private def constructorDescriptors(env: ProcessingEnvironment, host: Host): List[List[String]] =
-    host.elem.getEnclosedElements.iterator.asScala.toList.collect {
+    host.elem.getEnclosedElements.asScala.toList.collect {
       case ctor: ExecutableElement if ctor.getKind == ElementKind.CONSTRUCTOR =>
-        ctor.getParameters.iterator.asScala.toList.map(p => descriptorOfType(env, p.asType))
+        ctor.getParameters.asScala.toList.map(p => descriptorOfType(env, p.asType))
     }
 
   // offsets come from the compiler so the host packs exactly what the kernel reads, keyed by binary name

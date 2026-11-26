@@ -40,7 +40,7 @@ object JvmDescriptor {
           Key(
             if (sym.flags.is(q.Flags.JavaStatic)) owner.stripSuffix("$") else owner,
             sym.name,
-            s"(${params.map(erased).mkString})${erased(sig.resultSig)}"
+            s"(${params.map(erased(_)).mkString})${erased(sig.resultSig)}"
           )
         }
       }

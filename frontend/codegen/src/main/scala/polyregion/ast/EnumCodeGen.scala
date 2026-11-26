@@ -17,7 +17,7 @@ object EnumCodeGen {
     val exportTag  = if (head.cppExport) "POLYREGION_EXPORT " else ""
     val underlying = if (variants.exists(v => v.value < 0 || v.value > 0xff)) "uint32_t" else "uint8_t"
     val body       = variants.map(v => s"  ${v.name} = ${v.value},").mkString("\n")
-    s"""enum class ${exportTag}${head.cppName} : ${underlying} {
+    s"""enum class $exportTag${head.cppName} : $underlying {
        |$body
        |};""".stripMargin
   }
@@ -26,7 +26,7 @@ object EnumCodeGen {
     val namespaces  = Enums.All.map(_.namespace).distinct
     val byNamespace = byEnum.groupBy(_.head.namespace)
     val blocks = namespaces.map { ns =>
-      val enums = byNamespace.getOrElse(ns, Nil).map(cppEnum).mkString("\n\n")
+      val enums = byNamespace.getOrElse(ns, Nil).map(cppEnum(_)).mkString("\n\n")
       s"""namespace polyregion::$ns {
          |
          |$enums
@@ -91,5 +91,5 @@ object EnumCodeGen {
     (s"${m.pkg}/${m.name}.java", source)
   }
 
-  def javaMirrors: List[(String, String)] = byEnum.filter(_.head.javaMirror.isDefined).map(javaEnum)
+  def javaMirrors: List[(String, String)] = byEnum.filter(_.head.javaMirror.isDefined).map(javaEnum(_))
 }

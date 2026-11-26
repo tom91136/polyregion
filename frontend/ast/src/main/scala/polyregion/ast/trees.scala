@@ -5,7 +5,6 @@ import polyregion.ast.PolyAST.Type
 import polyregion.ast.Traversal.*
 
 import scala.annotation.{tailrec, targetName}
-import scala.util.Success
 
 given Traversal[p.Term, p.Type] = Traversal.derived
 given Traversal[p.Expr, p.Type] = Traversal.derived
@@ -73,7 +72,7 @@ extension [A](m: Option[A]) {
 extension [A](m: List[A]) {
   def failIfNotSingleton(message: => String): Result[A] = m match {
     case x :: Nil => Right(x)
-    case xs       => message.fail[A]
+    case _        => message.fail[A]
   }
 }
 extension (e: => Throwable) {
@@ -165,7 +164,7 @@ extension (e: p.Type) {
     case p.Type.Nothing                  => "Nothing"
     case p.Type.Var(name, size)          => size.fold(s"#$name")(n => s"#$name:size=$n")
     case p.Type.FnRef(name)              => s"&${name.fqn.mkString("_")}"
-    case p.Type.Exec(tpeArgs, args, rtn) => ???
+    case p.Type.Exec(_, _, _)            => ???
   }
 }
 

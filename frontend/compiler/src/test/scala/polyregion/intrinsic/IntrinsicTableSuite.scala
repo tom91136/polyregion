@@ -106,7 +106,7 @@ class IntrinsicTableSuite extends munit.FunSuite {
   }
 
   private def jvm(key: Key, params: List[p.Type]): Method =
-    Class.forName(key.owner.replace('/', '.')).getMethod(key.name, params.map(javaClass)*)
+    Class.forName(key.owner.replace('/', '.')).getMethod(key.name, params.map(javaClass(_))*)
 
   private def normalise(a: Any): Any = a match {
     case x: Float  => java.lang.Float.floatToIntBits(x)
@@ -173,12 +173,12 @@ class IntrinsicTableSuite extends munit.FunSuite {
       val method = jvm(if (key.owner == "java/lang/StrictMath") key.copy(owner = "java/lang/Math") else key, params)
       val inputs =
         if (key.name.startsWith("floor") && key.name.endsWith("Mod") || key.name == "floorDiv")
-          cross(params.map(samples)).filterNot(_.last.asInstanceOf[Number].longValue == 0)
+          cross(params.map(samples(_))).filterNot(_.last.asInstanceOf[Number].longValue == 0)
         else if (key.name == "intBitsToFloat") intInputs
         else if (key.name == "longBitsToDouble") longInputs
         else if (key.name.startsWith("rotate"))
           cross(List(samples(params.head), rotateAmount))
-        else cross(params.map(samples))
+        else cross(params.map(samples(_)))
       inputs.flatMap { args =>
         val expected =
           try Right(normalise(method.invoke(null, args.map(_.asInstanceOf[AnyRef])*)))

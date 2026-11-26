@@ -8,7 +8,7 @@ import scala.reflect.ClassTag
 class IntrinsicSuite extends BaseSuite {
 
   private inline def testExpr[A <: AnyVal](inline r: A)(using C: ClassTag[A]) = if (Toggles.IntrinsicSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
+    test(s"${C.runtimeClass}=${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
   // For intrinsics where libm (host) and StrictMath (JDK reference) are both correctly rounded
@@ -17,7 +17,7 @@ class IntrinsicSuite extends BaseSuite {
   private inline def testExprUlps[A <: AnyVal](inline r: A, inline maxUlps: Int)(using
       C: ClassTag[A]
   ) = if (Toggles.IntrinsicSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}~${maxUlps}ulp")(
+    test(s"${C.runtimeClass}=${codeOf(r)}=$r~${maxUlps}ulp")(
       assertOffloadValueUlps(offload1(r), maxUlps)
     )
   }

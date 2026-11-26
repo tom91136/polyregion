@@ -80,7 +80,7 @@ private[ast] object ScalaInterfaceCodeGen {
         case _                    => tpe(arg)
       }
       s"$parameter => ${tpe(rtn)}"
-    case p.Type.Exec(Nil, args, rtn) => s"(${args.map(tpe).mkString(", ")}) => ${tpe(rtn)}"
+    case p.Type.Exec(Nil, args, rtn) => s"(${args.map(tpe(_)).mkString(", ")}) => ${tpe(rtn)}"
     case p.Type.Exec(_, _, _)        => fail("generic callable types are not supported by the Scala projection yet")
     case other                       => fail(s"type has no exact Scala interface projection: $other")
   }
@@ -158,7 +158,7 @@ private[ast] object ScalaInterfaceCodeGen {
 
   private def task(decl: p.FunctionDecl, context: Option[String]): String = {
     val parameters = context.map(tpe => s"$ContextParameter: $tpe").toList :+ "inline body: () => Unit"
-    val arguments  = Option.when(context.isDefined)(ContextParameter).toList ++ List("1L", s"(_: Long) => body()")
+    val arguments  = Option.when(context.isDefined)(ContextParameter).toList ++ List("1L", "(_: Long) => body()")
     s"""${render("  inline def task(", parameters, "): Unit =")}
        |    ${decl.name.last}(${arguments.mkString(", ")})""".stripMargin
   }

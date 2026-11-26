@@ -3,6 +3,7 @@ package polyregion.scalalang
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.runtime as rt
 
+import java.nio.ByteBuffer
 import scala.quoted.*
 
 object Pickler {
@@ -22,8 +23,8 @@ object Pickler {
     case illegal             => throw RuntimeException(s"tpeAsRuntimeTpe: Illegal $illegal")
   }
 
-  def readPrim(using q: Quotes) //
-  (source: Expr[java.nio.ByteBuffer], byteOffset: Expr[Int], tpe: p.Type): Expr[Any] = tpe match {
+  def readPrim(using Quotes) //
+  (source: Expr[ByteBuffer], byteOffset: Expr[Int], tpe: p.Type): Expr[Any] = tpe match {
     case p.Type.Float32 => '{ $source.getFloat($byteOffset) }
     case p.Type.Float64 => '{ $source.getDouble($byteOffset) }
     case p.Type.Bool1   => '{ if ($source.get($byteOffset) == 0) false else true }
@@ -37,8 +38,8 @@ object Pickler {
       throw RuntimeException(s"Cannot get ${x.repr} from buffer, it is not a primitive type")
   }
 
-  def writePrim(using q: Quotes) //
-  (target: Expr[java.nio.ByteBuffer], byteOffset: Expr[Int], tpe: p.Type, value: Expr[Any]): Expr[Unit] = tpe match {
+  def writePrim(using Quotes) //
+  (target: Expr[ByteBuffer], byteOffset: Expr[Int], tpe: p.Type, value: Expr[Any]): Expr[Unit] = tpe match {
     case p.Type.Float32 => '{ $target.putFloat($byteOffset, ${ value.asExprOf[Float] }) }
     case p.Type.Float64 => '{ $target.putDouble($byteOffset, ${ value.asExprOf[Double] }) }
     case p.Type.Bool1   => '{ $target.put($byteOffset, if (!${ value.asExprOf[Boolean] }) 0.toByte else 1.toByte) }

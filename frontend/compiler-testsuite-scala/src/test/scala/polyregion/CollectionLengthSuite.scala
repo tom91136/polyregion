@@ -9,7 +9,7 @@ import scala.compiletime.*
 class CollectionLengthSuite extends BaseSuite {
 
   private inline def testExpr[A](inline r: A) = if (Toggles.LengthSuite) {
-    test(s"${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
+    test(s"${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
   case class U(a: Int)

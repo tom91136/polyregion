@@ -33,8 +33,8 @@ object CAbiCodeGen {
     val guard     = s"POLYREGION_${base.toUpperCase}_H"
     val statusTpe = s"${prefix}status"
     val macroPfx  = prefix.toUpperCase
-    val namespace = s"polyregion::${base}::abi"
-    val include   = s"polyregion/${base}.h"
+    val namespace = s"polyregion::$base::abi"
+    val include   = s"polyregion/$base.h"
     val banner    = s"// AUTO-GENERATED from PolyAST.$module via polyregion.ast.CodeGen. DO NOT EDIT."
   }
 
@@ -65,7 +65,7 @@ object CAbiCodeGen {
       module = fqn.split('.').last,
       version = readConstInt(abi.declaredField("Version")).getOrElse(report.errorAndAbort(s"$fqn.Version")),
       prefix = prefix,
-      envPlugins = declarations.find(_.name == "EnvPlugins").flatMap(readConstString),
+      envPlugins = declarations.find(_.name == "EnvPlugins").flatMap(readConstString(_)),
       status = status,
       structs = fns.flatMap(_.structs).distinctBy(_.cName),
       fns = fns.map(_.fn)
@@ -171,7 +171,7 @@ object CAbiCodeGen {
     else
       listOfCaseClass(tpe) match {
         case Some(sym) =>
-          List(name -> s"const ${prefix}${AbiMacros.pascalToSnake(sym.name)}_t *", s"${name}Len" -> "size_t")
+          List(name -> s"const $prefix${AbiMacros.pascalToSnake(sym.name)}_t *", s"${name}Len" -> "size_t")
         case None => List(name -> mapScalarToC(tpe))
       }
 

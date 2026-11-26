@@ -9,7 +9,7 @@ object RangeOps {
   private def emptyAt(start: Int, end: Int, step: Int, inclusive: Boolean): Boolean =
     (start > end && step > 0) || (start < end && step < 0) || (start == end && !inclusive)
 
-  final class Info(val start: Int, val end: Int, val step: Int, val inclusive: Boolean, val empty: Boolean) {
+  class Info(val start: Int, val end: Int, val step: Int, val inclusive: Boolean, val empty: Boolean) {
     private def hi: Long = if (inclusive) end.toLong else if (step > 0) end.toLong - 1L else end.toLong + 1L
     private def n: Long =
       if (empty) 0L
@@ -163,7 +163,7 @@ object RangeOps {
     }
   }
 
-  final class SeqInfo[A](val length: Int, val data: TypedBuffer[A]) {
+  class SeqInfo[A](val length: Int, val data: TypedBuffer[A]) {
     def size: Int         = length
     def isEmpty: Boolean  = length == 0
     def nonEmpty: Boolean = length != 0

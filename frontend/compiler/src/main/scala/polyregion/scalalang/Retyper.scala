@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *}
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.util.Try
 
 object Retyper {
@@ -42,7 +43,7 @@ object Retyper {
 //       )
 //       .map(p.StructDef(p.Sym(tpeSym.fullName), Nil, _))
 
-  def isModuleClass(using q: Quoted)(s: q.Symbol) = !s.isPackageDef && s.flags.is(q.Flags.Module)
+  def isModuleClass(using q: Quoted)(s: q.Symbol): Boolean = !s.isPackageDef && s.flags.is(q.Flags.Module)
 
   def ownersList(using q: Quoted)(sym: q.Symbol): LazyList[q.Symbol] =
     LazyList.unfold(sym.maybeOwner)(s => if (s.isNoSymbol) None else Some(s, s.maybeOwner))
@@ -103,49 +104,48 @@ object Retyper {
       )
   }
 
-  def structDef0(using q: Quoted)(clsSym: q.Symbol): Result[p.StructDef] = {
+  def structDef0(using q: Quoted)(clsSym: q.Symbol): Result[p.StructDef] =
     // Abstract / package symbols can't be reflected via .tree, so treat them as opaque empty structs.
     // Concrete instantiation isn't possible from inside a kernel, but they can still appear as
     // type witnesses (e.g. inherited base classes, package-prefix in chained selects).
-    if (clsSym.isPackageDef || clsSym.flags.is(q.Flags.Abstract)) {
-      return p.StructDef(p.Sym(clsSym.fullName), Nil, Nil, Nil).success
+    if (clsSym.isPackageDef || clsSym.flags.is(q.Flags.Abstract))
+      p.StructDef(p.Sym(clsSym.fullName), Nil, Nil, Nil).success
+    else {
+      // We extract all definitions in the class first.
+      // XXX Calling `tree` on a field symbol throws a match error on DefDef, possibly a bug
+      val definitions = q
+        .collectTree(clsSym.tree) {
+          case f: q.Definition => (f.symbol, f) :: Nil
+          case _               => Nil
+        }
+        .toMap
+
+      // XXX there appears to be a bug where an assertion error is thrown if we call the start/end (but not the pos itself)
+      // of certain type of trees returned from fieldMembers
+      clsSym.fieldMembers
+        .filterNot(_.flags.is(q.Flags.Module)) // TODO exclude objects for now, need to implement this later
+        .filter(_.maybeOwner == clsSym)        // TODO local members for now, need to workout inherited members
+        .filterNot(_.flags.is(q.Flags.Lazy))
+        .sortBy(
+          _.pos.map(p => Try((p.startLine, p.startColumn)).getOrElse((0, 0)))
+        ) // make sure the order follows source code decl. order
+        .traverseFilter { field =>
+          for {
+            fieldTree <- definitions.get(field).failIfEmpty(s"Unexpected field $field from `Symbol.fieldMembers`")
+            sm <- fieldTree match { // TODO we need to work out nested structs
+              case d: q.DefDef => ???
+              case d: q.ValDef =>
+                val tpe = d.tpt.tpe
+                // Skip references to objects as those are singletons and should be identified and lifted by the Remapper.
+                if (isModuleClass(tpe.typeSymbol)) None.success
+                else typer0(tpe).map { case (_ -> t, wit) => Some(p.Named(field.name, t)) }
+              case _ => ???
+            }
+          } yield sm
+
+        }
+        .map(p.StructDef(p.Sym(clsSym.fullName), clsTypeCtorNames(clsSym).map(p.Type.Var(_)), _, deriveParents(clsSym)))
     }
-
-    // We extract all definitions in the class first.
-    // XXX Calling `tree` on a field symbol throws a match error on DefDef, possibly a bug
-    val definitions = q
-      .collectTree(clsSym.tree) {
-        case f: q.Definition => (f.symbol, f) :: Nil
-        case _               => Nil
-      }
-      .toMap
-
-    // XXX there appears to be a bug where an assertion error is thrown if we call the start/end (but not the pos itself)
-    // of certain type of trees returned from fieldMembers
-    clsSym.fieldMembers
-      .filterNot(_.flags.is(q.Flags.Module)) // TODO exclude objects for now, need to implement this later
-      .filter(_.maybeOwner == clsSym)        // TODO local members for now, need to workout inherited members
-      .filterNot(_.flags.is(q.Flags.Lazy))
-      .sortBy(
-        _.pos.map(p => Try((p.startLine, p.startColumn)).getOrElse((0, 0)))
-      ) // make sure the order follows source code decl. order
-      .traverseFilter { field =>
-        for {
-          fieldTree <- definitions.get(field).failIfEmpty(s"Unexpected field ${field} from `Symbol.fieldMembers`")
-          sm <- fieldTree match { // TODO we need to work out nested structs
-            case d: q.DefDef => ???
-            case d: q.ValDef =>
-              val tpe = d.tpt.tpe
-              // Skip references to objects as those are singletons and should be identified and lifted by the Remapper.
-              if (isModuleClass(tpe.typeSymbol)) None.success
-              else typer0(tpe).map { case (_ -> t, wit) => Some(p.Named(field.name, t)) }
-            case _ => ???
-          }
-        } yield sm
-
-      }
-      .map(p.StructDef(p.Sym(clsSym.fullName), clsTypeCtorNames(clsSym).map(p.Type.Var(_)), _, deriveParents(clsSym)))
-  }
 
   // Ctor rules
   //  isTypeParam  &&  isAbstractType => class C[A]
@@ -164,6 +164,7 @@ object Retyper {
         case _                  => ???
       }
 
+  @tailrec
   private def resolveClsFromSymbol(using
       q: Quoted
   )(clsSym: q.Symbol): Result[(p.Sym, List[String], q.Symbol, q.ClassKind)] =
@@ -191,12 +192,12 @@ object Retyper {
       case q.SuperType(thisTpe, superTpe) => resolveClsFromTpeRepr(superTpe)
       case tpe: q.NamedType =>
         tpe.classSymbol match {
-          case None                              => s"Named type is not a class: ${tpe}".fail
+          case None                              => s"Named type is not a class: $tpe".fail
           case Some(sym) if sym.name == "<root>" => resolveClsFromTpeRepr(tpe.qualifier) // discard root package
           case Some(sym)                         => resolveClsFromSymbol(sym)
         }
       case q.AppliedType(x, xs) => resolveClsFromTpeRepr(x)
-      case invalid              => s"Not a class TypeRepr: ${invalid} (repr=${Try(invalid.show)})".fail
+      case invalid              => s"Not a class TypeRepr: $invalid (repr=${Try(invalid.show)})".fail
     }
 
   private def liftClsToTpe(using
@@ -213,8 +214,8 @@ object Retyper {
       case (p.Sym(Symbols.Scala :+ "Double"), q.ClassKind.Class)  => p.Type.Float64
       case (p.Sym(Symbols.Scala :+ "Char"), q.ClassKind.Class)    => p.Type.IntU16
       // TODO type ctor args for now, need to work out type member refinements
-      case (sym, q.ClassKind.Class | q.ClassKind.Object) =>
-        p.Type.Struct(sym, tpeVars.map(p.Type.Var(_)))
+      case (cls, q.ClassKind.Class | q.ClassKind.Object) =>
+        p.Type.Struct(cls, tpeVars.map(p.Type.Var(_)))
     }
 
   def clsSymTyper0(using q: Quoted)(clsSym: q.Symbol): Result[p.Type] =
@@ -258,7 +259,7 @@ object Retyper {
           (receiverCtorTpes, wit2) <- repr match {
             case tr @ q.TermRef(_: q.NoPrefix, _) => // this is local function so no prefix
               for {
-                classSymbol <- owningClassSymbol(tr.termSymbol).failIfEmpty(s"No class for type ref ${tr}")
+                classSymbol <- owningClassSymbol(tr.termSymbol).failIfEmpty(s"No class for type ref $tr")
                 tpe         <- clsSymTyper0(classSymbol)
               } yield (tpe :: Nil) -> Map.empty
             case q.TermRef(receiverTpe, _) => // we have something concrete
@@ -313,7 +314,7 @@ object Retyper {
           (name, tpeVars, symbol, kind) <- resolveClsFromTpeRepr(tpeCtor) // type ctors must be a class
           (tpeCtorArgs, wit)            <- typer0N(args)
 
-          argAppliedSeqLikeTpe = q.TypeRepr.typeConstructorOf(classOf[scala.collection.mutable.Seq[?]]).appliedTo(args)
+          argAppliedSeqLikeTpe = q.TypeRepr.typeConstructorOf(classOf[mutable.Seq[?]]).appliedTo(args)
 
           retyped <- (name, kind, tpeCtorArgs) match {
             case (Symbols.ArrayMirror, q.ClassKind.Class, (_, comp: p.Type) :: Nil) =>
@@ -331,11 +332,11 @@ object Retyper {
                   (None -> p.Type.Exec(Nil, xs, rtn), wit).success
                 case _ => ???
               }
-            case (name, kind, ctorArgs) =>
+            case (clsName, _, clsCtorArgs) =>
               symbol.tree match {
                 case clsDef: q.ClassDef =>
                   val appliedTpe: p.Type.Struct =
-                    p.Type.Struct(name, ctorArgs.map(_._2))
+                    p.Type.Struct(clsName, clsCtorArgs.map(_._2))
                   (None -> appliedTpe, wit |+| Map(symbol -> Set(appliedTpe))).success
                 case _ => s"$symbol is not a ClassDef".fail
               }

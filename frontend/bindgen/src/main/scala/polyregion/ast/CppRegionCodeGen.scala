@@ -14,7 +14,7 @@ private[ast] object CppRegionCodeGen {
 
   private def templates(decl: p.FunctionDecl): String = {
     val names = decl.tpeVars.map(variable => s"class ${variable.name}") ++
-      decl.args.filter(isCallable).map(arg => s"class ${pascalCase(arg.named.symbol)}")
+      decl.args.filter(isCallable(_)).map(arg => s"class ${pascalCase(arg.named.symbol)}")
     if (names.isEmpty) "" else s"template <${names.mkString(", ")}>\n"
   }
 
@@ -38,7 +38,7 @@ private[ast] object CppRegionCodeGen {
       decl,
       decl.name.last,
       if (withContext) List(s"const Context &$ContextParameter") else Nil,
-      decl.args.map(parameter),
+      decl.args.map(parameter(_)),
       body
     )
   }
@@ -65,7 +65,7 @@ private[ast] object CppRegionCodeGen {
     val leading  = if (withContext) s"const Context &$ContextParameter, " else ""
     val context  = if (withContext) s"$ContextParameter, " else ""
     s"""template <class $name>
-       |inline void task(${leading}$name ${callable.named.symbol}) {
+       |inline void task($leading$name ${callable.named.symbol}) {
        |  ${decl.name.last}(${context}1, [=](std::int64_t) { return ${callable.named.symbol}(); });
        |}""".stripMargin
   }

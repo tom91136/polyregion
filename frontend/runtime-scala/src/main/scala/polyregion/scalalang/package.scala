@@ -17,7 +17,7 @@ private def residentOf(x: AnyRef): AnyRef = x match {
   case other        => other
 }
 
-private def buffersOf(xs: Seq[AnyRef]): Array[ByteBuffer] = xs.map(residentOf).toArray.map {
+private def buffersOf(xs: Seq[AnyRef]): Array[ByteBuffer] = xs.map(residentOf(_)).toArray.map {
   case b: ByteBuffer => b
   case other         => throw IllegalArgumentException(s"Expected a Buffer or a direct ByteBuffer, got $other")
 }
@@ -26,7 +26,7 @@ private def buffersOf(xs: Seq[AnyRef]): Array[ByteBuffer] = xs.map(residentOf).t
 // not tracked: a discrete device never sees them and the write-back overwrites them, on a shared address space they
 // alias the device copy
 extension (ctx: rt.Context) {
-  def resident[A](xs: AnyRef*)(body: => A): A = ctx.residentValue(xs.map(residentOf).toArray, _ => body)
+  def resident[A](xs: AnyRef*)(body: => A): A = ctx.residentValue(xs.map(residentOf(_)).toArray, _ => body)
 }
 
 @SuppressWarnings(Array("bonsai:duplicate-code"))

@@ -31,22 +31,24 @@ object PolyAstToExpr {
   import scala.quoted.*
 
   given SymToExpr: ToExpr[p.Sym] with {
-    def apply(x: p.Sym)(using Quotes) = '{ p.Sym(${ Expr(x.fqn) }) }
+    def apply(x: p.Sym)(using Quotes): Expr[p.Sym] = '{ p.Sym(${ Expr(x.fqn) }) }
   }
   given NamedToExpr: ToExpr[p.Named] with {
-    def apply(x: p.Named)(using Quotes) = '{ p.Named(${ Expr(x.symbol) }, ${ Expr(x.tpe) }) }
+    def apply(x: p.Named)(using Quotes): Expr[p.Named] = '{ p.Named(${ Expr(x.symbol) }, ${ Expr(x.tpe) }) }
   }
   given StructTypeToExpr: ToExpr[p.Type.Struct] with {
-    def apply(x: p.Type.Struct)(using Quotes) = '{
+    def apply(x: p.Type.Struct)(using Quotes): Expr[p.Type.Struct] = '{
       p.Type.Struct(${ Expr(x.name) }, ${ Expr(x.args) })
     }
   }
   given TypeVarToExpr: ToExpr[p.Type.Var] with {
-    def apply(x: p.Type.Var)(using Quotes) = '{ p.Type.Var(${ Expr(x.name) }, ${ Expr(x.exactSizeInBytes) }) }
+    def apply(x: p.Type.Var)(using Quotes): Expr[p.Type.Var] = '{
+      p.Type.Var(${ Expr(x.name) }, ${ Expr(x.exactSizeInBytes) })
+    }
   }
 
   given StructDefToExpr: ToExpr[p.StructDef] with {
-    def apply(x: p.StructDef)(using Quotes) = '{
+    def apply(x: p.StructDef)(using Quotes): Expr[p.StructDef] = '{
       p.StructDef(
         ${ Expr(x.name) },
         ${ Expr(x.tpeVars) },
@@ -57,7 +59,7 @@ object PolyAstToExpr {
   }
 
   given ArrayAttrToExpr: ToExpr[p.Type.Space] with {
-    def apply(x: p.Type.Space)(using Quotes) = x match {
+    def apply(x: p.Type.Space)(using Quotes): Expr[p.Type.Space] = x match {
       case p.Type.Space.Local    => '{ p.Type.Space.Local }
       case p.Type.Space.Global   => '{ p.Type.Space.Global }
       case p.Type.Space.Private  => '{ p.Type.Space.Private }
@@ -66,7 +68,7 @@ object PolyAstToExpr {
   }
 
   given TypeToExpr: ToExpr[p.Type] with {
-    def apply(x: p.Type)(using Quotes) = x match {
+    def apply(x: p.Type)(using Quotes): Expr[p.Type] = x match {
       case p.Type.Var(name, exactSizeInBytes) => '{ p.Type.Var(${ Expr(name) }, ${ Expr(exactSizeInBytes) }) }
       case p.Type.Float16                     => '{ p.Type.Float16 }
       case p.Type.Float32                     => '{ p.Type.Float32 }

@@ -30,7 +30,7 @@ object RefOutliner {
   )(sink: Log, term: q.Term) //
       : Result[(List[(q.Ident, q.Ref, q.Retyped)], q.ClsWitnesses)] = for {
 
-    log <- sink.subLog(s"Outline").success
+    log <- sink.subLog("Outline").success
 
     localDefs = q.collectTree(term) {
       case b: q.ValDef => b :: Nil
@@ -77,7 +77,7 @@ object RefOutliner {
           }
         case (_, (_, _, r)) =>
           // not recoverable, the API shape is different
-          q.report.errorAndAbort(s"Unexpected val (reference) kind while outlining", r.asExpr)
+          q.report.errorAndAbort("Unexpected val (reference) kind while outlining", r.asExpr)
       }
       .map((root, _, ref) => (root, ref))
 
@@ -141,13 +141,13 @@ object RefOutliner {
     }
 
     _ = log.info(
-      s"Typed",
+      "Typed",
       filteredTypedRefs.map { case (root, ref, value -> tpe) =>
         val sym = ref.symbol
-        s"${ref.show}(symbol=$sym, owner=${sym.owner}, root=${root}${
+        s"${ref.show}(symbol=$sym, owner=${sym.owner}, root=$root${
             if (root == ref) ";self"
             else ""
-          }) : ${tpe} = ${value}"
+          }) : $tpe = $value"
       }*
     )
 

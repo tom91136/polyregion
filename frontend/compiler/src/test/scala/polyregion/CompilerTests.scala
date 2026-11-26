@@ -67,7 +67,7 @@ object CompilerTests {
       }
 
     compiled.fold(
-      failed,
+      failed(_),
       v => {
         println(s"Log=${l.lines.size}")
         println(l.render(0).mkString("\n"))

@@ -119,7 +119,7 @@ private[ast] object CppInterfaceCodeGen {
     case p.Type.Var(name, _)      => identifier(name, "type variable")
     case p.Type.Struct(name, Nil) => s"::${name.fqn.map(identifier(_, "type")).mkString("::")}"
     case p.Type.Struct(name, args) =>
-      s"::${name.fqn.map(identifier(_, "type")).mkString("::")}<${args.map(tpe).mkString(", ")}>"
+      s"::${name.fqn.map(identifier(_, "type")).mkString("::")}<${args.map(tpe(_)).mkString(", ")}>"
     case p.Type.Ptr(comp, _)  => s"${tpe(comp)} *"
     case p.Type.Arr(_, _, _)  => fail("C++ array types require a parameter declarator")
     case p.Type.Nothing       => fail("PolyAST Nothing has no C++ interfaceDef projection")
@@ -172,10 +172,10 @@ private[ast] object CppInterfaceCodeGen {
     val template   = if (templates.nonEmpty) s"template <${templates.mkString(", ")}> //\n" else ""
     val contextArg = Option.when(withContext)(ContextParameter).toList
     val forwarded  = (decl.name.last :: (contextArg ++ decl.args.map(_.named.symbol))).mkString(", ")
-    val body = (decl.args.flatMap(callableCheck) :+ s"$implementationMacro($forwarded);")
+    val body = (decl.args.flatMap(callableCheck(_)) :+ s"$implementationMacro($forwarded);")
       .map(s => s"  $s")
       .mkString("\n")
-    val parameters = contextArg.map(name => s"void *$name") ++ decl.args.map(parameter)
+    val parameters = contextArg.map(name => s"void *$name") ++ decl.args.map(parameter(_))
     val markers =
       s"""$annotationMacro("${marker(interfaceDef, decl)}")""" +
         (if (withContext) s""" $annotationMacro("$ContextMarker")""" else "")

@@ -3,7 +3,15 @@ package polyregion.intrinsic
 import cats.syntax.all.*
 import polyregion.ast.PolyAST as p
 
-final case class Key(owner: String, name: String, descriptor: String) {
+object Key {
+  def parse(repr: String): Key = {
+    val open = repr.indexOf('(')
+    val dot  = repr.lastIndexOf('.', open)
+    Key(repr.substring(0, dot), repr.substring(dot + 1, open), repr.substring(open))
+  }
+}
+
+case class Key(owner: String, name: String, descriptor: String) {
   def repr: String = s"$owner.$name$descriptor"
 
   def parameters: Option[List[p.Type]] = Descriptor.parse(descriptor).map(_._1)
@@ -12,14 +20,6 @@ final case class Key(owner: String, name: String, descriptor: String) {
   def functionName: p.Sym = {
     val mangled = descriptor.collect { case c if c.isLetterOrDigit => c; case ')' => '_' }
     p.Sym(owner.split('/').toList :+ s"${name}_$mangled")
-  }
-}
-
-object Key {
-  def parse(repr: String): Key = {
-    val open = repr.indexOf('(')
-    val dot  = repr.lastIndexOf('.', open)
-    Key(repr.substring(0, dot), repr.substring(dot + 1, open), repr.substring(open))
   }
 }
 
@@ -43,14 +43,14 @@ object Descriptor {
   def parse(descriptor: String): Option[(List[p.Type], p.Type)] =
     descriptor.indexOf(')') match {
       case close if descriptor.startsWith("(") && close > 0 && close == descriptor.length - 2 =>
-        val args = descriptor.substring(1, close).toList.map(tpe)
+        val args = descriptor.substring(1, close).toList.map(tpe(_))
         tpe(descriptor.last).filter(_ => args.forall(_.exists(_ != p.Type.Unit0))).map(args.flatten -> _)
       case _ => None
     }
 
   def render(args: List[p.Type], rtn: p.Type): Option[String] =
     for {
-      as <- args.traverse(letter)
+      as <- args.traverse(letter(_))
       r  <- letter(rtn)
     } yield s"(${as.mkString})$r"
 }

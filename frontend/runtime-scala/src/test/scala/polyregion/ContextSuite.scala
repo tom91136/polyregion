@@ -235,7 +235,7 @@ class ContextSuite extends munit.FunSuite {
           "polyregion.RefusalProbe",
           Map("REFUSAL_REFUSE" -> images.head.toString, "REFUSAL_USABLE" -> images(1).toString)
         )
-      finally images.foreach(Files.deleteIfExists)
+      finally images.foreach(Files.deleteIfExists(_))
     assertEquals(code, 0, output)
     output
   }

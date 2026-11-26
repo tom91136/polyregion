@@ -1743,21 +1743,27 @@ object TreeRemapper {
   }
 
   // keep an object element as an lvalue path: Index would copy it before the callee takes its address
+  @tailrec
   private def callArg(scope: Scope, buf: mutable.ListBuffer[p.Stmt], a: ExpressionTree): Result[p.Expr] =
     a match {
       case par: ParenthesizedTree => callArg(scope, buf, par.getExpression)
       case aa: ArrayAccessTree =>
         JavaTyper.typer(jcType(aa)).flatMap {
-          case _: p.Type.Struct => selectPath(scope, buf, aa).map(p.Expr.Alias(_))
-          case _                => mapExpr(scope, buf, a)
+          case p.Type.Struct(_, _) => selectPath(scope, buf, aa).map(p.Expr.Alias(_))
+          case _                   => mapExpr(scope, buf, a)
         }
       case _ => mapExpr(scope, buf, a)
     }
 
+  @tailrec
   private def objectElementArg(a: ExpressionTree): Boolean = a match {
     case par: ParenthesizedTree => objectElementArg(par.getExpression)
-    case aa: ArrayAccessTree    => JavaTyper.typer(jcType(aa)).exists(_.isInstanceOf[p.Type.Struct])
-    case _                      => false
+    case aa: ArrayAccessTree =>
+      JavaTyper.typer(jcType(aa)).exists {
+        case p.Type.Struct(_, _) => true
+        case _                   => false
+      }
+    case _ => false
   }
 
   private def hasInvocation(t: Tree): Boolean = {
@@ -1785,7 +1791,7 @@ object TreeRemapper {
       _ <-
         if (
           argTrees.zipWithIndex.exists { case (a, i) =>
-            hasInvocation(a) && argTrees.take(i).exists(objectElementArg)
+            hasInvocation(a) && argTrees.take(i).exists(objectElementArg(_))
           }
         )
           "an object element followed by a call argument would change the element before it is passed".fail

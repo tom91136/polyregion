@@ -27,7 +27,7 @@ private[polyregion] object CodeGen {
     def tpeRepr(t: CppType): String = {
       val args = t.ctors match {
         case Nil => ""
-        case xs  => xs.map(tpeRepr).mkString("<", ",", ">")
+        case xs  => xs.map(tpeRepr(_)).mkString("<", ",", ">")
       }
       s"${t.namespace.mkString("::")}::${t.name}/${t.kind}$args"
     }
@@ -35,18 +35,18 @@ private[polyregion] object CodeGen {
       val name    = (n.tpe.namespace :+ n.tpe.name).mkString("::")
       val parent  = n.parentTpe.fold("")((p, _) => tpeRepr(p))
       val members = n.members.map((mn, mt) => s"$mn:${tpeRepr(mt)}").mkString(",")
-      val vars    = n.variants.map(go).mkString(";")
+      val vars    = n.variants.map(go(_)).mkString(";")
       s"$name/${n.tpe.kind}<$parent>[$members]{$vars}"
     }
-    nodes.map(go).mkString("\n")
+    nodes.map(go(_)).mkString("\n")
   }
 
   private[ast] def generatedNameCollisions(
       nodes: List[StructNode],
       roots: List[CppMsgPackCodecGen.Root]
   ): List[String] = {
-    def flatten(node: StructNode): List[StructNode] = node :: node.variants.flatMap(flatten)
-    val flattened                                   = nodes.flatMap(flatten)
+    def flatten(node: StructNode): List[StructNode] = node :: node.variants.flatMap(flatten(_))
+    val flattened                                   = nodes.flatMap(flatten(_))
     val typeCollisions = flattened
       .groupBy(node => (node.tpe.namespace, node.tpe.name))
       .collect {
@@ -146,7 +146,7 @@ private[polyregion] object CodeGen {
     val registerNativeHeaders = registerNatives.map(_._2).mkString("\n")
 
     val AdtHash = md5(header + impl + registerNativeHeaders)
-    println(s"MD5=${AdtHash}")
+    println(s"MD5=$AdtHash")
     println(s"Generated ADT=${(header + impl).count(_ == '\n')} lines")
 
     val target = Paths.get("../native/bindings/jvm/generated/").toAbsolutePath.normalize
@@ -404,7 +404,7 @@ private[polyregion] object CodeGen {
     println(
       s"Generated ${(adtHeader + adtImpl + jsonCodecHeader + jsonCodecImpl + reprHeader + reprImpl).count(_ == '\n')} lines"
     )
-    println(s"MD5=${adtHash}")
+    println(s"MD5=$adtHash")
 
     (programHash, packageHash) -> (() => {
       val target = Paths.get("../native/polyast/generated/").toAbsolutePath.normalize

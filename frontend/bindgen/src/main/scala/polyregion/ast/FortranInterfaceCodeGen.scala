@@ -19,7 +19,7 @@ private[ast] object FortranInterfaceCodeGen {
     case p.Type.Var(_, _) | p.Type.Struct(_, _) => true
     case p.Type.Ptr(comp, _)                    => erased(comp)
     case p.Type.Arr(comp, _, _)                 => erased(comp)
-    case p.Type.Exec(_, args, rtn)              => args.exists(erased) || erased(rtn)
+    case p.Type.Exec(_, args, rtn)              => args.exists(erased(_)) || erased(rtn)
     case _                                      => false
   }
 

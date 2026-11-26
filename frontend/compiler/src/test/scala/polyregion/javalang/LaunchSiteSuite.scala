@@ -52,7 +52,7 @@ class LaunchSiteSuite extends munit.FunSuite {
   }
 
   test("region sugar inside an offload region is a compile error naming the call") {
-    val errors = diagnostics(s"""package diag;
+    val errors = diagnostics("""package diag;
                                 |
                                 |import polyregion.javalang.LaunchSugar;
                                 |import polyregion.javalang.Runtime;

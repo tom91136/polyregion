@@ -24,6 +24,7 @@ object Compiler {
       val annotationType = annotation.tpe
       if (annotationType.typeSymbol.fullName != "scala.annotation.compileTimeOnly") None
       else {
+        @tailrec
         def arguments(term: Term): List[Term] = term match {
           case Apply(_, args)           => args
           case Inlined(_, _, expansion) => arguments(expansion)
@@ -304,7 +305,7 @@ object Compiler {
 
                             originalFnOwnerStructDef <- structDef0(originalFnOwner)
                               .adaptError(e =>
-                                CompilerException(s"Cannot resolve struct def for owner of function ${defDef}", e)
+                                CompilerException(s"Cannot resolve struct def for owner of function $defDef", e)
                               )
                             // _ <- if (clsDeps != Set(originalFnOwnerStructDef)) s"Bad clsDep (${clsDeps.map(_.repr)}.contains(${originalFnOwnerStructDef.repr}) == false)".fail else ().success
                           } yield (
@@ -313,14 +314,14 @@ object Compiler {
                             clsDeps ++ clsDepss,
                             moduleSymDepss
                           )
-                        case xs => // We found multiple ambiguous replacements, signal error
-                          s"Ambiguous replacement for ${target.repr}, the following replacements all match the signature:\n${xs
+                        case ambiguous => // We found multiple ambiguous replacements, signal error
+                          s"Ambiguous replacement for ${target.repr}, the following replacements all match the signature:\n${ambiguous
                               .map("\t" + _._1.repr)
                               .mkString("\n")}".fail
                       }
                     }
-                  case xs =>
-                    s"Ambiguous overload for ${target.repr}, the following existing resolved function all match the signature:\n${xs
+                  case overloads =>
+                    s"Ambiguous overload for ${target.repr}, the following existing resolved function all match the signature:\n${overloads
                         .map("\t" + _._1.repr)
                         .mkString("\n")}".fail
                 }
@@ -386,7 +387,7 @@ object Compiler {
 
       owningSymbol <- Retyper
         .owningClassSymbol(symbol)
-        .failIfEmpty(s"${symbol} does not have an owning class symbol")
+        .failIfEmpty(s"$symbol does not have an owning class symbol")
       owningClass <- Retyper.clsSymTyper0(owningSymbol)
       _ = log.info(s"Method owner: $owningClass")
       (receiver, receiverTpeVars) <- Remapper.receiverOf(owningClass)
@@ -451,8 +452,7 @@ object Compiler {
       intrinsify: Boolean = true
   ): Result[(List[p.Stmt], p.Type, q.Dependencies, Option[(q.ClassDef, p.Type.Struct)])] = for {
     log <- sink.subLog {
-      val label = scala.util
-        .Try(term.pos)
+      val label = Try(term.pos)
         .map(pos => s"${pos.sourceFile.name}:${pos.startLine}~${pos.endLine}")
         .getOrElse("<no pos>")
       s"Compile term: $label"
@@ -496,7 +496,7 @@ object Compiler {
       deps: q.Dependencies
   )(clsLut: Map[p.Sym, p.StructDef]): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol])] =
     for {
-      log <- sink.subLog(s"Compile dependent structs & apply replacements").success
+      log <- sink.subLog("Compile dependent structs & apply replacements").success
       (replacedClasses, classes) <- deps.classes.toList.partitionEitherM { case (clsSym, tpeAps) =>
         findMatchingClassInHierarchy(clsSym, clsLut) match {
           case Some(x) => Left(tpeAps -> x).success
@@ -844,7 +844,7 @@ object Compiler {
     // For defdef symbols defined inside the macro, symbol.tree will be EmptyTree, so we associate it up front.
 
     _ = log.info("Expr Fn", exprFn.repr)
-    _ = log.info("symbolToMacroDefinedDefDefs", symbolToMacroDefinedDefDefs.map((k, v) => s"${k} => ${v.show}").toList*)
+    _ = log.info("symbolToMacroDefinedDefDefs", symbolToMacroDefinedDefDefs.map((k, v) => s"$k => ${v.show}").toList*)
     _ = log.info(
       "External captures",
       capturedNames.map { (n, r) =>
@@ -948,7 +948,7 @@ object Compiler {
         val classSyntheticName = s"${c.fullName}_${System.identityHashCode(c).toHexString}"
         Try(c.tree).toOption.collect { case cd: q.ClassDef => cd }.toList.flatMap { cd =>
           cd.body.collect { case dd: q.DefDef =>
-            dd.symbol -> p.Sym(s"${classSyntheticName}.${dd.name}")
+            dd.symbol -> p.Sym(s"$classSyntheticName.${dd.name}")
           }
         }
       }.toMap
@@ -987,7 +987,7 @@ object Compiler {
         fpMode = p.Function.FpMode.Relaxed,
         convention = p.CallConvention.RegularCall
       )
-      log.info(s"Abstract (trait function)", sig.repr)
+      log.info("Abstract (trait function)", sig.repr)
       fn
     })
 
@@ -1101,7 +1101,7 @@ object Compiler {
     unoptLog <- log.subLog("Unopt").success
     _ = unoptLog.info(s"Structures = ${unopt.defs.size}", unopt.defs.map(_.repr)*)
     _ = unoptLog.info(s"Functions  = ${unopt.functions.size}", unopt.functions.map(_.repr)*)
-    _ = unoptLog.info(s"Entry", unopt.entry.fold("<none>")(_.repr))
+    _ = unoptLog.info("Entry", unopt.entry.fold("<none>")(_.repr))
 
     // verify before optimisation
     unoptVerification <- Verify(unopt, unoptLog, verifyFunction = false).success
@@ -1133,7 +1133,7 @@ object Compiler {
 
     _ = optLog.info(s"Structures = ${opt.defs.size}", opt.defs.map(_.repr)*)
     _ = optLog.info(s"Functions  = ${opt.functions.size}", opt.functions.map(_.repr)*)
-    _ = optLog.info(s"Entry", opt.entry.fold("<none>")(_.repr))
+    _ = optLog.info("Entry", opt.entry.fold("<none>")(_.repr))
 
     _ = logVerifier(optLog, optVerification)
     _ <- failIfVerificationErrors("Opt", optVerification)
@@ -1141,7 +1141,7 @@ object Compiler {
     capturedNameTable = capturedNames.map((name, ref) => name.symbol -> (name.tpe, ref)).toMap
     finalEntry <- opt.entry.failIfEmpty("compiler optimisation removed the program entry")
     captured <- (finalEntry.moduleCaptures ++ finalEntry.termCaptures).traverse { n =>
-      // Struct type of symbols may have been modified through specialisation so we just validate whether it's still a struct for now
+      // Struct type of symbols may have been modified through specialisation, so validate that it is still a struct
       capturedNameTable.get(n.named.symbol) match {
         case None => (n -> captureNameToModuleRefTable(n.named.symbol)).success
         case Some((tpe, ref)) if tpe.kind == n.named.tpe.kind => (n -> ref).success
@@ -1151,11 +1151,11 @@ object Compiler {
     }
 
     _ = log.info(
-      s"Final captures",
+      "Final captures",
       captured.map((name, ref) => s"${name.repr} <== ${ref.symbol}: ${ref.tpe.widenTermRefByName.show}")*
     )
     _ = log.info(
-      s"Final name references (monomorphic -> polymorphic)",
+      "Final name references (monomorphic -> polymorphic)",
       monomorphicToPolymorphicSym.map((m, p) => s"$m => $p").toList*
     )
 

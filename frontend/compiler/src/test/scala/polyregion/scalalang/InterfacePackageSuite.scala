@@ -4,7 +4,6 @@ import polyregion.ast.PolyAST as p
 import polyregion.ast.given
 
 import java.nio.file.{Files, Path, Paths}
-import java.util.Comparator
 
 class InterfacePackageSuite extends munit.FunSuite {
 
@@ -20,7 +19,7 @@ class InterfacePackageSuite extends munit.FunSuite {
 
   private def deleteTree(root: Path): Unit = {
     val paths = Files.walk(root)
-    try paths.sorted(Comparator.reverseOrder[Path]()).forEach(path => Files.delete(path))
+    try paths.sorted(java.util.Comparator.reverseOrder[Path]()).forEach(path => Files.delete(path))
     finally paths.close()
   }
 
@@ -59,7 +58,7 @@ class InterfacePackageSuite extends munit.FunSuite {
 
   test("the dist writes POLYPKG4 archives") {
     val magic = Files.newInputStream(Paths.get(libraryPath.get).resolve("spectra").resolve("lib.polyast"))
-    try assertEquals(new String(magic.readNBytes(8), "US-ASCII"), "POLYPKG4")
+    try assertEquals(String(magic.readNBytes(8), "US-ASCII"), "POLYPKG4")
     finally magic.close()
   }
 
@@ -121,13 +120,13 @@ class InterfacePackageSuite extends munit.FunSuite {
   test("reject a package that two configured roots both provide") {
     val roots = List(Files.createTempDirectory("polyregion-roots"), Files.createTempDirectory("polyregion-roots"))
     try {
-      roots.foreach(copySpectra)
+      roots.foreach(copySpectra(_))
       val error = InterfaceResolver
         .loadPackage("spectra", roots.mkString(java.io.File.pathSeparator), Set.empty)
         .left
         .getOrElse(fail("expected an error"))
       assert(error.exists(_.contains("ambiguous across 2 package roots")), error.toString)
-    } finally roots.foreach(deleteTree)
+    } finally roots.foreach(deleteTree(_))
   }
 
   test("report a missing package") {

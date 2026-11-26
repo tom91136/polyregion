@@ -132,7 +132,7 @@ object LaunchSites {
             if (name == ContextType) Kind.Context.success
             else if (JavaTyper.reflectedArray(declared))
               declared.getTypeArguments.asScala.headOption
-                .flatMap(elementPrim)
+                .flatMap(elementPrim(_))
                 .map(Kind.Collection(_))
                 .toRight(unsupported)
             else
@@ -354,7 +354,7 @@ object LaunchSites {
           val paramTypes = impl.`type`.getParameterTypes.asScala.toList.take(captured) ++
             List.fill(rank)(longTpe) ++ List(longTpe)
           val resultType = impl.getReturnType
-          val wrapperType = new JType.MethodType(
+          val wrapperType = JType.MethodType(
             JList.from(paramTypes.asJava),
             resultType,
             JList.nil[JType](),
@@ -386,7 +386,7 @@ object LaunchSites {
             }
             axis.modulus.fold(quot)(extent => binary(JCTree.Tag.MOD, quot, ident(captured + extent)))
           }
-          val arguments = params.indices.take(captured).map(ident).toList ++ indices
+          val arguments = params.indices.take(captured).map(ident(_)).toList ++ indices
           val call      = make.App(make.QualIdent(impl), JList.from(arguments.asJava))
           val stmt =
             if (resultType.getKind == TypeKind.VOID) make.Exec(call) else make.Return(call)

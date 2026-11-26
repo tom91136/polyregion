@@ -11,7 +11,7 @@ import scala.reflect.ClassTag
 class JvmExactSuite extends BaseSuite {
 
   private inline def testExpr[A <: AnyVal](inline r: A)(using C: ClassTag[A]) = if (Toggles.JvmExactSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
+    test(s"${C.runtimeClass}=${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
   {

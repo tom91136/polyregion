@@ -3,8 +3,6 @@ package polyregion.ast
 import polyregion.ast.Traversal.*
 import polyregion.ast.{PolyAST as p, given}
 
-import scala.collection.mutable
-
 private[polyregion] object PackageLinker {
 
   private def symbol(name: p.Sym): String = name.fqn.mkString(".")

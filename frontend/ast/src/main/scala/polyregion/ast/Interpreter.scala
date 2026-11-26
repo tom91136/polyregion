@@ -366,7 +366,7 @@ object Interpreter {
                 val adjusted = (from.comp, to.comp) match {
                   case (p.Type.Nothing, _) if from.space == p.Type.Space.Constant => 0L
                   case (_, p.Type.Unit0)                                          => source
-                  case (a: p.Type.Struct, z: p.Type.Struct) if source == 0        => 0L
+                  case (p.Type.Struct(_, _), p.Type.Struct(_, _)) if source == 0  => 0L
                   case (a: p.Type.Struct, z: p.Type.Struct)                       => project(source, a, z)
                   case _ => sys.error(s"invalid pointer catch $from -> $to")
                 }

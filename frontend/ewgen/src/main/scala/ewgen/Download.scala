@@ -66,7 +66,7 @@ object Download {
               Files.createSymbolicLink(out, Path.of(entry.getLinkName))
             } else if (entry.isFile) {
               Files.createDirectories(out.getParent)
-              Using.resource(Files.newOutputStream(out))(tar.transferTo)
+              Using.resource(Files.newOutputStream(out))(tar.transferTo(_))
             }
           }
         }
@@ -94,7 +94,7 @@ object Download {
           .asScala
           .toVector
           .sortBy(_.getNameCount)(using Ordering.Int.reverse)
-          .foreach(Files.deleteIfExists)
+          .foreach(Files.deleteIfExists(_))
       }
 
   def extract(archive: Path, destDir: Path, stripComponents: Int): Unit = {

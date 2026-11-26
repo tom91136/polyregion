@@ -2,25 +2,14 @@ package polyregion.scalalang
 
 import polyregion.jvm.runtime as rt
 
-import java.util.Objects
 import java.util.concurrent.atomic.AtomicLong
 import java.{lang as jl, nio}
+import scala.collection.Seq
 import scala.collection.immutable.NumericRange
 import scala.collection.mutable
 import scala.compiletime.*
 import scala.math.Integral
 import scala.reflect.ClassTag
-
-sealed trait Buffer[A] extends mutable.IndexedSeq[A] {
-  def name: String
-  def buffer: nio.Buffer
-  def backing: nio.ByteBuffer
-  def putAll(xs: A*): this.type
-  def copyToArray: Array[A]
-  def reflected: rt.ReflectedArray = null
-  protected def checkOpen(): Unit  = if (reflected != null) reflected.requireOpen()
-  override def toString: String    = s"Buffer[$name](${mkString(", ")})"
-}
 
 object Buffer {
 
@@ -28,7 +17,7 @@ object Buffer {
       inline buffer: B,
       inline f: (B, Array[A]) => Unit,
       inline g: B => Array[A]
-  ) = if (buffer.hasArray) g(buffer) else { val xs = new Array[A](buffer.capacity); f(buffer, xs); xs }
+  ) = if (buffer.hasArray) g(buffer) else { val xs = Array.ofDim[A](buffer.capacity); f(buffer, xs); xs }
 
   private inline def updateAll[A, B <: Buffer[A]](inline buffer: B, inline xs: A*) = {
     var i = 0
@@ -64,13 +53,13 @@ object Buffer {
   }
   class DoubleBuffer(val backing: nio.ByteBuffer, val buffer: nio.DoubleBuffer, val id: Long) //
       extends Buffer[Double] {
-    override val name                                 = "Double"
+    override val name: String                         = "Double"
     override def update(idx: Int, elem: Double): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Double                = { checkOpen(); buffer.get(i) }
     override def length: Int                          = buffer.capacity()
     override def putAll(xs: Double*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Double]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                      = Objects.hashCode(id)
+    override def hashCode(): Int                      = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: DoubleBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                  => false
@@ -82,13 +71,13 @@ object Buffer {
   }
   class FloatBuffer(val backing: nio.ByteBuffer, val buffer: nio.FloatBuffer, val id: Long) //
       extends Buffer[Float] {
-    override val name                                = "Float"
+    override val name: String                        = "Float"
     override def update(idx: Int, elem: Float): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Float                = { checkOpen(); buffer.get(i) }
     override def length: Int                         = buffer.capacity()
     override def putAll(xs: Float*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Float]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                     = Objects.hashCode(id)
+    override def hashCode(): Int                     = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: FloatBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                 => false
@@ -100,13 +89,13 @@ object Buffer {
   }
   class LongBuffer(val backing: nio.ByteBuffer, val buffer: nio.LongBuffer, val id: Long) //
       extends Buffer[Long] {
-    override val name                               = "Long"
+    override val name: String                       = "Long"
     override def update(idx: Int, elem: Long): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Long                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Long*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Long]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                    = Objects.hashCode(id)
+    override def hashCode(): Int                    = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: LongBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
@@ -118,13 +107,13 @@ object Buffer {
   }
   class IntBuffer(val backing: nio.ByteBuffer, val buffer: nio.IntBuffer, val id: Long) //
       extends Buffer[Int] {
-    override val name                              = "Int"
+    override val name: String                      = "Int"
     override def update(idx: Int, elem: Int): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Int                = { checkOpen(); buffer.get(i) }
     override def length: Int                       = buffer.capacity()
     override def putAll(xs: Int*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Int]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                   = Objects.hashCode(id)
+    override def hashCode(): Int                   = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: IntBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _               => false
@@ -136,13 +125,13 @@ object Buffer {
   }
   class ShortBuffer(val backing: nio.ByteBuffer, val buffer: nio.ShortBuffer, val id: Long) //
       extends Buffer[Short] {
-    override val name                                = "Short"
+    override val name: String                        = "Short"
     override def update(idx: Int, elem: Short): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Short                = { checkOpen(); buffer.get(i) }
     override def length: Int                         = buffer.capacity()
     override def putAll(xs: Short*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Short]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                     = Objects.hashCode(id)
+    override def hashCode(): Int                     = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: ShortBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                 => false
@@ -155,13 +144,13 @@ object Buffer {
   }
   class ByteBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Byte] {
-    override val name                               = "Byte"
+    override val name: String                       = "Byte"
     override def update(idx: Int, elem: Byte): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Byte                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Byte*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Byte]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                    = Objects.hashCode(id)
+    override def hashCode(): Int                    = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: ByteBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
@@ -174,13 +163,13 @@ object Buffer {
   }
   class CharBuffer(val backing: nio.ByteBuffer, val buffer: nio.CharBuffer, val id: Long) //
       extends Buffer[Char] {
-    override val name                               = "Char"
+    override val name: String                       = "Char"
     override def update(idx: Int, elem: Char): Unit = { checkOpen(); buffer.put(idx, elem) }
     override def apply(i: Int): Char                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Char*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Char]           = drainArray(buffer, _.get(_), _.array)
-    override def hashCode(): Int                    = Objects.hashCode(id)
+    override def hashCode(): Int                    = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: CharBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
@@ -193,13 +182,13 @@ object Buffer {
   }
   class BoolBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Boolean] {
-    override val name                                  = "Boolean"
+    override val name: String                          = "Boolean"
     override def update(idx: Int, elem: Boolean): Unit = { checkOpen(); buffer.put(idx, (if (elem) 1 else 0).toByte) }
     override def apply(i: Int): Boolean                = { checkOpen(); buffer.get(i) != 0 }
     override def length: Int                           = buffer.capacity()
     override def putAll(xs: Boolean*): this.type       = updateAll(this, xs*)
     override def copyToArray: Array[Boolean]           = this.toArray
-    override def hashCode(): Int                       = Objects.hashCode(id)
+    override def hashCode(): Int                       = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: BoolBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
@@ -211,13 +200,13 @@ object Buffer {
   }
   class UnitBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Unit] {
-    override val name                               = "Unit"
+    override val name: String                       = "Unit"
     override def update(idx: Int, elem: Unit): Unit = { checkOpen(); buffer.put(idx, 0.toByte) }
     override def apply(i: Int): Unit                = { checkOpen(); buffer.get(i); () }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Unit*): this.type       = updateAll(this, xs*)
     override def copyToArray: Array[Unit]           = this.toArray
-    override def hashCode(): Int                    = Objects.hashCode(id)
+    override def hashCode(): Int                    = java.util.Objects.hashCode(id)
     override def equals(other: Any): Boolean = other match {
       case that: UnitBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
@@ -273,7 +262,7 @@ object Buffer {
 
   inline def apply[A](ys: A*): Buffer[A] = ofDim[A](ys.size).putAll(ys*)
   inline def empty[A]: Buffer[A]         = ofDim[A](0)
-  inline def from[A](ys: scala.collection.Seq[A]): Buffer[A] =
+  inline def from[A](ys: Seq[A]): Buffer[A] =
     eachN(ys.size, ofDim[A](ys.size))((xs, i) => xs(i) = ys(i))
   inline def fill[A](n: Int)(a: => A): Buffer[A] =
     eachN(n, ofDim[A](n))((xs, i) => xs(i) = a)
@@ -286,4 +275,15 @@ object Buffer {
   }
   inline def range[A](using inline num: Integral[A])(start: A, end: A): Buffer[A] = range[A](start, end, num.one)
 
+}
+
+sealed trait Buffer[A] extends mutable.IndexedSeq[A] {
+  def name: String
+  def buffer: nio.Buffer
+  def backing: nio.ByteBuffer
+  def putAll(xs: A*): this.type
+  def copyToArray: Array[A]
+  def reflected: rt.ReflectedArray = null
+  protected def checkOpen(): Unit  = if (reflected != null) reflected.requireOpen()
+  override def toString: String    = s"Buffer[$name](${mkString(", ")})"
 }
