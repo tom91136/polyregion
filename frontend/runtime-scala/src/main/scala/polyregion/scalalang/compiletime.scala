@@ -425,7 +425,8 @@ object compiletime {
 
         lazy val modules = $modulesExpr
 
-        var marshal: Marshal = null
+        var marshal: Marshal            = null
+        var residents: Residents.Launch = null
 
         val outcome: Either[Throwable, Unit] =
           try {
@@ -515,11 +516,12 @@ object compiletime {
                           ${ candidateTagsExpr }.foreach { case (className, tag) =>
                             twins.addTag(className, tag)
                           }
+                          residents = Residents.launch($ctx)
                           marshal = Marshal(
                             $ctx.queue,
                             twins,
                             Platforms.directBufferFromPointer(_, _),
-                            (root: AnyRef) => Residents.pointerOf($ctx, root)
+                            residents.residentPointer
                           )
                           val fnValues =
                             ByteBuffer
@@ -542,6 +544,7 @@ object compiletime {
                             )
                           )
                           marshal.settle()
+                          residents.read()
                           if (sys.env.contains(Env.PolyregionDebug))
                             println("Kernel completed, tid=" + Thread.currentThread.getId + " cb=" + cb_)
                           Right(())
@@ -561,6 +564,7 @@ object compiletime {
             if (marshal != null) marshal.close()
             Right(())
           } catch { case e: Throwable => Left(e) }
+          finally if (residents != null) residents.fence()
 
         cb_((outcome, released) match {
           case (Left(failure), Left(closing)) => failure.addSuppressed(closing); outcome

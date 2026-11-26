@@ -146,7 +146,8 @@ public class HostArray<A> implements ReflectedArray, AutoCloseable {
     return new DoubleHostArray(context, length);
   }
 
-  private void requireOpen() {
+  @Override
+  public void requireOpen() {
     if (state.freed.get()) throw new IllegalStateException("HostArray is closed");
   }
 
@@ -160,6 +161,12 @@ public class HostArray<A> implements ReflectedArray, AutoCloseable {
   public long bytes() {
     requireOpen();
     return state.bytes;
+  }
+
+  /** A native-order view of the whole logical block, for collection wrappers on the host. */
+  public ByteBuffer view() {
+    requireOpen();
+    return view.duplicate().order(ByteOrder.nativeOrder());
   }
 
   /** True where residency uses eager copies instead of guarded pages. */

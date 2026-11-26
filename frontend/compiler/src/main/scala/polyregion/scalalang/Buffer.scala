@@ -1,5 +1,7 @@
 package polyregion.scalalang
 
+import polyregion.jvm.runtime as rt
+
 import java.util.Objects
 import java.util.concurrent.atomic.AtomicLong
 import java.{lang as jl, nio}
@@ -15,7 +17,9 @@ sealed trait Buffer[A] extends mutable.IndexedSeq[A] {
   def backing: nio.ByteBuffer
   def putAll(xs: A*): this.type
   def copyToArray: Array[A]
-  override def toString: String = s"Buffer[$name](${mkString(", ")})"
+  def reflected: rt.ReflectedArray = null
+  protected def checkOpen(): Unit  = if (reflected != null) reflected.requireOpen()
+  override def toString: String    = s"Buffer[$name](${mkString(", ")})"
 }
 
 object Buffer {
@@ -61,8 +65,8 @@ object Buffer {
   class DoubleBuffer(val backing: nio.ByteBuffer, val buffer: nio.DoubleBuffer, val id: Long) //
       extends Buffer[Double] {
     override val name                                 = "Double"
-    override def update(idx: Int, elem: Double): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Double                = buffer.get(i)
+    override def update(idx: Int, elem: Double): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Double                = { checkOpen(); buffer.get(i) }
     override def length: Int                          = buffer.capacity()
     override def putAll(xs: Double*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Double]           = drainArray(buffer, _.get(_), _.array)
@@ -79,8 +83,8 @@ object Buffer {
   class FloatBuffer(val backing: nio.ByteBuffer, val buffer: nio.FloatBuffer, val id: Long) //
       extends Buffer[Float] {
     override val name                                = "Float"
-    override def update(idx: Int, elem: Float): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Float                = buffer.get(i)
+    override def update(idx: Int, elem: Float): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Float                = { checkOpen(); buffer.get(i) }
     override def length: Int                         = buffer.capacity()
     override def putAll(xs: Float*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Float]           = drainArray(buffer, _.get(_), _.array)
@@ -97,8 +101,8 @@ object Buffer {
   class LongBuffer(val backing: nio.ByteBuffer, val buffer: nio.LongBuffer, val id: Long) //
       extends Buffer[Long] {
     override val name                               = "Long"
-    override def update(idx: Int, elem: Long): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Long                = buffer.get(i)
+    override def update(idx: Int, elem: Long): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Long                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Long*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Long]           = drainArray(buffer, _.get(_), _.array)
@@ -115,8 +119,8 @@ object Buffer {
   class IntBuffer(val backing: nio.ByteBuffer, val buffer: nio.IntBuffer, val id: Long) //
       extends Buffer[Int] {
     override val name                              = "Int"
-    override def update(idx: Int, elem: Int): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Int                = buffer.get(i)
+    override def update(idx: Int, elem: Int): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Int                = { checkOpen(); buffer.get(i) }
     override def length: Int                       = buffer.capacity()
     override def putAll(xs: Int*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Int]           = drainArray(buffer, _.get(_), _.array)
@@ -133,8 +137,8 @@ object Buffer {
   class ShortBuffer(val backing: nio.ByteBuffer, val buffer: nio.ShortBuffer, val id: Long) //
       extends Buffer[Short] {
     override val name                                = "Short"
-    override def update(idx: Int, elem: Short): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Short                = buffer.get(i)
+    override def update(idx: Int, elem: Short): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Short                = { checkOpen(); buffer.get(i) }
     override def length: Int                         = buffer.capacity()
     override def putAll(xs: Short*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Short]           = drainArray(buffer, _.get(_), _.array)
@@ -152,8 +156,8 @@ object Buffer {
   class ByteBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Byte] {
     override val name                               = "Byte"
-    override def update(idx: Int, elem: Byte): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Byte                = buffer.get(i)
+    override def update(idx: Int, elem: Byte): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Byte                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Byte*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Byte]           = drainArray(buffer, _.get(_), _.array)
@@ -171,8 +175,8 @@ object Buffer {
   class CharBuffer(val backing: nio.ByteBuffer, val buffer: nio.CharBuffer, val id: Long) //
       extends Buffer[Char] {
     override val name                               = "Char"
-    override def update(idx: Int, elem: Char): Unit = buffer.put(idx, elem)
-    override def apply(i: Int): Char                = buffer.get(i)
+    override def update(idx: Int, elem: Char): Unit = { checkOpen(); buffer.put(idx, elem) }
+    override def apply(i: Int): Char                = { checkOpen(); buffer.get(i) }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Char*): this.type       = { buffer.put(xs.toArray); this }
     override def copyToArray: Array[Char]           = drainArray(buffer, _.get(_), _.array)
@@ -190,8 +194,8 @@ object Buffer {
   class BoolBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Boolean] {
     override val name                                  = "Boolean"
-    override def update(idx: Int, elem: Boolean): Unit = buffer.put(idx, (if (elem) 1 else 0).toByte)
-    override def apply(i: Int): Boolean                = buffer.get(i) != 0
+    override def update(idx: Int, elem: Boolean): Unit = { checkOpen(); buffer.put(idx, (if (elem) 1 else 0).toByte) }
+    override def apply(i: Int): Boolean                = { checkOpen(); buffer.get(i) != 0 }
     override def length: Int                           = buffer.capacity()
     override def putAll(xs: Boolean*): this.type       = updateAll(this, xs*)
     override def copyToArray: Array[Boolean]           = this.toArray
@@ -208,8 +212,8 @@ object Buffer {
   class UnitBuffer(val backing: nio.ByteBuffer, val buffer: nio.ByteBuffer, val id: Long) //
       extends Buffer[Unit] {
     override val name                               = "Unit"
-    override def update(idx: Int, elem: Unit): Unit = buffer.put(idx, 0.toByte)
-    override def apply(i: Int): Unit                = { buffer.get(i); () }
+    override def update(idx: Int, elem: Unit): Unit = { checkOpen(); buffer.put(idx, 0.toByte) }
+    override def apply(i: Int): Unit                = { checkOpen(); buffer.get(i); () }
     override def length: Int                        = buffer.capacity()
     override def putAll(xs: Unit*): this.type       = updateAll(this, xs*)
     override def copyToArray: Array[Unit]           = this.toArray
@@ -217,6 +221,34 @@ object Buffer {
     override def equals(other: Any): Boolean = other match {
       case that: UnitBuffer => super.equals(that) && that.canEqual(this) && id == that.id
       case _                => false
+    }
+  }
+
+  def fromHostArray(array: rt.IntHostArray): IntBuffer = {
+    val backing = array.view()
+    new IntBuffer(backing, backing.asIntBuffer(), IdCounter.getAndIncrement()) {
+      override def reflected: rt.ReflectedArray = array
+    }
+  }
+
+  def fromHostArray(array: rt.LongHostArray): LongBuffer = {
+    val backing = array.view()
+    new LongBuffer(backing, backing.asLongBuffer(), IdCounter.getAndIncrement()) {
+      override def reflected: rt.ReflectedArray = array
+    }
+  }
+
+  def fromHostArray(array: rt.FloatHostArray): FloatBuffer = {
+    val backing = array.view()
+    new FloatBuffer(backing, backing.asFloatBuffer(), IdCounter.getAndIncrement()) {
+      override def reflected: rt.ReflectedArray = array
+    }
+  }
+
+  def fromHostArray(array: rt.DoubleHostArray): DoubleBuffer = {
+    val backing = array.view()
+    new DoubleBuffer(backing, backing.asDoubleBuffer(), IdCounter.getAndIncrement()) {
+      override def reflected: rt.ReflectedArray = array
     }
   }
 

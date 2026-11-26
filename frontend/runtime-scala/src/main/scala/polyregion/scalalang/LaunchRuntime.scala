@@ -11,13 +11,25 @@ import java.util.concurrent.locks.ReentrantLock
 
 object LaunchRuntime {
 
+  private[polyregion] var afterPack: () => Unit = () => ()
+
   sealed trait Arg {
     def address: Long
+    def reflected: List[rt.ReflectedArray] = Nil
   }
 
   private case class Cell(buffer: ByteBuffer, address: Long) extends Arg
 
   private case class Pointer(address: Long) extends Arg
+
+  private case class Reflected(array: rt.ReflectedArray) extends Arg {
+    def address: Long                               = array.address()
+    override def reflected: List[rt.ReflectedArray] = List(array)
+  }
+
+  private case class Environment(address: Long, arrays: List[rt.ReflectedArray]) extends Arg {
+    override def reflected: List[rt.ReflectedArray] = arrays
+  }
 
   private val Targets: Map[Byte, Target] = Target.VALUES.map(target => target.value() -> target).toMap
 
@@ -114,6 +126,8 @@ object LaunchRuntime {
 
   def array(m: Marshal, xs: Array[?]): Arg = Pointer(m.array(xs))
 
+  def reflected(xs: rt.ReflectedArray): Arg = Reflected(xs)
+
   class EnvironmentBuilder(marshal: Marshal, size: Int) {
     private val buffer                                     = Marshal.allocate(size)
     def int(offset: Int, x: Int): EnvironmentBuilder       = { buffer.putInt(offset, x); this }
@@ -127,7 +141,17 @@ object LaunchRuntime {
       buffer.put(offset, if (x) 1.toByte else 0.toByte); this
     }
     def array(offset: Int, xs: Array[?]): EnvironmentBuilder = { buffer.putLong(offset, marshal.array(xs)); this }
-    def done: Arg                                            = Pointer(marshal.stage(buffer))
+    private val reflectedArrays                              = List.newBuilder[rt.ReflectedArray]
+    def reflected(offset: Int, xs: rt.ReflectedArray): EnvironmentBuilder = {
+      buffer.putLong(offset, xs.address())
+      reflectedArrays += xs
+      this
+    }
+    def done: Arg = {
+      val arrays = reflectedArrays.result()
+      if (arrays.isEmpty) Pointer(marshal.stage(buffer))
+      else Environment(marshal.stage(buffer), arrays)
+    }
   }
 
   def environment(m: Marshal, size: Int): EnvironmentBuilder = EnvironmentBuilder(m, size)
@@ -135,8 +159,10 @@ object LaunchRuntime {
   def result(m: Marshal, bytes: Int): Arg = scalar(m, bytes)(_ => ())
 
   private def read(x: Arg): ByteBuffer = x match {
-    case Cell(buffer, _) => buffer
-    case Pointer(_)      => throw IllegalArgumentException("a pointer holds no result")
+    case Cell(buffer, _)   => buffer
+    case Pointer(_)        => throw IllegalArgumentException("a pointer holds no result")
+    case Reflected(_)      => throw IllegalArgumentException("a reflected array holds no result")
+    case Environment(_, _) => throw IllegalArgumentException("a launch environment holds no result")
   }
 
   def resultInt(x: Arg): Int         = read(x).getInt(0)
@@ -154,10 +180,20 @@ object LaunchRuntime {
   def invoke(ctx: rt.Context, site: Site, marshal: Marshal, args: Array[Arg]): Unit = {
     val group = site.select(ctx)
     group.load()
-    val types = Array.fill[Byte](args.length)(rt.Type.PTR.value)
-    val data  = ByteBuffer.allocate(8 * args.length).order(ByteOrder.nativeOrder)
-    args.foreach(arg => data.putLong(arg.address))
-    group.call(ctx, site.entry, types, data.array)
-    marshal.settle()
+    val reflected = scala.collection.mutable.LinkedHashMap.empty[Long, rt.ReflectedArray]
+    args.flatMap(_.reflected).foreach(array => reflected.getOrElseUpdate(array.address(), array))
+    reflected.values.foreach { array =>
+      array.requireContext(ctx)
+      ctx.prepareHost(array.address(), array.bytes())
+    }
+    try {
+      val types = Array.fill[Byte](args.length)(rt.Type.PTR.value)
+      val data  = ByteBuffer.allocate(8 * args.length).order(ByteOrder.nativeOrder)
+      args.foreach(arg => data.putLong(arg.address))
+      afterPack()
+      group.call(ctx, site.entry, types, data.array)
+      marshal.settle()
+      reflected.values.foreach(array => ctx.readHost(array.address()))
+    } finally reflected.values.foreach(array => rt.HostArray.reachable(array))
   }
 }

@@ -24,6 +24,7 @@ object LaunchMacro {
     case Callable
     case Prim(tpe: p.Type, size: Int, name: String)
     case Arr(component: p.Type, size: Int, name: String)
+    case Reflected(component: p.Type, size: Int, name: String)
   }
 
   private def prims(using q: Quotes): List[(q.reflect.TypeRepr, p.Type, Int, String)] = {
@@ -40,6 +41,16 @@ object LaunchMacro {
     )
   }
 
+  private def reflected(using q: Quotes): List[(q.reflect.TypeRepr, p.Type, Int, String)] = {
+    import q.reflect.*
+    List(
+      (TypeRepr.of[rt.IntHostArray], p.Type.IntS32, 4, "int"),
+      (TypeRepr.of[rt.LongHostArray], p.Type.IntS64, 8, "long"),
+      (TypeRepr.of[rt.FloatHostArray], p.Type.Float32, 4, "float"),
+      (TypeRepr.of[rt.DoubleHostArray], p.Type.Float64, 8, "double")
+    )
+  }
+
   private def classify(using q: Quotes)(expr: Expr[Any]): Result[Argument] = {
     import q.reflect.*
     val tpe = expr.asTerm.tpe.widen.dealias.simplified
@@ -51,6 +62,12 @@ object LaunchMacro {
       prims
         .collectFirst { case (repr, t, size, name) if tpe <:< repr => Kind.Prim(t, size, name) }
         .orElse(array(tpe))
+        .orElse(
+          reflected.collectFirst {
+            case (repr, component, size, name) if tpe <:< repr =>
+              Kind.Reflected(component, size, name)
+          }
+        )
         .map(Argument(expr, _))
         .toRight(CompilerException(s"launch argument of type ${tpe.show} is not supported"))
   }
@@ -108,12 +125,15 @@ object LaunchMacro {
         case (Argument(_, Kind.Prim(tpe, _, _)), _) => tpe
         case (Argument(_, Kind.Arr(component, _, _)), _) =>
           p.Type.Ptr(component, p.Type.Space.Global)
+        case (Argument(_, Kind.Reflected(component, _, _)), _) =>
+          p.Type.Ptr(component, p.Type.Space.Global)
       }
       environments = callables.flatMap(_._2.environment)
       typeSizes = environments.map(e => p.Program.TypeSize(p.Type.Struct(e.definition.name, Nil), e.size)) ++ arguments
         .collect {
-          case Argument(_, Kind.Prim(tpe, size, _))      => p.Program.TypeSize(tpe, size)
-          case Argument(_, Kind.Arr(component, size, _)) => p.Program.TypeSize(component, size)
+          case Argument(_, Kind.Prim(tpe, size, _))            => p.Program.TypeSize(tpe, size)
+          case Argument(_, Kind.Arr(component, size, _))       => p.Program.TypeSize(component, size)
+          case Argument(_, Kind.Reflected(component, size, _)) => p.Program.TypeSize(component, size)
         } ++ rtn.collect { case (tpe, size, _) => p.Program.TypeSize(tpe, size) }
       root = importRoot(entryName, p.Sym(declaration), argumentTypes, rtn.fold(p.Type.Unit0: p.Type)(_._1))
       request = p.Program.LinkRequest(
@@ -188,7 +208,8 @@ object LaunchMacro {
         terms = captures.map(_._2)
         values <- terms.traverse[Result, (Kind, Expr[Any])] { term =>
           classify(using q.underlying)(term.asExpr).flatMap {
-            case Argument(value, kind @ (Kind.Prim(_, _, _) | Kind.Arr(_, _, _))) => (kind, value).success
+            case Argument(value, kind @ (Kind.Prim(_, _, _) | Kind.Arr(_, _, _) | Kind.Reflected(_, _, _))) =>
+              (kind, value).success
             case _ => s"callable capture of type ${term.tpe.show} is not supported".fail
           }
         }
@@ -319,6 +340,8 @@ object LaunchMacro {
     def staged(marshal: Expr[Marshal]): List[Expr[LaunchRuntime.Arg]] = arguments.zipWithIndex.collect {
       case (Argument(expr, Kind.Prim(_, _, name)), _) => primitive(marshal, expr, name)
       case (Argument(expr, Kind.Arr(_, _, _)), _) => '{ LaunchRuntime.array($marshal, ${ expr.asExprOf[Array[?]] }) }
+      case (Argument(expr, Kind.Reflected(_, _, _)), _) =>
+        '{ LaunchRuntime.reflected(${ expr.asExprOf[rt.ReflectedArray] }) }
       case (Argument(_, Kind.Callable), index) if callables(index).environment.nonEmpty =>
         environment(marshal, callables(index).environment.get)
     }
@@ -356,9 +379,12 @@ object LaunchMacro {
       .foldLeft('{ LaunchRuntime.environment($marshal, ${ Expr(env.size) }) }) {
         case (builder, (offset, kind, value)) =>
           kind match {
-            case Kind.Arr(_, _, _)     => '{ $builder.array(${ Expr(offset) }, ${ value.asExprOf[Array[?]] }) }
-            case Kind.Prim(_, _, name) => putPrimitive(builder, Expr(offset), value, name)
-            case Kind.Callable         => builder
+            case Kind.Arr(_, _, _) => '{ $builder.array(${ Expr(offset) }, ${ value.asExprOf[Array[?]] }) }
+            case Kind.Prim(_, _, name) =>
+              putPrimitive(builder, Expr(offset), value, name)
+            case Kind.Callable => builder
+            case Kind.Reflected(_, _, _) =>
+              '{ $builder.reflected(${ Expr(offset) }, ${ value.asExprOf[rt.ReflectedArray] }) }
           }
       }
       .pipe(builder => '{ $builder.done })

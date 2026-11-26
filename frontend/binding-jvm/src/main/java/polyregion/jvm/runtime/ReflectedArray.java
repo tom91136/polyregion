@@ -13,4 +13,6 @@ public interface ReflectedArray {
   char elementCode();
 
   void requireContext(Context context);
+
+  void requireOpen();
 }
