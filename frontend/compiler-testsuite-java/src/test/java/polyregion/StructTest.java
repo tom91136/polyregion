@@ -4,9 +4,15 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static polyregion.javalang.Runtime.offload;
 
+import java.nio.ByteBuffer;
+import java.util.List;
 import org.junit.Test;
 import polyregion.javalang.OffloadRunnable;
+import polyregion.jvm.twin.Layout;
+import polyregion.jvm.twin.Marshal;
+import polyregion.jvm.twin.Twin;
 import polyregion.jvm.twin.TwinException;
+import polyregion.jvm.twin.Twins;
 
 public class StructTest extends BaseSuite {
 
@@ -75,6 +81,38 @@ public class StructTest extends BaseSuite {
   public void readsNestedField() {
     Nested n = new Nested(new Point(1, 2), new Point(3, 4));
     assertMatchesJdk(() -> n.a.x + n.b.y);
+  }
+
+  private final int outerBase = 5;
+
+  final class Inner {
+    final int k;
+
+    Inner(int k) {
+      this.k = k;
+    }
+
+    int value() {
+      return k + outerBase;
+    }
+  }
+
+  @Test
+  public void constructsInnerClassWithOuterInstance() {
+    assertMatchesJdk(
+        () -> {
+          Inner inner = new Inner(7);
+          return inner.value();
+        });
+  }
+
+  @Test
+  public void constructsNestedObjectInKernel() {
+    assertMatchesJdk(
+        () -> {
+          Nested n = new Nested(new Point(1, 2), new Point(3, 4));
+          return n.a.x * 1000 + n.b.y;
+        });
   }
 
   @Test
@@ -446,5 +484,101 @@ public class StructTest extends BaseSuite {
               a.x += 5;
               return b.x;
             }));
+  }
+
+  private static final String TwinPrefix =
+      "polyregion_StructTest_lambda_constructsNestedObjectInKernel";
+
+  private static Twin generated(int index, Twins twins) throws Exception {
+    java.io.File src =
+        new java.io.File(
+            StructTest.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+    java.util.List<String> names = new java.util.ArrayList<>();
+    if (src.isDirectory()) {
+      String[] listed = new java.io.File(src, "polyregion").list();
+      if (listed != null) names.addAll(java.util.Arrays.asList(listed));
+    } else {
+      try (java.util.jar.JarFile jar = new java.util.jar.JarFile(src)) {
+        java.util.Enumeration<java.util.jar.JarEntry> entries = jar.entries();
+        while (entries.hasMoreElements()) {
+          String name = entries.nextElement().getName();
+          if (name.startsWith("polyregion/") && name.indexOf('/', 11) < 0)
+            names.add(name.substring(11));
+        }
+      }
+    }
+    String suffix = "$Twin$" + index + ".class";
+    for (String name : names)
+      if (name.startsWith(TwinPrefix) && name.endsWith(suffix)) {
+        String fqcn = "polyregion." + name.substring(0, name.length() - ".class".length());
+        return (Twin) Class.forName(fqcn).getConstructor(Twins.class).newInstance(twins);
+      }
+    throw new AssertionError("No generated twin " + TwinPrefix + suffix);
+  }
+
+  @Test
+  public void generatedConstructRebuildsHostObjectWithNestedField() throws Exception {
+    Layout point =
+        new Layout(
+            "polyregion.StructTest$Point",
+            Point.class.getName(),
+            8,
+            4,
+            -1,
+            -1,
+            new Layout.Field[] {
+              new Layout.Field("x", "I", Layout.Kind.PRIM, 0, 4, ""),
+              new Layout.Field("y", "I", Layout.Kind.PRIM, 4, 4, "")
+            });
+    Layout nested =
+        new Layout(
+            "polyregion.StructTest$Nested",
+            Nested.class.getName(),
+            16,
+            4,
+            -1,
+            -1,
+            new Layout.Field[] {
+              new Layout.Field("a", "Lpolyregion/StructTest$Point;", Layout.Kind.STRUCT, 0, 8, point.name),
+              new Layout.Field("b", "Lpolyregion/StructTest$Point;", Layout.Kind.STRUCT, 8, 8, point.name)
+            });
+    Twins twins = Twins.decode(Layout.encodeAll(List.of(point, nested)));
+    Twin nestedTwin = generated(0, twins);
+    Twin pointTwin = generated(1, twins);
+    twins.add(nestedTwin);
+    twins.add(pointTwin);
+
+    Marshal m = Marshal.inPlace(null, twins, null);
+    ByteBuffer bytes = Marshal.allocate(nested.size);
+    nestedTwin.write(m, new Nested(new Point(1, 2), new Point(3, 4)), bytes, 0);
+
+    Nested rebuilt = (Nested) twins.construct(m, nested.name, bytes, 0);
+    assertEquals(1, rebuilt.a.x);
+    assertEquals(2, rebuilt.a.y);
+    assertEquals(3, rebuilt.b.x);
+    assertEquals(4, rebuilt.b.y);
+  }
+
+  @Test
+  public void constructRefusesAnInnerClassWithoutItsOuter() {
+    Layout layout =
+        new Layout(
+            "Inner",
+            Inner.class.getName(),
+            4,
+            4,
+            -1,
+            -1,
+            new Layout.Field[] {
+              new Layout.Field(
+                  "k", "I", Layout.Kind.PRIM, 0, 4, "", true)
+            });
+    Twins twins = Twins.decode(Layout.encodeAll(List.of(layout)));
+    Marshal m = Marshal.inPlace(null, twins, null);
+    TwinException e =
+        org.junit.Assert.assertThrows(
+            TwinException.class,
+            () -> twins.construct(m, layout.name, Marshal.allocate(4), 0));
+    assertEquals(true, e.getMessage().contains("outer instance is unknown"));
   }
 }

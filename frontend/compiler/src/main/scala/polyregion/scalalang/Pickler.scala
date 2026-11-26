@@ -3,7 +3,6 @@ package polyregion.scalalang
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.runtime as rt
 
-import java.nio.ByteBuffer
 import scala.quoted.*
 
 object Pickler {

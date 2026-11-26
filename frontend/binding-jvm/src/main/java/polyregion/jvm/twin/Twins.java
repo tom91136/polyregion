@@ -104,23 +104,31 @@ public final class Twins {
     return null;
   }
 
-  /**
-   * Constructs a host object from device bytes using the layout's constructor plan. Classes without
-   * a usable constructor fall back to allocateInstance plus a writable reflective read.
-   */
+  /** Constructs a host object from device bytes through the generated step or a factory. */
   public Object construct(Marshal m, String layoutName, ByteBuffer src, int at) {
     Layout l = layout(layoutName);
     TwinFactory factory = factories.get(layoutName);
-    if (factory != null) return factory.create(src, at);
-    if (l.className.isEmpty()) throw new TwinException("No host class for layout " + layoutName);
+    if (factory != null) return factory.create(m, src, at);
+    if (!l.className.isEmpty()) {
+      Twin twin = twins.get(l.className);
+      if (twin != null) return twin.construct(m, src, at);
+    }
+    return fallbackConstruct(m, l, src, at);
+  }
+
+  /** Constructor plan for a layout with no generated step: inject matching primitives or fill a blank object. */
+  static Object fallbackConstruct(Marshal m, Layout l, ByteBuffer src, int at) {
+    if (l.className.isEmpty()) throw new TwinException("No host class for layout " + l.name);
     try {
       Class<?> type = Class.forName(l.className, true, Thread.currentThread().getContextClassLoader());
       for (Constructor<?> c : type.getDeclaredConstructors()) {
         Class<?>[] params = c.getParameterTypes();
         int skip = params.length - l.fields.length;
         if (skip < 0) continue;
+        if (skip > 0)
+          throw new TwinException(
+              "No generated construct step for " + l.className + "; its outer instance is unknown");
         Object[] args = new Object[params.length];
-        for (int i = 0; i < skip; i++) args[i] = allocate(params[i]);
         boolean ok = true;
         for (int i = 0; i < l.fields.length; i++) {
           Prim p = Prim.of(params[skip + i]);
@@ -174,7 +182,7 @@ public final class Twins {
     List<ReshapeTwin> candidates = findReshapes(type);
     if (candidates != null) return candidates.get(0);
     Layout declared = layout(type.getName());
-    Twin created = ReflectiveTwin.lenient(declared, type, this);
+    Twin created = twinOf(declared, type);
     Twin raced = twins.putIfAbsent(type.getName(), created);
     return raced != null ? raced : created;
   }

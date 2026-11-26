@@ -13,10 +13,11 @@ import polyregion.ast.{CodeGen, MsgPack, PolyAST as p, *}
 import polyregion.jvm.twin.Layout
 import polyregion.jvm.compiler as ct
 import polyregion.twin.StructLayouts
+import scala.jdk.CollectionConverters.*
 
 import javax.lang.model.`type`.{ArrayType, DeclaredType, TypeKind, TypeMirror}
 import javax.annotation.processing.ProcessingEnvironment
-import javax.lang.model.element.{Modifier, TypeElement}
+import javax.lang.model.element.{ElementKind, ExecutableElement, Modifier, TypeElement}
 
 object Offloader {
 
@@ -146,6 +147,12 @@ object Offloader {
         )
       }
       .toMap
+
+  private def constructorDescriptors(env: ProcessingEnvironment, host: Host): List[List[String]] =
+    host.elem.getEnclosedElements.iterator.asScala.toList.collect {
+      case ctor: ExecutableElement if ctor.getKind == ElementKind.CONSTRUCTOR =>
+        ctor.getParameters.iterator.asScala.toList.map(p => descriptorOfType(env, p.asType))
+    }
 
   // offsets come from the compiler so the host packs exactly what the kernel reads, keyed by binary name
   private def layoutsOf(
@@ -292,7 +299,12 @@ object Offloader {
         hosts.values.find(_.binary == layout.className).flatMap { host =>
           val pkg  = env.getElementUtils.getPackageOf(host.elem).getQualifiedName.toString
           val name = s"$owner$$Twin$$$i"
-          TwinEmitter.emit(if (pkg.isEmpty) name else s"$pkg.$name", layout, hostFieldsOf(env, host))
+          TwinEmitter.emit(
+            if (pkg.isEmpty) name else s"$pkg.$name",
+            layout,
+            hostFieldsOf(env, host),
+            constructorDescriptors(env, host)
+          )
         }
       }
       (layouts, twins)

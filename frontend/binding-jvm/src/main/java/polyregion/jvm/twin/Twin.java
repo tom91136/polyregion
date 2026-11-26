@@ -21,4 +21,9 @@ public abstract class Twin {
 
   /** Copies the fields the device may have changed from {@code src} at {@code at} back. */
   public abstract void read(Marshal m, Object root, ByteBuffer src, int at);
+
+  /** Builds an object from its device image. Frontends override this with a generated call. */
+  public Object construct(Marshal m, ByteBuffer src, int at) {
+    return Twins.fallbackConstruct(m, layout(), src, at);
+  }
 }

@@ -136,6 +136,7 @@ object compiletime {
 
   private val ProgramCounter = AtomicLong(0)
   private final case class HostInfo(name: String, mutable: Set[String])
+  private final case class StructInfo[R](sdef: p.StructDef, repr: R, host: HostInfo)
 
   private def binaryName(using q: Quoted)(sym: q.Symbol): String = {
     val owner      = sym.maybeOwner
@@ -183,11 +184,15 @@ object compiletime {
             lut.get(name).filterNot(d => added0.contains(d.name)).toList.flatMap(d => go(d, candidate, added0))
           }
         else Nil
-      (sdef.name -> (sdef, repr.widenTermRefByName)) :: candidates ::: sdef.members.flatMap {
+      val widened      = repr.widenTermRefByName
+      val host         = widened.typeSymbol
+      val mutableNames = host.declaredFields.filter(_.flags.is(q.Flags.Mutable)).map(_.name).toSet
+      val info         = StructInfo(sdef, widened, HostInfo(binaryName(host), mutableNames))
+      info.sdef.members.flatMap {
         case p.Named(member, p.Type.Struct(name, _), _)           => descend(name, member)
         case p.Named(_, p.Type.Ptr(p.Type.Struct(name, _), _), _) => descendArrayElement(name)
         case _                                                    => Nil
-      }
+      } ::: candidates ::: List(sdef.name -> info)
     }
     captures.flatMap {
       case (_, Some(sdef), term) => go(sdef, term.tpe, Set.empty)
@@ -198,12 +203,12 @@ object compiletime {
   private def constructFactories(using
       q: Quoted
   )(
-      reprs: Map[p.Sym, (p.StructDef, q.TypeRepr)],
+      graph: Map[p.Sym, StructInfo[q.TypeRepr]],
       layouts: Seq[Layout]
   ): List[(String, Expr[polyregion.jvm.twin.TwinFactory])] = {
     given Quotes = q.underlying
     val byName   = layouts.map(l => l.name -> l).toMap
-    reprs.toList.flatMap { case (name, (sdef, repr)) =>
+    graph.toList.flatMap { case (name, StructInfo(sdef, repr, _)) =>
       byName.get(name.fqcn).flatMap { layout =>
         val tpe = repr.widenTermRefByName
         val sym = tpe.typeSymbol
@@ -215,17 +220,30 @@ object compiletime {
         val fields  = layout.fields
         if (
           params.nonEmpty && params.size == members.size && fields.size == members.size &&
-          fields.forall(_.kind == Layout.Kind.PRIM) && !sym.flags.is(q.Flags.Trait)
+          !sym.flags.is(q.Flags.Trait) && fields.forall(f => f.kind != Layout.Kind.ARRAY)
         ) {
           val create: Expr[polyregion.jvm.twin.TwinFactory] = '{
             new polyregion.jvm.twin.TwinFactory {
-              def create(src: ByteBuffer, at: Int): AnyRef = ${
+              def create(m: Marshal, src: ByteBuffer, at: Int): AnyRef = ${
+                val mExpr: Expr[Marshal]      = 'm
                 val srcExpr: Expr[ByteBuffer] = 'src
                 val atExpr: Expr[Int]         = 'at
                 val args = params.zip(members).zip(fields).map { case ((param, member), field) =>
                   val offset = '{ $atExpr + ${ Expr(field.offset) } }
                   param.tpt.tpe.asType match {
-                    case '[t] => Pickler.readPrim(srcExpr, offset, member.tpe).asExprOf[t].asTerm
+                    case '[t] =>
+                      field.kind match {
+                        case Layout.Kind.PRIM =>
+                          Pickler.readPrim(srcExpr, offset, member.tpe).asExprOf[t].asTerm
+                        case Layout.Kind.STRUCT =>
+                          '{
+                            $mExpr
+                              .twins()
+                              .construct($mExpr, ${ Expr(field.element) }, $srcExpr, $offset)
+                              .asInstanceOf[t]
+                          }.asTerm
+                        case Layout.Kind.ARRAY => '{ null.asInstanceOf[t] }.asTerm
+                      }
                   }
                 }
                 q.Apply(q.Select.unique(q.New(q.TypeIdent(sym)), "<init>"), args).asExpr
@@ -479,7 +497,7 @@ object compiletime {
                       '{ (${ Expr(cls) }, ${ Expr(tag) }) }
                     })
                     val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
-                    val factoryPairs = constructFactories(allReprs(lut, capturesWithStructDefs, tags), layouts)
+                    val factoryPairs = constructFactories(graph, layouts)
                     val factoriesExpr = Expr.ofList(factoryPairs.map { case (layoutName, factory) =>
                       '{ (${ Expr(layoutName) }, $factory) }
                     })

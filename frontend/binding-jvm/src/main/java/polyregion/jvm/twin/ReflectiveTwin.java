@@ -165,8 +165,22 @@ public final class ReflectiveTwin extends Twin {
                     + "` of "
                     + layout.name
                     + " is null; a nested object travels by value and has no null to stand for");
-          Layout declared = f.element.isEmpty() ? null : twins.find(f.element);
-          Twin nested = declared == null ? twins.of(value.getClass()) : twins.twinOf(declared, value.getClass());
+          Twin nested = f.element.isEmpty() ? twins.of(value.getClass()) : twins.of(value, f.element);
+          if (!f.element.isEmpty() && !nested.layout().name.equals(f.element)) {
+            if (!lenient)
+              throw new TwinException(
+                  "Field `"
+                      + f.name
+                      + "` of "
+                      + layout.name
+                      + " declares "
+                      + f.element
+                      + " but holds a "
+                      + value.getClass().getName()
+                      + "; a nested object travels by value at the declared class's layout");
+            Layout declared = twins.find(f.element);
+            if (declared != null) nested = twins.twinOf(declared, value.getClass());
+          }
           m.child(root, f.name, value);
           m.inline(value, nested, dst, where, label);
           break;

@@ -1053,8 +1053,6 @@ object Compiler {
     // captures = capturedNames.toList.distinctBy(_._2).sortBy((name, ref) => ref.symbol.pos.map(_.start) -> name.symbol)
     // log                 <- log.info(s"Expr+Deps Dependent vars   ", captures.map(_.toString)*)
 
-//    log              <- log ~+ sdefLog
-
     captureNameToModuleRefTable = (rootDependentModuleSymbols ++ allRootDependentModuleSymbols).map { symbol =>
       // It appears that `q.Ref.apply` prepends a `q.This(Some("this"))` at the root of the
       // select if the object is local to the scope regardless of the actual ownership type

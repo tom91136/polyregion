@@ -65,10 +65,17 @@ public final class ReshapeTwin extends Twin {
     }
   }
 
-  private static Method find(Class<?> type, String name, int arity) {
+  private static Method find(Class<?> type, String name, Class<?>... params) {
     for (Class<?> c = type; c != null; c = c.getSuperclass())
-      for (Method m : c.getDeclaredMethods())
-        if (m.getName().equals(name) && m.getParameterCount() == arity) return m;
+      for (Method m : c.getDeclaredMethods()) {
+        if (m.isBridge() || m.isSynthetic() || !m.getName().equals(name)) continue;
+        Class<?>[] declared = m.getParameterTypes();
+        if (declared.length != params.length) continue;
+        boolean exact = true;
+        for (int i = 0; i < params.length; i++)
+          if (params[i] != null && !declared[i].equals(params[i])) exact = false;
+        if (exact) return m;
+      }
     throw new TwinException("Class " + type.getName() + " has no " + name + " method");
   }
 
@@ -89,8 +96,8 @@ public final class ReshapeTwin extends Twin {
 
   @Override
   public void write(Marshal m, Object root, ByteBuffer dst, int at) {
-    Method length = find(root.getClass(), "length", 0);
-    Method apply = find(root.getClass(), "apply", 1);
+    Method length = find(root.getClass(), "length");
+    Method apply = find(root.getClass(), "apply", int.class);
     int n = ((Number) call(length, root)).intValue();
     dst.putInt(at + lengthField.offset, n);
     long resident = m.residentPointer(root);
@@ -132,8 +139,8 @@ public final class ReshapeTwin extends Twin {
     int n = src.getInt(at + lengthField.offset);
     long pointer = src.getLong(at + dataField.offset);
     if (unitElements || pointer == 0L || n == 0 || m.residentPointer(root) != 0L) return;
-    Method apply = find(root.getClass(), "apply", 1);
-    Method update = find(root.getClass(), "update", 2);
+    Method apply = find(root.getClass(), "apply", int.class);
+    Method update = find(root.getClass(), "update", int.class, null);
     Class<?> valueType = update.getParameterTypes()[1];
     Layout declared = elementPrim == null ? twins.layout(dataField.element) : null;
     boolean dispatchRoot = declared != null && declared.tagOffset >= 0 && declared.tag < 0;

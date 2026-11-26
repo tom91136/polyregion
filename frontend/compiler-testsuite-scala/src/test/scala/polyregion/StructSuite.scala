@@ -102,8 +102,8 @@ class StructSuite extends BaseSuite {
   // }
 
   {
-    // Top-level `Array[Float3]` captures aren't accepted by bindWrite ("Top level arrays at
-    // parameter boundary is illegal") and `Buffer` holds primitives only. Use a
+    // Top-level `Array[Float3]` captures aren't accepted at the parameter boundary and
+    // `Buffer` holds primitives only. Use a
     // `scala.collection.mutable.ListBuffer` - it is reshaped into a MutableSeq as a
     // MutableSeq and marshals as a sized struct capture.
     val xs = scala.collection.mutable.ListBuffer.tabulate[Float3](10)(x =>
@@ -207,5 +207,9 @@ class StructSuite extends BaseSuite {
   // }
 
   // Vec3/Vec33 helpers aren't defined; skip the speculative nested-return drafts.
+
+  case class NestedResult(inner: Float3, tag: Int)
+
+  testExpr("nested-result-holder")(NestedResult(Float3(1, 2, 3), 7))
 
 }

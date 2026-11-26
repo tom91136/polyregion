@@ -47,6 +47,8 @@ object TwinEmitter {
   private val PutArray   = s"($MarshalD$ObjectD${BufDesc}II)V"
   private val PutStruct  = s"($MarshalD$ObjectD$ObjectD${BufDesc}II)V"
   private val ReadStruct = s"($MarshalD$ObjectD${BufDesc}II)V"
+  private val StringD    = "Ljava/lang/String;"
+  private val ConstructD = s"($MarshalD$StringD${BufDesc}I)$ObjectD"
 
   private case class Access(put: String, get: String, getDesc: String)
 
@@ -73,7 +75,12 @@ object TwinEmitter {
     }
 
   // the twin sits in the host class's package so package-private fields stay reachable; anything else goes through a reflective twin
-  def emit(fqcn: String, layout: Layout, host: Map[String, HostField]): Option[Emitted] =
+  def emit(
+      fqcn: String,
+      layout: Layout,
+      host: Map[String, HostField],
+      constructors: List[List[String]] = Nil
+  ): Option[Emitted] =
     Option.when(layout.className.nonEmpty && generatable(layout, host)) {
       val hostInternal = internal(layout.className)
       val self         = internal(fqcn)
@@ -175,7 +182,60 @@ object TwinEmitter {
         }
         mv.visitInsn(Opcodes.RETURN)
       }
-      val bytes = ByteBuddy(ClassFileVersion.JAVA_V8)
+      val ctor = constructors.find { params =>
+        params.size == layout.fields.size && params.zip(layout.fields).forall { (param, f) =>
+          param == f.descriptor ||
+          (f.kind == Kind.STRUCT && param.startsWith("L")) ||
+          (f.kind == Kind.ARRAY && param.startsWith("["))
+        }
+      }
+      val construct = ctor.map { params =>
+        Body(20) { mv =>
+          mv.visitTypeInsn(Opcodes.NEW, hostInternal)
+          mv.visitInsn(Opcodes.DUP)
+          params.zip(layout.fields).foreach { (param, f) =>
+            f.kind match {
+              case Kind.PRIM =>
+                val a       = Prims(f.descriptor.head)
+                val getDesc = a.getDesc
+                if (f.descriptor == "Z") {
+                  mv.visitVarInsn(Opcodes.ALOAD, 2)
+                  offset(mv, 3, layout.fields.indexOf(f))
+                  mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
+                } else {
+                  mv.visitVarInsn(Opcodes.ALOAD, 2)
+                  offset(mv, 3, layout.fields.indexOf(f))
+                  mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)$getDesc", false)
+                }
+              case Kind.STRUCT =>
+                mv.visitVarInsn(Opcodes.ALOAD, 1)
+                mv.visitMethodInsn(
+                  Opcodes.INVOKEVIRTUAL,
+                  internal(classOf[Marshal].getName),
+                  "twins",
+                  s"()$TwinsD",
+                  false
+                )
+                mv.visitVarInsn(Opcodes.ALOAD, 1)
+                mv.visitLdcInsn(f.element)
+                mv.visitVarInsn(Opcodes.ALOAD, 2)
+                offset(mv, 3, layout.fields.indexOf(f))
+                mv.visitMethodInsn(
+                  Opcodes.INVOKEVIRTUAL,
+                  internal(classOf[Twins].getName),
+                  "construct",
+                  ConstructD,
+                  false
+                )
+                mv.visitTypeInsn(Opcodes.CHECKCAST, param.stripPrefix("L").stripSuffix(";"))
+              case Kind.ARRAY => mv.visitInsn(Opcodes.ACONST_NULL)
+            }
+          }
+          mv.visitMethodInsn(Opcodes.INVOKESPECIAL, hostInternal, "<init>", s"(${params.mkString})V", false)
+          mv.visitInsn(Opcodes.ARETURN)
+        }
+      }
+      val base = ByteBuddy(ClassFileVersion.JAVA_V8)
         .subclass(classOf[GeneratedTwin], ConstructorStrategy.Default.NO_CONSTRUCTORS)
         .name(fqcn)
         .modifiers(Visibility.PUBLIC, TypeManifestation.FINAL)
@@ -186,8 +246,10 @@ object TwinEmitter {
         .intercept(Implementation.Simple(write))
         .method(ElementMatchers.named("read"))
         .intercept(Implementation.Simple(read))
-        .make()
-        .getBytes
+      val withConstruct = ctor.foldLeft(base)((builder, _) =>
+        builder.method(ElementMatchers.named("construct")).intercept(Implementation.Simple(construct.get))
+      )
+      val bytes = withConstruct.make().getBytes
       Emitted(fqcn, bytes)
     }
 }
