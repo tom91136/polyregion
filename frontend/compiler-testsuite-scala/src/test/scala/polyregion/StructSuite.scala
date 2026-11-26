@@ -5,6 +5,7 @@ import polyregion.scalalang.compiletime.*
 
 import scala.collection.mutable.ArrayBuffer
 import scala.compiletime.*
+import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
 
 class StructSuite extends BaseSuite {
@@ -206,10 +207,201 @@ class StructSuite extends BaseSuite {
   //   println(a.field)
   // }
 
+  private val ObjectElementRefusal =
+    "unsupported object element: Struct elements of a captured collection have no stable reference identity"
+
+  private inline def testRefusal(inline name: String)(inline body: String): Unit =
+    test(name) {
+      val errors = typeCheckErrors(body).map(_.message)
+      assert(errors.exists(_.contains(ObjectElementRefusal)), errors.toString)
+    }
+
+  testRefusal("object-element-passed-to-def")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      bump(bag(0))
+      ()
+    }
+  """)
+
+  testRefusal("two-object-elements-passed-to-def")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      bump(bag(0))
+      bump(bag(1))
+      ()
+    }
+  """)
+
+  testRefusal("object-element-helper-returns-value")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val v = bumpGet(bag(0))
+      v
+    }
+  """)
+
+  testRefusal("nested-object-element-passed-to-def")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val boxes = scala.collection.mutable.ListBuffer.tabulate[RB](1)(_ => RB(RC(0)))
+      bumpBox(boxes(0))
+      ()
+    }
+  """)
+
+  {
+    val xs = scala.collection.mutable.ListBuffer.tabulate[Int](2)(_ => 0)
+    testExpr("primitive-element-swap") {
+      xs(0) = 1
+      xs(1) = 2
+      val t = xs(0)
+      val u = xs(1)
+      xs(0) = u
+      xs(1) = t
+      xs(0) * 10 + xs(1)
+    }
+  }
+
+  testRefusal("object-element-swap")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    compiletime.offload0(Host.context, _ => ()) {
+      val t = bag(0)
+      val u = bag(1)
+      bag(0) = u
+      bag(1) = t
+      bag(0).x * 10 + bag(1).x
+    }
+  """)
+
+  testRefusal("object-element-index-drift")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    compiletime.offload0(Host.context, _ => ()) {
+      var i = 0
+      val t = bag(i)
+      i = 1
+      t.x = 7
+      bag(0).x * 10 + bag(1).x
+    }
+  """)
+
+  {
+    import polyregion.StructSuiteRefusals.*
+    val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("element-read-then-fresh-value") {
+      val t = bag(0).x
+      val f = fresh(3)
+      h(f)
+    }
+  }
+
+  testRefusal("object-element-mutating-receiver")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      bag(0).bumpSelf()
+      ()
+    }
+  """)
+
+  testRefusal("object-element-local-mutating-receiver")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val t   = bag(0)
+      t.bumpSelf()
+      ()
+    }
+  """)
+
+  testRefusal("object-element-if-result-argument")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val x   = if (bag(0).x > 0) bag(0) else bag(1)
+      bump(x)
+      ()
+    }
+  """)
+
+  testRefusal("object-element-if-result-field-write")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val x   = if (bag(0).x > 0) bag(0) else bag(1)
+      x.x = 7
+      ()
+    }
+  """)
+
+  testRefusal("object-element-constructor-argument")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val h   = new Holder(bag(0))
+      h.c.x
+    }
+  """)
+
+  testRefusal("object-element-callable-argument")("""
+    import polyregion.scalalang.*
+    import polyregion.scalalang.blocking.Host
+    import polyregion.StructSuiteRefusals.*
+    compiletime.offload0(Host.context, _ => ()) {
+      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+      val f: RC => Int = c => c.x
+      f(bag(0))
+    }
+  """)
+
   // Vec3/Vec33 helpers aren't defined; skip the speculative nested-return drafts.
 
   case class NestedResult(inner: Float3, tag: Int)
 
   testExpr("nested-result-holder")(NestedResult(Float3(1, 2, 3), 7))
 
+}
+
+object StructSuiteRefusals {
+  case class RC(var x: Int) {
+    def bumpSelf(): Unit = x += 1
+  }
+  case class RB(var c: RC)
+  case class Holder(c: RC)
+
+  def bump(c: RC): Unit = c.x += 1
+  def bumpGet(c: RC): Int = {
+    c.x += 1
+    c.x
+  }
+  def bumpBox(b: RB): Unit = b.c.x += 1
+  def fresh(n: Int): RC    = RC(n)
+  def h(c: RC): Int        = c.x
 }
