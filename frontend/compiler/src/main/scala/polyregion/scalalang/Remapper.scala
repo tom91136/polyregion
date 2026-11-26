@@ -13,6 +13,18 @@ object Remapper {
 
   private val RefEquality = Set("java.lang.Object.eq", "java.lang.Object.ne")
 
+  private val ObjectElementRefusal =
+    "unsupported object element: Struct elements of a captured collection have no stable reference identity"
+
+  private def elementAlias(using q: Quoted)(c: q.RemapContext, expr: p.Expr): Option[(String, List[p.PathStep])] =
+    expr match {
+      case p.Expr.Alias(p.Term.Select(n, steps, _)) if c.elementLocals.contains(n.symbol) => Some((n.symbol, steps))
+      case _                                                                              => None
+    }
+
+  private def isWholeElement(using q: Quoted)(c: q.RemapContext, expr: p.Expr): Boolean =
+    elementAlias(c, expr).exists(_._2.isEmpty)
+
   private def isClassLazyVal(using q: Quoted)(v: q.ValDef): Boolean = {
     val sym = v.symbol
     sym.flags.is(q.Flags.Lazy) && sym.owner.isClassDef
@@ -218,6 +230,12 @@ object Remapper {
     val rootName    = ctx.root.fullName
     val termParamss = fn.termParamss
     for {
+      _ <- (receiver.toList ::: termArgss.flatten).collectFirst {
+        case expr if isWholeElement(ctx, expr) => expr
+      } match {
+        case Some(_) => ObjectElementRefusal.fail
+        case None    => ().success
+      }
       // First we validate the application by checking whether types of the positional arguments line up.
       _ <- (termParamss.isEmpty, termTpess, execTpess) match {
         case (true, Nil, (Nil :: Nil) | Nil) =>
@@ -330,9 +348,13 @@ object Remapper {
             case r: q.Ref => c.closures.get(r.symbol)
             case _        => None
           })
+          local = p.Named(name, varTpe)
+          c1 =
+            if (isWholeElement(c, ref)) c.copy(elementLocals = c.elementLocals + name)
+            else c
         } yield (
           p.Expr.Alias(p.Term.Unit0Const),
-          closure.fold(c)(dd => c.withClosure(tree.symbol, dd)) ::= p.Stmt.Var(p.Named(name, varTpe), Some(ref))
+          closure.fold(c1)(dd => c1.withClosure(tree.symbol, dd)) ::= p.Stmt.Var(local, Some(ref))
           // case (v: q.ErasedMethodVal, tpe: q.ErasedFnTpe) => c.suspend(name -> tpe)(v)
         )
       case q.ValDef(name, tpe, None) => c.fail(s"Unexpected variable $name:$tpe")
@@ -560,11 +582,18 @@ object Remapper {
           args.map(asTerm),
           rtnTpe
         )
-        val named = c.named(rtnTpe)
-        val c0 = c
+        val (named, cFresh) = c.freshNamed(rtnTpe)
+        val objectElement =
+          sym.name == "apply" && receiver.nonEmpty && args.size == 1 && rtnTpe.isInstanceOf[p.Type.Struct] &&
+            (sym.maybeOwner.fullName.contains("collection") || sym.maybeOwner.fullName == "scala.Array" ||
+              sym.maybeOwner.fullName.contains("Buffer"))
+        val c0 = cFresh
           .down(fn)
           .updateDeps(_.witness(fn, ivk)) ::= p.Stmt.Var(named, Some(ivk))
-        (selectExpr(Nil, named), c0).success
+        (
+          selectExpr(Nil, named),
+          if (objectElement) c0.copy(elementLocals = c0.elementLocals + named.symbol) else c0
+        ).success
     }
 
     private def intrinsicCall(
@@ -1124,6 +1153,9 @@ object Remapper {
               for {
                 (lhsRef, c) <- c1.down(term).mapTerm(lhs) // go down here
                 (rhsRef, c) <- (c !! term).mapTerm(rhs)
+                _ <-
+                  if (elementAlias(c, lhsRef).exists(_._2.nonEmpty)) ObjectElementRefusal.fail
+                  else ().success
                 r <- (lhsRef, rhsRef) match {
                   case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), rhs) =>
                     val (xs, c0) = c.mkMut(term, s, rhs)
@@ -1143,19 +1175,22 @@ object Remapper {
                   else ().success
 
                 mkCondStmts = (tpe: p.Type) => {
-                  val c      = elseCtx.down(term)
-                  val name   = c.named(tpe)
-                  val result = p.Stmt.Var(name, None)
+                  val (name, c0) = elseCtx.down(term).freshNamed(tpe)
+                  val result     = p.Stmt.Var(name, None)
 
-                  val (thenStmts, c0) = c.mkMut(term, selectExpr(Nil, name), thenTerm)
-                  val (elseStmts, c1) = c0.mkMut(term, selectExpr(Nil, name), elseTerm)
+                  val (thenStmts, c1) = c0.mkMut(term, selectExpr(Nil, name), thenTerm)
+                  val (elseStmts, c2) = c1.mkMut(term, selectExpr(Nil, name), elseTerm)
 
                   val cond = p.Stmt.Cond(
                     asTerm(condTerm),
                     thenCtx.stmts ++ thenStmts,
                     elseCtx.stmts ++ elseStmts
                   )
-                  (selectExpr(Nil, name), c1.down(term).replaceStmts(ifCtx.stmts :+ result :+ cond)).success
+                  val tagged =
+                    if (isWholeElement(c2, thenTerm) || isWholeElement(c2, elseTerm))
+                      c2.copy(elementLocals = c2.elementLocals + name.symbol)
+                    else c2
+                  (selectExpr(Nil, name), tagged.down(term).replaceStmts(ifCtx.stmts :+ result :+ cond)).success
                 }
 
                 // See https://dotty.epfl.ch/docs/reference/new-types/union-types-spec.html#erasure

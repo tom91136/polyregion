@@ -88,12 +88,17 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       fnNames: Map[Symbol, p.Sym] = Map.empty,
       deps: Dependencies = Dependencies(),
       stmts: List[p.Stmt] = List.empty, // fn statements
-      thisCls: Option[(ClassDef, p.Type.Struct)] = None
+      thisCls: Option[(ClassDef, p.Type.Struct)] = None,
+      elementLocals: Set[String] = Set.empty,
+      tempCount: Int = 0
 //      symbolDefMap: Map[Symbol, Definition] = Map.empty
   ) {
     infix def !!(t: Tree): RemapContext = copy(traces = t :: traces)
     def down(t: Tree): RemapContext     = !!(t).copy(depth = depth + 1)
     def named(tpe: p.Type): p.Named     = p.Named(s"_v${depth}", tpe)
+
+    def freshNamed(tpe: p.Type): (p.Named, RemapContext) =
+      (p.Named(s"_e${tempCount}", tpe), copy(tempCount = tempCount + 1))
 
     def mkName(s: Symbol): (String, RemapContext) = {
       def indexedName(ord: Int) = ord match {
