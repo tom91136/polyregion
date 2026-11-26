@@ -631,6 +631,45 @@ class FnInlineSuite extends munit.FunSuite {
     assertEquals(Verify(out, NoopLog, verifyFunction = true).flatMap(_._2), Nil)
   }
 
+  test("inlining a struct parameter bound to an element copies the value") {
+    val cell = p.Type.Struct(sym("Cell"), Nil)
+    val c    = arg("c", cell)
+    val helper = fn(
+      "bump",
+      args = List(c),
+      body = List(
+        p.Stmt.Mut(
+          p.Term.Select(c.named, List(p.PathStep.Field("x")), p.Type.IntS32),
+          p.Expr.Alias(p.Term.IntS32Const(2))
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val data = arg("data", p.Type.Ptr(cell, p.Type.Space.Private))
+    val elem = p.Term.Select(data.named, List(p.PathStep.IndexDyn(p.Term.IntS32Const(0))), cell)
+    val ivk  = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(elem), p.Type.Unit0)
+    val in = program(
+      entry(
+        args = List(data),
+        body = List(p.Stmt.Var(named("r"), Some(ivk)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
+      ),
+      List(helper)
+    )
+
+    val out = FnInline(in, NoopLog)
+    val stores = out.entry.collectWhere[p.Stmt] {
+      case m @ p.Stmt.Mut(sel, _) if sel.steps.exists(_.isInstanceOf[p.PathStep.Field]) => m
+    }
+    assert(stores.nonEmpty, s"expected a field store, got ${out.entry.map(_.repr)}")
+    val through = stores.collect {
+      case p.Stmt.Mut(sel, _) if sel.steps.exists(_.isInstanceOf[p.PathStep.IndexDyn]) => sel
+    }
+    assert(
+      through.isEmpty,
+      s"element writes are not shared through a by-value struct parameter: ${out.entry.map(_.repr)}"
+    )
+  }
+
   test("inlining preserves an early return from a loop") {
     val i32   = p.Type.IntS32
     val limit = arg("limit", i32)
