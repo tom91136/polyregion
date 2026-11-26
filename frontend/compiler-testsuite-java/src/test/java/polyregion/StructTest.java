@@ -2,6 +2,7 @@ package polyregion;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static polyregion.javalang.Runtime.offload;
 
 import org.junit.Test;
 import polyregion.javalang.OffloadRunnable;
@@ -431,5 +432,19 @@ public class StructTest extends BaseSuite {
     int doubled() {
       return n * 2;
     }
+  }
+
+  @Test
+  public void kernelLocalAliasesStayAliased() {
+    assertEquals(
+        Integer.valueOf(6),
+        offload(
+            () -> {
+              Point p = new Point(1, 0);
+              Point a = p;
+              Point b = p;
+              a.x += 5;
+              return b.x;
+            }));
   }
 }

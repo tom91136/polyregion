@@ -215,7 +215,7 @@ class EscapeAnalysisSuite extends munit.FunSuite {
     assertEquals(eval(out), 6L)
   }
 
-  test("struct copy is kept when the source is also used whole") {
+  test("struct alias of a value returned whole stays a struct local") {
     val t    = named("t", pairT)
     val copy = named("copy", pairT)
     val out = run(
@@ -224,11 +224,34 @@ class EscapeAnalysisSuite extends munit.FunSuite {
         set(t, "a", alias(int(1))),
         v(copy, alias(selectT(t))),
         v(named("x", i32), alias(field(copy, "a"))),
-        ret(alias(selectT(t)))
+        p.Stmt.Cond(p.Term.Bool1Const(false), List(ret(alias(selectT(t)))), Nil),
+        ret(alias(selectT("x")))
       ),
-      rtn = pairT
+      rtn = i32
     )
-    assertEquals(structLocals(out.entry.required).map(_.symbol), List("t", "copy"))
+    assertEquals(structLocals(out.entry.required).map(_.symbol), List("t"))
+    assertEquals(eval(out), 1L)
+  }
+
+  test("two aliases of one struct stay aliased after scalar replacement") {
+    val t = named("t", pairT)
+    val a = named("a", pairT)
+    val b = named("b", pairT)
+    val r = named("r", i32)
+    val body = List(
+      p.Stmt.Var(t, None),
+      set(t, "a", alias(int(1))),
+      set(t, "b", alias(int(0))),
+      v(a, alias(selectT(t))),
+      v(b, alias(selectT(t))),
+      set(a, "a", add(field(a, "a"), int(5))),
+      v(r, alias(field(b, "a"))),
+      ret(alias(selectT(r)))
+    )
+    val in  = program(withResult(entry(body = body), i32), Nil, List(pairDef))
+    val out = EscapeAnalysis()(in, NoopLog)
+    assertEquals(structLocals(out.entry.required), Nil)
+    assertEquals(eval(out), 6L)
   }
 
   test("constant-index allocation is replaced by cells") {
