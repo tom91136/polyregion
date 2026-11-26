@@ -312,6 +312,33 @@ public class SpectraLaunchTest {
   }
 
   @Test
+  public void countIfWithAnElementIndexedCaptureIsExact() {
+    int n = 1 << 18;
+    int[] in = new int[n];
+    int[] flags = new int[n];
+    for (int i = 0; i < n; i++) {
+      in[i] = i;
+      flags[i] = i < 16 ? 1 : 0;
+    }
+    assertEquals(16, Spectra.count_if(in, n, x -> flags[x] != 0));
+  }
+
+  @Test
+  public void copyIfWithAnElementIndexedCaptureIsExact() {
+    int n = 1 << 18;
+    int[] in = new int[n];
+    int[] flags = new int[n];
+    int[] out = new int[n];
+    for (int i = 0; i < n; i++) {
+      in[i] = i;
+      flags[i] = i < 16 ? 1 : 0;
+    }
+    assertEquals(16, Spectra.copy_if(in, n, out, x -> flags[x] != 0));
+    int[] expected = Arrays.copyOf(in, 16);
+    assertArrayEquals(expected, Arrays.copyOf(out, 16));
+  }
+
+  @Test
   public void fillNeedsNoCallable() {
     int[] out = new int[N];
     long before = Context.current().stats().launches;
