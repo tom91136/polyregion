@@ -97,8 +97,7 @@ int main() {
   int slot[2] = {4, 7};
   int out[2] = {-1, -1};
   __polyregion_offload_workgroup__(2, [=, &slot, &out](uint32_t lid) {
-    if (lid == 0)
-      __polyregion_builtin_assert(static_cast<uint32_t>(polyregion::invoke::AssertCode::Assert), "lane 0 tripped");
+    if (lid == 0) __polyregion_builtin_assert(static_cast<uint32_t>(polyregion::invoke::AssertCode::Assert), "lane 0 tripped");
     int t = slot[lid] + 1;
     __polyregion_gpu_barrier_global();
     out[lid] = t;
