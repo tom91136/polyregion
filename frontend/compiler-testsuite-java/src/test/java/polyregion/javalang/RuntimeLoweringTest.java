@@ -7,7 +7,9 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.IOException;
+import java.lang.invoke.SerializedLambda;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
@@ -18,6 +20,7 @@ import javax.tools.ToolProvider;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import polyregion.jvm.runtime.IntHostArray;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
 
 public class RuntimeLoweringTest {
@@ -31,6 +34,9 @@ public class RuntimeLoweringTest {
           "public final class Kernels {",
           "  public static final class Box { public int v = 1; }",
           "  public static OffloadRunnable scale(int[] xs, int k) {",
+          "    return () -> { for (int i = 0; i < 8; i++) xs[i] = xs[i] * k + i; };",
+          "  }",
+          "  public static OffloadRunnable keyed(int[] xs, int k) {",
           "    return () -> { for (int i = 0; i < 8; i++) xs[i] = xs[i] * k + i; };",
           "  }",
           "  public static OffloadRunnable saxpy(double[] ys, double[] xs, double a, int n) {",
@@ -99,6 +105,52 @@ public class RuntimeLoweringTest {
   private static OffloadRunnable runnable(String method, Class<?>[] types, Object... args)
       throws Exception {
     return (OffloadRunnable) call(method, types, args);
+  }
+
+  private static SerializedLambda serialised(OffloadRunnable f) throws Exception {
+    for (Class<?> c = f.getClass(); c != null; c = c.getSuperclass()) {
+      try {
+        Method m = c.getDeclaredMethod("writeReplace");
+        m.setAccessible(true);
+        return (SerializedLambda) m.invoke(f);
+      } catch (NoSuchMethodException ignored) {
+      }
+    }
+    throw new AssertionError("no writeReplace on " + f.getClass().getName());
+  }
+
+  @Test
+  public void differentCaptureShapesCompileSeparately() throws Exception {
+    int[] xs = {1, 1, 1, 1, 1, 1, 1, 1};
+    OffloadRunnable first = runnable("keyed", new Class<?>[] {int[].class, int.class}, xs, 2);
+    SerializedLambda plain = serialised(first);
+    IntHostArray reflected = IntHostArray.ofInt(8);
+    try {
+      for (int i = 0; i < 8; i++) reflected.set(i, 1);
+      SerializedLambda shape =
+          new SerializedLambda(
+              loader.loadClass(plain.getCapturingClass().replace('/', '.')),
+              plain.getFunctionalInterfaceClass(),
+              plain.getFunctionalInterfaceMethodName(),
+              plain.getFunctionalInterfaceMethodSignature(),
+              plain.getImplMethodKind(),
+              plain.getImplClass(),
+              plain.getImplMethodName(),
+              plain.getImplMethodSignature(),
+              plain.getInstantiatedMethodType(),
+              new Object[] {reflected, 2});
+      long before = Launch.LOWERINGS.get();
+      Launch.runtime(plain, loader, new Object[] {xs, 2});
+      Launch.runtime(shape, loader, new Object[] {reflected, 2});
+      long lowered = Launch.LOWERINGS.get() - before;
+      assertEquals("one lowering per capture shape", 2, lowered);
+      int[] expected = new int[8];
+      for (int i = 0; i < 8; i++) expected[i] = 1 * 2 + i;
+      assertArrayEquals(expected, xs);
+      for (int i = 0; i < 8; i++) assertEquals(expected[i], reflected.getInt(i));
+    } finally {
+      reflected.close();
+    }
   }
 
   @Test
