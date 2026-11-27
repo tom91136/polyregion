@@ -58,9 +58,12 @@ public final class Layout {
     /** Whether the native read-back may copy through a pointer field marked {@link #readOnly}. */
     public final boolean readbackWritable;
 
+    /** Pointer indirections in this field, zero when it is stored inline. */
+    public final int ptrDepth;
+
     public Field(
         String name, String descriptor, Kind kind, int offset, int size, String element) {
-      this(name, descriptor, kind, offset, size, element, false, false);
+      this(name, descriptor, kind, offset, size, element, false, false, 0);
     }
 
     public Field(
@@ -71,7 +74,7 @@ public final class Layout {
         int size,
         String element,
         boolean readOnly) {
-      this(name, descriptor, kind, offset, size, element, readOnly, false);
+      this(name, descriptor, kind, offset, size, element, readOnly, false, 0);
     }
 
     public Field(
@@ -82,7 +85,8 @@ public final class Layout {
         int size,
         String element,
         boolean readOnly,
-        boolean readbackWritable) {
+        boolean readbackWritable,
+        int ptrDepth) {
       this.name = Objects.requireNonNull(name);
       this.descriptor = Objects.requireNonNull(descriptor);
       this.kind = Objects.requireNonNull(kind);
@@ -91,6 +95,7 @@ public final class Layout {
       this.element = Objects.requireNonNull(element);
       this.readOnly = readOnly;
       this.readbackWritable = readbackWritable;
+      this.ptrDepth = ptrDepth;
     }
 
     @Override
@@ -159,7 +164,7 @@ public final class Layout {
     return "Layout{" + name + ", size=" + size + ", fields=" + java.util.Arrays.toString(fields) + "}";
   }
 
-  private static final String VERSION = "TL3";
+  private static final String VERSION = "TL4";
 
   private static String escape(String s) {
     StringBuilder b = new StringBuilder(s.length());
@@ -205,12 +210,12 @@ public final class Layout {
       if (i > 0) b.append(',');
       b.append(escape(f.name)).append('@').append(f.offset).append(':').append(f.size).append(':');
       b.append(f.kind.code).append(':').append(escape(f.descriptor)).append(':').append(escape(f.element));
-      b.append(':').append(f.readOnly ? "r" : "").append(f.readbackWritable ? "w" : "");
+      b.append(':').append(f.readOnly ? "r" : "").append(f.readbackWritable ? "w" : "").append(':').append(f.ptrDepth);
     }
     return b.toString();
   }
 
-  /** {@code TL1~layout~layout...} */
+  /** {@code TL4~layout~layout...} */
   public static String encodeAll(Iterable<Layout> layouts) {
     StringBuilder b = new StringBuilder(VERSION);
     for (Layout l : layouts) b.append('~').append(l.encode());
@@ -225,8 +230,8 @@ public final class Layout {
       for (String member : head[7].split(",")) {
         int at = member.indexOf('@');
         if (at < 0) throw new TwinException("Malformed layout member `" + member + "`");
-        String[] rest = member.substring(at + 1).split(":", 6);
-        if (rest.length != 6 || rest[2].length() != 1)
+        String[] rest = member.substring(at + 1).split(":", 7);
+        if (rest.length != 7 || rest[2].length() != 1)
           throw new TwinException("Malformed layout member `" + member + "`");
         fields.add(
             new Field(
@@ -237,7 +242,8 @@ public final class Layout {
                 parseInt(rest[1], 10),
                 unescape(rest[4]),
                 rest[5].indexOf('r') >= 0,
-                rest[5].indexOf('w') >= 0));
+                rest[5].indexOf('w') >= 0,
+                parseInt(rest[6], 10)));
       }
     return new Layout(
         unescape(head[0]),

@@ -3741,6 +3741,26 @@ TEST_CASE("layout decode keeps short member names after later members move", "[l
   CHECK((*outer)->layout.members[0].type == nullptr);
 }
 
+TEST_CASE("layout decode takes pointer depth from each field", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL4~cell::4:4:-1:-1:c:x@0:4:p:I:::0~slots::16:8:-1:-1:0:length_@0:4:p:I::r:0,data@8:8:a::cell::2~direct::8:"
+                              "8:-1:-1::values@0:8:a::cell::1");
+  const auto find = [&](const char *name) -> const polyregion::runtime::TypeLayout * {
+    const auto it = std::find_if(decoded.begin(), decoded.end(), [&](const auto &l) { return l->name == name; });
+    return it == decoded.end() ? nullptr : &(*it)->layout;
+  };
+  const auto *slots = find("slots");
+  const auto *direct = find("direct");
+  REQUIRE(slots != nullptr);
+  REQUIRE(direct != nullptr);
+  REQUIRE(slots->memberCount == 2);
+  CHECK(slots->members[0].ptrIndirection == 0);
+  CHECK(slots->members[1].ptrIndirection == 2);
+  CHECK(slots->members[1].componentSize == sizeof(uintptr_t));
+  CHECK(slots->members[1].type != nullptr);
+  CHECK(direct->members[0].ptrIndirection == 1);
+}
+
 TEST_CASE("layout decode rejects an unresolved nested element", "[layout]") {
   using namespace polyregion::polyrt::layout_decode;
   bool threw = false;

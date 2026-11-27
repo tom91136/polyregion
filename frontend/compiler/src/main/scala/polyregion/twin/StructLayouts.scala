@@ -22,6 +22,11 @@ object StructLayouts {
     case _                   => None
   }
 
+  private def pointerDepth(tpe: p.Type): Int = tpe match {
+    case p.Type.Ptr(component, _) => 1 + pointerDepth(component)
+    case _                        => 0
+  }
+
   /** The device layout of `sdef` as the compiler computed it. Members the compiler laid out but the struct does not
     * declare are dropped, except the dispatch tag. `nameOf` maps struct names to the keys twins are looked up by,
     * `descriptors` supplies the JVM descriptor of a host field the struct definition cannot express (a reference),
@@ -62,7 +67,8 @@ object StructLayouts {
           m.sizeInBytes.toInt,
           element,
           readOnly(named.symbol) && kind != Kind.ARRAY,
-          readbackWritable(named.symbol)
+          readbackWritable(named.symbol),
+          pointerDepth(named.tpe)
         )
       }
     }.toArray
