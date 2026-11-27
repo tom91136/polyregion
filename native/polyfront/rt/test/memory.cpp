@@ -3754,3 +3754,17 @@ TEST_CASE("layout decode rejects an unresolved nested element", "[layout]") {
   CHECK(threw);
   CHECK(what.find("unresolved element layout missing") != std::string::npos);
 }
+
+TEST_CASE("layout decode sizes struct array elements and keeps the read-only flag", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL2~fixed::16:8:-1:-1:n@0:4:p:I::r~holder::8:8:-1:-1:xs@0:8:a:[Lfixed;:fixed:r");
+  const auto fixed = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "fixed"; });
+  const auto holder = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "holder"; });
+  REQUIRE(fixed != decoded.end());
+  REQUIRE(holder != decoded.end());
+  REQUIRE((*holder)->layout.memberCount == 1);
+  const auto &member = (*holder)->layout.members[0];
+  CHECK(member.componentSize == (*fixed)->layout.sizeInBytes);
+  CHECK(member.readOnly == 1);
+  CHECK((*fixed)->layout.members[0].readOnly == 1);
+}
