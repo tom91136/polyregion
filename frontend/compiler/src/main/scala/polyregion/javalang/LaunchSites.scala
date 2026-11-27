@@ -200,9 +200,10 @@ object LaunchSites {
       tree: MethodTree,
       impl: JSymbol.MethodSymbol,
       captured: Int,
-      mode: Mode
+      mode: Mode,
+      symbolOverride: Option[String] = None
   ): Result[Callable] = {
-    val symbol = s"${entryName}_callable$index"
+    val symbol = symbolOverride.getOrElse(s"${entryName}_callable$index")
     for {
       _ <-
         if (mode == Mode.Region || impl.isStatic) ().success
@@ -259,6 +260,11 @@ object LaunchSites {
               )
             )
         capture match {
+          case TreeRemapper.Capture.Arg(i) if mode == Mode.Helper    => Right(Param(arg, i)).success
+          case TreeRemapper.Capture.Length(i) if mode == Mode.Helper => Right(Param(arg, i)).success
+          case TreeRemapper.Capture.StaticField(owner, name) if mode == Mode.Helper =>
+            val marked = arg.copy(named = arg.named.copy(origin = p.Origin(source = Some(s"$owner#$name"))))
+            Right(Param(marked, Int.MaxValue)).success
           case TreeRemapper.Capture.Arg(i) if mode == Mode.Region || i < captured =>
             env(kindOfCapture(arg.named.tpe, mode), i.toString)
           case TreeRemapper.Capture.Arg(i) => Right(Param(arg, i)).success
@@ -270,7 +276,13 @@ object LaunchSites {
           case other => inexpressible(s"launch callable `${impl.name}` uses an unsupported capture $other")
         }
       }
-      split = Split(bound.collect { case Left(field) => field }, bound.collect { case Right(param) => param })
+      kept =
+        if (mode == Mode.Helper) bound.filter {
+          case Right(param) => !param.arg.named.symbol.startsWith("#len")
+          case _            => true
+        }
+        else bound
+      split = Split(kept.collect { case Left(field) => field }, kept.collect { case Right(param) => param })
       callable <- callableOf(
         config,
         entryName,
@@ -473,35 +485,29 @@ object LaunchSites {
     } yield (name, executable)
   }
 
-  enum StepArg {
-    case Scalar(prim: Prim)
-    case Array(prim: Prim)
-    case Fn(callable: Callable)
-  }
-
   def compileStep(
       config: LaunchConfig,
       fqcn: String,
       identity: String,
-      args: List[StepArg],
+      args: List[StreamProgram.StepArg],
       result: Option[Prim]
   ): Result[Offloader.Executable] =
     for {
       parsed <- Identity.parse(identity)
       (rtn, rtnCode) = result.fold((p.Type.Unit0: p.Type, 'V'))(prim => (prim.tpe, prim.code))
       specs = args.map {
-        case StepArg.Scalar(prim) => s"P${prim.code}"
-        case StepArg.Array(prim)  => s"A${prim.code}"
-        case StepArg.Fn(callable) => specOf(callable.environment)
+        case StreamProgram.StepArg.Scalar(prim) => s"P${prim.code}"
+        case StreamProgram.StepArg.Array(prim)  => s"A${prim.code}"
+        case StreamProgram.StepArg.Fn(callable) => specOf(callable.environment)
       }
       argumentTypes = args.map {
-        case StepArg.Scalar(prim) => prim.tpe
-        case StepArg.Array(prim)  => p.Type.Ptr(prim.tpe, p.Type.Space.Global)
-        case StepArg.Fn(callable) => callableType(callable)
+        case StreamProgram.StepArg.Scalar(prim) => prim.tpe
+        case StreamProgram.StepArg.Array(prim)  => p.Type.Ptr(prim.tpe, p.Type.Space.Global)
+        case StreamProgram.StepArg.Fn(callable) => callableType(callable)
       }
       sizes = args.collect {
-        case StepArg.Scalar(prim) => p.Program.TypeSize(prim.tpe, prim.size)
-        case StepArg.Array(prim)  => p.Program.TypeSize(prim.tpe, prim.size)
+        case StreamProgram.StepArg.Scalar(prim) => p.Program.TypeSize(prim.tpe, prim.size)
+        case StreamProgram.StepArg.Array(prim)  => p.Program.TypeSize(prim.tpe, prim.size)
       }
       executable <- assemble(
         Assembly(
@@ -513,7 +519,7 @@ object LaunchSites {
           argumentTypes,
           sizes,
           specs,
-          args.collect { case StepArg.Fn(callable) => callable },
+          args.collect { case StreamProgram.StepArg.Fn(callable) => callable },
           'V'
         ),
         classOf[LaunchSite]

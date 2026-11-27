@@ -1,14 +1,27 @@
 package polyregion.javalang
 
-import com.sun.tools.javac.code.{Flags, Symbol as JSymbol, Symtab, Type as JType, TypeTag, Types}
-import com.sun.tools.javac.processing.JavacProcessingEnvironment
-import com.sun.tools.javac.tree.{JCTree, TreeMaker}
-import com.sun.tools.javac.util.{List as JList, Names, Position}
-import polyregion.ast.*
-import polyregion.javalang.LaunchCore.Prim
+import cats.syntax.all.*
+import polyregion.ast.pass.{Devirtualise, PluginEntry}
+import polyregion.ast.{PolyAST as p, given, *}
+import polyregion.intrinsic.IntrinsicTable
+import polyregion.javalang.LaunchCore.{
+  Callable,
+  EnvField,
+  Inexpressible,
+  Mode,
+  Param,
+  Prim,
+  PrimOfType,
+  Split,
+  Twinned,
+  callableOf,
+  normalise
+}
+import polyregion.scalalang.LaunchConfig
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 object StreamProgram {
@@ -21,20 +34,20 @@ object StreamProgram {
     case Par
   }
 
-  case class Lam(impl: JSymbol.MethodSymbol, args: List[JCTree.JCExpression])
+  case class Lam(symbol: String, key: String, captured: Int, params: Int)
 
   enum Source {
-    case Array(array: JCTree.JCExpression, elem: Char)
-    case Range(lo: JCTree.JCExpression, hi: JCTree.JCExpression, closed: Boolean, elem: Char)
+    case Array(kind: Char)
+    case Range(kind: Char, closed: Boolean)
 
-    def kind: Char = this match {
-      case Array(_, elem)     => elem
-      case Range(elem = elem) => elem
+    def elem: Char = this match {
+      case Array(kind)    => kind
+      case Range(kind, _) => kind
     }
 
     def isRange: Boolean = this match {
-      case Range(_, _, _, _) => true
-      case _                 => false
+      case Range(_, _) => true
+      case _           => false
     }
   }
 
@@ -59,7 +72,7 @@ object StreamProgram {
     case ToArray
     case Matches(kind: Match, predicate: Lam)
     case ForEach(consumer: Lam)
-    case ReduceId(identity: JCTree.JCExpression, op: Lam)
+    case ReduceId(op: Lam)
     case Reduce(op: Lam)
     case SetAll(lam: Lam)
     case Prefix(op: Lam)
@@ -67,12 +80,10 @@ object StreamProgram {
   }
 
   case class Chain(
-      root: JCTree.JCMethodInvocation,
       via: Via,
       source: Source,
       stages: List[Stage],
       terminal: Terminal,
-      context: Option[JCTree.JCExpression],
       contextFirst: Boolean,
       parallel: Boolean
   ) {
@@ -80,22 +91,20 @@ object StreamProgram {
       case Stage.Map(lam, _, _) => lam
       case Stage.Filter(lam, _) => lam
     } ::: (terminal match {
-      case Terminal.Matches(_, lam)  => List(lam)
-      case Terminal.ForEach(lam)     => List(lam)
-      case Terminal.ReduceId(_, lam) => List(lam)
-      case Terminal.Reduce(lam)      => List(lam)
-      case Terminal.SetAll(lam)      => List(lam)
-      case Terminal.Prefix(lam)      => List(lam)
-      case _                         => Nil
+      case Terminal.Matches(_, lam) => List(lam)
+      case Terminal.ForEach(lam)    => List(lam)
+      case Terminal.ReduceId(op)    => List(op)
+      case Terminal.Reduce(op)      => List(op)
+      case Terminal.SetAll(lam)     => List(lam)
+      case Terminal.Prefix(op)      => List(op)
+      case _                        => Nil
     })
 
     def filtered: Boolean = stages.exists { case Stage.Filter(_, _) => true; case _ => false }
     def sorted: Boolean   = stages.exists { case Stage.Sorted(_) => true; case _ => false }
 
-    def elem: Char = stages.reverse.collectFirst { case Stage.Map(_, _, to) => to }.getOrElse(source.kind)
+    def elem: Char = stages.reverse.collectFirst { case Stage.Map(_, _, to) => to }.getOrElse(source.elem)
   }
-
-  case class Decoded(root: JCTree.JCMethodInvocation, via: Via, chain: Result[Chain])
 
   enum Leaf {
     case Identity
@@ -105,13 +114,8 @@ object StreamProgram {
     case Bit(lam: Lam)
     case NotBit(lam: Lam)
     case Consume(lam: Lam)
-    case Accumulate(
-        high: JSymbol.VarSymbol,
-        compensation: JSymbol.VarSymbol,
-        simple: JSymbol.VarSymbol,
-        kept: JSymbol.VarSymbol
-    )
-    case Extreme(ext: JSymbol.VarSymbol, count: JSymbol.VarSymbol, min: Boolean, kind: Char)
+    case Accumulate(high: p.Named, compensation: p.Named, simple: p.Named, kept: p.Named)
+    case Extreme(best: p.Named, seen: p.Named, min: Boolean, kind: Char)
   }
 
   private enum Order {
@@ -139,405 +143,160 @@ object StreamProgram {
     case Forward(name: String)
   }
 
-  case class Step(role: String, identity: String, args: List[Arg], result: Option[Char])
-
-  class Synth(env: JavacProcessingEnvironment) {
-    private val context = env.getContext
-    val make: TreeMaker = TreeMaker.instance(context).at(Position.NOPOS)
-    val names: Names    = Names.instance(context)
-    val syms: Symtab    = Symtab.instance(context)
-    val types: Types    = Types.instance(context)
-
-    def tpe(kind: Char): JType = kind match {
-      case 'I' => syms.intType
-      case 'J' => syms.longType
-      case 'D' => syms.doubleType
-      case 'F' => syms.floatType
-      case 'Z' => syms.booleanType
-      case 'V' => syms.voidType
-    }
-
-    def array(kind: Char): JType = JType.ArrayType(tpe(kind), syms.arrayClass)
-
-    def classOf(name: String): Result[JSymbol.ClassSymbol] =
-      Option(env.getElementUtils.getTypeElement(name))
-        .collect { case c: JSymbol.ClassSymbol => c }
-        .toRight(
-          CompilerException(s"`$name` is not on the compile classpath")
-        )
-
-    def method(
-        cls: String,
-        name: String,
-        test: JSymbol.MethodSymbol => Boolean = _ => true
-    ): Result[JSymbol.MethodSymbol] =
-      classOf(cls).flatMap(
-        _.members()
-          .getSymbolsByName(names.fromString(name))
-          .asScala
-          .collectFirst { case m: JSymbol.MethodSymbol if test(m) => m }
-          .toRight(CompilerException(s"`$cls.$name` is not on the compile classpath"))
-      )
-
-    def call(m: JSymbol.MethodSymbol, args: List[JCTree.JCExpression]): JCTree.JCExpression =
-      make.App(make.QualIdent(m), JList.from(args.asJava))
-
-    def literal(kind: Char, value: Long): JCTree.JCExpression = kind match {
-      case 'I' => make.Literal(Int.box(value.toInt))
-      case 'J' => make.Literal(Long.box(value))
-      case 'D' => make.Literal(Double.box(value.toDouble))
-      case 'Z' => make.Literal(TypeTag.BOOLEAN, Int.box(value.toInt))
-    }
-
-    def extremum(kind: Char, min: Boolean): JCTree.JCExpression = kind match {
-      case 'I' => make.Literal(Int.box(if (min) Int.MaxValue else Int.MinValue))
-      case 'J' => make.Literal(Long.box(if (min) Long.MaxValue else Long.MinValue))
-      case 'D' => make.Literal(Double.box(if (min) Double.PositiveInfinity else Double.NegativeInfinity))
-    }
+  enum StepArg {
+    case Scalar(prim: Prim)
+    case Array(prim: Prim)
+    case Fn(callable: Callable)
   }
 
+  case class Step(role: String, identity: String, args: List[Arg], result: Option[Char])
+
+  case class LamBinding(desc: Lam, callable: Callable)
+
   case class Frame(
-      synth: Synth,
-      owner: JSymbol.ClassSymbol,
+      entryName: String,
+      config: LaunchConfig,
       chain: Chain,
-      ops: String => Result[JSymbol.MethodSymbol]
+      lams: List[LamBinding],
+      ops: Map[String, Callable]
   ) {
-    val lams: List[Lam] = chain.lams
+    def offsetOf(lam: Lam): Int = lams.takeWhile(_.desc != lam).map(_.desc.captured).sum
 
-    def gTypes: List[JType] = lams.flatMap { lam =>
-      lam.impl.`type`.getParameterTypes.asScala.toList.take(lam.args.size)
+    def bindingOf(lam: Lam): Callable = lams.find(_.desc == lam).get.callable
+  }
+
+  private final class Counter {
+    private var n   = 0
+    def next(): Int = { val value = n; n += 1; value }
+  }
+
+  private final class Emit(val counter: Counter = new Counter) {
+    private val names                     = mutable.Set.empty[String]
+    val stmts: mutable.ListBuffer[p.Stmt] = mutable.ListBuffer.empty
+
+    def fresh(tpe: p.Type): p.Named = p.Named(s"_v${counter.next()}", tpe)
+
+    def named(base: String, tpe: p.Type): p.Named = {
+      def go(candidate: String, i: Int): String =
+        if (names.add(candidate)) candidate else go(s"$base$$$i", i + 1)
+      p.Named(go(base, 1), tpe)
     }
 
-    def offsetOf(lam: Lam): Int =
-      lams.takeWhile(_ ne lam).map(_.args.size).sum
+    def term(named: p.Named): p.Term.Select = p.Term.Select(named, Nil, named.tpe)
 
-    def originType: JType = chain.source match {
-      case Source.Array(_, kind)  => synth.array(kind)
-      case Source.Range(elem = k) => synth.tpe(k)
+    def bind(expr: p.Expr): p.Term = expr match {
+      case p.Expr.Alias(t) => t
+      case other =>
+        val n = fresh(other.tpe)
+        stmts += p.Stmt.Var(n, Some(other))
+        term(n)
     }
+
+    def ret(expr: p.Expr): Unit = stmts += p.Stmt.Return(p.Expr.Alias(bind(expr)))
+
+    def exec(expr: p.Expr): Unit = { bind(expr); () }
+
+    def mutate(target: p.Named, expr: p.Expr): Unit =
+      stmts += p.Stmt.Mut(term(target), p.Expr.Alias(bind(expr)))
+
+    def declare(target: p.Named, expr: p.Term, mutableVar: Boolean = true): Unit =
+      stmts += p.Stmt.Var(target, Some(p.Expr.Alias(expr)), isMutable = mutableVar)
   }
 
   private def suffix(kind: Char): String = kind.toString
 
-  private def build(
-      frame: Frame,
-      name: String,
-      originType: JType,
-      neutralType: JType,
-      trailing: List[JType],
-      ret: JType,
-      extra: List[JType] = Nil
-  )(
-      body: (
-          JSymbol.MethodSymbol,
-          List[JCTree.JCExpression],
-          List[JCTree.JCExpression],
-          List[JCTree.JCExpression]
-      ) => Result[List[JCTree.JCStatement]]
-  ): Result[(JCTree.JCMethodDecl, JSymbol.MethodSymbol, Int)] = {
-    val synth  = frame.synth
-    val prefix = originType :: neutralType :: frame.gTypes ::: extra
-    val all    = prefix ::: trailing
-    val msym = JSymbol.MethodSymbol(
-      Flags.STATIC | Flags.SYNTHETIC,
-      synth.names.fromString(name),
-      JType.MethodType(JList.from(all.asJava), ret, JList.nil[JType](), synth.syms.methodClass),
-      frame.owner
-    )
-    val params = all.zipWithIndex.map((t, i) => synth.make.Param(synth.names.fromString(s"p$i"), t, msym))
-    msym.params = JList.from(params.map(_.sym).asJava)
-    val idents      = params.map(p => synth.make.Ident(p.sym): JCTree.JCExpression)
-    val (pre, post) = idents.splitAt(prefix.size)
-    body(msym, pre.take(2), pre.drop(2), post).map { stmts =>
-      (synth.make.MethodDef(msym, synth.make.Block(0, JList.from(stmts.asJava))), msym, prefix.size)
-    }
+  private def tpe(kind: Char): p.Type = if (kind == 'V') p.Type.Unit0 else prim(kind).tpe
+
+  def prim(kind: Char): Prim = LaunchCore.Prims.values.find(_.code == kind).get
+
+  private def extremum(kind: Char, min: Boolean): p.Term = kind match {
+    case 'I' => p.Term.IntS32Const(if (min) Int.MaxValue else Int.MinValue)
+    case 'J' => p.Term.IntS64Const(if (min) Long.MaxValue else Long.MinValue)
+    case 'D' => p.Term.Float64Const(if (min) Double.PositiveInfinity else Double.NegativeInfinity)
+    case _   => p.Term.Float32Const(if (min) Float.PositiveInfinity else Float.NegativeInfinity)
   }
 
-  private def applyLam(
-      frame: Frame,
-      lam: Lam,
-      g: List[JCTree.JCExpression],
-      args: List[JCTree.JCExpression]
-  ): JCTree.JCExpression = {
-    val offset = frame.offsetOf(lam)
-    frame.synth.call(lam.impl, g.slice(offset, offset + lam.args.size) ::: args)
+  private def invoke(sym: p.Sym, args: List[p.Term], rtn: p.Type): p.Expr =
+    p.Expr.Invoke(p.Type.FnRef(sym), Nil, None, args, rtn)
+
+  private def staticsOf(lam: Lam, callable: Callable): List[(p.Named, String)] =
+    callable.function.args.drop(lam.params).collect {
+      case p.Arg(n, _, _) if n.origin.source.nonEmpty => n -> n.origin.source.get
+    }
+
+  private def callLam(frame: Frame, lam: Lam, g: List[p.Term], args: List[p.Term]): p.Expr = {
+    val fn      = frame.bindingOf(lam).function
+    val offset  = frame.offsetOf(lam)
+    val statics = staticsOf(lam, frame.bindingOf(lam)).map((n, _) => p.Term.Select(n, Nil, n.tpe))
+    invoke(fn.name, g.slice(offset, offset + lam.captured) ::: args ::: statics, fn.rtn)
   }
 
-  def program(
-      frame: Frame,
-      name: String,
-      program: Program
-  ): Result[(JCTree.JCMethodDecl, JSymbol.MethodSymbol, Int)] = {
-    val synth = frame.synth
-    import synth.make
-    program match {
-      case Program.Binary(lam, kind, ret, neutral) =>
-        build(
-          frame,
-          name,
-          frame.originType,
-          synth.tpe(neutral.getOrElse(Streams.NO_NEUTRAL)),
-          List(synth.tpe(kind), synth.tpe(kind)),
-          synth.tpe(ret)
-        ) { (_, _, g, args) =>
-          List(make.Return(applyLam(frame, lam, g, args)): JCTree.JCStatement).success
-        }
-      case Program.Element(kind, stages, leaf, ret, neutral) =>
-        build(
-          frame,
-          name,
-          frame.originType,
-          synth.tpe(neutral.getOrElse(Streams.NO_NEUTRAL)),
-          List(synth.tpe(kind)),
-          synth.tpe(ret)
-        ) { (msym, sn, g, args) =>
-          body(frame, msym, sn, g, args.head, stages, leaf)
-        }
-      case Program.Index(index, origin, stages, leaf, ret, neutral) =>
-        build(
-          frame,
-          name,
-          frame.originType,
-          synth.tpe(neutral.getOrElse(Streams.NO_NEUTRAL)),
-          List(synth.tpe(index)),
-          synth.tpe(ret)
-        ) { (msym, sn, g, args) =>
-          val i = args.head
-          def load(kind: Char, op: String): Result[(Option[JCTree.JCStatement], JCTree.JCExpression)] =
-            frame.ops(op).map { found =>
-              val x = JSymbol.VarSymbol(0L, synth.names.fromString("x"), synth.tpe(kind), msym)
-              (Some(make.VarDef(x, synth.call(found, List(sn.head, i)))), make.Ident(x))
-            }
-          val entry: Result[(Option[JCTree.JCStatement], JCTree.JCExpression)] = origin match {
-            case Origin.Iota          => (None, i).success
-            case Origin.Held(kind)    => load(kind, s"get${suffix(kind)}")
-            case Origin.Counted(kind) => load(kind, s"at${suffix(kind)}${suffix(index)}")
-          }
-          entry.flatMap((decl, x) => body(frame, msym, sn, g, x, stages, leaf).map(decl.toList ::: _))
-        }
-      case Program.Blocks(kind, held, stages) =>
-        build(
-          frame,
-          name,
-          frame.originType,
-          synth.tpe('J'),
-          List(synth.tpe('J')),
-          synth.tpe('V'),
-          List(synth.array('D'))
-        ) { (msym, sn, gOut, args) =>
-          val (g, out) = (gOut.dropRight(1), gOut.last)
-          def local(symbol: String, kind: Char) =
-            JSymbol.VarSymbol(0L, synth.names.fromString(symbol), synth.tpe(kind), msym)
-          val (j, from, to) = (local("j", 'J'), local("from", 'J'), local("to", 'J'))
-          val (high, error, simple, kept) =
-            (local("high", 'D'), local("error", 'D'), local("simple", 'D'), local("kept", 'D'))
-          val x = local("x", kind)
-          for {
-            blockFrom <- frame.ops("blockFrom")
-            blockTo   <- frame.ops("blockTo")
-            below     <- frame.ops("ltJ")
-            add       <- frame.ops("sumJ")
-            put       <- frame.ops("putD")
-            slot      <- frame.ops("slot")
-            read      <- frame.ops(if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J")
-            inner     <- body(frame, msym, sn, g, make.Ident(x), stages, Leaf.Accumulate(high, error, simple, kept))
-          } yield {
-            def ident(v: JSymbol.VarSymbol) = make.Ident(v)
-            def store(k: Int, v: JSymbol.VarSymbol): JCTree.JCStatement =
-              make.Exec(
-                synth.call(
-                  put,
-                  List(
-                    out,
-                    synth.call(slot, List(args.head, make.Literal(Int.box(4)), make.Literal(Int.box(k)))),
-                    ident(v)
-                  )
-                )
-              )
-            val advance = make.Assign(ident(j), synth.call(add, List(ident(j), make.Literal(Long.box(1L)))))
-            advance.setType(synth.tpe('J'))
-            val loop = make.ForLoop(
-              JList.of[JCTree.JCStatement](make.VarDef(j, ident(from))),
-              synth.call(below, List(ident(j), ident(to))),
-              JList.of(make.Exec(advance)),
-              make.Block(
-                0,
-                JList.from(
-                  ((make.VarDef(x, synth.call(read, List(sn.head, ident(j)))): JCTree.JCStatement) :: inner).asJava
-                )
-              )
-            )
-            List[JCTree.JCStatement](
-              make.VarDef(from, synth.call(blockFrom, List(args.head))),
-              make.VarDef(to, synth.call(blockTo, List(sn(1), args.head))),
-              make.VarDef(high, make.Literal(Double.box(0.0))),
-              make.VarDef(error, make.Literal(Double.box(0.0))),
-              make.VarDef(simple, make.Literal(Double.box(0.0))),
-              make.VarDef(kept, make.Literal(Double.box(0.0))),
-              loop,
-              store(0, high),
-              store(1, error),
-              store(2, simple),
-              store(3, kept)
-            )
-          }
-        }
-      case Program.Extrema(kind, held, stages, min) =>
-        build(
-          frame,
-          name,
-          frame.originType,
-          synth.tpe('J'),
-          List(synth.tpe('J')),
-          synth.tpe('V'),
-          List(synth.array(kind), synth.array('J'))
-        ) { (msym, sn, gOut, args) =>
-          val captures         = frame.gTypes.size
-          val (g, ext, counts) = (gOut.take(captures), gOut(captures), gOut(captures + 1))
-          def local(symbol: String, kind: Char) =
-            JSymbol.VarSymbol(0L, synth.names.fromString(symbol), synth.tpe(kind), msym)
-          val (j, from, to) = (local("j", 'J'), local("from", 'J'), local("to", 'J'))
-          val (best, seen)  = (local("best", kind), local("seen", 'J'))
-          val x             = local("x", kind)
-          for {
-            blockFrom <- frame.ops("blockFrom")
-            blockTo   <- frame.ops("blockTo")
-            below     <- frame.ops("ltJ")
-            add       <- frame.ops("sumJ")
-            putExt    <- frame.ops(s"put${suffix(kind)}")
-            putCount  <- frame.ops("putJ")
-            slot      <- frame.ops("slot")
-            read      <- frame.ops(if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J")
-            inner     <- body(frame, msym, sn, g, make.Ident(x), stages, Leaf.Extreme(best, seen, min, kind))
-          } yield {
-            def ident(v: JSymbol.VarSymbol) = make.Ident(v)
-            def store(
-                array: JCTree.JCExpression,
-                put: JSymbol.MethodSymbol,
-                field: Int,
-                v: JSymbol.VarSymbol
-            ): JCTree.JCStatement =
-              make.Exec(
-                synth.call(
-                  put,
-                  List(
-                    array,
-                    synth.call(slot, List(args.head, make.Literal(Int.box(2)), make.Literal(Int.box(field)))),
-                    ident(v)
-                  )
-                )
-              )
-            val advance = make.Assign(ident(j), synth.call(add, List(ident(j), make.Literal(Long.box(1L)))))
-            advance.setType(synth.tpe('J'))
-            val loop = make.ForLoop(
-              JList.of[JCTree.JCStatement](make.VarDef(j, ident(from))),
-              synth.call(below, List(ident(j), ident(to))),
-              JList.of(make.Exec(advance)),
-              make.Block(
-                0,
-                JList.from(
-                  ((make.VarDef(x, synth.call(read, List(sn.head, ident(j)))): JCTree.JCStatement) :: inner).asJava
-                )
-              )
-            )
-            List[JCTree.JCStatement](
-              make.VarDef(from, synth.call(blockFrom, List(args.head))),
-              make.VarDef(to, synth.call(blockTo, List(sn(1), args.head))),
-              make.VarDef(best, synth.extremum(kind, min)),
-              make.VarDef(seen, make.Literal(Long.box(0L))),
-              loop,
-              store(ext, putExt, 0, best),
-              store(counts, putCount, 1, seen)
-            )
-          }
-        }
-    }
+  private def callOp(frame: Frame, name: String, args: List[p.Term]): p.Expr = {
+    val fn = frame.ops(name).function
+    invoke(fn.name, args, fn.rtn)
   }
 
   private def body(
       frame: Frame,
-      msym: JSymbol.MethodSymbol,
-      sn: List[JCTree.JCExpression],
-      g: List[JCTree.JCExpression],
-      start: JCTree.JCExpression,
+      em: Emit,
+      sn: List[p.Term],
+      g: List[p.Term],
+      start: p.Term,
       stages: List[Stage],
       leaf: Leaf
-  ): Result[List[JCTree.JCStatement]] = {
-    val synth = frame.synth
-    import synth.make
+  ): Unit = {
     val neutral = sn(1)
-    val fallback: Option[JCTree.JCStatement] = leaf match {
-      case Leaf.Consume(_) | Leaf.Accumulate(_, _, _, _) | Leaf.Extreme(_, _, _, _) => None
-      case Leaf.True => Some(make.Return(synth.literal('Z', 0)))
-      case _         => Some(make.Return(neutral))
-    }
-    def finish(cur: JCTree.JCExpression): Result[List[JCTree.JCStatement]] = leaf match {
-      case Leaf.Identity => List(make.Return(cur): JCTree.JCStatement).success
-      case Leaf.Widen =>
-        frame.ops("widenI").map(w => List(make.Return(synth.call(w, List(cur))): JCTree.JCStatement))
-      case Leaf.One  => List(make.Return(synth.literal('J', 1)): JCTree.JCStatement).success
-      case Leaf.True => List(make.Return(synth.literal('Z', 1)): JCTree.JCStatement).success
-      case Leaf.Bit(lam) =>
-        frame
-          .ops("bit")
-          .map(b => List(make.Return(synth.call(b, List(applyLam(frame, lam, g, List(cur))))): JCTree.JCStatement))
-      case Leaf.NotBit(lam) =>
-        frame
-          .ops("notBit")
-          .map(b => List(make.Return(synth.call(b, List(applyLam(frame, lam, g, List(cur))))): JCTree.JCStatement))
-      case Leaf.Consume(lam) => List(make.Exec(applyLam(frame, lam, g, List(cur))): JCTree.JCStatement).success
-      case Leaf.Accumulate(high, compensation, simple, kept) =>
-        for {
-          error <- frame.ops("compensation")
-          next  <- frame.ops("compensated")
-          add   <- frame.ops("sumD")
-        } yield {
-          val delta                       = JSymbol.VarSymbol(0L, synth.names.fromString("delta"), synth.tpe('D'), msym)
-          def ident(v: JSymbol.VarSymbol) = make.Ident(v)
-          List[JCTree.JCStatement](
-            make.VarDef(delta, synth.call(error, List(ident(high), ident(compensation), cur))),
-            make.Assignment(high, synth.call(next, List(ident(high), ident(compensation), cur))),
-            make.Assignment(compensation, ident(delta)),
-            make.Assignment(simple, synth.call(add, List(ident(simple), cur))),
-            make.Assignment(kept, synth.call(add, List(ident(kept), make.Literal(Double.box(1.0)))))
-          )
-        }
-      case Leaf.Extreme(best, seen, min, kind) =>
-        for {
-          cmp <- frame.ops(s"${if (min) "min" else "max"}${suffix(kind)}")
-          add <- frame.ops("sumJ")
-        } yield {
-          def ident(v: JSymbol.VarSymbol) = make.Ident(v)
-          val one                         = make.Literal(Long.box(1L))
-          one.setType(synth.tpe('J'))
-          List[JCTree.JCStatement](
-            make.Assignment(best, synth.call(cmp, List(ident(best), cur))),
-            make.Assignment(seen, synth.call(add, List(ident(seen), one)))
-          )
-        }
-    }
-    def go(rest: List[Stage], cur: JCTree.JCExpression, n: Int): Result[List[JCTree.JCStatement]] = rest match {
-      case Nil => finish(cur)
-      case Stage.Map(lam, _, to) :: tail =>
-        val y    = JSymbol.VarSymbol(0L, synth.names.fromString(s"y$n"), synth.tpe(to), msym)
-        val decl = make.VarDef(y, applyLam(frame, lam, g, List(cur)))
-        go(tail, make.Ident(y), n + 1).map(decl :: _)
-      case Stage.Filter(lam, _) :: tail =>
-        go(tail, cur, n + 1).map { inner =>
-          List(
-            make.If(
-              applyLam(frame, lam, g, List(cur)),
-              make.Block(0, JList.from(inner.asJava)),
-              fallback.getOrElse(make.Block(0, JList.nil[JCTree.JCStatement]()))
-            ): JCTree.JCStatement
-          )
-        }
-      case Stage.Sorted(_) :: tail => go(tail, cur, n)
-    }
-    go(stages, start, 0)
-  }
 
-  def prim(kind: Char): Prim = LaunchCore.Prims.values.find(_.code == kind).get
+    def fallback(target: Emit): Unit = leaf match {
+      case Leaf.Consume(_) | Leaf.Accumulate(_, _, _, _) | Leaf.Extreme(_, _, _, _) => ()
+      case Leaf.True => target.ret(p.Expr.Alias(p.Term.Bool1Const(false)))
+      case _         => target.ret(p.Expr.Alias(neutral))
+    }
+
+    def finish(cur: p.Term, target: Emit): Unit = leaf match {
+      case Leaf.Identity => target.ret(p.Expr.Alias(cur))
+      case Leaf.Widen    => target.ret(callOp(frame, "widenI", List(cur)))
+      case Leaf.One      => target.ret(p.Expr.Alias(p.Term.IntS64Const(1L)))
+      case Leaf.True     => target.ret(p.Expr.Alias(p.Term.Bool1Const(true)))
+      case Leaf.Bit(lam) =>
+        val value = target.bind(callLam(frame, lam, g, List(cur)))
+        target.ret(callOp(frame, "bit", List(value)))
+      case Leaf.NotBit(lam) =>
+        val value = target.bind(callLam(frame, lam, g, List(cur)))
+        target.ret(callOp(frame, "notBit", List(value)))
+      case Leaf.Consume(lam) => target.exec(callLam(frame, lam, g, List(cur)))
+      case Leaf.Accumulate(high, compensation, simple, kept) =>
+        val delta = target.named("delta", tpe('D'))
+        val d     = target.bind(callOp(frame, "compensation", List(target.term(high), target.term(compensation), cur)))
+        target.stmts += p.Stmt.Var(delta, Some(p.Expr.Alias(d)), isMutable = true)
+        target.mutate(high, callOp(frame, "compensated", List(target.term(high), target.term(compensation), cur)))
+        target.stmts += p.Stmt.Mut(target.term(compensation), p.Expr.Alias(target.term(delta)))
+        target.mutate(simple, callOp(frame, "sumD", List(target.term(simple), cur)))
+        target.mutate(kept, callOp(frame, "sumD", List(target.term(kept), p.Term.Float64Const(1.0))))
+      case Leaf.Extreme(best, seen, min, kind) =>
+        val op = s"${if (min) "min" else "max"}${suffix(kind)}"
+        target.mutate(best, callOp(frame, op, List(target.term(best), cur)))
+        target.mutate(seen, callOp(frame, "sumJ", List(target.term(seen), p.Term.IntS64Const(1L))))
+    }
+
+    def go(rest: List[Stage], cur: p.Term, n: Int, target: Emit): Unit = rest match {
+      case Nil => finish(cur, target)
+      case Stage.Map(lam, _, to) :: tail =>
+        val y     = target.named(s"y$n", tpe(to))
+        val value = target.bind(callLam(frame, lam, g, List(cur)))
+        target.declare(y, value)
+        go(tail, target.term(y), n + 1, target)
+      case Stage.Filter(lam, _) :: tail =>
+        val cond  = target.bind(callLam(frame, lam, g, List(cur)))
+        val inner = new Emit(target.counter)
+        val alt   = new Emit(target.counter)
+        go(tail, cur, n + 1, inner)
+        fallback(alt)
+        target.stmts += p.Stmt.Cond(cond, inner.stmts.toList, alt.stmts.toList)
+      case Stage.Sorted(_) :: tail => go(tail, cur, n, target)
+    }
+    go(stages, start, 0, em)
+  }
 
   private def combine(op: String, kind: Char): Arg = Arg.Forward(s"$op${suffix(kind)}")
 
@@ -547,8 +306,8 @@ object StreamProgram {
   })
 
   private def orderOf(chain: Chain): Order = chain.terminal match {
-    case Terminal.Reduce(_) | Terminal.ReduceId(_, _) => Order.Ordered
-    case _                                            => Order.Unordered
+    case Terminal.Reduce(_) | Terminal.ReduceId(_) => Order.Ordered
+    case _                                         => Order.Unordered
   }
 
   private def reduction(library: String, chain: Chain): String = orderOf(chain) match {
@@ -557,7 +316,7 @@ object StreamProgram {
   }
 
   private def reduceStep(chain: Chain, role: String, w: Char, leaf: Leaf, combiner: Arg): Step = chain.source match {
-    case Source.Array(_, k) =>
+    case Source.Array(k) =>
       Step(
         role,
         reduction(Spectra, chain),
@@ -570,7 +329,7 @@ object StreamProgram {
         ),
         Some(w)
       )
-    case Source.Range(elem = k) =>
+    case Source.Range(k, _) =>
       Step(
         role,
         reduction(Core, chain),
@@ -599,12 +358,12 @@ object StreamProgram {
   private def materialise(chain: Chain): List[Step] = {
     val active = activeStages(chain)
     val kinds = active
-      .scanLeft(chain.source.kind) {
+      .scanLeft(chain.source.elem) {
         case (_, Stage.Map(_, _, to)) => to
         case (kind, _)                => kind
       }
       .toVector
-    val origin = chain.source.kind
+    val origin = chain.source.elem
     Streams.segments(pattern(chain), chain.source.isRange).asScala.toList.map { segment =>
       val in     = kinds(segment.from)
       val to     = kinds(segment.to)
@@ -677,8 +436,8 @@ object StreamProgram {
         "`sorted` is only lowered as the last stage before `toArray`".fail
       case Terminal.Sum | Terminal.Average if compensated(chain) =>
         val (kind, held) = chain.source match {
-          case Source.Array(_, k)     => (k, true)
-          case Source.Range(elem = k) => (k, false)
+          case Source.Array(k)    => (k, true)
+          case Source.Range(k, _) => (k, false)
         }
         List(
           Step(
@@ -696,8 +455,8 @@ object StreamProgram {
         val combiner = combine(if (min) "min" else "max", out)
         if (filtered) {
           val (kind, held) = chain.source match {
-            case Source.Array(_, k)     => (k, true)
-            case Source.Range(elem = k) => (k, false)
+            case Source.Array(k)    => (k, true)
+            case Source.Range(k, _) => (k, false)
           }
           List(
             Step(
@@ -717,14 +476,14 @@ object StreamProgram {
       case Terminal.Matches(kind, lam) =>
         val leaf = if (kind == Match.All) Leaf.NotBit(lam) else Leaf.Bit(lam)
         List(reduceStep(chain, Streams.MAIN, 'J', leaf, combine("sum", 'J'))).success
-      case Terminal.ReduceId(_, lam) =>
-        (reduceStep(chain, Streams.MAIN, out, Leaf.Identity, Arg.Fn(Program.Binary(lam, out, out, Some(out)))) ::
-          Option.when(chain.source.isRange)(tailStep(lam, out)).toList).success
+      case Terminal.ReduceId(op) =>
+        (reduceStep(chain, Streams.MAIN, out, Leaf.Identity, Arg.Fn(Program.Binary(op, out, out, Some(out)))) ::
+          Option.when(chain.source.isRange)(tailStep(op, out)).toList).success
       case Terminal.ForEach(lam) =>
-        val k = chain.source.kind
+        val k = chain.source.elem
         val origin = chain.source match {
-          case Source.Array(_, _) => Origin.Held(k)
-          case _                  => Origin.Counted(k)
+          case Source.Array(_) => Origin.Held(k)
+          case _               => Origin.Counted(k)
         }
         List(
           Step(
@@ -740,7 +499,7 @@ object StreamProgram {
       case Terminal.Reduce(lam) => (materialise(chain) :+ tailStep(lam, out)).success
       case Terminal.SortInPlace => List(sortStep(out)).success
       case Terminal.SetAll(lam) =>
-        val to = chain.source.kind
+        val to = chain.source.elem
         List(
           Step(
             Streams.FILL,
@@ -773,6 +532,306 @@ object StreamProgram {
       None
     )
 
+  private case class Layout(
+      sn: List[p.Term],
+      g: List[p.Term],
+      split: Split,
+      extra: List[p.Named],
+      trailing: List[p.Named],
+      all: List[p.Arg]
+  )
+
+  private def layout(
+      frame: Frame,
+      neutral: Option[Char],
+      trailingTypes: List[p.Type],
+      extraTypes: List[p.Type]
+  ): Layout = {
+    val sourceTpe = frame.chain.source match {
+      case Source.Array(k)    => p.Type.Ptr(tpe(k), p.Type.Space.Global)
+      case Source.Range(k, _) => tpe(k)
+    }
+    val neutralT = tpe(neutral.getOrElse(Streams.NO_NEUTRAL))
+    val captures = frame.lams.flatMap(b => b.callable.function.args.take(b.desc.captured).map(_.named.tpe))
+    val em       = new Emit
+    val origin   = em.named("p0", sourceTpe)
+    val sn       = em.named("p1", neutralT)
+    val g        = captures.zipWithIndex.map((t, i) => em.named(s"p${2 + i}", t))
+    val extra    = extraTypes.zipWithIndex.map((t, i) => em.named(s"p${2 + captures.size + i}", t))
+    val trailing =
+      trailingTypes.zipWithIndex.map((t, i) => em.named(s"p${2 + captures.size + extraTypes.size + i}", t))
+    val all = origin :: sn :: g ::: extra ::: trailing
+    val lengths = all.zipWithIndex.collect {
+      case (n, i) if n.tpe.isInstanceOf[p.Type.Ptr] =>
+        (em.named(s"#len$i", p.Type.IntS32), i)
+    }
+    def kindOf(t: p.Type): Char = t match {
+      case p.Type.Ptr(_, _) => 'a'
+      case other            => PrimOfType.get(other).fold('I')(_.code)
+    }
+    val prefixCount = 2 + captures.size + extraTypes.size
+    val statics = frame.lams.flatMap(b => staticsOf(b.desc, b.callable).map((n, source) => EnvField(n, 's', source)))
+    val env = all.take(prefixCount).zipWithIndex.map((n, i) => EnvField(n, kindOf(n.tpe), i.toString)) :::
+      lengths.map((n, i) => EnvField(n, 'l', i.toString)) ::: statics
+    val split = Split(env, trailing.zipWithIndex.map((n, i) => Param(p.Arg(n), i)))
+    val allArgs: List[p.Arg] =
+      all.map(p.Arg(_)) ::: lengths.map((n, _) => p.Arg(n)) ::: statics.map(f => p.Arg(f.named))
+    Layout(List(em.term(origin), em.term(sn)), g.map(em.term), split, extra, trailing, allArgs)
+  }
+
+  private def buildEntry(frame: Frame, name: String, spec: Program): (p.Function, Split) = {
+    val em = new Emit
+    val (rtn, lay): (p.Type, Layout) = spec match {
+      case Program.Binary(lam, kind, ret, neutral) =>
+        val lay = layout(frame, neutral, List(tpe(kind), tpe(kind)), Nil)
+        em.ret(callLam(frame, lam, lay.g, lay.trailing.map(em.term)))
+        (tpe(ret), lay)
+      case Program.Element(kind, stages, leaf, ret, neutral) =>
+        val lay = layout(frame, neutral, List(tpe(kind)), Nil)
+        body(frame, em, lay.sn, lay.g, em.term(lay.trailing.head), stages, leaf)
+        (tpe(ret), lay)
+      case Program.Index(indexKind, origin, stages, leaf, ret, neutral) =>
+        val lay = layout(frame, neutral, List(tpe(indexKind)), Nil)
+        val i   = em.term(lay.trailing.head)
+        val start = origin match {
+          case Origin.Iota => i
+          case other =>
+            val (op, kind) = origin match {
+              case Origin.Held(k)    => (s"get${suffix(k)}", k)
+              case Origin.Counted(k) => (s"at${suffix(k)}J", k)
+              case Origin.Iota       => ("iota", 'I')
+            }
+            val x = em.named("x", tpe(kind))
+            val index = (other, i.tpe) match {
+              case (Origin.Counted(_), p.Type.IntS32) => em.bind(p.Expr.Cast(i, p.Type.IntS64))
+              case _                                  => i
+            }
+            em.declare(x, em.bind(callOp(frame, op, List(lay.sn.head, index))))
+            em.term(x)
+        }
+        body(frame, em, lay.sn, lay.g, start, stages, leaf)
+        (tpe(ret), lay)
+      case Program.Blocks(kind, held, stages) =>
+        val lay    = layout(frame, Some('J'), List(tpe('J')), List(p.Type.Ptr(tpe('D'), p.Type.Space.Global)))
+        val block  = lay.trailing.head
+        val out    = lay.extra.head
+        val j      = em.named("j", tpe('J'))
+        val from   = em.named("from", tpe('J'))
+        val to     = em.named("to", tpe('J'))
+        val high   = em.named("high", tpe('D'))
+        val error  = em.named("error", tpe('D'))
+        val simple = em.named("simple", tpe('D'))
+        val kept   = em.named("kept", tpe('D'))
+        val x      = em.named("x", tpe(kind))
+        em.declare(from, em.bind(callOp(frame, "blockFrom", List(em.term(block)))))
+        em.declare(to, em.bind(callOp(frame, "blockTo", List(lay.sn(1), em.term(block)))))
+        List(high, error, simple, kept).foreach(n => em.declare(n, p.Term.Float64Const(0.0)))
+        emitLoop(em, frame, lay, kind, held, x, j, from, to) { loop =>
+          body(
+            frame,
+            loop,
+            lay.sn,
+            lay.g,
+            loop.term(x),
+            stages,
+            Leaf.Accumulate(high, error, simple, kept)
+          )
+        }
+        List(high, error, simple, kept).zipWithIndex.foreach { (slot, i) =>
+          val idx = em.bind(callOp(frame, "slot", List(em.term(block), p.Term.IntS32Const(4), p.Term.IntS32Const(i))))
+          em.exec(callOp(frame, "putD", List(em.term(out), idx, em.term(slot))))
+        }
+        em.ret(p.Expr.Alias(p.Term.Unit0Const))
+        (p.Type.Unit0, lay)
+      case Program.Extrema(kind, held, stages, min) =>
+        val lay = layout(
+          frame,
+          Some('J'),
+          List(tpe('J')),
+          List(p.Type.Ptr(tpe(kind), p.Type.Space.Global), p.Type.Ptr(tpe('J'), p.Type.Space.Global))
+        )
+        val block  = lay.trailing.head
+        val ext    = lay.extra.head
+        val counts = lay.extra(1)
+        val j      = em.named("j", tpe('J'))
+        val from   = em.named("from", tpe('J'))
+        val to     = em.named("to", tpe('J'))
+        val best   = em.named("best", tpe(kind))
+        val seen   = em.named("seen", tpe('J'))
+        val x      = em.named("x", tpe(kind))
+        em.declare(from, em.bind(callOp(frame, "blockFrom", List(em.term(block)))))
+        em.declare(to, em.bind(callOp(frame, "blockTo", List(lay.sn(1), em.term(block)))))
+        em.declare(best, extremum(kind, min))
+        em.declare(seen, p.Term.IntS64Const(0L))
+        emitLoop(em, frame, lay, kind, held, x, j, from, to) { loop =>
+          body(frame, loop, lay.sn, lay.g, loop.term(x), stages, Leaf.Extreme(best, seen, min, kind))
+        }
+        val extIdx = em.bind(callOp(frame, "slot", List(em.term(block), p.Term.IntS32Const(2), p.Term.IntS32Const(0))))
+        em.exec(callOp(frame, s"put${suffix(kind)}", List(em.term(ext), extIdx, em.term(best))))
+        val cntIdx = em.bind(callOp(frame, "slot", List(em.term(block), p.Term.IntS32Const(2), p.Term.IntS32Const(1))))
+        em.exec(callOp(frame, "putJ", List(em.term(counts), cntIdx, em.term(seen))))
+        em.ret(p.Expr.Alias(p.Term.Unit0Const))
+        (p.Type.Unit0, lay)
+    }
+    val entryBody =
+      if (rtn == p.Type.Unit0 && !em.stmts.lastOption.exists(_.isInstanceOf[p.Stmt.Return]))
+        em.stmts.toList :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      else em.stmts.toList
+    val entry = p.Function(
+      p.FunctionDecl(p.Sym(name), Nil, None, Nil, Nil, lay.all, rtn, p.Function.Affinity.Offload),
+      entryBody,
+      p.Function.Visibility.Exported,
+      p.Function.FpMode.Relaxed,
+      p.CallConvention.OffloadEntry
+    )
+    (entry, lay.split)
+  }
+
+  private def emitLoop(
+      em: Emit,
+      frame: Frame,
+      lay: Layout,
+      kind: Char,
+      held: Boolean,
+      x: p.Named,
+      j: p.Named,
+      from: p.Named,
+      to: p.Named
+  )(inner: Emit => Unit): Unit = {
+    em.declare(j, em.term(from))
+    val cond = em.fresh(tpe('Z'))
+    em.stmts += p.Stmt.Var(cond, None, isMutable = true)
+    def reeval(target: Emit): p.Stmt =
+      p.Stmt.Mut(target.term(cond), callOp(frame, "ltJ", List(target.term(j), target.term(to))))
+    em.stmts += reeval(em)
+    val loop = new Emit(em.counter)
+    val read = if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J"
+    loop.declare(x, loop.bind(callOp(frame, read, List(lay.sn.head, loop.term(j)))))
+    inner(loop)
+    loop.stmts += p.Stmt.Mut(
+      loop.term(j),
+      p.Expr.Alias(loop.bind(callOp(frame, "sumJ", List(loop.term(j), p.Term.IntS64Const(1L)))))
+    )
+    em.stmts += p.Stmt.While(em.term(cond), loop.stmts.toList :+ reeval(em))
+  }
+
+  def lamsOf(spec: Program): List[Lam] = {
+    def stageLams(stages: List[Stage]): List[Lam] = stages.collect {
+      case Stage.Map(lam, _, _) => lam
+      case Stage.Filter(lam, _) => lam
+    }
+    def leafLam(leaf: Leaf): List[Lam] = leaf match {
+      case Leaf.Bit(lam)     => List(lam)
+      case Leaf.NotBit(lam)  => List(lam)
+      case Leaf.Consume(lam) => List(lam)
+      case _                 => Nil
+    }
+    spec match {
+      case Program.Binary(lam, _, _, _)            => List(lam)
+      case Program.Element(_, stages, leaf, _, _)  => stageLams(stages) ::: leafLam(leaf)
+      case Program.Index(_, _, stages, leaf, _, _) => stageLams(stages) ::: leafLam(leaf)
+      case Program.Blocks(_, _, stages)            => stageLams(stages)
+      case Program.Extrema(_, _, stages, _)        => stageLams(stages)
+    }
+  }
+
+  def opsOf(spec: Program): List[String] = {
+    def leafOps(leaf: Leaf): List[String] = leaf match {
+      case Leaf.Widen                  => List("widenI")
+      case Leaf.Bit(_)                 => List("bit")
+      case Leaf.NotBit(_)              => List("notBit")
+      case Leaf.Accumulate(_, _, _, _) => List("compensation", "compensated", "sumD")
+      case Leaf.Extreme(_, _, min, kind) =>
+        List(s"${if (min) "min" else "max"}${suffix(kind)}", "sumJ")
+      case _ => Nil
+    }
+    def originOps(origin: Origin): List[String] = origin match {
+      case Origin.Iota          => Nil
+      case Origin.Held(kind)    => List(s"get${suffix(kind)}")
+      case Origin.Counted(kind) => List(s"at${suffix(kind)}J")
+    }
+    spec match {
+      case Program.Binary(_, _, _, _)              => Nil
+      case Program.Element(_, _, leaf, _, _)       => leafOps(leaf)
+      case Program.Index(_, origin, _, leaf, _, _) => originOps(origin) ::: leafOps(leaf)
+      case Program.Blocks(kind, held, _) =>
+        List(
+          "blockFrom",
+          "blockTo",
+          "ltJ",
+          "sumJ",
+          "slot",
+          "putD",
+          if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J"
+        ) :::
+          leafOps(
+            Leaf.Accumulate(
+              p.Named("h", tpe('D')),
+              p.Named("c", tpe('D')),
+              p.Named("s", tpe('D')),
+              p.Named("k", tpe('D'))
+            )
+          )
+      case Program.Extrema(kind, held, _, min) =>
+        List(
+          "blockFrom",
+          "blockTo",
+          "ltJ",
+          "sumJ",
+          "slot",
+          s"put${suffix(kind)}",
+          "putJ",
+          if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J"
+        ) :::
+          leafOps(Leaf.Extreme(p.Named("b", tpe(kind)), p.Named("s", tpe('J')), min, kind))
+    }
+  }
+
+  private def resultCodeOf(spec: Program): Char = spec match {
+    case Program.Element(_, _, _, ret, _)  => ret
+    case Program.Index(_, _, _, _, ret, _) => ret
+    case Program.Binary(_, _, ret, _)      => ret
+    case _                                 => 'V'
+  }
+
+  def program(frame: Frame, name: String, spec: Program, entryName: String, index: Int): Result[Callable] = {
+    val (entry, split) = buildEntry(frame, name, spec)
+    val used           = lamsOf(spec).distinct
+    val usedOps        = opsOf(spec).distinct
+    val selLams        = frame.lams.filter(b => used.contains(b.desc))
+    val selOps         = frame.ops.filter((name, _) => usedOps.contains(name)).values.toList
+    val deps = selLams.flatMap(b => b.callable.function :: b.callable.dependencies) ++
+      selOps.flatMap(c => c.function :: c.dependencies)
+    val defs = selLams.flatMap(_.callable.defs) ++ selOps.flatMap(_.defs)
+    val raw  = p.Program(Some(entry), IntrinsicTable.dedupe(deps), defs.distinct)
+    for {
+      (_, optimised) <- Offloader
+        .optimise(
+          Map.empty[String, Int],
+          Map.empty[p.Sym, List[Devirtualise.Candidate]],
+          Map.empty[p.Sym, List[p.Sym]],
+          raw,
+          entry,
+          name,
+          PluginEntry.defaultLog
+        )
+      finalEntry <- optimised.entry.toRight(Inexpressible(s"staged `$name` lost its entry"))
+      callable <- callableOf(
+        frame.config,
+        entryName,
+        index,
+        s"${entryName}_callable$index",
+        Mode.Site,
+        finalEntry,
+        optimised,
+        resultCodeOf(spec),
+        Twinned(Nil, Nil),
+        split,
+        Nil
+      )
+    } yield callable
+  }
+
   def shapeOf(chain: Chain): String = {
     val op = chain.terminal match {
       case Terminal.Sum                     => Streams.Op.SUM
@@ -786,18 +845,18 @@ object StreamProgram {
       case Terminal.Matches(Match.All, _)   => Streams.Op.ALL
       case Terminal.Matches(Match.None, _)  => Streams.Op.NONE
       case Terminal.ForEach(_)              => Streams.Op.FOR_EACH
-      case Terminal.ReduceId(_, _)          => Streams.Op.REDUCE_ID
+      case Terminal.ReduceId(_)             => Streams.Op.REDUCE_ID
       case Terminal.Reduce(_)               => Streams.Op.REDUCE
       case Terminal.SetAll(_)               => Streams.Op.SET_ALL
       case Terminal.Prefix(_)               => Streams.Op.PREFIX
       case Terminal.SortInPlace             => Streams.Op.SORT
     }
     val source = chain.source match {
-      case Source.Array(_, _)          => 'A'
-      case Source.Range(closed = true) => 'C'
-      case Source.Range(_, _, _, _)    => 'R'
+      case Source.Array(_)        => 'A'
+      case Source.Range(_, true)  => 'C'
+      case Source.Range(_, false) => 'R'
     }
-    Streams.shape(op, source, chain.source.kind, chain.elem, pattern(chain), chain.contextFirst)
+    Streams.shape(op, source, chain.source.elem, chain.elem, pattern(chain), chain.contextFirst)
   }
 
   case class Identity(key: String, shape: String)
@@ -812,18 +871,16 @@ object StreamProgram {
     sha.take(8).map(b => f"${b & 0xff}%02x").mkString
   }
 
-  def provisionalKey(chain: Chain, shape: String): String = {
-    val lams = chain.lams.map(l => s"${l.impl.owner.flatName}.${l.impl.name}:${l.impl.`type`}").mkString(",")
-    digest(s"$shape|$lams")
-  }
+  def provisionalKey(chain: Chain, shape: String): String =
+    digest(s"$shape|${chain.lams.map(_.key).mkString(",")}")
 
-  def finalKey(provisional: String, lowered: List[(Step, List[LaunchSites.StepArg])]): String =
+  def finalKey(provisional: String, lowered: List[(Step, List[StepArg])]): String =
     digest(
       (provisional :: lowered.map { (step, args) =>
         val parts = args.map {
-          case LaunchSites.StepArg.Scalar(p) => s"P${p.code}"
-          case LaunchSites.StepArg.Array(p)  => s"A${p.code}"
-          case LaunchSites.StepArg.Fn(c) =>
+          case StepArg.Scalar(p) => s"P${p.code}"
+          case StepArg.Array(p)  => s"A${p.code}"
+          case StepArg.Fn(c) =>
             s"${c.function}|${c.dependencies}|${c.environment}|${c.defs}|${c.result}"
         }
         s"${step.role}:${step.identity}:${step.result}:${parts.mkString(",")}"

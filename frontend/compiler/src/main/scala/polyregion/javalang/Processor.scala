@@ -375,7 +375,7 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                   .filterOrElse(_.roots.nonEmpty, CompilerException("polyregion.library.path is not set"))
                 val compiled = config.flatMap { config =>
                   val key = StreamProgram.identify(chain).key
-                  compiledChains.getOrElseUpdate(key, guard(StreamSites.compile(sources, config, chain, site.home)))
+                  compiledChains.getOrElseUpdate(key, guard(StreamSites.compile(sources, config, site, chain)))
                 }
                 compiled match {
                   case Left(failure) => if (par || config.isRight) refuse(label, failure) else debug(failure)

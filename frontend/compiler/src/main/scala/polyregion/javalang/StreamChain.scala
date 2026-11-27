@@ -4,10 +4,28 @@ import com.sun.tools.javac.code.Symbol as JSymbol
 import com.sun.tools.javac.tree.{JCTree, TreeInfo}
 import polyregion.ast.*
 
+import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
 object StreamChain {
   import polyregion.javalang.StreamProgram.*
+
+  case class Decoded(
+      root: JCTree.JCMethodInvocation,
+      via: Via,
+      chain: Result[Chain],
+      source: List[JCTree.JCExpression],
+      neutral: Option[JCTree.JCExpression],
+      lambdas: Map[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])],
+      context: Option[JCTree.JCExpression]
+  )
+
+  private final class Recorder {
+    val lambdas                           = mutable.Map.empty[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])]
+    var source: List[JCTree.JCExpression] = Nil
+    var neutral: Option[JCTree.JCExpression] = None
+    var context: Option[JCTree.JCExpression] = None
+  }
 
   private val JdkKinds = Map(
     "java.util.stream.IntStream"    -> 'I',
@@ -76,11 +94,20 @@ object StreamChain {
       JdkKinds.get(name).map(Via.Jdk -> _).orElse(ParKinds.get(name).map(Via.Par -> _))
     }
 
-  private def lam(tree: JCTree.JCExpression): Result[Lam] =
+  private def symbolOf(impl: JSymbol.MethodSymbol): String = impl.owner match {
+    case cls: JSymbol.ClassSymbol => s"${JavaTyper.structName(cls)}.${impl.name}"
+    case _                        => impl.name.toString
+  }
+
+  private def lam(tree: JCTree.JCExpression)(using recorder: Recorder): Result[Lam] =
     LaunchSites.lambdaOf(tree) match {
       case Some((call: JCTree.JCMethodInvocation, impl)) =>
-        if (impl.isStatic) Right(Lam(impl, call.args.asScala.toList))
-        else s"a stream lambda cannot bind a receiver, `${impl.owner}.${impl.name}` is an instance method".fail
+        if (impl.isStatic) {
+          val symbol = symbolOf(impl)
+          val args   = call.args.asScala.toList
+          recorder.lambdas(symbol) = (impl, args)
+          Right(Lam(symbol, s"$symbol:${impl.`type`}", args.size, impl.`type`.getParameterTypes.size))
+        } else s"a stream lambda cannot bind a receiver, `${impl.owner}.${impl.name}` is an instance method".fail
       case _ => "a stream operation must take a lambda expression or a static method reference".fail
     }
 
@@ -92,9 +119,12 @@ object StreamChain {
       parallel: Option[Boolean]
   )
 
-  private def source(via: Via, source: Source): Result[Spine] = Right(Spine(via, source, Nil, None, None))
+  private def source(via: Via, source: Source, trees: List[JCTree.JCExpression])(using rec: Recorder): Result[Spine] = {
+    rec.source = trees
+    Right(Spine(via, source, Nil, None, None))
+  }
 
-  private def spine(tree: JCTree.JCExpression): Result[Spine] = {
+  private def spine(tree: JCTree.JCExpression)(using Recorder): Result[Spine] = {
     val expr = TreeInfo.skipParens(tree)
     (expr, methodOf(expr)) match {
       case (a: JCTree.JCMethodInvocation, Some(m)) =>
@@ -103,19 +133,19 @@ object StreamChain {
         val args  = a.args.asScala.toList.map(TreeInfo.skipParens(_))
         (owner, name) match {
           case ("java.util.stream.IntStream", "range" | "rangeClosed") =>
-            source(Via.Jdk, Source.Range(args(0), args(1), name == "rangeClosed", 'I'))
+            source(Via.Jdk, Source.Range('I', name == "rangeClosed"), List(args(0), args(1)))
           case ("java.util.stream.LongStream", "range" | "rangeClosed") =>
-            source(Via.Jdk, Source.Range(args(0), args(1), name == "rangeClosed", 'J'))
+            source(Via.Jdk, Source.Range('J', name == "rangeClosed"), List(args(0), args(1)))
           case ("java.util.Arrays", "stream") if args.size == 1 =>
             ArrayKinds
               .get(typeName(args.head))
               .toRight(CompilerException("Arrays.stream is only lowered for int[], long[] and double[]"))
-              .flatMap(k => source(Via.Jdk, Source.Array(args.head, k)))
+              .flatMap(k => source(Via.Jdk, Source.Array(k), List(args.head)))
           case (ParClass, "ints" | "longs" | "doubles") =>
-            source(Via.Par, Source.Array(args.head, ParFactory(name)))
+            source(Via.Par, Source.Array(ParFactory(name)), List(args.head))
           case (ParClass, "range" | "rangeClosed") =>
             val kind = PrimitiveKinds.getOrElse(m.`type`.getParameterTypes.head.toString, 'I')
-            source(Via.Par, Source.Range(args(0), args(1), name == "rangeClosed", kind))
+            source(Via.Par, Source.Range(kind, name == "rangeClosed"), List(args(0), args(1)))
           case _ =>
             (kindOfStream(expr), receiver(a)) match {
               case (Some((via, k)), Some(inner)) =>
@@ -149,32 +179,41 @@ object StreamChain {
 
   def decode(root: JCTree.JCMethodInvocation): Option[Decoded] =
     methodOf(root).flatMap { m =>
-      val owner = ownerOf(m)
-      val name  = m.name.toString
-      val args  = root.args.asScala.toList.map(TreeInfo.skipParens(_))
-      if (ArrayCalls.get(owner).exists(_.contains(name)))
-        Some(Decoded(root, if (owner == ParClass) Via.Par else Via.Jdk, arrays(root, m, args)))
-      else if (JdkKinds.contains(owner) && Terminals.contains(name))
-        Some(Decoded(root, Via.Jdk, terminal(root, m, args)))
-      else if (ParKinds.contains(owner) && Terminals.contains(name))
-        Some(Decoded(root, Via.Par, terminal(root, m, args)))
-      else if (ParKinds.contains(owner) || owner == ParClass)
-        Some(
-          Decoded(root, Via.Par, s"`$owner.$name` is not part of a .par chain that ends in a terminal operation".fail)
+      given Recorder = new Recorder
+      val owner      = ownerOf(m)
+      val name       = m.name.toString
+      val args       = root.args.asScala.toList.map(TreeInfo.skipParens(_))
+      val chain: Option[Result[Chain]] =
+        if (ArrayCalls.get(owner).exists(_.contains(name)))
+          Some(arrays(m, args))
+        else if (JdkKinds.contains(owner) && Terminals.contains(name))
+          Some(terminal(root, m, args))
+        else if (ParKinds.contains(owner) && Terminals.contains(name))
+          Some(terminal(root, m, args))
+        else if (ParKinds.contains(owner) || owner == ParClass)
+          Some(s"`$owner.$name` is not part of a .par chain that ends in a terminal operation".fail)
+        else None
+      chain.map { result =>
+        val via = if (owner == ParClass || ParKinds.contains(owner)) Via.Par else Via.Jdk
+        Decoded(
+          root,
+          via,
+          result,
+          summon[Recorder].source,
+          summon[Recorder].neutral,
+          summon[Recorder].lambdas.toMap,
+          summon[Recorder].context
         )
-      else None
+      }
     }
 
-  private def arrays(
-      root: JCTree.JCMethodInvocation,
-      m: JSymbol.MethodSymbol,
-      args: List[JCTree.JCExpression]
-  ): Result[Chain] = {
+  private def arrays(m: JSymbol.MethodSymbol, args: List[JCTree.JCExpression])(using rec: Recorder): Result[Chain] = {
     val name    = m.name.toString
     val via     = if (ownerOf(m) == ParClass) Via.Par else Via.Jdk
     val context = args.headOption.filter(typeName(_) == ContextType)
     val rest    = if (context.isDefined) args.tail else args
     val sorting = name == "parallelSort" || name == "sort"
+    rec.context = context
     for {
       array <- rest.headOption.toRight(CompilerException(s"`$name` has no array"))
       kind <- (if (sorting) SortKinds else ArrayKinds)
@@ -191,51 +230,43 @@ object StreamChain {
         if (sorting) Right(Terminal.SortInPlace)
         else if (name.endsWith("SetAll") || name == "setAll") lam(rest(1)).map(Terminal.SetAll(_))
         else lam(rest(1)).map(Terminal.Prefix(_))
-    } yield Chain(
-      root,
-      via,
-      Source.Array(array, kind),
-      Nil,
-      terminal,
-      context,
-      contextFirst = context.isDefined,
-      parallel = true
-    )
+    } yield {
+      rec.source = List(array)
+      Chain(via, Source.Array(kind), Nil, terminal, contextFirst = context.isDefined, parallel = true)
+    }
   }
 
   private def terminal(
       root: JCTree.JCMethodInvocation,
       m: JSymbol.MethodSymbol,
       args: List[JCTree.JCExpression]
-  ): Result[Chain] = {
+  )(using rec: Recorder): Result[Chain] = {
     val name = m.name.toString
     for {
       up <- receiver(root).toRight(CompilerException(s"`$name` has no receiver")).flatMap(spine(_))
       terminal <- (name, args) match {
-        case ("sum", Nil)                   => Right(Terminal.Sum)
-        case ("count", Nil)                 => Right(Terminal.Count)
-        case ("min", Nil)                   => Right(Terminal.Min)
-        case ("max", Nil)                   => Right(Terminal.Max)
-        case ("average", Nil)               => Right(Terminal.Average)
-        case ("toArray", Nil)               => Right(Terminal.ToArray)
-        case ("anyMatch", List(p))          => lam(p).map(Terminal.Matches(Match.Any, _))
-        case ("allMatch", List(p))          => lam(p).map(Terminal.Matches(Match.All, _))
-        case ("noneMatch", List(p))         => lam(p).map(Terminal.Matches(Match.None, _))
-        case ("forEach", List(f))           => lam(f).map(Terminal.ForEach(_))
-        case ("forEachOrdered", _)          => "`forEachOrdered` keeps the encounter order and is not lowered".fail
-        case ("reduce", List(identity, op)) => lam(op).map(Terminal.ReduceId(identity, _))
-        case ("reduce", List(op))           => lam(op).map(Terminal.Reduce(_))
-        case _                              => s"`$name` is not a lowered stream terminal".fail
+        case ("sum", Nil)            => Right(Terminal.Sum)
+        case ("count", Nil)          => Right(Terminal.Count)
+        case ("min", Nil)            => Right(Terminal.Min)
+        case ("max", Nil)            => Right(Terminal.Max)
+        case ("average", Nil)        => Right(Terminal.Average)
+        case ("toArray", Nil)        => Right(Terminal.ToArray)
+        case ("anyMatch", List(p))   => lam(p).map(Terminal.Matches(Match.Any, _))
+        case ("allMatch", List(p))   => lam(p).map(Terminal.Matches(Match.All, _))
+        case ("noneMatch", List(p))  => lam(p).map(Terminal.Matches(Match.None, _))
+        case ("forEach", List(f))    => lam(f).map(Terminal.ForEach(_))
+        case ("forEachOrdered", _)   => "`forEachOrdered` keeps the encounter order and is not lowered".fail
+        case ("reduce", List(_, op)) => lam(op).map(op0 => Terminal.ReduceId(op0))
+        case ("reduce", List(op))    => lam(op).map(Terminal.Reduce(_))
+        case _                       => s"`$name` is not a lowered stream terminal".fail
       }
-    } yield Chain(
-      root,
-      up.via,
-      up.source,
-      up.stages,
-      terminal,
-      up.context,
-      contextFirst = false,
-      parallel = up.parallel.contains(true)
-    )
+    } yield {
+      rec.context = up.context
+      rec.neutral = (name, args) match {
+        case ("reduce", List(identity, _)) => Some(identity)
+        case _                             => None
+      }
+      Chain(up.via, up.source, up.stages, terminal, contextFirst = false, parallel = up.parallel.contains(true))
+    }
   }
 }

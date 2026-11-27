@@ -48,6 +48,7 @@ object LaunchCore {
   enum Mode {
     case Site
     case Region
+    case Helper
   }
 
   case class Callable(
@@ -213,8 +214,8 @@ object LaunchCore {
           name = p.Sym(symbol),
           receiver = self.map(p.Arg(_)),
           args = mode match {
-            case Mode.Site   => paramArgs.sortBy(_._2).map(_._1)
             case Mode.Region => List(p.Arg(p.Named("#i", p.Type.IntS64)))
+            case _           => paramArgs.sortBy(_._2).map(_._1)
           },
           termCaptures = Nil,
           affinity = p.Function.Affinity.Host
