@@ -1664,7 +1664,7 @@ public:
     for (size_t idx = 0; idx < count; ++idx)
       for (size_t m = 0; m < l.memberCount; ++m) {
         const auto member = l.members[m];
-        if (member.sizeInBytes == 0 || member.readOnly || !l.armLive(member, buf.at(arenaOff + (idx * l.sizeInBytes)))) continue;
+        if (member.sizeInBytes == 0 || !l.armLive(member, buf.at(arenaOff + (idx * l.sizeInBytes)))) continue;
         const size_t hOff = hostOff + (idx * l.sizeInBytes) + member.offsetInBytes;
         const uint64_t aOff = arenaOff + (idx * l.sizeInBytes) + member.offsetInBytes;
         if (member.ptrIndirection > 0) genArenaReadbackPtr(buf, hostBase + hOff, aOff, member.sizeInBytes);

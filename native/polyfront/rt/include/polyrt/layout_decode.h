@@ -93,10 +93,10 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
     }
     for (size_t j = 0; j < parsed.size(); ++j) {
       const auto &fields = parsed[j];
-      layout->members.push_back(runtime::AggregateMember{layout->names[j].c_str(), static_cast<size_t>(std::stoull(fields[0])),
-                                                         static_cast<size_t>(std::stoull(fields[1])), layout->kinds[j] == 'a' ? 1u : 0u,
-                                                         layout->kinds[j] == 'a' ? componentBytes(layout->descriptors[j]) : 0u, nullptr,
-                                                         fields[5].find('r') != std::string::npos, nullptr});
+      layout->members.push_back(runtime::AggregateMember{
+          layout->names[j].c_str(), static_cast<size_t>(std::stoull(fields[0])), static_cast<size_t>(std::stoull(fields[1])),
+          layout->kinds[j] == 'a' ? 1u : 0u, layout->kinds[j] == 'a' ? componentBytes(layout->descriptors[j]) : 0u, nullptr,
+          fields[5].find('w') == std::string::npos && fields[5].find('r') != std::string::npos, nullptr});
     }
     layout->layout.name = layout->name.c_str();
     layout->layout.sizeInBytes = static_cast<size_t>(std::stoull(head[2]));
@@ -123,6 +123,9 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
         nested = find(std::string("#prim_") + entry->descriptors[i][1]);
       if (!nested && !element.empty()) throw std::runtime_error("unresolved element layout " + element + " in " + entry->name);
       entry->members[i].type = nested;
+      if (entry->kinds[i] == 'a' && entry->descriptors[i].size() >= 2 && entry->descriptors[i][0] == '[' && nested
+          && nested->memberCount > 0)
+        entry->members[i].componentSize = nested->sizeInBytes;
     }
   return decoded;
 }
