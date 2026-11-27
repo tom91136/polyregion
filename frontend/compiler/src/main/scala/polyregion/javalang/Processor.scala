@@ -356,7 +356,7 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
         case Left(failure) => debug(failure)
         case Right(sites) =>
           sites.foreach { site =>
-            val par = site.decoded.via == StreamChain.Via.Par
+            val par = site.decoded.via == StreamProgram.Via.Par
             def refuse(label: String, failure: Throwable): Unit =
               if (par) report(label, failure) else note(s"$label, using the JDK: ${failure.getMessage}")
             val label = s"lower ${site.decoded.root}"
@@ -374,7 +374,7 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                   .leftMap(CompilerException(_))
                   .filterOrElse(_.roots.nonEmpty, CompilerException("polyregion.library.path is not set"))
                 val compiled = config.flatMap { config =>
-                  val key = StreamSites.identify(chain).key
+                  val key = StreamProgram.identify(chain).key
                   compiledChains.getOrElseUpdate(key, guard(StreamSites.compile(sources, config, chain, site.home)))
                 }
                 compiled match {
