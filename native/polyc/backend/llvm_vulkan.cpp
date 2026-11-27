@@ -241,7 +241,7 @@ std::optional<ValPtr> VulkanLowering::mkIndex(const Term::Select &lhs, const Ter
   if (!compTpe) return std::nullopt;
   auto *const ty = cg.resolveType(*compTpe);
   if (compTpe->template is<Type::Bool1>()) {
-    auto *physicalTy = llvm::Type::getInt8Ty(cg.C.actual);
+    auto *physicalTy = cg.boolMemoryType();
     return ValPtr{B.CreateICmpNE(B.CreateLoad(physicalTy, ptr), llvm::ConstantInt::get(physicalTy, 0, true))};
   }
   if (compTpe->template is<Type::Struct>()) return ValPtr{ptr};
@@ -261,13 +261,13 @@ bool VulkanLowering::mkUpdate(const Term::Select &lhs, const Term::Any &idx, con
     cg.copyStruct(ptr, cg.mkTermVal(value), value.tpe());
     return true;
   }
-  auto *const valTy = value.tpe().template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(value.tpe());
-  B.CreateStore(value.tpe().template is<Type::Bool1>() ? B.CreateZExt(cg.mkTermVal(value), valTy) : cg.mkTermVal(value), ptr);
+  auto *const valTy = value.tpe().template is<Type::Bool1>() ? cg.boolMemoryType() : cg.resolveType(value.tpe());
+  B.CreateStore(cg.asMemoryValue(cg.mkTermVal(value), valTy), ptr);
   return true;
 }
 
 static llvm::Type *physicalLocalType(CodeGen &gen, const Type::Any &logical) {
-  if (logical.template is<Type::Bool1>()) return llvm::Type::getInt8Ty(gen.C.actual);
+  if (logical.template is<Type::Bool1>()) return gen.boolMemoryType();
   if (const auto arr = logical.template get<Type::Arr>()) return llvm::ArrayType::get(physicalLocalType(gen, arr->comp), arr->length);
   return gen.resolveType(logical);
 }

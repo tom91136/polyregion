@@ -5734,3 +5734,31 @@ TEST_CASE("Vulkan reports term captures that lack a capture root", "[backend][sp
                                                   {Target::Object_LLVM_SPIRV_GLCompute, "", "PartialEval(canonicaliseAddresses=true)"});
   CHECK_THAT(staged.error, Catch::Matchers::ContainsSubstring("capture root"));
 }
+
+TEST_CASE("Vulkan bool locals use the physical i8 representation", "[backend][spirv][vulkan][bool]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named flag("flag", Type::Bool1());
+  const Named out("out", Type::Ptr(Type::IntS64(), TypeSpace::Global()));
+  const Named word("word", Type::IntS64());
+  const Function entry =
+      mkFn("kernel", {Arg(out, {})}, Type::Unit0(),
+           {Var(flag, Expr::Alias(Term::Bool1Const(false).widen()).widen(), false).widen(),
+            Mut(Term::Select(out, {PathStep::Deref().widen()}, Type::Bool1()), Expr::Alias(selectNamed(flag).widen()).widen()).widen(),
+            Var(word, Expr::Cast(Term::Unit0Const().widen(), Type::IntS64()).widen(), false).widen(),
+            Stmt::Update(selectNamed(out), Term::IntS32Const(1).widen(), selectNamed(word).widen()).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), /*offloadEntry*/ true);
+  const auto staged =
+      polyregion::compiler::stage(Program(entry, {}, {}, PassPhase::Initial(), {}), {Target::Object_LLVM_SPIRV_GLCompute, ""});
+  REQUIRE(staged.program);
+  using polyregion::backend::details::CodeGen;
+  using Backend = polyregion::backend::LLVMBackend;
+  Backend::Options opts{Backend::Target::SPIRV_GLCompute, ""};
+  CodeGen cg(opts, "program");
+  auto [err, ir] = cg.transform(*staged.program, {});
+  INFO(ir);
+  REQUIRE_FALSE(err);
+  CHECK_FALSE(ir.find("store i1 ") != std::string::npos);
+  CHECK_FALSE(ir.find("load i1 ") != std::string::npos);
+}

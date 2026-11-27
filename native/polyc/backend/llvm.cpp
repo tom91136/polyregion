@@ -68,6 +68,14 @@ std::unique_ptr<TargetSpecificHandler> TargetSpecificHandler::from(LLVMBackend::
 TargetSpecificHandler::~TargetSpecificHandler() = default;
 ValPtr TargetSpecificHandler::isNaN(CodeGen &gen, llvm::Value *from) { return gen.B.CreateFCmpUNO(from, from); }
 
+llvm::Type *CodeGen::boolMemoryType() { return llvm::Type::getInt8Ty(C.actual); }
+
+llvm::Value *CodeGen::asMemoryValue(llvm::Value *value, llvm::Type *slotTy) {
+  if (value->getType() == slotTy) return value;
+  if (value->getType()->isIntegerTy(1) && slotTy->isIntegerTy() && slotTy->getIntegerBitWidth() > 1) return B.CreateZExt(value, slotTy);
+  return value;
+}
+
 namespace {
 
 // step a base pointer by `offset` elements of `compTpe`. used where a length-0 Local Arr collapsed to a
@@ -101,7 +109,7 @@ ValPtr arrElemPtr(CodeGen &gen, llvm::Type *arrTy, const Type::Any &comp, llvm::
 }
 
 ValPtr loadBool(CodeGen &gen, llvm::Value *ptr, llvm::Type *ty) {
-  auto *storedTy = gen.C.isSpirv() ? llvm::Type::getInt8Ty(gen.C.actual) : ty;
+  auto *storedTy = gen.C.isSpirv() ? gen.boolMemoryType() : ty;
   return gen.B.CreateICmpNE(gen.B.CreateLoad(storedTy, ptr), llvm::ConstantInt::get(storedTy, 0, true));
 }
 
@@ -254,7 +262,7 @@ void physicalStoreUpdate(CodeGen &gen, const Term::Select &lhs, const Term::Any 
   auto &M = gen.M;
   const bool componentIsSizedArray = lhs.tpe.template is<Type::Arr>();
   auto *const dest = gen.mkTermVal(lhs);
-  auto *const valTy = value.tpe().template is<Type::Bool1>() ? llvm::Type::getInt8Ty(C.actual) : gen.resolveType(value.tpe());
+  auto *const valTy = value.tpe().template is<Type::Bool1>() ? gen.boolMemoryType() : gen.resolveType(value.tpe());
   auto *const gepTy = componentIsSizedArray ? gen.resolveType(lhs.tpe) : valTy;
   const auto getPtr = [&]() -> llvm::Value * {
     if (componentIsSizedArray)
@@ -269,10 +277,8 @@ void physicalStoreUpdate(CodeGen &gen, const Term::Select &lhs, const Term::Any 
   auto *const ptr = getPtr();
   if (gen.structByPtr() && value.tpe().template is<Type::Struct>()) {
     gen.copyStruct(ptr, gen.mkTermVal(value), value.tpe());
-  } else if (value.tpe().template is<Type::Bool1>()) {
-    B.CreateStore(B.CreateZExt(gen.mkTermVal(value), valTy), ptr);
   } else {
-    B.CreateStore(gen.mkTermVal(value), ptr);
+    B.CreateStore(gen.asMemoryValue(gen.mkTermVal(value), valTy), ptr);
   }
 }
 
@@ -995,10 +1001,14 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
           return slot;
         }
 
-        // Casts to/from a None-kind type (Nothing/Unit0/Exec) are no-ops: void-shaped types carry no value.
-        if (x.from.tpe().kind().is<TypeKind::None>() || x.as.kind().is<TypeKind::None>()) {
+        // A void-shaped source carries no value. Materialise zero in the destination width instead of
+        // leaking the i1 used for Unit0/Nothing in SSA, which cannot be stored into a byte or word slot.
+        if (x.from.tpe().kind().is<TypeKind::None>()) {
+          if (x.as.kind().is<TypeKind::Integral>()) return llvm::ConstantInt::get(toTpe, 0);
+          if (x.as.kind().is<TypeKind::Fractional>()) return llvm::ConstantFP::get(toTpe, 0.0);
           return from;
         }
+        if (x.as.kind().is<TypeKind::None>()) return from;
 
         // Both disallowed on Logical SPIR-V; permitted elsewhere.
         if (x.from.tpe().is<Type::Ptr>() && x.as.kind().is<TypeKind::Integral>()) {
@@ -1359,7 +1369,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
               copyStruct(stackPtr, rhs, x.name.tpe);
             } else {
               if (tpe->isPointerTy() && rhs->getType()->isPointerTy() && rhs->getType() != tpe) rhs = B.CreateAddrSpaceCast(rhs, tpe);
-              B.CreateStore(rhs, stackPtr);
+              B.CreateStore(asMemoryValue(rhs, allocTy), stackPtr);
             }
           } else if (x.name.tpe.template is<Type::Struct>() && !localArr) {
             // zero an uninitialised struct declaration: a ctor that sets only some members otherwise leaves the
@@ -1392,15 +1402,12 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         }
         auto *const slotTpe = resolveType(lhs.tpe);
         auto *storedTpe = slotTpe;
-        if (C.isSpirv() && lhs.tpe.template is<Type::Bool1>() && !lhs.steps.empty()) {
-          storedTpe = llvm::Type::getInt8Ty(C.actual);
-          rhs = B.CreateZExt(rhs, storedTpe);
-        }
+        if (C.isSpirv() && lhs.tpe.template is<Type::Bool1>() && !lhs.steps.empty()) storedTpe = boolMemoryType();
         if (C.isNVPTX())
           if (const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(dst)) storedTpe = gep->getResultElementType();
         if (storedTpe->isPointerTy() && rhs->getType()->isPointerTy() && rhs->getType() != storedTpe)
           rhs = B.CreateAddrSpaceCast(rhs, storedTpe);
-        B.CreateStore(rhs, dst);
+        B.CreateStore(asMemoryValue(rhs, storedTpe), dst);
         return BlockKind::Normal;
       },
       [&](const Stmt::Update &x) -> BlockKind {
