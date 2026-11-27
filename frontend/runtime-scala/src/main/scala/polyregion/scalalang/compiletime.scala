@@ -72,6 +72,14 @@ object compiletime {
     case Right(x) => x
   }
 
+  private def binaryChunksExpr(bytes: Array[Byte])(using q: Quotes): Expr[Array[String]] = {
+    val chunks = polyregion.jvm.Binary.encode(bytes).toList.map(Expr(_))
+    '{ ${ Expr.ofList(chunks) }.toArray }
+  }
+
+  private def binaryExpr(bytes: Array[Byte])(using q: Quotes): Expr[Array[Byte]] =
+    '{ polyregion.jvm.Binary.decode(${ binaryChunksExpr(bytes) }) }
+
   inline def offload0(inline ctx: rt.Context, inline cb: Callback[Unit])(
       inline f: Any
   ): Unit = ${ generate0('ctx, 'f, 'cb) }
@@ -545,7 +553,7 @@ object compiletime {
       val modulesExpr: Expr[Array[rt.ModuleImage]] =
         if (jit) {
           val distinctAsts = configs.map(c => serialisedAstFor(c.name).toList).distinct
-          val astsExpr     = Expr(distinctAsts.map(_.toArray))
+          val astsExpr     = Expr.ofList(distinctAsts.map(a => binaryExpr(a.toArray)))
           val jitConfigs = Expr(
             configs.map(c =>
               (c.target.name, c.arch, c.opt.value, distinctAsts.indexOf(serialisedAstFor(c.name).toList))
@@ -564,12 +572,13 @@ object compiletime {
           '{
             Array[rt.ModuleImage](${
               Varargs(compilations.map { (config, compilation) =>
+                val imageExpr = binaryExpr(compilation.program)
                 '{
                   rt.ModuleImage(
                     $moduleName,
                     ct.Target.valueOf(${ Expr(config.target.name) }),
                     ${ Expr(compilation.features.toList) }.toArray,
-                    ${ Expr(compilation.program) }
+                    $imageExpr
                   )
                 }
               })
@@ -657,12 +666,10 @@ object compiletime {
                     val candidateTagsExpr = Expr.ofList(candidateTags.map { case (cls, tag) =>
                       '{ (${ Expr(cls) }, ${ Expr(tag) }) }
                     })
-                    val layoutsExpr = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
-                    val emitted     = emittedTwins(using q)(graph, layouts)
-                    val twinNames   = Expr(emitted.map(_.fqcn).toArray)
-                    val twinBytes = Expr(
-                      emitted.map(e => java.util.Base64.getEncoder.encodeToString(e.bytes)).toArray
-                    )
+                    val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
+                    val emitted      = emittedTwins(using q)(graph, layouts)
+                    val twinNames    = Expr(emitted.map(_.fqcn).toArray)
+                    val twinBytes    = Expr.ofList(emitted.map(e => binaryChunksExpr(e.bytes)))
                     val factoryPairs = constructFactories(graph, layouts)
                     val factoriesExpr = Expr.ofList(factoryPairs.map { case (layoutName, factory) =>
                       '{ (${ Expr(layoutName) }, $factory) }
@@ -677,7 +684,7 @@ object compiletime {
                           val twins = polyregion.jvm.twin.Twins.decodeGenerated(
                             $layoutsExpr,
                             $twinNames,
-                            $twinBytes
+                            ${ twinBytes }.toArray
                           )
                           ${ factoriesExpr }.foreach { case (layoutName, factory) =>
                             twins.addFactory(layoutName, factory)

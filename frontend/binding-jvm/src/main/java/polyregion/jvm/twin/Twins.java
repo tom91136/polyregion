@@ -5,8 +5,9 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import polyregion.jvm.Binary;
+
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -51,14 +52,14 @@ public final class Twins {
   }
 
   /** Decodes a Scala launch and defines the twin classes its macro emitted. */
-  public static Twins decodeGenerated(String layouts, String[] names, String[] encoded) {
+  public static Twins decodeGenerated(String layouts, String[] names, String[][] chunks) {
     Twins twins = decode(layouts);
-    if (names.length != encoded.length)
+    if (names.length != chunks.length)
       throw new IllegalArgumentException("Twin names and class bytes differ in length");
     TwinLoader loader = new TwinLoader(Thread.currentThread().getContextClassLoader());
     for (int i = 0; i < names.length; i++)
       try {
-        Class<?> type = loader.define(names[i], Base64.getDecoder().decode(encoded[i]));
+        Class<?> type = loader.define(names[i], Binary.decode(chunks[i]));
         twins.add((Twin) type.getConstructor(Twins.class).newInstance(twins));
       } catch (ReflectiveOperationException e) {
         throw new TwinException("Cannot create the generated twin " + names[i], e);

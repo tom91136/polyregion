@@ -97,7 +97,7 @@ object SpectraRaw {
 
   def rawLaunch(ctx: rt.Context, op: p.Function, xs: Array[Int], out: Array[Int]): Unit = {
     val (entry, bytes, bundle) = compile(op, hostOnly = true)
-    val chunks                 = java.util.Base64.getEncoder.encodeToString(bytes).grouped(30000).toArray
+    val chunks                 = polyregion.jvm.Binary.encode(bytes)
     val group                  = LaunchRuntime.Group(s"$entry@g0", chunks, bundle.remoteModules.isEmpty)
     val site                   = LaunchRuntime.site(entry, Array(group), Layout.encodeAll(java.util.List.of()))
     val marshal                = LaunchRuntime.marshal(site, ctx)

@@ -44,7 +44,7 @@ object LaunchRuntime {
 
   class Group(val program: String, bundle: Array[String], val hostOnly: Boolean) {
     private lazy val decoded: p.Compile.Bundle =
-      MsgPack.decode[MsgPack.Versioned[p.Compile.Bundle]](java.util.Base64.getDecoder.decode(bundle.mkString)) match {
+      MsgPack.decode[MsgPack.Versioned[p.Compile.Bundle]](polyregion.jvm.Binary.decode(bundle)) match {
         case Left(error)      => throw error
         case Right(versioned) => versioned.t
       }

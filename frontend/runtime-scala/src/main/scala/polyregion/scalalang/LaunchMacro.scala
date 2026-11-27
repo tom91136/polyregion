@@ -328,7 +328,7 @@ object LaunchMacro {
   ): Expr[R] = {
     val entry = Expr(entryName)
     val groupExprs = groups.map { (program, bytes, bundle) =>
-      val chunks = java.util.Base64.getEncoder.encodeToString(bytes).grouped(30000).toList.map(Expr(_))
+      val chunks = polyregion.jvm.Binary.encode(bytes).toList.map(Expr(_))
       '{
         LaunchRuntime.Group(
           ${ Expr(program) },

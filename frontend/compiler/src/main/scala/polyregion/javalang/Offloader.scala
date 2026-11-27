@@ -21,9 +21,6 @@ import javax.lang.model.element.{ElementKind, ExecutableElement, Modifier, TypeE
 
 object Offloader {
 
-  // a CONSTANT_Utf8 entry caps at 65535 bytes
-  private val ChunkSize = 32768
-
   private val HostTarget = ct.Target.LLVM_HOST
   private val HostArch   = "native"
 
@@ -208,8 +205,8 @@ object Offloader {
       val isInterface = false
       mv.visitMethodInsn(
         Opcodes.INVOKESTATIC,
-        "polyregion/javalang/LaunchSite",
-        "decodeBinary",
+        "polyregion/jvm/Binary",
+        "decode",
         "([Ljava/lang/String;)[B",
         isInterface
       )
@@ -225,7 +222,7 @@ object Offloader {
       parent: Class[? <: AnyRef] = classOf[LaunchSite]
   ): Result[Array[Byte]] =
     Either.catchNonFatal {
-      val chunks = java.util.Base64.getEncoder.encodeToString(image).grouped(ChunkSize).toList
+      val chunks = polyregion.jvm.Binary.encode(image).toList
       // unpinned, ByteBuddy stamps the build JVM's class-file version
       ByteBuddy(ClassFileVersion.JAVA_V8)
         .subclass(parent)
