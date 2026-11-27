@@ -571,11 +571,30 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
     case _                                                                       => false
   }
 
+  private def stableAlias(
+      root: p.Named,
+      steps: List[p.PathStep],
+      reassigned: Set[String],
+      statements: List[p.Stmt]
+  ): Boolean = {
+    val staleIndex = steps.exists {
+      case p.PathStep.IndexDyn(t) =>
+        t.collectWhere[p.Term] { case s: p.Term.Select => s.root.symbol }.exists(reassigned)
+      case _ => false
+    }
+    val rootUpdated = statements.exists {
+      case p.Stmt.Update(p.Term.Select(n, path, _), _, _) => n.symbol == root.symbol && path.nonEmpty
+      case _                                              => false
+    }
+    !staleIndex && !rootUpdated
+  }
+
   private def resolveFieldAliases(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
-    val aliases = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+    val statements = f.collectAll[p.Stmt]
+    val aliases = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
       s match {
         case p.Stmt.Var(n, Some(p.Expr.RefTo(p.Term.Select(b, path, selTpe), idx, comp, _, _)), false)
-            if isIdentityRef(idx, selTpe, comp) &&
+            if isIdentityRef(idx, selTpe, comp) && stableAlias(b, path, reassigned, statements) &&
               (!reassigned(b.symbol) ||
                 (path.isEmpty && idx.isEmpty && AddressRefinement.isPtr(selTpe) && comp == selTpe)) =>
           val (root, base) = m.getOrElse(b.symbol, (b, Nil))
@@ -699,11 +718,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
 
   // re-root `&b.fld[i]` (element address of an array-typed struct field) to the access chain `b.fld[i]`
   private def resolveArrayFieldIndex(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
-    val chain = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+    val statements = f.collectAll[p.Stmt]
+    val chain = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
       s match {
         case p.Stmt
               .Var(n, Some(p.Expr.RefTo(p.Term.Select(b, List(p.PathStep.Field(fld)), selTpe), Some(idx), _, _, _)), _)
-            if isArr(selTpe) && !reassigned(b.symbol) && !reassigned(n.symbol) =>
+            if isArr(selTpe) && !reassigned(b.symbol) && !reassigned(n.symbol) &&
+              stableAlias(b, List(p.PathStep.Field(fld), p.PathStep.IndexDyn(idx)), reassigned, statements) =>
           val (root, path) = m.getOrElse(b.symbol, (b, Nil))
           m + (n.symbol -> (root, path ::: List[p.PathStep](p.PathStep.Field(fld), p.PathStep.IndexDyn(idx))))
         case _ => m
