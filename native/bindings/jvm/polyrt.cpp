@@ -40,6 +40,116 @@ static JavaVM *CurrentVM = nullptr;
 
 namespace {
 
+std::vector<std::string> splitLayoutText(const std::string &text, const char sep) {
+  std::vector<std::string> out;
+  size_t from = 0;
+  for (;;) {
+    const auto at = text.find(sep, from);
+    out.push_back(text.substr(from, at == std::string::npos ? at : at - from));
+    if (at == std::string::npos) break;
+    from = at + 1;
+  }
+  return out;
+}
+
+std::string unescapeLayoutText(const std::string &text) {
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i)
+    if (text[i] == '%' && i + 4 < text.size()) {
+      out.push_back(static_cast<char>(std::stoul(text.substr(i + 1, 4), nullptr, 16)));
+      i += 4;
+    } else out.push_back(text[i]);
+  return out;
+}
+
+struct DecodedLayout {
+  std::string name;
+  std::vector<std::string> names, descriptors, elements;
+  std::vector<char> kinds;
+  std::vector<runtime::AggregateMember> members;
+  runtime::TypeLayout layout{};
+};
+
+size_t componentBytes(const std::string &descriptor) {
+  if (descriptor.size() < 2 || descriptor[0] != '[') return 8;
+  switch (descriptor[1]) {
+    case 'Z':
+    case 'B': return 1;
+    case 'C':
+    case 'S': return 2;
+    case 'I':
+    case 'F': return 4;
+    default: return 8;
+  }
+}
+
+std::vector<std::unique_ptr<DecodedLayout>> decodeLayoutText(const std::string &text) {
+  const auto parts = splitLayoutText(text, '~');
+  if (parts.empty() || parts[0] != "TL2") throw std::runtime_error("unsupported layout text for marshalled launch");
+  std::vector<std::unique_ptr<DecodedLayout>> decoded;
+  for (const auto &[code, bytes] : {std::pair{'Z', 1}, std::pair{'B', 1}, std::pair{'C', 2}, std::pair{'S', 2}, std::pair{'I', 4},
+                                    std::pair{'F', 4}, std::pair{'J', 8}, std::pair{'D', 8}}) {
+    auto prim = std::make_unique<DecodedLayout>();
+    prim->name = std::string("#prim_") + code;
+    prim->layout.name = prim->name.c_str();
+    prim->layout.sizeInBytes = static_cast<size_t>(bytes);
+    prim->layout.alignmentInBytes = static_cast<size_t>(bytes);
+    prim->layout.attrs = runtime::LayoutAttrs::Primitive;
+    decoded.push_back(std::move(prim));
+  }
+  for (size_t i = 1; i < parts.size(); ++i) {
+    if (parts[i].empty()) continue;
+    const auto head = splitLayoutText(parts[i], ':');
+    if (head.size() != 7) throw std::runtime_error("malformed layout record");
+    auto layout = std::make_unique<DecodedLayout>();
+    layout->name = unescapeLayoutText(head[0]);
+    const auto members = head[6].empty() ? std::vector<std::string>{} : splitLayoutText(head[6], ',');
+    for (const auto &member : members) {
+      const auto at = member.find('@');
+      if (at == std::string::npos) throw std::runtime_error("malformed layout member");
+      const auto fields = splitLayoutText(member.substr(at + 1), ':');
+      if (fields.size() != 6 || fields[2].size() != 1) throw std::runtime_error("malformed layout member");
+      layout->names.push_back(unescapeLayoutText(member.substr(0, at)));
+      layout->kinds.push_back(fields[2][0]);
+      layout->descriptors.push_back(unescapeLayoutText(fields[3]));
+      layout->elements.push_back(unescapeLayoutText(fields[4]));
+      layout->members.push_back(runtime::AggregateMember{layout->names.back().c_str(), static_cast<size_t>(std::stoull(fields[0])),
+                                                         static_cast<size_t>(std::stoull(fields[1])), layout->kinds.back() == 'a' ? 1u : 0u,
+                                                         layout->kinds.back() == 'a' ? componentBytes(layout->descriptors.back()) : 0u,
+                                                         nullptr, fields[5].find('r') != std::string::npos, nullptr});
+    }
+    layout->layout.name = layout->name.c_str();
+    layout->layout.sizeInBytes = static_cast<size_t>(std::stoull(head[2]));
+    layout->layout.alignmentInBytes = static_cast<size_t>(std::stoull(head[3]));
+    layout->layout.attrs = runtime::LayoutAttrs::None;
+    layout->layout.memberCount = layout->members.size();
+    layout->layout.members = layout->members.data();
+    const auto tagOffset = static_cast<long long>(std::stoll(head[4]));
+    layout->layout.tagOffsetInBytes = tagOffset < 0 ? 0 : static_cast<size_t>(tagOffset);
+    layout->layout.tagMask = tagOffset < 0 ? 0 : ~size_t{0};
+    layout->layout.tagValue = tagOffset < 0 ? 0 : static_cast<size_t>(std::stoll(head[5]));
+    decoded.push_back(std::move(layout));
+  }
+  const auto find = [&](const std::string &name) -> runtime::TypeLayout * {
+    for (auto &entry : decoded)
+      if (entry->name == name) return &entry->layout;
+    return nullptr;
+  };
+  for (auto &entry : decoded)
+    for (size_t i = 0; i < entry->members.size(); ++i) {
+      const auto &element = entry->elements[i];
+      runtime::TypeLayout *nested = element.empty() ? nullptr : find(element);
+      if (!nested && entry->kinds[i] == 'a' && entry->descriptors[i].size() >= 2)
+        nested = find(std::string("#prim_") + entry->descriptors[i][1]);
+      entry->members[i].type = nested;
+    }
+  return decoded;
+}
+
+} // namespace
+
+namespace {
+
 struct HostBlock {
   size_t bytes;
   size_t mapped;
@@ -698,6 +808,55 @@ void Context::launch0(JNIEnv *env, jclass, jlong context,                       
     raisedAssert = {};
     check(polyrt_remote_launch(handle, module.c_str(), entry.c_str(), launch[0], launch[1], launch[2], launch[3], launch[4], launch[5],
                                launch[6], rawTypes.size(), rawTypes.data(), pointers.data()));
+    transaction.end();
+    raiseAssert(env);
+  });
+}
+
+void Context::launchMarshalled0(JNIEnv *env, jclass, jlong context,                                                                //
+                                jobjectArray imageNames, jbyteArray imageTargets, jobjectArray imageFeatures, jobjectArray images, //
+                                jstring moduleName, jstring kernel, jbyteArray argTypes, jbyteArray argData, jlongArray dims,      //
+                                jstring layouts, jstring captureLayout, jint captureIndex, jobject captureBuffer) {
+  wrapBackend(env, EX, [&] {
+    auto set = readImages(env, imageNames, imageTargets, imageFeatures, images);
+    const auto module = fromJni(env, moduleName);
+    const auto entry = fromJni(env, kernel);
+    const auto types = readTypes(fromJni<jbyte>(env, argTypes));
+    auto data = fromJni<jbyte>(env, argData);
+    const auto launch = fromJni(env, dims);
+    if (launch.size() != 7) throw std::runtime_error("Expected 7 launch dimensions, got " + std::to_string(launch.size()));
+    auto bytes = std::vector<std::byte>(reinterpret_cast<const std::byte *>(data.data()),
+                                        reinterpret_cast<const std::byte *>(data.data()) + data.size());
+    auto pointers = rt::detail::argDataAsPointers(types, bytes);
+    std::vector<uint8_t> rawTypes;
+    for (const auto t : types)
+      rawTypes.emplace_back(static_cast<uint8_t>(t));
+
+    const auto decoded = decodeLayoutText(fromJni(env, layouts));
+    const auto captureName = fromJni(env, captureLayout);
+    const auto it = std::find_if(decoded.begin(), decoded.end(), [&](const auto &d) { return d->name == captureName; });
+    if (it == decoded.end()) throw std::runtime_error("marshalled launch layout not found: " + captureName);
+    const auto index = static_cast<size_t>(captureIndex);
+    if (index >= types.size()) throw std::runtime_error("marshalled launch capture index out of range");
+    std::vector<size_t> sizes(types.size(), 0);
+    std::vector<uint8_t> kinds(types.size(), 0);
+    std::vector<const runtime::TypeLayout *> layoutPtrs(types.size(), nullptr);
+    sizes[index] = (*it)->layout.sizeInBytes;
+    kinds[index] = 1;
+    layoutPtrs[index] = &(*it)->layout;
+    auto *captureAddress = env->GetDirectBufferAddress(captureBuffer);
+    if (!captureAddress) throw std::runtime_error("marshalled launch capture buffer is not direct");
+    if (sizes[index] > static_cast<size_t>(env->GetDirectBufferCapacity(captureBuffer)))
+      throw std::runtime_error("marshalled launch capture image is smaller than its layout");
+    pointers[index] = captureAddress;
+
+    auto *handle = toHandle(context);
+    Transaction transaction(handle);
+    loadImages(handle, set);
+    raisedAssert = {};
+    check(polyrt_remote_launch_marshalled(handle, module.c_str(), entry.c_str(), launch[0], launch[1], launch[2], launch[3], launch[4],
+                                          launch[5], launch[6], rawTypes.size(), rawTypes.data(), pointers.data(), sizes.data(),
+                                          kinds.data(), layoutPtrs.data()));
     transaction.end();
     raiseAssert(env);
   });

@@ -804,6 +804,7 @@ object PolyAST {
     inline val EntryName               = "_main"
     inline val ThisReceiver            = "#this"
     inline val CaptureArg              = "#capture"
+    inline val TermCaptureStruct       = "#term_capture"
     inline val ErrorArg                = "#error"
     inline val AssertedFlag            = "#asserted"
     inline val ExceptionValue          = "#exception"

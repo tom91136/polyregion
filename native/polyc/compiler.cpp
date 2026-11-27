@@ -356,8 +356,8 @@ std::string packageEntryPipeline(const compiletime::Target target, const std::st
   switch (target) {
     case compiletime::Target::Object_LLVM_SPIRV_GLCompute:
       return opt
-             + fmt::format(";SubgroupLower(lowerSubgroups=false,{});StructuredExit;PartialEval(canonicaliseAddresses=true);ArenaView;"
-                           "RegionRespace;VerifyAnchors(strict=true)",
+             + fmt::format(";SubgroupLower(lowerSubgroups=false,{});StructuredExit;PartialEval(canonicaliseAddresses=true);TermCaptureRoot;"
+                           "ArenaView;RegionRespace;VerifyAnchors(strict=true)",
                            groups);
     case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
     case compiletime::Target::Object_LLVM_SPIRV64_Kernel:
@@ -748,6 +748,19 @@ compiler::Staged compiler::stage(polyast::Program &&program, const Options &opti
     auto passRun = runPipelineChain(std::move(effective), options.pipelineSpec);
     effective = std::move(passRun.program);
     preEvents.emplace_back(std::move(passRun.event));
+  }
+
+  if (options.target == compiletime::Target::Object_LLVM_SPIRV_GLCompute && effective.entry) {
+    const auto &decl = effective.entry->decl;
+    const bool rooted = std::any_of(decl.args.begin(), decl.args.end(), [](const auto &arg) {
+      return arg.named.symbol == conventions::CaptureArg && arg.named.tpe.template is<polyast::Type::Ptr>();
+    });
+    if (!rooted && (!decl.termCaptures.empty() || !decl.moduleCaptures.empty()))
+      return {.program = {},
+              .options = options,
+              .hadEntry = hadEntry,
+              .events = std::move(preEvents),
+              .error = "logical SPIR-V entry has term captures without a capture root"};
   }
 
   switch (options.target) {

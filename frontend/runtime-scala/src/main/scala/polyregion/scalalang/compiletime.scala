@@ -427,38 +427,42 @@ object compiletime {
       ctx: Expr[rt.Context],
       marshal: Expr[Marshal],
       fnValues: Expr[ByteBuffer],
-      captures: List[(p.Named, Option[p.StructDef], q.Term)]
+      captures: List[(p.Named, Option[p.StructDef], q.Term)],
+      captureLayout: Layout
   ): List[Expr[Any]] = {
     given Quotes = q.underlying
-    val (_, stmts) = captures.zipWithIndex.foldLeft((0, List.empty[Expr[Any]])) {
-      case ((offset, acc), ((name, structDef, ref), _)) =>
-        val expr = ((name.tpe, structDef): @scala.unchecked) match {
-          case (p.Type.Ptr(_, _), None) =>
-            q.report.errorAndAbort(s"Top level arrays at parameter boundary is illegal: name=${name.repr}")
-          case (p.Type.Struct(_, _), None) =>
-            q.report.errorAndAbort(
-              s"Struct type without definition at parameter boundary is illegal: name=${name.repr}"
-            )
-          case (p.Type.Struct(_, _), Some(sdef)) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: u } =>
-                val layoutName = Expr(sdef.name.fqcn)
-                Pickler.writePrim(
-                  fnValues,
-                  Expr(offset),
-                  p.Type.IntS64,
-                  '{ $marshal.instance($r.asInstanceOf[AnyRef], $layoutName) }
-                )
-            }
-          case (t, None) =>
-            (ref.asExpr: @scala.unchecked) match {
-              case '{ $r: u } => Pickler.writePrim(fnValues, Expr(offset), t, r)
-            }
-          case (t, _) => q.report.errorAndAbort(s"Unexpected type ${t.repr} at parameter boundary: ${name.repr}")
-        }
-        (offset + Pickler.tpeAsRuntimeTpe(name.tpe).sizeInBytes, expr :: acc)
+    val fields   = captureLayout.fields.map(field => field.name -> field).toMap
+    val stmts = captures.map { case (name, structDef, ref) =>
+      val offset = fields
+        .get(name.symbol)
+        .fold(q.report.errorAndAbort(s"Capture ${name.repr} is absent from the capture layout"))(_.offset)
+      val expr = ((name.tpe, structDef): @scala.unchecked) match {
+        case (p.Type.Ptr(_, _), None) =>
+          q.report.errorAndAbort(s"Top level arrays at parameter boundary is illegal: name=${name.repr}")
+        case (p.Type.Struct(_, _), None) =>
+          q.report.errorAndAbort(
+            s"Struct type without definition at parameter boundary is illegal: name=${name.repr}"
+          )
+        case (p.Type.Struct(_, _), Some(sdef)) =>
+          (ref.asExpr: @scala.unchecked) match {
+            case '{ $r: u } =>
+              val layoutName = Expr(sdef.name.fqcn)
+              Pickler.writePrim(
+                fnValues,
+                Expr(offset),
+                p.Type.IntS64,
+                '{ $marshal.instance($r.asInstanceOf[AnyRef], $layoutName) }
+              )
+          }
+        case (t, None) =>
+          (ref.asExpr: @scala.unchecked) match {
+            case '{ $r: u } => Pickler.writePrim(fnValues, Expr(offset), t, r)
+          }
+        case (t, _) => q.report.errorAndAbort(s"Unexpected type ${t.repr} at parameter boundary: ${name.repr}")
+      }
+      expr
     }
-    stmts.reverse
+    stmts
   }
 
   @SuppressWarnings(Array("bonsai:invariant-in-loop"))
@@ -585,6 +589,24 @@ object compiletime {
             }*)
           }
 
+      val arenaTpeOrdinalsExpr = Expr(Array[Byte](rt.Type.PTR.value))
+      val captureStructSym     = p.Sym(p.Conventions.TermCaptureStruct)
+      val captureStructDef     = p.StructDef(captureStructSym, Nil, capturesWithStructDefs.map(_._1), Nil)
+      val legacyCaptureLayout = {
+        val fields = captureTpeSizes.scan(0)(_ + _).zip(capturesWithStructDefs).map { case (offset, (named, _, _)) =>
+          new Layout.Field(
+            named.symbol,
+            "",
+            Layout.Kind.PRIM,
+            offset,
+            Pickler.tpeAsRuntimeTpe(named.tpe).sizeInBytes,
+            "",
+            false
+          )
+        }
+        new Layout("legacy_capture", "", captureTpeSizes.sum, 8, -1, -1, fields.toArray)
+      }
+
       val code = '{
 
         val cb_ : Callback[Unit] = $cb
@@ -606,7 +628,8 @@ object compiletime {
               )
             else {
 
-              val fnTpeOrdinals = ${ Expr(captureTpeOrdinals.toArray) }
+              val fnTpeOrdinals    = ${ Expr(captureTpeOrdinals.toArray) }
+              val arenaTpeOrdinals = $arenaTpeOrdinalsExpr
 
               ${
                 q.Match(
@@ -656,6 +679,13 @@ object compiletime {
                         )
                       }
                     }
+                    val arenaAbi =
+                      compilations.find(_._1 == config).exists(_._2.entryArgs.contains(p.Conventions.CaptureArg))
+                    val captureLayout = layouts0.get(captureStructSym).map { raw =>
+                      StructLayouts.of(captureStructDef, raw, nameOf = _.fqcn)
+                    }
+                    val imageLayout = captureLayout.getOrElse(legacyCaptureLayout)
+                    val imageSize   = imageLayout.size
                     val candidateTags = graph.values.toList.flatMap { info =>
                       if (!Dispatch.isRoot(info.sdef, tags)) Nil
                       else
@@ -666,7 +696,7 @@ object compiletime {
                     val candidateTagsExpr = Expr.ofList(candidateTags.map { case (cls, tag) =>
                       '{ (${ Expr(cls) }, ${ Expr(tag) }) }
                     })
-                    val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll(layouts.asJava))
+                    val layoutsExpr  = Expr(polyregion.jvm.twin.Layout.encodeAll((layouts :+ imageLayout).asJava))
                     val emitted      = emittedTwins(using q)(graph, layouts)
                     val twinNames    = Expr(emitted.map(_.fqcn).toArray)
                     val twinBytes    = Expr.ofList(emitted.map(e => binaryChunksExpr(e.bytes)))
@@ -681,8 +711,9 @@ object compiletime {
                         Nil,
                         '{
                           import scala.jdk.CollectionConverters.*
+                          val layoutText = $layoutsExpr
                           val twins = polyregion.jvm.twin.Twins.decodeGenerated(
-                            $layoutsExpr,
+                            layoutText,
                             $twinNames,
                             ${ twinBytes }.toArray
                           )
@@ -693,32 +724,72 @@ object compiletime {
                             twins.addTag(className, tag)
                           }
                           residents = Residents.launch($ctx)
-                          marshal = Marshal(
-                            $ctx.queue,
-                            twins,
-                            Platforms.directBufferFromPointer(_, _),
-                            residents.residentPointer
-                          )
+                          ${
+                            if arenaAbi then
+                              '{
+                                marshal = Marshal.inPlace($ctx, twins, Platforms.directBufferFromPointer(_, _))
+                              }
+                            else
+                              '{
+                                marshal = Marshal(
+                                  $ctx.queue,
+                                  twins,
+                                  Platforms.directBufferFromPointer(_, _),
+                                  residents.residentPointer
+                                )
+                              }
+                          }
                           val fnValues =
                             ByteBuffer
-                              .allocate(${ Expr(captureTpeSizes.sum) })
+                              .allocate(${ Expr(imageSize) })
                               .order(ByteOrder.nativeOrder)
-                          ${ Expr.block(captureWrites(ctx, 'marshal, 'fnValues, capturesWithStructDefs), '{ () }) }
+                          ${
+                            Expr.block(
+                              captureWrites(ctx, 'marshal, 'fnValues, capturesWithStructDefs, imageLayout),
+                              '{ () }
+                            )
+                          }
                           if (sys.env.contains(Env.PolyregionDebug)) {
                             println("Dispatch tid=" + Thread.currentThread.getId)
                             println(s"fnTpeOrdinals=${fnTpeOrdinals.toList}")
                             println(s"fnValues.array=0x${fnValues.array.map(byte => f"$byte%02x").mkString(" ")}")
                           }
-                          polyregion.scalalang.Loaders.under(new AnyRef {}.getClass.getClassLoader)(
-                            $ctx.launch(
-                              Array(modules(found)),
-                              $moduleName,
-                              $fnName,
-                              fnTpeOrdinals,
-                              fnValues.array,
-                              rt.Policy($dim)
-                            )
-                          )
+                          ${
+                            if arenaAbi then
+                              '{
+                                require(
+                                  fnValues.capacity() == ${ Expr(imageSize) },
+                                  "capture image size differs from its layout"
+                                )
+                                polyregion.scalalang.Loaders.under(new AnyRef {}.getClass.getClassLoader)(
+                                  $ctx.launchMarshalled(
+                                    Array(modules(found)),
+                                    $moduleName,
+                                    $fnName,
+                                    arenaTpeOrdinals,
+                                    fnValues.array,
+                                    rt.Policy($dim),
+                                    layoutText,
+                                    ${ Expr(imageLayout.name) },
+                                    0,
+                                    fnValues
+                                  )
+                                )
+                              }
+                            else
+                              '{
+                                polyregion.scalalang.Loaders.under(new AnyRef {}.getClass.getClassLoader)(
+                                  $ctx.launch(
+                                    Array(modules(found)),
+                                    $moduleName,
+                                    $fnName,
+                                    fnTpeOrdinals,
+                                    fnValues.array,
+                                    rt.Policy($dim)
+                                  )
+                                )
+                              }
+                          }
                           marshal.settle()
                           residents.read()
                           if (sys.env.contains(Env.PolyregionDebug))

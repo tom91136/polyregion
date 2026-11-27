@@ -23,6 +23,10 @@ namespace polyregion::generated::registry::Context {
 [[maybe_unused]] void launch0(JNIEnv *env, jclass, jlong context, jobjectArray imageNames, jbyteArray imageTargets,
                               jobjectArray imageFeatures, jobjectArray images, jstring moduleName, jstring kernel, jbyteArray argTypes,
                               jbyteArray argData, jlongArray dims);
+[[maybe_unused]] void launchMarshalled0(JNIEnv *env, jclass, jlong context, jobjectArray imageNames, jbyteArray imageTargets,
+                                        jobjectArray imageFeatures, jobjectArray images, jstring moduleName, jstring kernel,
+                                        jbyteArray argTypes, jbyteArray argData, jlongArray dims, jstring layouts, jstring captureLayout,
+                                        jint captureIndex, jobject captureBuffer);
 [[maybe_unused]] jboolean libjsigLoaded0(JNIEnv *env, jclass);
 [[maybe_unused]] void loadHostProgram0(JNIEnv *env, jclass, jstring name, jbyteArray image);
 [[maybe_unused]] jlong malloc0(JNIEnv *env, jclass, jlong context, jlong bytes);
@@ -51,7 +55,7 @@ static void unregisterMethods(JNIEnv *env) {
 [[nodiscard]] static bool registerMethods(JNIEnv *env) {
   jclass found = env->FindClass("polyregion/jvm/runtime/Context");
   if (!found) return false;
-  const static JNINativeMethod methods[30] = {
+  const static JNINativeMethod methods[31] = {
       {.name = const_cast<char *>("address0"),
        .signature = const_cast<char *>("(Ljava/nio/ByteBuffer;)J"),
        .fnPtr = reinterpret_cast<void *>(&address0)},
@@ -89,6 +93,10 @@ static void unregisterMethods(JNIEnv *env) {
       {.name = const_cast<char *>("launch0"),
        .signature = const_cast<char *>("(J[Ljava/lang/String;[B[[Ljava/lang/String;[[BLjava/lang/String;Ljava/lang/String;[B[B[J)V"),
        .fnPtr = reinterpret_cast<void *>(&launch0)},
+      {.name = const_cast<char *>("launchMarshalled0"),
+       .signature = const_cast<char *>("(J[Ljava/lang/String;[B[[Ljava/lang/String;[[BLjava/lang/String;Ljava/lang/String;[B[B[JLjava/lang/"
+                                       "String;Ljava/lang/String;ILjava/nio/ByteBuffer;)V"),
+       .fnPtr = reinterpret_cast<void *>(&launchMarshalled0)},
       {.name = const_cast<char *>("libjsigLoaded0"),
        .signature = const_cast<char *>("()Z"),
        .fnPtr = reinterpret_cast<void *>(&libjsigLoaded0)},
@@ -122,7 +130,7 @@ static void unregisterMethods(JNIEnv *env) {
        .signature = const_cast<char *>("(J)Z"),
        .fnPtr = reinterpret_cast<void *>(&sharedAddressSpace0)},
       {.name = const_cast<char *>("stats0"), .signature = const_cast<char *>("(J)[J"), .fnPtr = reinterpret_cast<void *>(&stats0)}};
-  const jint result = env->RegisterNatives(found, methods, 30);
+  const jint result = env->RegisterNatives(found, methods, 31);
   env->DeleteLocalRef(found);
   return result == 0;
 }

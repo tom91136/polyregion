@@ -5696,3 +5696,41 @@ attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
   }));
   polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_float_controls");
 }
+
+TEST_CASE("Vulkan entry with term captures gains a capture root", "[backend][spirv][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named data("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()));
+  const Named count("count", Type::IntS32());
+  const Function entry(FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {}, {}, {Arg(data, {}), Arg(count, {})}, Type::Unit0(),
+                                    FunctionAffinity::Offload()),
+                       {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Exported(),
+                       FunctionFpMode::Relaxed(), CallConvention::OffloadEntry().widen());
+  const auto staged = polyregion::compiler::stage(
+      Program(entry, {}, {}, PassPhase::Initial(), {}),
+      {Target::Object_LLVM_SPIRV_GLCompute, "", "PartialEval(canonicaliseAddresses=true);TermCaptureRoot;ArenaView;RegionRespace"});
+  REQUIRE(staged.error.empty());
+  REQUIRE(staged.program.has_value());
+  REQUIRE(staged.program->entry.has_value());
+  const auto &decl = staged.program->entry->decl;
+  bool root = false;
+  for (const auto &arg : decl.args)
+    if (arg.named.symbol == polyregion::conventions::CaptureArg) root = true;
+  CHECK(root);
+  CHECK(decl.termCaptures.empty());
+}
+
+TEST_CASE("Vulkan reports term captures that lack a capture root", "[backend][spirv][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named data("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()));
+  const Function entry(
+      FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {}, {}, {Arg(data, {})}, Type::Unit0(), FunctionAffinity::Offload()),
+      {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+      CallConvention::OffloadEntry().widen());
+  const auto staged = polyregion::compiler::stage(Program(entry, {}, {}, PassPhase::Initial(), {}),
+                                                  {Target::Object_LLVM_SPIRV_GLCompute, "", "PartialEval(canonicaliseAddresses=true)"});
+  CHECK_THAT(staged.error, Catch::Matchers::ContainsSubstring("capture root"));
+}

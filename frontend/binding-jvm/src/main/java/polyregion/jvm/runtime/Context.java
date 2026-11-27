@@ -87,6 +87,22 @@ public final class Context implements AutoCloseable {
       byte[] argData,
       long[] dims);
 
+  static native void launchMarshalled0(
+      long context,
+      String[] imageNames,
+      byte[] imageTargets,
+      String[][] imageFeatures,
+      byte[][] images,
+      String moduleName,
+      String kernel,
+      byte[] argTypes,
+      byte[] argData,
+      long[] dims,
+      String layouts,
+      String captureLayout,
+      int captureIndex,
+      java.nio.ByteBuffer captureBuffer);
+
   static native void loadHostProgram0(String name, byte[] image);
 
   static native boolean hostProgramLoaded0(String name);
@@ -458,6 +474,47 @@ public final class Context implements AutoCloseable {
         argTypes,
         argData,
         dims);
+  }
+
+  /** Launch an entry whose capture is staged by polyrt's arena marshaller. */
+  public void launchMarshalled(
+      ModuleImage[] images,
+      String moduleName,
+      String kernel,
+      byte[] argTypes,
+      byte[] argData,
+      Policy policy,
+      String layouts,
+      String captureLayout,
+      int captureIndex,
+      java.nio.ByteBuffer captureBuffer) {
+    requireOpen();
+    Objects.requireNonNull(policy);
+    Dim3 local = policy.local;
+    long[] dims = {
+      policy.global.x,
+      policy.global.y,
+      policy.global.z,
+      local == null ? 0 : local.x,
+      local == null ? 0 : local.y,
+      local == null ? 0 : local.z,
+      policy.localMemoryBytes
+    };
+    launchMarshalled0(
+        handle,
+        ModuleImage.names(images),
+        ModuleImage.targets(images),
+        ModuleImage.features(images),
+        ModuleImage.bytes(images),
+        moduleName,
+        kernel,
+        argTypes,
+        argData,
+        dims,
+        layouts,
+        captureLayout,
+        captureIndex,
+        captureBuffer);
   }
 
   public static void loadHostProgram(String name, byte[] image) {

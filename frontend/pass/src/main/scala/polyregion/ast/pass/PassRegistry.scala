@@ -50,6 +50,7 @@ object PassRegistry {
     PassDef.configured(SubgroupLower()),
     PassDef.configured(VerifyAnchors()),
     PassDef.singleton(ArenaLower),
+    PassDef.singleton(TermCaptureRoot),
     PassDef.singleton(ArenaView),
     PassDef.singleton(RegionRespace),
     PassDef.configured(SourcePointerLegalise()),
