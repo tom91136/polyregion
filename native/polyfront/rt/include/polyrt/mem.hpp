@@ -378,7 +378,7 @@ class SynchronisedMemAllocation {
       std::fprintf(stderr, "[SMA] readStruct(p=%p, offsetInBytes=%zu, t=@%s)\n", static_cast<const void *>(p), offsetInBytes, tl->name);
     for (size_t m = 0; m < tl->memberCount; ++m) {
       const auto member = tl->members[m];
-      if (member.sizeInBytes == 0 || !tl->armLive(member, p + offsetInBytes)) continue;
+      if (member.sizeInBytes == 0 || member.readOnly != 0 || !tl->armLive(member, p + offsetInBytes)) continue;
       if (member.ptrIndirection > 0) readSubObject(p, offsetInBytes + member.offsetInBytes, orig, origLen);
       else if (member.type && member.type->memberCount > 0) readStruct(p, offsetInBytes + member.offsetInBytes, member.type, orig, origLen);
     }
@@ -389,7 +389,7 @@ class SynchronisedMemAllocation {
   void collectHostPtrs(const char *base, const size_t offsetInBytes, const runtime::TypeLayout *tl, std::vector<void *> &out) {
     for (size_t m = 0; m < tl->memberCount; ++m) {
       const auto member = tl->members[m];
-      if (member.sizeInBytes == 0 || !tl->armLive(member, base + offsetInBytes)) continue;
+      if (member.sizeInBytes == 0 || member.readOnly != 0 || !tl->armLive(member, base + offsetInBytes)) continue;
       if (member.ptrIndirection > 0) {
         if (auto *const ptr = readPtrValue(base + offsetInBytes + member.offsetInBytes)) out.push_back(const_cast<char *>(ptr));
       } else if (member.type && member.type->memberCount > 0) collectHostPtrs(base, offsetInBytes + member.offsetInBytes, member.type, out);
@@ -1055,7 +1055,7 @@ public:
   static size_t staleFloor(size_t reflectedSize, size_t minBytes) { return std::max(reflectedSize, minBytes); }
 
   std::optional<std::pair<uintptr_t, size_t>> ensureMirroredBase(const void *local, size_t minSize, const bool scalarPointee,
-                                                                 const bool declaredExtent = false) {
+                                                                 const bool declaredExtent = false, const bool readOnly = false) {
     const PtrQuery meta = localReflect(local);
     if (meta.deviceAccessible) return std::nullopt;
     const auto query = queryLocal(local, /*allowPastEnd*/ true);
@@ -1081,16 +1081,17 @@ public:
     if (sz == 0) return std::nullopt;
     const size_t off = meta.sizeInBytes == 0 ? 0 : meta.offsetInBytes;
     const char *base = static_cast<const char *>(local) - off;
-    const uintptr_t baseRemote = createDeviceAllocation(base, sz, scalarPointee ? &plainLayout : nullptr, meta.hostReadOnly);
+    const uintptr_t baseRemote = createDeviceAllocation(base, sz, scalarPointee ? &plainLayout : nullptr, meta.hostReadOnly || readOnly);
     localSyncVisited.insert(baseRemote);
     remoteWrite(base, baseRemote, 0, sz);
     if (superseded) supersede(*superseded, baseRemote, true);
     return std::pair{baseRemote, off};
   }
 
-  uintptr_t mirrorEnsure(const void *local, size_t minSize = 0, const bool scalarPointee = false, const bool declaredExtent = false) {
+  uintptr_t mirrorEnsure(const void *local, size_t minSize = 0, const bool scalarPointee = false, const bool declaredExtent = false,
+                         const bool readOnly = false) {
     const auto table = exclusive();
-    const auto r = ensureMirroredBase(local, minSize, scalarPointee, declaredExtent);
+    const auto r = ensureMirroredBase(local, minSize, scalarPointee, declaredExtent, readOnly);
     return r ? r->first + r->second : 0;
   }
 
@@ -1107,10 +1108,10 @@ public:
     return meta.sizeInBytes > meta.offsetInBytes ? meta.sizeInBytes - meta.offsetInBytes : meta.sizeInBytes;
   }
 
-  uintptr_t mirrorEnsureDeep(const void *local, const size_t depth) {
+  uintptr_t mirrorEnsureDeep(const void *local, const size_t depth, const bool readOnly = false) {
     const auto table = exclusive();
     if (debug) std::fprintf(stderr, "[SMA] mirrorEnsureDeep(local=%p, depth=%zu)\n", local, depth);
-    const uintptr_t devBlock = mirrorEnsure(local);
+    const uintptr_t devBlock = mirrorEnsure(local, 0, false, false, readOnly);
     if (devBlock == 0 || depth == 0) return devBlock;
     // bound the walk by the mirrored device alloc, not a fresh localReflect, else writing past it faults
     const auto query = queryLocal(local, /*allowPastEnd*/ true);
@@ -1125,7 +1126,7 @@ public:
       if (!elem) return;
       // an interior leaf pointee is fine (a .rodata static array at a segment offset), but a deeper level needs a base
       if (depth > 1 && localReflect(elem).offsetInBytes != 0) return;
-      if (const uintptr_t devElem = mirrorEnsureDeep(elem, depth - 1)) mirrorPatch(devBase, byteOff, devElem);
+      if (const uintptr_t devElem = mirrorEnsureDeep(elem, depth - 1, readOnly)) mirrorPatch(devBase, byteOff, devElem);
     };
     if (offset == 0)
       for (size_t o = 0; o + sizeof(uintptr_t) <= allocSize; o += sizeof(uintptr_t))

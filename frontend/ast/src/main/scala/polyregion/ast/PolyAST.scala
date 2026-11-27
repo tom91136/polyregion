@@ -496,7 +496,8 @@ object PolyAST {
       members: List[Named],
       parents: List[Type.Struct],
       isUnion: Boolean = false,
-      unionTag: Option[UnionTag] = None
+      unionTag: Option[UnionTag] = None,
+      readOnlyMembers: List[String] = Nil
   ) derives MsgPack.Codec
 
   case class Mirror(
@@ -835,19 +836,22 @@ object PolyAST {
       inline val PolyregionElementAnnotation    = "__polyregion_element"
     }
     object RuntimeAbi {
-      inline val SmaAlloc       = "polyrt_sma_alloc"
-      inline val SmaEnsure      = "polyrt_sma_ensure"
-      inline val SmaEnsureMin   = "polyrt_sma_ensure_min"
-      inline val SmaEnsureDeep  = "polyrt_sma_ensure_deep"
-      inline val SmaPointeeSize = "polyrt_sma_pointee_size"
-      inline val SmaPatch       = "polyrt_sma_patch"
-      inline val SmaReadAlloc   = "polyrt_sma_read_alloc"
-      inline val SmaReadDeep    = "polyrt_sma_read_deep"
-      inline val SmaVisitClear  = "polyrt_sma_visit_clear"
-      inline val SmaMirrorGraph = "polyrt_sma_mirror_graph"
-      inline val SmaReadGraph   = "polyrt_sma_read_graph"
-      inline val SmaPoolReset   = "polyrt_sma_pool_reset"
-      inline val SmaPoolPtr     = "polyrt_sma_pool_ptr"
+      inline val SmaAlloc        = "polyrt_sma_alloc"
+      inline val SmaEnsure       = "polyrt_sma_ensure"
+      inline val SmaEnsureMin    = "polyrt_sma_ensure_min"
+      inline val SmaEnsureDeep   = "polyrt_sma_ensure_deep"
+      inline val SmaEnsureRO     = "polyrt_sma_ensure_ro"
+      inline val SmaEnsureMinRO  = "polyrt_sma_ensure_min_ro"
+      inline val SmaEnsureDeepRO = "polyrt_sma_ensure_deep_ro"
+      inline val SmaPointeeSize  = "polyrt_sma_pointee_size"
+      inline val SmaPatch        = "polyrt_sma_patch"
+      inline val SmaReadAlloc    = "polyrt_sma_read_alloc"
+      inline val SmaReadDeep     = "polyrt_sma_read_deep"
+      inline val SmaVisitClear   = "polyrt_sma_visit_clear"
+      inline val SmaMirrorGraph  = "polyrt_sma_mirror_graph"
+      inline val SmaReadGraph    = "polyrt_sma_read_graph"
+      inline val SmaPoolReset    = "polyrt_sma_pool_reset"
+      inline val SmaPoolPtr      = "polyrt_sma_pool_ptr"
     }
     object HostAbi {
       inline val BuiltinAssert          = "__polyregion_builtin_assert"

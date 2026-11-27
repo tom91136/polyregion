@@ -12,6 +12,9 @@
   X(SmaEnsure, polyrt_sma_ensure)                                                                                                          \
   X(SmaEnsureMin, polyrt_sma_ensure_min)                                                                                                   \
   X(SmaEnsureDeep, polyrt_sma_ensure_deep)                                                                                                 \
+  X(SmaEnsureRO, polyrt_sma_ensure_ro)                                                                                                     \
+  X(SmaEnsureMinRO, polyrt_sma_ensure_min_ro)                                                                                              \
+  X(SmaEnsureDeepRO, polyrt_sma_ensure_deep_ro)                                                                                            \
   X(SmaPointeeSize, polyrt_sma_pointee_size)                                                                                               \
   X(SmaPatch, polyrt_sma_patch)                                                                                                            \
   X(SmaReadAlloc, polyrt_sma_read_alloc)                                                                                                   \

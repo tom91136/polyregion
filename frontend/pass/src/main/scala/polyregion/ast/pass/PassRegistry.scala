@@ -56,6 +56,7 @@ object PassRegistry {
     PassDef.configured(SourceStorageLegalise()),
     PassDef.singleton(SourceSelectionLegalise),
     PassDef.configured(SourceNameNormalise()),
+    PassDef.configured(WriteSetAnalysis()),
     PassDef.configured(Mirror()),
     PassDef.singleton(StructuredExit),
     PassDef.singleton(GroupFission)

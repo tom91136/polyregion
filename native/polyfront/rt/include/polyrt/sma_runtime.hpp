@@ -196,6 +196,9 @@ struct CaptureMarshal {
   virtual ~CaptureMarshal() = default;
   virtual void visitClear() = 0;
   virtual uintptr_t ensure(const void *local, size_t minSize, bool declaredExtent) = 0;
+  virtual uintptr_t ensureRO(const void *local, const size_t minSize, const bool declaredExtent) {
+    return ensure(local, minSize, declaredExtent);
+  }
   virtual bool reaches(const void *local) = 0;
   virtual void readAlloc(const void *local) = 0;
   virtual uintptr_t mirror(const void *capture, const runtime::TypeLayout &layout) = 0;
@@ -221,6 +224,9 @@ public:
   void visitClear() override { sma.unmirrorVisitClear(); }
   uintptr_t ensure(const void *local, const size_t minSize, const bool declaredExtent) override {
     return sma.mirrorEnsure(local, minSize, minSize != 0, declaredExtent);
+  }
+  uintptr_t ensureRO(const void *local, const size_t minSize, const bool declaredExtent) override {
+    return sma.mirrorEnsure(local, minSize, minSize != 0, declaredExtent, true);
   }
   bool reaches(const void *local) override { return sma.mirrorReaches(local); }
   void readAlloc(const void *local) override { sma.unmirrorReadAlloc(local); }
@@ -278,9 +284,18 @@ template <typename SMA> POLYREGION_RT_PROTECT inline SMA &active() {
   POLYREGION_EXPORT extern "C" uintptr_t polyrt_sma_ensure_min(const void *local, const uint64_t minSize) {                                \
     return (allocations).mirrorEnsure(local, minSize, true);                                                                               \
   }                                                                                                                                        \
+  POLYREGION_EXPORT extern "C" uintptr_t polyrt_sma_ensure_ro(const void *local) {                                                         \
+    return (allocations).mirrorEnsure(local, 0, false, false, true);                                                                       \
+  }                                                                                                                                        \
+  POLYREGION_EXPORT extern "C" uintptr_t polyrt_sma_ensure_min_ro(const void *local, const uint64_t minSize) {                             \
+    return (allocations).mirrorEnsure(local, minSize, true, false, true);                                                                  \
+  }                                                                                                                                        \
   POLYREGION_EXPORT extern "C" uint64_t polyrt_sma_pointee_size(const void *local) { return (allocations).mirrorPointeeSize(local); }      \
   POLYREGION_EXPORT extern "C" uintptr_t polyrt_sma_ensure_deep(const void *local, const size_t depth) {                                   \
     return (allocations).mirrorEnsureDeep(local, depth);                                                                                   \
+  }                                                                                                                                        \
+  POLYREGION_EXPORT extern "C" uintptr_t polyrt_sma_ensure_deep_ro(const void *local, const size_t depth) {                                \
+    return (allocations).mirrorEnsureDeep(local, depth, true);                                                                             \
   }                                                                                                                                        \
   POLYREGION_EXPORT extern "C" void polyrt_sma_patch(const uintptr_t remote, const size_t offsetInBytes, const uintptr_t value) {          \
     (allocations).mirrorPatch(remote, offsetInBytes, value);                                                                               \

@@ -43,7 +43,7 @@ inline std::string groupLowered(std::optional<int> stackDepth, const std::string
   return fullOpt(stackDepth) + fmt::format(";SubgroupLower(lowerSubgroups=false,{});StructuredExit;RegionRespace", groupArgs);
 }
 
-inline std::string hostMirror(const std::string &mirrorId) { return fmt::format("Mirror(id={})", mirrorId); }
+inline std::string hostMirror(const std::string &mirrorId) { return fmt::format("WriteSetAnalysis;Mirror(id={})", mirrorId); }
 
 // binding-slot targets use the arena (byte addressing on flat c_source, typed views on SPIR-V);
 // physical backends (PTX/HSACO) and host get no arena pass and marshal via the compile-time mirror

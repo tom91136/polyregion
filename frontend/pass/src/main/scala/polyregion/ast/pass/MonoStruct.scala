@@ -46,7 +46,8 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
         members = sdef.members.map(member => member.copy(tpe = subst(member.tpe))),
         parents = sdef.parents.map(substStruct),
         isUnion = sdef.isUnion,
-        unionTag = sdef.unionTag
+        unionTag = sdef.unionTag,
+        readOnlyMembers = sdef.readOnlyMembers
       )
     }
 

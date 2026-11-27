@@ -4,6 +4,6 @@ import javax.annotation.processing.Generated
 
 @Generated(Array("polyregion.ast.CodeGen"))
 private[scalalang] object PolyASTWireSchema {
-  inline val ProgramHash = "2d77bbba04c694d9d67350e0af26ee1c"
-  inline val PackageHash = "fe984fe0dcbc2c832946d63f369a0803"
+  inline val ProgramHash = "30452025a14672f58edb0e5a7a391509"
+  inline val PackageHash = "89f169e411287c1ffd44fc06dad4423b"
 }

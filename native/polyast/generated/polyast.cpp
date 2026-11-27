@@ -4626,9 +4626,9 @@ POLYREGION_EXPORT bool UnionTag::operator==(const UnionTag &rhs) const {
 }
 
 StructDef::StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents, bool isUnion,
-                     std::optional<UnionTag> unionTag) noexcept
+                     std::optional<UnionTag> unionTag, std::vector<std::string> readOnlyMembers) noexcept
     : name(std::move(name)), tpeVars(std::move(tpeVars)), members(std::move(members)), parents(std::move(parents)), isUnion(isUnion),
-      unionTag(std::move(unionTag)) {}
+      unionTag(std::move(unionTag)), readOnlyMembers(std::move(readOnlyMembers)) {}
 size_t StructDef::hash_code() const {
   size_t seed = 0;
   seed ^= std::hash<decltype(name)>()(name) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -4637,24 +4637,30 @@ size_t StructDef::hash_code() const {
   seed ^= std::hash<decltype(parents)>()(parents) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(isUnion)>()(isUnion) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(unionTag)>()(unionTag) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(readOnlyMembers)>()(readOnlyMembers) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   return seed;
 }
-StructDef StructDef::withName(const Sym &v_) const { return StructDef(v_, tpeVars, members, parents, isUnion, unionTag); }
+StructDef StructDef::withName(const Sym &v_) const { return StructDef(v_, tpeVars, members, parents, isUnion, unionTag, readOnlyMembers); }
 StructDef StructDef::withTpeVars(const std::vector<Type::Var> &v_) const {
-  return StructDef(name, v_, members, parents, isUnion, unionTag);
+  return StructDef(name, v_, members, parents, isUnion, unionTag, readOnlyMembers);
 }
-StructDef StructDef::withMembers(const std::vector<Named> &v_) const { return StructDef(name, tpeVars, v_, parents, isUnion, unionTag); }
+StructDef StructDef::withMembers(const std::vector<Named> &v_) const {
+  return StructDef(name, tpeVars, v_, parents, isUnion, unionTag, readOnlyMembers);
+}
 StructDef StructDef::withParents(const std::vector<Type::Struct> &v_) const {
-  return StructDef(name, tpeVars, members, v_, isUnion, unionTag);
+  return StructDef(name, tpeVars, members, v_, isUnion, unionTag, readOnlyMembers);
 }
-StructDef StructDef::withIsUnion(const bool &v_) const { return StructDef(name, tpeVars, members, parents, v_, unionTag); }
+StructDef StructDef::withIsUnion(const bool &v_) const { return StructDef(name, tpeVars, members, parents, v_, unionTag, readOnlyMembers); }
 StructDef StructDef::withUnionTag(const std::optional<UnionTag> &v_) const {
-  return StructDef(name, tpeVars, members, parents, isUnion, v_);
+  return StructDef(name, tpeVars, members, parents, isUnion, v_, readOnlyMembers);
+}
+StructDef StructDef::withReadOnlyMembers(const std::vector<std::string> &v_) const {
+  return StructDef(name, tpeVars, members, parents, isUnion, unionTag, v_);
 }
 POLYREGION_EXPORT bool StructDef::operator!=(const StructDef &rhs) const { return !(*this == rhs); }
 POLYREGION_EXPORT bool StructDef::operator==(const StructDef &rhs) const {
   return (name == rhs.name) && (tpeVars == rhs.tpeVars) && (members == rhs.members) && (parents == rhs.parents) && (isUnion == rhs.isUnion)
-         && (unionTag == rhs.unionTag);
+         && (unionTag == rhs.unionTag) && (readOnlyMembers == rhs.readOnlyMembers);
 }
 
 Mirror::Mirror(Sym source, std::vector<Sym> sourceParents, StructDef structDef, std::vector<Function> functions,

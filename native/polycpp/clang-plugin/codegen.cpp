@@ -28,6 +28,7 @@
 #include "polyregion/mirror_names.h"
 #include "polyregion/types.h"
 
+#include "../polyc/compiler.h"
 #include "ast.h"
 #include "clang_utils.h"
 #include "remapper.h"
@@ -125,6 +126,12 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
 
   auto exportedStructNames = std::unordered_set<std::string>{fqcn(parentDef->name)};
 
+  auto readOnlyMembers = remapper.readOnlyMembers;
+  const auto analysed = compiler::runPipeline(program, "WriteSetAnalysis");
+  for (const auto &def : analysed.defs)
+    for (const auto &member : def.readOnlyMembers)
+      readOnlyMembers[fqcn(def.name)].insert(member);
+
   const auto layouts = r.layouts                                                                                    //
                        | values()                                                                                   //
                        | map([&](const auto &x) { return std::pair{exportedStructNames ^ contains(x->name), *x}; }) //
@@ -177,7 +184,7 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
     return polyfront::recorded(polyfront::KernelBundle{.moduleName = moduleId,
                                                        .objects = jitObjects,
                                                        .layouts = layouts,
-                                                       .readOnlyMembers = remapper.readOnlyMembers,
+                                                       .readOnlyMembers = readOnlyMembers,
                                                        .metadata = program_to_json(program).dump(),
                                                        .hostMirrorBitcode = {},
                                                        .mirrorId = {},
@@ -267,7 +274,7 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
   return polyfront::recorded(polyfront::KernelBundle{.moduleName = moduleId,
                                                      .objects = objects,
                                                      .layouts = layouts,
-                                                     .readOnlyMembers = remapper.readOnlyMembers,
+                                                     .readOnlyMembers = readOnlyMembers,
                                                      .metadata = program_to_json(program).dump(),
                                                      .hostMirrorBitcode = mir.bitcode,
                                                      .mirrorId = mir.mirrorId,
@@ -586,8 +593,9 @@ void polystl::compilePackageProgram(const polyfront::Options &opts,             
          fqcn(unboundStructVariable->first), canonicalName(unboundStructVariable->second.widen()));
     return;
   }
-  const auto program =
+  auto program =
       polyfront::packageProgram(functions, r.structs | values() | map([](const auto &x) { return std::move(*x); }) | to_vector());
+  program = compiler::runPipeline(program, "WriteSetAnalysis");
 
   auto phasePath = outPath;
   if (C.getLangOpts().CUDA || C.getLangOpts().HIP) phasePath += C.getLangOpts().CUDAIsDevice ? ".device" : ".host";

@@ -3,10 +3,10 @@
 #include "msgpack.hpp"
 
 namespace polyregion::polyast {
-constexpr auto AdtHash = "1eda36cb808abe03493ee7a26be56fe0";
-constexpr auto ProgramHash = "2d77bbba04c694d9d67350e0af26ee1c";
-constexpr auto PackageHash = "fe984fe0dcbc2c832946d63f369a0803";
-constexpr auto PackageWireHash = "4c498c0239d03750f9ba5ff28a6f2620";
+constexpr auto AdtHash = "4239f6e57f969e962236685ddbd88152";
+constexpr auto ProgramHash = "30452025a14672f58edb0e5a7a391509";
+constexpr auto PackageHash = "89f169e411287c1ffd44fc06dad4423b";
+constexpr auto PackageWireHash = "34e34d9994e1edf23a3f86885559e15e";
 constexpr auto CompileWireHash = "f1300ddff6331e8ab1eec99ac66daa04";
 using msgpack::decodeMaybeInterned;
 using msgpack::encodeInterned;
@@ -3161,7 +3161,9 @@ StructDef structdef_from_json(const json &j_) {
   }
   const auto isUnion = j_.at(4).get<bool>();
   auto unionTag = j_.at(5).is_null() ? std::nullopt : std::make_optional(uniontag_from_json(j_.at(5)));
-  return {std::move(name), std::move(tpeVars), std::move(members), std::move(parents), isUnion, std::move(unionTag)};
+  auto readOnlyMembers = j_.at(6).get<std::vector<std::string>>();
+  return {std::move(name), std::move(tpeVars),  std::move(members),        std::move(parents),
+          isUnion,         std::move(unionTag), std::move(readOnlyMembers)};
 }
 
 json structdef_to_json(const StructDef &x_) {
@@ -3183,7 +3185,8 @@ json structdef_to_json(const StructDef &x_) {
   }
   const auto isUnion = x_.isUnion;
   const auto unionTag = x_.unionTag ? uniontag_to_json(*x_.unionTag) : json();
-  return json::array({name, tpeVars, members, parents, isUnion, unionTag});
+  const auto readOnlyMembers = x_.readOnlyMembers;
+  return json::array({name, tpeVars, members, parents, isUnion, unionTag, readOnlyMembers});
 }
 
 Mirror mirror_from_json(const json &j_) {
@@ -6707,7 +6710,7 @@ void uniontag_to_msgpack(MsgpackWriter &w_, const UnionTag &x_) {
 }
 
 StructDef structdef_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 6) throw std::runtime_error("Expected StructDef with 6 field(s)");
+  if (n_ != 7) throw std::runtime_error("Expected StructDef with 7 field(s)");
   auto name = sym_from_msgpack(r_);
   std::vector<Type::Var> tpeVars;
   {
@@ -6742,7 +6745,17 @@ StructDef structdef_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
     auto unionTag_value = uniontag_from_msgpack(r_);
     unionTag = std::move(unionTag_value);
   }
-  return {std::move(name), std::move(tpeVars), std::move(members), std::move(parents), isUnion, std::move(unionTag)};
+  std::vector<std::string> readOnlyMembers;
+  {
+    const auto readOnlyMembers_size = r_.readArrayHeader();
+    readOnlyMembers.reserve(readOnlyMembers_size);
+    for (size_t readOnlyMembers_idx = 0; readOnlyMembers_idx < readOnlyMembers_size; ++readOnlyMembers_idx) {
+      auto readOnlyMembers_elem = r_.readString();
+      readOnlyMembers.emplace_back(std::move(readOnlyMembers_elem));
+    }
+  }
+  return {std::move(name), std::move(tpeVars),  std::move(members),        std::move(parents),
+          isUnion,         std::move(unionTag), std::move(readOnlyMembers)};
 }
 
 void structdef_fields_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
@@ -6765,6 +6778,10 @@ void structdef_fields_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
   } else {
     w_.writeNil();
   }
+  w_.writeArrayHeader(x_.readOnlyMembers.size());
+  for (const auto &v0_ : x_.readOnlyMembers) {
+    w_.writeString(v0_);
+  }
 }
 
 StructDef structdef_from_msgpack(MsgpackReader &r_) {
@@ -6773,7 +6790,7 @@ StructDef structdef_from_msgpack(MsgpackReader &r_) {
 }
 
 void structdef_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
-  w_.writeArrayHeader(6);
+  w_.writeArrayHeader(7);
   structdef_fields_to_msgpack(w_, x_);
 }
 

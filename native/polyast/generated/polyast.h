@@ -10214,6 +10214,7 @@ struct POLYREGION_EXPORT StructDef {
   std::vector<Type::Struct> parents;
   bool isUnion;
   std::optional<UnionTag> unionTag;
+  std::vector<std::string> readOnlyMembers;
   [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withName(const Sym &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withTpeVars(const std::vector<Type::Var> &v_) const;
@@ -10221,6 +10222,7 @@ struct POLYREGION_EXPORT StructDef {
   [[nodiscard]] POLYREGION_EXPORT StructDef withParents(const std::vector<Type::Struct> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withIsUnion(const bool &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withUnionTag(const std::optional<UnionTag> &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT StructDef withReadOnlyMembers(const std::vector<std::string> &v_) const;
   template <typename T, typename U>
   POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
     if constexpr (std::is_same_v<T, StructDef>) {
@@ -10271,12 +10273,12 @@ struct POLYREGION_EXPORT StructDef {
     if (unionTag) {
       unionTag__ = (*unionTag).modify_all<T>(f);
     }
-    return StructDef(name.modify_all<T>(f), tpeVars__, members__, parents__, isUnion, unionTag__);
+    return StructDef(name.modify_all<T>(f), tpeVars__, members__, parents__, isUnion, unionTag__, readOnlyMembers);
   }
   [[nodiscard]] POLYREGION_EXPORT bool operator!=(const StructDef &) const;
   [[nodiscard]] POLYREGION_EXPORT bool operator==(const StructDef &) const;
   StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents, bool isUnion,
-            std::optional<UnionTag> unionTag = {}) noexcept;
+            std::optional<UnionTag> unionTag = {}, std::vector<std::string> readOnlyMembers = {}) noexcept;
 };
 
 struct POLYREGION_EXPORT Mirror {

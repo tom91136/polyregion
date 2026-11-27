@@ -1,8 +1,10 @@
 #include "llvm_cpu.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -104,6 +106,24 @@ public:
         table(cg.structTypes | values() | map([](const auto &info) { return std::pair{Type::Struct(info.def.name, {}), info.layout}; })
               | to<Map>()) {}
 
+  bool readOnlyArg(const Term::Any &term) const {
+    const auto select = term.template get<Term::Select>();
+    if (!select) return false;
+    std::optional<Type::Struct> root;
+    if (const auto structure = select->root.tpe.template get<Type::Struct>()) root = *structure;
+    else if (const auto pointer = select->root.tpe.template get<Type::Ptr>()) root = pointer->comp.template get<Type::Struct>();
+    if (!root) return false;
+    const auto info = cg.structTypes ^ get_maybe(fqcn(root->name));
+    if (!info) return false;
+    for (const auto &step : select->steps) {
+      const auto field = step.template get<PathStep::Field>();
+      if (!field) continue;
+      const auto &ros = info->def.readOnlyMembers;
+      return std::find(ros.begin(), ros.end(), field->name) != ros.end();
+    }
+    return false;
+  }
+
   llvm::Constant *of(const Type::Struct &tpe, const std::vector<Path> &opaque) {
     const auto name = fqcn(tpe.name);
     const auto info = cg.structTypes ^ get_maybe(name);
@@ -132,9 +152,11 @@ public:
             allOpaque = allOpaque && pointerFree[type];
           } else if (const auto primitiveBytes = primitiveSize(member.name.tpe); primitiveBytes && !bytes)
             type = primitive(to_string(member.name.tpe), *primitiveBytes);
+          const auto &ros = info->def.readOnlyMembers;
+          const auto readOnly = std::find(ros.begin(), ros.end(), member.name.symbol) != ros.end();
           return llvm::ConstantStruct::get(memberTy, {string(member.name.symbol), size(member.offsetInBytes), size(member.sizeInBytes),
-                                                      size(indirection), size(componentSize.value_or(member.sizeInBytes)), type, size(0),
-                                                      llvm::ConstantPointerNull::get(ptrTy)});
+                                                      size(indirection), size(componentSize.value_or(member.sizeInBytes)), type,
+                                                      size(readOnly ? 1 : 0), llvm::ConstantPointerNull::get(ptrTy)});
         });
     auto *array = llvm::ConstantArray::get(llvm::ArrayType::get(memberTy, members.size()), members);
     auto *storage = new llvm::GlobalVariable(cg.M, array->getType(), true, llvm::GlobalValue::PrivateLinkage, array, "capture_members");
@@ -353,6 +375,10 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
           }
           cg.B.CreateStore(llvm::ConstantInt::get(i8, runtimeType(arg.tpe())), cg.B.CreateGEP(argTypesType, argTypes, {zero, offset}));
           cg.B.CreateStore(mirrorSize, cg.B.CreateGEP(mirrorSizesType, mirrorSizes, {zero, offset}));
+          if (captureLayouts.readOnlyArg(arg)) {
+            if (mirrorKind->getSExtValue() == 2) mirrorKind = llvm::ConstantInt::get(i8, 5);
+            else if (mirrorKind->getSExtValue() == 3) mirrorKind = llvm::ConstantInt::get(i8, 4);
+          }
           cg.B.CreateStore(mirrorKind, cg.B.CreateGEP(mirrorKindsType, mirrorKinds, {zero, offset}));
           cg.B.CreateStore(layout, cg.B.CreateGEP(layoutsType, layouts, {zero, offset}));
         }

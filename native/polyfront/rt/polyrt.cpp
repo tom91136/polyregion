@@ -1383,10 +1383,12 @@ static void remoteLaunchMarshalled(void *context, const char *moduleName, const 
   const auto mode = sma::mirrorModeFor(execution.device->moduleFormat(), execution.platform->kind());
   const bool hostThreaded = execution.platform && execution.platform->kind() == PlatformKind::HostThreaded;
   const auto marshalling = iota(size_t{0}, argCount) | exists([&](const size_t i) {
-                             return mirrorKinds[i] == 3 || (mirrorKinds[i] == 1 && layouts && pointerBearing(layouts[i]));
+                             return mirrorKinds[i] == 3 || mirrorKinds[i] == 4 || mirrorKinds[i] == 5
+                                    || (mirrorKinds[i] == 1 && layouts && pointerBearing(layouts[i]));
                            });
   auto *marshal = !marshalling || hostThreaded || mode == sma::MirrorMode::Off ? nullptr : sma::captureMarshal(execution);
   std::vector<size_t> mirroredCaptures, ensuredPointers;
+  std::vector<bool> ensuredReadOnly;
   std::optional<size_t> arenaCapture;
   sma::ArenaImage arena{};
   const auto release = [&]() noexcept {
@@ -1406,12 +1408,12 @@ static void remoteLaunchMarshalled(void *context, const char *moduleName, const 
     const auto hostPointers =
         iota(size_t{0}, argCount) | exists([&](const size_t i) {
           return (mirrorKinds[i] == 1 && holdsHostPointer(execution, static_cast<const char *>(argPtrs[i]), layouts ? layouts[i] : nullptr))
-                 || (mirrorKinds[i] == 3 && *static_cast<const uintptr_t *>(argPtrs[i]) != 0
+                 || ((mirrorKinds[i] == 3 || mirrorKinds[i] == 4) && *static_cast<const uintptr_t *>(argPtrs[i]) != 0
                      && !remoteAllocation(execution, *static_cast<const uintptr_t *>(argPtrs[i])));
         });
     const auto unreachablePointers = [&] {
       return iota(size_t{0}, argCount) | exists([&](const size_t i) {
-               if (mirrorKinds[i] != 3) return false;
+               if (mirrorKinds[i] != 3 && mirrorKinds[i] != 4) return false;
                const auto pointer = *static_cast<const uintptr_t *>(argPtrs[i]);
                return pointer != 0 && !remoteAllocation(execution, pointer) && declaredExtent(execution, pointer) == 0
                       && !marshal->reaches(reinterpret_cast<const void *>(pointer));
@@ -1440,21 +1442,25 @@ static void remoteLaunchMarshalled(void *context, const char *moduleName, const 
     }
     for (size_t i = 0; i < argCount; ++i) {
       if (launchArgPtrs[i] != argPtrs[i]) continue;
-      if (mirrorKinds[i] == 3) {
+      if (mirrorKinds[i] == 3 || mirrorKinds[i] == 4) {
         const auto pointer = *static_cast<const uintptr_t *>(argPtrs[i]);
         if (!marshal || pointer == 0 || remoteAllocation(execution, pointer)) continue;
         const auto declared = declaredExtent(execution, pointer);
-        if (const auto remote =
-                marshal->ensure(reinterpret_cast<const void *>(pointer), std::max(mirrorSizes[i], declared), declared != 0)) {
+        const bool readOnly = mirrorKinds[i] == 4;
+        const auto remote =
+            readOnly ? marshal->ensureRO(reinterpret_cast<const void *>(pointer), std::max(mirrorSizes[i], declared), declared != 0)
+                     : marshal->ensure(reinterpret_cast<const void *>(pointer), std::max(mirrorSizes[i], declared), declared != 0);
+        if (remote) {
           marshalled[i] = remote;
           launchArgPtrs[i] = &marshalled[i];
           ensuredPointers.emplace_back(i);
+          ensuredReadOnly.push_back(readOnly);
         }
         continue;
       }
       if (mirrorKinds[i] == 0 || mirrorSizes[i] == 0) continue;
       uintptr_t source;
-      if (mirrorKinds[i] == 2) {
+      if (mirrorKinds[i] == 2 || mirrorKinds[i] == 5) {
         source = *static_cast<const uintptr_t *>(argPtrs[i]);
         if (source == 0 || remoteAllocation(execution, source)) continue;
       } else {
@@ -1471,8 +1477,11 @@ static void remoteLaunchMarshalled(void *context, const char *moduleName, const 
     for (const auto i : mirroredCaptures)
       marshal->readMirror(argPtrs[i]);
     if (arenaCapture) marshal->readArena();
-    for (const auto i : ensuredPointers)
+    for (size_t e = 0; e < ensuredPointers.size(); ++e) {
+      if (ensuredReadOnly[e]) continue;
+      const auto i = ensuredPointers[e];
       marshal->readAlloc(*static_cast<void *const *>(argPtrs[i]));
+    }
     bool copiedBack = false;
     for (size_t i = 0; i < argCount; ++i)
       if (mirrorKinds[i] == 2 && mirrors[i].remote != 0)
