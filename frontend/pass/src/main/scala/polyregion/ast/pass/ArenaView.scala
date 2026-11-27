@@ -43,6 +43,16 @@ object ArenaView extends ProgramPass {
     case _                                  => t
   }
 
+  // A private pointer to a pointer slot is still a pointer: only its pointee holds an arena offset. A private
+  // pointer to an object homed in the arena carries the offset itself and becomes a flat i64.
+  private def encodedType(t: p.Type): p.Type = t match {
+    case p.Type.Ptr(_, p.Type.Space.Global) => I64
+    case p.Type.Ptr(c, s) if isPtr(c)       => p.Type.Ptr(encodedType(c), s)
+    case p.Type.Ptr(_, _)                   => I64
+    case p.Type.Arr(c, n, s)                => p.Type.Arr(encodedType(c), n, s)
+    case other                              => other
+  }
+
   private def fieldAt(rootTpe: p.Type, steps: List[p.PathStep], members: Map[p.Sym, List[p.Named]]): Option[Field] =
     fieldsAt(rootTpe, steps, members).lastOption.map(_._1)
 
@@ -905,6 +915,84 @@ object ArenaView extends ProgramPass {
     }
   }
 
+  // Home a fresh struct local in one arena slot per launch item. A pointer to that slot gives the
+  // local's address the same encoding as a cell slot, so refinement can join them without a mixed fact.
+  private def homeFreshLocals(
+      entry: p.Function,
+      defs: List[p.StructDef],
+      analysis: AddressRefinement.Solution,
+      startIndex: Int
+  ): Option[(p.Function, List[p.StructDef], List[p.Named])] = {
+    val locals = entry.collectAll[p.Stmt].iterator.collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
+    val homed = analysis.mixed.iterator
+      .flatMap(_.origins)
+      .collect {
+        case AddressRefinement.Provenance.Local(symbol, Nil)
+            if locals.get(symbol).exists(_.tpe.isInstanceOf[p.Type.Struct]) =>
+          symbol
+      }
+      .toList
+      .distinct
+      .sorted
+    if (homed.isEmpty) None
+    else
+      captureRoot(entry).flatMap { case (capN, capTpe) =>
+        val scratch = homed.zipWithIndex.map { case (symbol, i) =>
+          val tpe = locals(symbol).tpe
+          symbol -> p.Named(s"#scratch_${startIndex + i}", p.Type.Ptr(tpe, Global))
+        }.toMap
+        def ptrOf(symbol: String): p.Named =
+          locals(symbol).copy(tpe = p.Type.Ptr(locals(symbol).tpe, Global))
+        def scratchInit(symbol: String): (List[p.Stmt], p.Expr) = {
+          val tpe = locals(symbol).tpe
+          val tid = p.Named(s"#scratch_tid${ctr.incrementAndGet()}", p.Type.IntU32)
+          val index = p.Stmt.Var(
+            tid,
+            Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0)))),
+            isMutable = false
+          )
+          val base = p.Term.Select(
+            capN,
+            List(p.PathStep.Field(scratch(symbol).symbol)),
+            p.Type.Ptr(p.Type.Ptr(tpe, Global), Global)
+          )
+          (List(index), p.Expr.RefTo(base, Some(p.Term.Select(tid, Nil, tid.tpe)), tpe, Global, p.Region.Opaque))
+        }
+        def rewriteExpr(e: p.Expr): p.Expr = e match {
+          case p.Expr.RefTo(p.Term.Select(root, Nil, _), idx, comp, space, region) if scratch.contains(root.symbol) =>
+            p.Expr.RefTo(p.Term.Select(ptrOf(root.symbol), Nil, ptrOf(root.symbol).tpe), idx, comp, space, region)
+          case other => other.modifyAll[p.Term](rewriteTerm)
+        }
+        def rewriteTerm(t: p.Term): p.Term = t match {
+          case p.Term.Select(root, steps, tpe)
+              if scratch.contains(root.symbol) && steps.isEmpty && tpe == locals(root.symbol).tpe =>
+            p.Term.Select(ptrOf(root.symbol), List(p.PathStep.Deref), tpe)
+          case p.Term.Select(root, steps, tpe) if scratch.contains(root.symbol) =>
+            p.Term.Select(ptrOf(root.symbol), steps, tpe)
+          case other => other
+        }
+        val body = entry.body
+          .flatMap {
+            case p.Stmt.Var(n, _, mutable) if scratch.contains(n.symbol) =>
+              val (prefix, init) = scratchInit(n.symbol)
+              prefix :+ p.Stmt.Var(ptrOf(n.symbol), Some(init), mutable)
+            case p.Stmt.Mut(p.Term.Select(n, Nil, _), value) if scratch.contains(n.symbol) =>
+              List(
+                p.Stmt.Mut(
+                  p.Term.Select(ptrOf(n.symbol), List(p.PathStep.Deref), locals(n.symbol).tpe),
+                  rewriteExpr(value)
+                )
+              )
+            case other => List(other)
+          }
+          .map(_.modifyAll[p.Expr](rewriteExpr).modifyAll[p.Term](rewriteTerm))
+        val newDefs = defs.map { d =>
+          if (d.name == capTpe.name) d.copy(members = d.members ::: scratch.values.toList) else d
+        }
+        Some((entry.copy(body = body), newDefs, scratch.values.toList))
+      }
+  }
+
   override def apply(input: p.Program, log: Log): p.Program = {
     // ORIGINAL member types drive the offset walk (each pointer field's pointee struct); retyping preserves
     // the layout, so emitted OffsetOf resolves the same against the retyped def
@@ -916,13 +1004,60 @@ object ArenaView extends ProgramPass {
       }._2,
       members
     )
-    def plan(entry: p.Function) = {
-      val program  = input.copy(entry = Some(entry))
-      val analysis = AddressRefinement.solve(program, entry, AddressRefinement.AddressModel.Logical).requireSolved
-      val plan     = AddressRefinement.logicalAddressPlan(program, analysis)
-      (entry, program, analysis, plan, unsupportedNativeSlots(entry, members, plan.identityFields, analysis))
+    def plan(entry: p.Function, defs: List[p.StructDef]) = {
+      var current      = entry
+      var currentDefs  = defs
+      var scratchIndex = 0
+      var rounds       = 0
+      var analysis = AddressRefinement.solve(
+        input.copy(entry = Some(entry), defs = defs),
+        entry,
+        AddressRefinement.AddressModel.Logical
+      )
+      while (analysis.mixed.nonEmpty && rounds < 32) {
+        homeFreshLocals(current, currentDefs, analysis, scratchIndex) match {
+          case Some((next, nextDefs, added)) =>
+            current = next
+            currentDefs = nextDefs
+            scratchIndex += added.size
+            analysis = AddressRefinement.solve(
+              input.copy(entry = Some(current), defs = currentDefs),
+              current,
+              AddressRefinement.AddressModel.Logical
+            )
+          case None => rounds = 32
+        }
+        rounds += 1
+      }
+      val solved = analysis.requireSolved
+      val scratchMeta = currentDefs.collect {
+        case d if d.name.fqcn == p.Conventions.TermCaptureStruct =>
+          d.members.collect {
+            case m if m.symbol.startsWith("#scratch_") =>
+              val tpe = m.tpe match {
+                case p.Type.Ptr(p.Type.Struct(sym, _), _) => sym.fqcn
+                case other =>
+                  throw IllegalArgumentException(s"arena scratch ${m.symbol} is not a struct pointer: ${other.repr}")
+              }
+              p.MetaEntry("#arena_scratch_" + m.symbol, tpe)
+          }
+      }.flatten
+      val program     = input.copy(entry = Some(current), defs = currentDefs, metadata = input.metadata ::: scratchMeta)
+      val logicalPlan = AddressRefinement.logicalAddressPlan(program, solved)
+      (
+        current,
+        program,
+        solved,
+        logicalPlan,
+        unsupportedNativeSlots(
+          current,
+          currentDefs.iterator.map(d => d.name -> d.members).toMap,
+          logicalPlan.identityFields,
+          solved
+        )
+      )
     }
-    val (entry, program, analysis, logicalAddressPlan, unsupported) = plan(prepared) match {
+    val (entry, program, analysis, logicalAddressPlan, unsupported) = plan(prepared, input.defs) match {
       case planned @ (_, _, _, _, Nil) => planned
       case planned @ (entry, _, _, _, slots) =>
         val unused = writeOnlyLocals(entry, members)
@@ -937,7 +1072,8 @@ object ArenaView extends ProgramPass {
                   case p.Stmt.Mut(p.Term.Select(root, _, _), _) => unused(root)
                   case _                                        => false
                 }
-            )
+            ),
+            planned._2.defs
           )
     }
     if (unsupported.nonEmpty)
@@ -956,7 +1092,9 @@ object ArenaView extends ProgramPass {
           .contains(AddressRefinement.Encoding.ArenaRelative)
       )
       Option
-        .when(fact.encoding.contains(AddressRefinement.Encoding.ArenaRelative) || referencesOffset) {
+        .when(
+          fact.hasArenaRoot || fact.encoding.contains(AddressRefinement.Encoding.ArenaRelative) || referencesOffset
+        ) {
           locals.get(root).flatMap(n => fieldAt(n.tpe, path, members))
         }
         .flatten
@@ -973,9 +1111,11 @@ object ArenaView extends ProgramPass {
     // union: copy only the canonical (largest, head) member
     val unions = program.defs.iterator.filter(_.isUnion).map(_.name).toSet
     val retyped = program.defs.map(d =>
-      d.copy(members = d.members.map(m => if (encodedFields(d.name -> m.symbol)) m.copy(tpe = i64ify(m.tpe)) else m))
+      d.copy(members =
+        d.members.map(m => if (encodedFields(d.name -> m.symbol)) m.copy(tpe = encodedType(m.tpe)) else m)
+      )
     )
-    program.copy(
+    val result = program.copy(
       defs = retyped,
       entry = Some(
         run(
@@ -986,6 +1126,7 @@ object ArenaView extends ProgramPass {
         )
       )
     )
+    result
   }
 
   // lift a stepped Select (the only term shape that can carry an arena access) out of a ForRange bound or
@@ -1421,7 +1562,7 @@ object ArenaView extends ProgramPass {
           case Some(off) => loadAt(off, if (isPtr(resultT)) I64 else resultT)
           case None =>
             val result =
-              if (isPtr(resultT) && (arenaTerm(t) || isEncodedField(root, steps))) i64ify(resultT) else resultT
+              if (isPtr(resultT) && (arenaTerm(t) || isEncodedField(root, steps))) encodedType(resultT) else resultT
             p.Term.Select(root, steps.map(rwStep), result)
         }
       case x => x
@@ -1614,7 +1755,13 @@ object ArenaView extends ProgramPass {
         List(p.Stmt.Var(if (retyped) i64Var(n) else n, None, m))
       case p.Stmt.Mut(p.Term.Select(n, Nil, t), e) =>
         if (isArena(n) && isPtr(n.tpe)) List(p.Stmt.Mut(p.Term.Select(i64Var(n), Nil, I64), rwArenaPointer(e)))
-        else List(p.Stmt.Mut(p.Term.Select(n, Nil, t), rwExpr(e)))
+        else {
+          val value = rwExpr(e)
+          if (isPtr(n.tpe) && value.tpe == I64) {
+            retypedI64 += n.symbol
+            List(p.Stmt.Mut(p.Term.Select(i64Var(n), Nil, I64), value))
+          } else List(p.Stmt.Mut(p.Term.Select(n, Nil, t), value))
+        }
       case p.Stmt.Mut(p.Term.Select(n, steps, scalarT), e) =>
         // mirrors rwTerm: a select crossing into arena partway (a stack-local iterator's node pointer
         // chased into the heap) still needs the byte-offset store, not a plain local field write
@@ -1623,7 +1770,7 @@ object ArenaView extends ProgramPass {
           case None      =>
             // local struct field write; a pointer field is now i64
             val identityField = isPtr(scalarT) && isIdentityField(n, steps)
-            val lhsT          = if (isPtr(scalarT) && isEncodedField(n, steps)) i64ify(scalarT) else scalarT
+            val lhsT          = if (isPtr(scalarT) && isEncodedField(n, steps)) encodedType(scalarT) else scalarT
             val rhs = e match {
               case p.Expr.Alias(p.Term.NullPtrConst(_, _, _)) if identityField => p.Expr.Alias(i64(0))
               case p.Expr.Alias(p.Term.Select(root, Nil, _)) if identityField && localPointerTokens.contains(root) =>

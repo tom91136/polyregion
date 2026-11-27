@@ -1840,4 +1840,109 @@ class ArenaViewSuite extends munit.FunSuite {
     val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
     assert(error.getMessage.contains("native global pointers in local aggregate slots"))
   }
+
+  test("a fresh struct local joined with an arena slot is homed into launch scratch") {
+    val nodePtr  = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val slotsTpe = p.Type.Ptr(nodePtr, p.Type.Space.Global)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val fresh    = named("fresh", nodeTpe)
+    val picked   = named("picked", nodePtr)
+    val value    = named("value", p.Type.IntS32)
+    val slot = CellPointer(
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), slotsTpe),
+      p.Term.IntS32Const(0),
+      nodeTpe
+    )
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(fresh, None, isMutable = true),
+          p.Stmt.Var(picked, None, isMutable = true),
+          p.Stmt.Cond(
+            p.Term.Bool1Const(true),
+            List(p.Stmt.Mut(selectT(picked), p.Expr.Alias(slot))),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.RefTo(selectT(fresh), None, nodeTpe, p.Type.Space.Private, p.Region.Opaque)
+              )
+            )
+          ),
+          p.Stmt.Var(
+            value,
+            Some(p.Expr.Alias(p.Term.Select(picked, List(p.PathStep.Field("val")), p.Type.IntS32)))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slots", slotsTpe)), Nil),
+        p.StructDef(nodeSym, Nil, List(named("val", p.Type.IntS32)), Nil)
+      )
+    )
+    val result     = ArenaView(program, NoopLog)
+    val captureDef = result.defs.find(_.name == capSym).get
+    val scratch    = captureDef.members.find(m => m.symbol.startsWith("#scratch"))
+    assert(scratch.exists(_.tpe == nodePtr), result.defs.map(_.repr).mkString("\n"))
+    assert(
+      !result.entry.toList.exists(_.collectAll[p.Expr].exists {
+        case p.Expr.RefTo(select, _, _, _, _) =>
+          select match {
+            case p.Term.Select(root, Nil, _) => root == fresh
+            case _                           => false
+          }
+        case _ => false
+      }),
+      result.entry.toList.map(_.repr).mkString("\n")
+    )
+  }
+
+  test("a mixed field address keeps the diagnostic and names its storage") {
+    val holderSym = p.Sym("Holder")
+    val intPtr    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val capArg    = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val holder    = named("holder", p.Type.Struct(holderSym, Nil))
+    val picked    = named("picked", intPtr)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(holder, None, isMutable = true),
+          p.Stmt.Var(picked, None, isMutable = true),
+          p.Stmt.Cond(
+            p.Term.Bool1Const(true),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.Alias(p.Term.Select(capArg.named, List(p.PathStep.Field("slot")), intPtr))
+              )
+            ),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.RefTo(
+                  p.Term.Select(holder, List(p.PathStep.Field("value")), p.Type.IntS32),
+                  None,
+                  p.Type.IntS32,
+                  p.Type.Space.Private,
+                  p.Region.Opaque
+                )
+              )
+            )
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slot", intPtr)), Nil),
+        p.StructDef(holderSym, Nil, List(named("value", p.Type.IntS32)), Nil)
+      )
+    )
+    val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
+    assert(error.getMessage.contains("logical-mixed-encoding"), error.getMessage)
+    assert(error.getMessage.contains("origin: Local("), error.getMessage)
+  }
 }

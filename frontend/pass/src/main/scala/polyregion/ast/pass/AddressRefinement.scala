@@ -227,6 +227,8 @@ private[pass] object AddressRefinement {
       if (evidence.isEmpty) s"$code: $message" else s"$code: $message\n${evidence.map("  " + _).mkString("\n")}"
   }
 
+  final case class MixedFact(token: Query[AddressValue], origins: Set[Provenance])
+
   @SuppressWarnings(Array("bonsai:test-only-member"))
   final case class Solution(
       function: p.Function,
@@ -237,7 +239,8 @@ private[pass] object AddressRefinement {
       refinedSpaces: Map[String, Set[p.Type.Space]],
       coercions: List[CoercionSite],
       returned: AddressValue,
-      diagnostics: List[Diagnostic]
+      diagnostics: List[Diagnostic],
+      mixed: List[MixedFact] = Nil
   ) {
     def value(term: p.Term): AddressValue            = facts.get(Query.TermValue(term)).getOrElse(AddressValue())
     def result(expr: p.Expr): AddressValue           = facts.get(Query.ExprResult(expr)).getOrElse(AddressValue())
@@ -1663,18 +1666,31 @@ private[pass] object AddressRefinement {
           s"address encoding changes between an arena-relative address and a scalar in ${token.label}"
         )
     }.toList
-    val logicalDiagnostics =
+    val mixedFacts =
       if (model != AddressModel.Logical) Nil
       else
-        solved.iterator.collect {
-          case (token, fact)
-              if fact.hasNonArenaAbsolute &&
-                (fact.hasArenaRoot || fact.encodings.contains(Encoding.ArenaRelative)) =>
-            Diagnostic(
-              "logical-mixed-encoding",
-              s"${token.label} cannot hold both an arena-relative and an absolute address"
-            )
-        }.toList
+        solved.iterator
+          .collect {
+            case (token, fact)
+                if fact.hasNonArenaAbsolute &&
+                  (fact.hasArenaRoot || fact.encodings.contains(Encoding.ArenaRelative)) =>
+              MixedFact(
+                token,
+                fact.provenances.filterNot {
+                  case Provenance.ArenaRoot(_) => true
+                  case _                       => false
+                }
+              )
+          }
+          .toList
+          .sortBy(_.token.label)
+    val logicalDiagnostics = mixedFacts.map { case MixedFact(token, origins) =>
+      Diagnostic(
+        "logical-mixed-encoding",
+        s"${token.label} cannot hold both an arena-relative and an absolute address",
+        origins.toList.map(origin => s"origin: $origin").sorted
+      )
+    }
     val convergenceDiagnostics =
       Option
         .when(unstable.nonEmpty) {
@@ -1725,6 +1741,17 @@ private[pass] object AddressRefinement {
       .map(stmt => selectValue(exprFact(solved, stmt.value)))
       .reduceOption(_.join(_))
       .fold(AddressValue())(selectValue)
-    Solution(function, model, FactTable(entries), bindings, slots, refinedSpaces, coercions, returned, diagnostics)
+    Solution(
+      function,
+      model,
+      FactTable(entries),
+      bindings,
+      slots,
+      refinedSpaces,
+      coercions,
+      returned,
+      diagnostics,
+      mixedFacts
+    )
   }
 }
