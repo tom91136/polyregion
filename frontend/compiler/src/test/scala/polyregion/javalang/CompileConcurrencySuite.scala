@@ -1,0 +1,90 @@
+package polyregion.javalang
+
+import polyregion.ast.generated.PolyPackageWireSchema
+import polyregion.ast.{MsgPack, PolyAST as p}
+import polyregion.jvm.compiler.{Compiler, Opt}
+import polyregion.scalalang.LaunchConfig
+
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
+
+class CompileConcurrencySuite extends munit.FunSuite {
+
+  private val roots        = sys.props.getOrElse("polyregion.library.path", "").trim
+  private val capabilities = sys.env.getOrElse("POLYFRONT_LIBRARY_CAPABILITIES", "spectra.dpl@host")
+
+  private def request(entry: String): Array[Byte] = {
+    val i32 = p.Type.IntS32
+    val ptr = p.Type.Ptr(i32, p.Type.Space.Global)
+    val x   = p.Named("x", i32)
+    val op = p.Function(
+      p.FunctionDecl(p.Sym("copy"), Nil, None, List(p.Arg(x)), Nil, Nil, i32, p.Function.Affinity.Host),
+      List(p.Stmt.Return(p.Expr.Alias(p.Term.Select(x, Nil, i32)))),
+      p.Function.Visibility.Internal,
+      p.Function.FpMode.Relaxed,
+      p.CallConvention.RegularCall
+    )
+    val args = List(ptr, ptr, i32, p.Type.FnRef(op.name))
+    val root = p.Function(
+      p.FunctionDecl(
+        p.Sym(entry),
+        Nil,
+        None,
+        args.zipWithIndex.map((tpe, index) => p.Arg(p.Named(s"arg$index", tpe))),
+        Nil,
+        Nil,
+        p.Type.Unit0,
+        p.Function.Affinity.Host
+      ),
+      Nil,
+      p.Function.Visibility.Exported,
+      p.Function.FpMode.Relaxed,
+      p.CallConvention.RegularCall,
+      Some(p.Sym("spectra.transform"))
+    )
+    val link = p.Program.LinkRequest(Nil, p.Program(None, List(root, op), Nil), Nil, List(p.Program.TypeSize(i32, 4)))
+    MsgPack.encode(MsgPack.Versioned(PolyPackageWireSchema.Hash, link))
+  }
+
+  test("concurrent interface compilations keep the pass service usable") {
+    assume(roots.nonEmpty, "no package directory is available")
+    val config =
+      LaunchConfig(List(LaunchConfig.DeviceTarget("host", "native")), Opt.O2, false, roots, List(capabilities))
+    val threads = 8
+    val rounds  = 6
+    val start   = new CountDownLatch(1)
+    val errors  = ConcurrentLinkedQueue[Throwable]()
+    val workers = (0 until threads).map { worker =>
+      new Thread(() => {
+        val compiler = Compiler.create()
+        try {
+          start.await()
+          var round = 0
+          while (round < rounds) {
+            val entry = s"concurrent_${worker}_$round"
+            val bundles = compiler.compileInterface(
+              "spectra",
+              config.roots,
+              "spectra.transform",
+              entry,
+              request(entry),
+              config.capabilityList,
+              config.targetList,
+              config.opt,
+              0
+            )
+            assert(bundles.nonEmpty, s"$entry produced no bundles")
+            round += 1
+          }
+        } catch {
+          case error: Throwable =>
+            errors.add(error)
+            ()
+        } finally compiler.close()
+      })
+    }
+    workers.foreach(_.start())
+    start.countDown()
+    workers.foreach(_.join())
+    assert(errors.isEmpty, errors.toString)
+  }
+}
