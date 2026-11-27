@@ -150,4 +150,18 @@ class WriteSetAnalysisSuite extends munit.FunSuite {
     val in     = program(entry(args = List(c1), body = body), List(writer), List(s1def, s2def))
     assertEquals(WriteSetAnalysis.written(in).getOrElse(s1, Set.empty), Set.empty)
   }
+
+  test("an opaque store into a nested pointer field marks the field written") {
+    val viewSym             = sym("OpaqueView")
+    val viewDef             = p.StructDef(viewSym, Nil, List(named("data", pi)), Nil)
+    val recv                = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(viewSym, Nil), g))
+    val data: p.Term.Select = p.Term.Select(recv.named, List(p.PathStep.Field("data")), pi)
+    val unknown             = p.Term.Select(named("opaqueSource", pi), Nil, pi)
+    val ctor                = fnWith("ctor", List(recv), List(p.Stmt.Mut(data, read(unknown))))
+    val holderSym           = sym("Holder")
+    val holderDef           = p.StructDef(holderSym, Nil, List(named("view", p.Type.Struct(viewSym, Nil))), Nil)
+    val holder              = arg("holder", p.Type.Ptr(p.Type.Struct(holderSym, Nil), g))
+    val in                  = program(entry(args = List(holder), body = Nil), List(ctor), List(holderDef, viewDef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(viewSym, Set.empty), Set("data"))
+  }
 }
