@@ -432,17 +432,12 @@ class StructSuite extends BaseSuite {
     assert(errors.exists(_.contains("SeqLiteral")), errors.toString)
   }
 
-  test("storing-a-new-object-into-an-element-slot-is-refused") {
-    val errors = typeCheckErrors("""
-      import polyregion.scalalang.*
-      import polyregion.scalalang.blocking.Host
-      import polyregion.StructSuiteElements.*
-      val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
-      compiletime.offload0(Host.context, _ => ()) {
-        bag(0) = RC(5)
-      }
-    """).map(_.message)
-    assert(errors.exists(_.contains("unsupported store into a mutable-element collection")), errors.toString)
+  {
+    val bag = ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("storing-a-fresh-object-into-a-slot-copies-its-value") {
+      bag(0) = RC(5)
+      bag(0).x
+    }
   }
 
   testElements("local-var-element-write") { bag =>
@@ -465,21 +460,7 @@ class StructSuite extends BaseSuite {
     c
   }
 
-  test("returning-a-fresh-object-through-a-shared-reference-is-refused") {
-    val errors = typeCheckErrors("""
-      import polyregion.scalalang.*
-      import polyregion.scalalang.blocking.Host
-      import polyregion.StructSuiteElements.*
-      val out = scala.collection.mutable.ListBuffer.tabulate[RC](1)(_ => RC(0))
-      compiletime.offload0(Host.context, _ => ()) {
-        out(0) = id(RC(3))
-      }
-    """).map(_.message)
-    assert(
-      errors.exists(_.contains("unsupported return of a new object where a shared object may be returned")),
-      errors.toString
-    )
-  }
+  testExpr("fresh-mutable-return-through-identity")(id(RC(3)))
 
 }
 
