@@ -76,7 +76,7 @@ class CellSuite extends munit.FunSuite {
       withContext(label, device) { ctx =>
         val items     = mutable.ListBuffer(Counter(1), Counter(2))
         val originals = items.toList
-        val out       = Buffer.ofDim[Int](1)
+        val out       = mutable.ArrayBuffer(0)
         launch(ctx) {
           val a = items(0)
           items(0) = items(1)
