@@ -123,7 +123,6 @@ class ArenaViewSuite extends munit.FunSuite {
       val reprs   = lowered.body.map(_.repr).mkString("\n")
       val strides = lowered.collectAll[p.Expr].collect { case p.Expr.SizeOf(t) => t }
       assert(!strides.contains(nodeTpe), reprs)
-      // the table pointer, then the slot
       assertEquals(lowered.collectAll[p.Expr].count { case _: p.Expr.Index => true; case _ => false }, 2, reprs)
     }
   }

@@ -610,19 +610,19 @@ private[pass] object AddressRefinement {
       context: InferenceContext
   ): Solution = {
     val capture = captureRoot(function).map(_._1)
-    val slotTypes = function
+    val slotPaths = function
       .collectAll[p.Term]
       .collect {
         case p.Term.Select(root, steps, _) if steps.contains(CellPointer.Marker) =>
-          TypeOps.pathType(context.definitions, root.tpe, steps.takeWhile(_ != CellPointer.Marker))
+          (root.symbol, steps.takeWhile(_ != CellPointer.Marker).dropRight(1))
       }
       .toSet
     def indexedAssignment(stmt: p.Stmt): Option[p.Stmt.Mut] = stmt match {
       case p.Stmt.Update(p.Term.Select(root, steps, tpe), index, value) =>
         val element = tpe match {
-          case p.Type.Arr(component, _, _)                       => Some(component)
-          case p.Type.Ptr(component, _) if !slotTypes(component) => Some(component)
-          case _                                                 => None
+          case p.Type.Arr(component, _, _)                                  => Some(component)
+          case p.Type.Ptr(component, _) if !slotPaths((root.symbol, steps)) => Some(component)
+          case _                                                            => None
         }
         val constant = index match {
           case p.Term.IntU64Const(v) if v >= 0 && v <= Int.MaxValue => Some(v.toInt)
