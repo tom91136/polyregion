@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{CellPointer, PolyAST as p, *, given}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -770,5 +770,37 @@ class RegionRespaceSuite extends munit.FunSuite {
       val out   = RegionRespace(program(input, defs = List(holderDef)), NoopLog)
       assertEquals(ptrSpacesOf(out.entry, "result"), Set[p.Type.Space](p.Type.Space.Global))
     }
+  }
+  test("swapping the slots of a captured table keeps the slot addresses resolvable") {
+    val node     = p.Type.Struct(p.Sym("Node"), Nil)
+    val slot     = p.Type.Ptr(node, p.Type.Space.Global)
+    val tableTpe = p.Type.Ptr(slot, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capture  = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val table    = named("t", tableTpe)
+    def read(name: String, i: Int) =
+      p.Stmt.Var(named(name, slot), Some(p.Expr.Alias(CellPointer(selectT(table), p.Term.IntS32Const(i), node))))
+    val body = List(
+      p.Stmt.Var(
+        table,
+        Some(p.Expr.Alias(p.Term.Select(capture.named, List(p.PathStep.Field("slots")), tableTpe))),
+        isMutable = true
+      ),
+      read("a", 0),
+      read("b", 1),
+      p.Stmt.Update(selectT(table), p.Term.IntS32Const(0), selectT(named("b", slot))),
+      p.Stmt.Update(selectT(table), p.Term.IntS32Const(1), selectT(named("a", slot))),
+      read("c", 0),
+      p.Stmt.Mut(
+        p.Term.Select(named("c", slot), List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+        p.Expr.Alias(p.Term.IntS32Const(1))
+      ),
+      p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+    )
+    val defs = List(
+      p.StructDef(p.Sym("Node"), Nil, List(named("val", p.Type.IntS32)), Nil),
+      p.StructDef(tableSym, Nil, List(named("slots", tableTpe)), Nil)
+    )
+    RegionRespace(PassTest.program(entry(args = List(capture), body = body), Nil, defs), NoopLog)
   }
 }
