@@ -29,6 +29,7 @@
 #include "generated/polyast_codec.h"
 #include "kernels/generated_cpu_reloc_fma.hpp"
 #include "kernels/generated_cuda_fma.hpp"
+#include "kernels/generated_vulkan_fma.hpp"
 
 using namespace polyregion::invoke;
 
@@ -36,6 +37,7 @@ namespace {
 
 constexpr int32_t RelocatableBackend = static_cast<int32_t>(Backend::RelocatableObject);
 constexpr int32_t CudaBackend = static_cast<int32_t>(Backend::CUDA);
+constexpr int32_t VulkanBackend = static_cast<int32_t>(Backend::Vulkan);
 
 struct Rendezvous {
   std::mutex mutex;
@@ -210,6 +212,26 @@ float launchFma(void *context, const Selection &selection, const std::vector<uin
 
 const std::vector<uint8_t> &imageFor(const Selection &selection) {
   return selection.info.backend == CudaBackend ? cudaImage(selection.info) : hostImage();
+}
+
+float launchVulkanFma(void *context, const Selection &selection, const char *module, const float a, const float b, const float c) {
+  const auto &image = generated::vulkan::fma.begin()->second;
+  REQUIRE(polyrt_context_acquire(context));
+  uintptr_t out = 0;
+  float x = a, y = b, z = c;
+  const std::array<uint8_t, 4> types{static_cast<uint8_t>(Type::Float32), static_cast<uint8_t>(Type::Float32),
+                                     static_cast<uint8_t>(Type::Float32), static_cast<uint8_t>(Type::Ptr)};
+  INFO(polyrt_error_message());
+  REQUIRE(polyrt_remote_load(context, module, selection.info.platformKind, selection.info.moduleFormat, 0, nullptr, image.size(),
+                             image.data()));
+  REQUIRE(polyrt_remote_malloc(context, sizeof(float), &out));
+  const std::array<void *, 4> arguments{&x, &y, &z, &out};
+  float value = 0;
+  REQUIRE(polyrt_remote_launch(context, module, "main", 1, 1, 1, 0, 0, 0, 0, types.size(), types.data(), arguments.data()));
+  REQUIRE(polyrt_remote_memcpy(context, reinterpret_cast<uintptr_t>(&value), out, sizeof(value), 1));
+  REQUIRE(polyrt_remote_free(context, out));
+  REQUIRE(polyrt_context_release(context));
+  return value;
 }
 
 Selection defaultSelection() {
@@ -646,6 +668,17 @@ TEST_CASE("a created CUDA context launches a kernel") {
   Created created(cuda);
   CHECK(launchFma(created.context, cuda, cudaImage(cuda.info), "fma_cuda", 2.f, 3.f, 4.f) == 10.f);
   CHECK(polyrt_device_kind(created.context) == polyregion::polyrt::DeviceKind::GPU);
+}
+
+TEST_CASE("a second Vulkan context launches a kernel after the first is destroyed") {
+  const auto vulkan = find(VulkanBackend);
+  if (!vulkan) SKIP("no Vulkan device");
+  {
+    Created first(vulkan);
+    CHECK(launchVulkanFma(first.context, vulkan, "nc1_vk_fma", 2.f, 3.f, 4.f) == 10.f);
+  }
+  Created second(vulkan);
+  CHECK(launchVulkanFma(second.context, vulkan, "nc1_vk_fma", 2.f, 3.f, 4.f) == 10.f);
 }
 
 TEST_CASE("a CUDA device heap exhaustion raises and the context stays usable") {
