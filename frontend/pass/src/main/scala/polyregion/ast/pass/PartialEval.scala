@@ -761,11 +761,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
   }
 
   private def resolveCellAliases(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
-    val aliases = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+    val statements = f.collectAll[p.Stmt]
+    val aliases = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
       s match {
         case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, steps, _))), false)
             if !reassigned(root.symbol) && !reassigned(n.symbol) &&
-              steps.lastOption.contains(p.PathStep.Field(CellPointer.SlotField)) =>
+              steps.lastOption.contains(p.PathStep.Field(CellPointer.SlotField)) &&
+              stableAlias(root, steps, reassigned, statements) =>
           m + (n.symbol -> (root, steps))
         case _ => m
       }

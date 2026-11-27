@@ -85,4 +85,50 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     )
     assert(!out.exists { case p.Stmt.Var(n, _, _) => n == q; case _ => false })
   }
+
+  test("cell alias is kept when its index term is reassigned") {
+    val i     = named("i", i32)
+    val q     = named("q", p.Type.Ptr(shape, global))
+    val v     = named("v", i32)
+    val alias = CellPointer(slots, selectT(i), shape, global)
+    val out = pe(
+      List(
+        p.Stmt.Var(q, Some(p.Expr.Alias(alias)), false),
+        p.Stmt.Mut(selectT(i), p.Expr.Alias(p.Term.IntS32Const(1))),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32))), false),
+        p.Stmt.Return(p.Expr.Alias(selectT(v)))
+      )
+    )
+    assert(
+      out.exists { case p.Stmt.Var(n, Some(p.Expr.Alias(t)), _) => n == q && t == alias; case _ => false },
+      out.map(_.repr).mkString("\n")
+    )
+    assert(
+      out.exists {
+        case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, _, _))), _) => n == v && root == q
+        case _                                                               => false
+      },
+      out.map(_.repr).mkString("\n")
+    )
+  }
+
+  test("cell alias is kept when its root slot receives an Update") {
+    val q                   = named("q", p.Type.Ptr(shape, global))
+    val v                   = named("v", i32)
+    val alias               = cellPtr
+    val slot: p.Term.Select = p.Term.Select(slots, List(p.PathStep.IndexDyn(idx)), p.Type.Ptr(shape, global))
+    val write = p.Stmt.Update(slot, p.Term.IntS64Const(0), p.Term.NullPtrConst(shape, global, p.Region.Opaque))
+    val out = pe(
+      List(
+        p.Stmt.Var(q, Some(p.Expr.Alias(alias)), false),
+        write,
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32))), false),
+        p.Stmt.Return(p.Expr.Alias(selectT(v)))
+      )
+    )
+    assert(
+      out.exists { case p.Stmt.Var(n, Some(p.Expr.Alias(t)), _) => n == q && t == alias; case _ => false },
+      out.map(_.repr).mkString("\n")
+    )
+  }
 }
