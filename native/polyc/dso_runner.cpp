@@ -54,6 +54,7 @@ struct DsoPassRunner::Impl {
   std::mutex anchorMutex;
   std::condition_variable anchorChanged;
   bool anchorReleased = false;
+  std::mutex callMutex;
 
   // XXX the plugin's collector registers its loading thread for good, so load and first call run on a thread that outlives every caller
   String initialiseOnAnchor(const std::function<String()> &first) {
@@ -155,6 +156,7 @@ std::optional<String> DsoPassRunner::passDescr(std::string_view name) const {
 }
 
 Vector<uint8_t> DsoPassRunner::runPasses(const Vector<String> &steps, const Vector<uint8_t> &programBytes, String &error) {
+  const std::scoped_lock lock(impl->callMutex);
   if (!impl->loaded) {
     error = "DSO not loaded; call load() first";
     return {};
@@ -182,6 +184,7 @@ std::optional<uint32_t> DsoPassRunner::packageAbiVersion() const {
 }
 
 Vector<uint8_t> DsoPassRunner::runPackage(const std::string_view operation, const Vector<uint8_t> &request, String &error) {
+  const std::scoped_lock lock(impl->callMutex);
   if (!impl->loaded) {
     error = "DSO not loaded; call load() first";
     return {};
