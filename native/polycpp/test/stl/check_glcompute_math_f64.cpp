@@ -55,6 +55,8 @@
 
 #include "polystl/intrinsics.h"
 
+#include "check_glcompute_math_f64_refs.h"
+
 #define STR_IMPL(x) #x
 #define STR(x) STR_IMPL(x)
 #define REFA(x) std::FN(x)
@@ -206,8 +208,8 @@ int main() {
   constexpr std::size_t sweep = 8192;
   for (std::size_t i = 0; i < sweep; ++i) {
     const double u = nextU(state), v = nextU(state);
-    in.push_back(cfg.lo + u * (cfg.hi - cfg.lo));
-    in2.push_back(cfg.lo2 + v * (cfg.hi2 - cfg.lo2));
+    in.push_back(std::fma(u, cfg.hi - cfg.lo, cfg.lo));
+    in2.push_back(std::fma(v, cfg.hi2 - cfg.lo2, cfg.lo2));
   }
   std::vector<double> out(in.size(), 0.0), ref(in.size());
   for (std::size_t i = 0; i < in.size(); ++i)
@@ -223,6 +225,11 @@ int main() {
   for (const auto &c : unaryConfigs)
     if (std::strcmp(c.name, STR(FN)) == 0) cfg = c;
   if (cfg.name == nullptr) return 2;
+  const auto refUnary = [](double x, std::size_t) {
+    if (std::strcmp(STR(FN), "log1p") == 0) return polyregion::test::f64ref::log1p(x);
+    if (std::strcmp(STR(FN), "expm1") == 0) return polyregion::test::f64ref::expm1(x);
+    return REFA(x);
+  };
   std::vector<double> in = cfg.specials;
   std::uint64_t state = 0x9e3779b97f4a7c15ULL;
   constexpr std::size_t sweep = 8192;
@@ -232,19 +239,19 @@ int main() {
       const int e = static_cast<int>(nextU(state) * 2046.0) - 1023;
       in.push_back(std::ldexp(1.0 + u, e));
     } else {
-      in.push_back(cfg.lo + u * (cfg.hi - cfg.lo));
+      in.push_back(std::fma(u, cfg.hi - cfg.lo, cfg.lo));
     }
   }
   if (cfg.edgeLo != 0.0 || cfg.edgeHi != 0.0) {
     for (std::size_t i = 0; i < sweep; ++i) {
-      const double x = cfg.edgeLo + nextU(state) * (cfg.edgeHi - cfg.edgeLo);
+      const double x = std::fma(nextU(state), cfg.edgeHi - cfg.edgeLo, cfg.edgeLo);
       in.push_back(x);
       in.push_back(-x);
     }
   }
   std::vector<double> out(in.size(), 0.0), ref(in.size());
   for (std::size_t i = 0; i < in.size(); ++i)
-    ref[i] = REFA(in[i]);
+    ref[i] = refUnary(in[i], i);
   std::vector<int> idx(in.size());
   for (std::size_t i = 0; i < idx.size(); ++i)
     idx[i] = static_cast<int>(i);
