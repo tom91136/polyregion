@@ -55,12 +55,10 @@
 
 #include "polystl/intrinsics.h"
 
-#define CAT_IMPL(a, b) a##b
-#define CAT(a, b) CAT_IMPL(a, b)
 #define STR_IMPL(x) #x
 #define STR(x) STR_IMPL(x)
-#define REFA(x) static_cast<double>(std::CAT(FN, l)(static_cast<long double>(x)))
-#define REFB(x, y) static_cast<double>(std::CAT(FN, l)(static_cast<long double>(x), static_cast<long double>(y)))
+#define REFA(x) std::FN(x)
+#define REFB(x, y) std::FN(x, y)
 
 static bool same(double a, double b) {
   if (std::isnan(a) || std::isnan(b)) return std::isnan(a) && std::isnan(b);
