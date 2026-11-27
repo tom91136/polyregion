@@ -263,7 +263,7 @@ object CellReferences {
 
     private def check: List[String] = {
       val stored = stores.toList.collect {
-        case Store(array, value) if marked(array) && !value.exists(v => marked(v) && !outsideCell(v)) => StoreRefusal
+        case Store(array, Some(value)) if marked(array) && marked(value) && outsideCell(value) => StoreRefusal
         case Store(array, value) if !marked(array) && value.exists(marked) =>
           "unsupported store of a shared object into a new array, which would hold a copy of it"
       }
@@ -433,9 +433,14 @@ object CellReferences {
         case p.Stmt.Update(lhs, i, v) =>
           val (array, old) = path(lhs.root, lhs.steps, lhs.tpe)
           if (isSlots(old, array.tpe)) {
-            val comp = pointee(old)
-            val slot = p.Type.Ptr(comp, p.Type.Space.Global)
-            p.Stmt.Update(array, value(i), bind(slot, p.Expr.Cast(reference(v), slot)))
+            val comp   = pointee(old)
+            val slot   = p.Type.Ptr(comp, p.Type.Space.Global)
+            val shared = nodeOf(fn, v).exists(n => marked(n) && !outsideCell(n))
+            if (shared) p.Stmt.Update(array, value(i), bind(slot, p.Expr.Cast(reference(v), slot)))
+            else {
+              val cell = bind(slot, p.Expr.Alias(CellPointer(array, value(i), comp)))
+              p.Stmt.Mut(p.Term.Select(cell.root, List(p.PathStep.Deref), comp), p.Expr.Alias(value(v)))
+            }
           } else p.Stmt.Update(array, value(i), value(v))
         case p.Stmt.Return(e)                  => p.Stmt.Return(expr(e, marked(Node.Result(fn))))
         case p.Stmt.Cond(c, a, b)              => p.Stmt.Cond(value(c), a, b)

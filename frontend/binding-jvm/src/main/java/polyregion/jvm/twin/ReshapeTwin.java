@@ -124,6 +124,7 @@ public final class ReshapeTwin extends Twin {
               value -> twins.of(value, dataField.element),
               elementSize,
               layout.name + ".data",
+              dataField.element,
               data -> m.bindData(root, data));
       dst.putLong(at + dataField.offset, pointer);
       return;

@@ -356,9 +356,9 @@ public final class Marshal implements AutoCloseable {
     } finally {
       leave(root);
     }
-    long pointer = stage(buffer);
     Long cell = pointers.get(root);
     if (cell != null) return cell;
+    long pointer = stage(buffer);
     pointers.put(root, pointer);
     objects.put(pointer, root);
     final Object target = root;
@@ -427,17 +427,12 @@ public final class Marshal implements AutoCloseable {
     return stage(buffer);
   }
 
-  /**
-   * Stages elements that need reference identity: every distinct host element gets one cell, and the
-   * returned device array holds pointers to those cells, null for an absent element. Read-back gives
-   * each cell back to one host instance, so sharing and cycles survive the launch. {@code publish}
-   * receives the array before any element is written, so an element can refer back to its owner.
-   */
   long cells(
       Object[] rows,
       Function<Object, Twin> twinOf,
       int stride,
       String where,
+      String element,
       LongConsumer publish) {
     requireOpen();
     if (stride <= 0) throw new TwinException(where + " has no layout for cell elements");
@@ -448,7 +443,15 @@ public final class Marshal implements AutoCloseable {
     List<Object[]> pending = new ArrayList<>();
     for (int i = 0; i < rows.length; i++) {
       Object value = rows[i];
-      if (value == null) continue;
+      if (value == null) {
+        int at = pending.size() * stride;
+        long cell = base + at;
+        Object blank = twins().construct(this, element, cells, at);
+        objects.put(cell, blank);
+        slots.putLong(i * Long.BYTES, cell);
+        pending.add(new Object[] {blank, at});
+        continue;
+      }
       Long cell = pointers.get(value);
       if (cell == null) {
         int at = pending.size() * stride;
@@ -518,6 +521,7 @@ public final class Marshal implements AutoCloseable {
               row -> elementTwin,
               stride,
               where,
+              elementTwin.layout().name,
               pointer -> {
                 pointers.put(source, pointer);
                 bindData(source, pointer);
