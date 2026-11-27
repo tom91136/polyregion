@@ -3,10 +3,10 @@
 #include "msgpack.hpp"
 
 namespace polyregion::polyast {
-constexpr auto AdtHash = "4239f6e57f969e962236685ddbd88152";
-constexpr auto ProgramHash = "30452025a14672f58edb0e5a7a391509";
-constexpr auto PackageHash = "89f169e411287c1ffd44fc06dad4423b";
-constexpr auto PackageWireHash = "34e34d9994e1edf23a3f86885559e15e";
+constexpr auto AdtHash = "66cbe22433aa9afa9e63489e77634be1";
+constexpr auto ProgramHash = "c58fe1d26c68a852149faf062e8e7eac";
+constexpr auto PackageHash = "004b155c308f62acfb3744786fa8c489";
+constexpr auto PackageWireHash = "2f80f57e561c5aa755a21f1345959f50";
 constexpr auto CompileWireHash = "f1300ddff6331e8ab1eec99ac66daa04";
 using msgpack::decodeMaybeInterned;
 using msgpack::encodeInterned;
@@ -3453,7 +3453,9 @@ CompileResult compileresult_from_json(const json &j_) {
   for (const auto &v_ : j_.at(5)) {
     entryArgs.emplace_back(named_from_json(v_));
   }
-  return {std::move(binary), std::move(features), std::move(events), std::move(layouts), std::move(messages), std::move(entryArgs)};
+  auto scratch = j_.at(6).get<std::vector<std::string>>();
+  return {std::move(binary),   std::move(features),  std::move(events), std::move(layouts),
+          std::move(messages), std::move(entryArgs), std::move(scratch)};
 }
 
 json compileresult_to_json(const CompileResult &x_) {
@@ -3475,7 +3477,8 @@ json compileresult_to_json(const CompileResult &x_) {
   for (const auto &v_ : x_.entryArgs) {
     entryArgs.emplace_back(named_to_json(v_));
   }
-  return json::array({binary, features, events, layouts, messages, entryArgs});
+  const auto scratch = x_.scratch;
+  return json::array({binary, features, events, layouts, messages, entryArgs, scratch});
 }
 
 Interface interface_from_json(const json &j_) {
@@ -7008,7 +7011,7 @@ void passrunresult_to_msgpack(MsgpackWriter &w_, const PassRunResult &x_) {
 }
 
 CompileResult compileresult_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 6) throw std::runtime_error("Expected CompileResult with 6 field(s)");
+  if (n_ != 7) throw std::runtime_error("Expected CompileResult with 7 field(s)");
   std::optional<std::vector<int8_t>> binary;
   if (!r_.tryReadNil()) {
     std::vector<int8_t> binary_value;
@@ -7059,7 +7062,17 @@ CompileResult compileresult_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
       entryArgs.emplace_back(std::move(entryArgs_elem));
     }
   }
-  return {std::move(binary), std::move(features), std::move(events), std::move(layouts), std::move(messages), std::move(entryArgs)};
+  std::vector<std::string> scratch;
+  {
+    const auto scratch_size = r_.readArrayHeader();
+    scratch.reserve(scratch_size);
+    for (size_t scratch_idx = 0; scratch_idx < scratch_size; ++scratch_idx) {
+      auto scratch_elem = r_.readString();
+      scratch.emplace_back(std::move(scratch_elem));
+    }
+  }
+  return {std::move(binary),   std::move(features),  std::move(events), std::move(layouts),
+          std::move(messages), std::move(entryArgs), std::move(scratch)};
 }
 
 void compileresult_fields_to_msgpack(MsgpackWriter &w_, const CompileResult &x_) {
@@ -7088,6 +7101,10 @@ void compileresult_fields_to_msgpack(MsgpackWriter &w_, const CompileResult &x_)
   for (const auto &v0_ : x_.entryArgs) {
     named_to_msgpack(w_, v0_);
   }
+  w_.writeArrayHeader(x_.scratch.size());
+  for (const auto &v0_ : x_.scratch) {
+    w_.writeString(v0_);
+  }
 }
 
 CompileResult compileresult_from_msgpack(MsgpackReader &r_) {
@@ -7096,7 +7113,7 @@ CompileResult compileresult_from_msgpack(MsgpackReader &r_) {
 }
 
 void compileresult_to_msgpack(MsgpackWriter &w_, const CompileResult &x_) {
-  w_.writeArrayHeader(6);
+  w_.writeArrayHeader(7);
   compileresult_fields_to_msgpack(w_, x_);
 }
 

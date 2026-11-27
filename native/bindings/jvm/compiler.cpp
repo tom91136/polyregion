@@ -129,7 +129,9 @@ jobject Compiler::compile0(JNIEnv *env, jclass, //
                                      toJni(env, c.entryArgs, gen::String::of(env).clazz, [&](auto &a) { return toJni(env, a.symbol); }), //
                                      toJni(env, c.events, gen::Event::of(env).clazz, [&](auto &e) { return toJni(env, e).instance; }),   //
                                      toJni(env, c.layouts, gen::Layout::of(env).clazz, [&](auto &l) { return toJni(env, l).instance; }), //
-                                     toJni(env, c.messages))                                                                             //
+                                     toJni(env, c.messages),                                                                             //
+                                     toJni(env, c.scratch, gen::String::of(env).clazz,                                                   //
+                                           [&](const auto &s) { return toJni(env, s); }))                                                //
         .instance;
   });
 }

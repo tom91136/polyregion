@@ -856,6 +856,10 @@ polyast::CompileResult compiler::emit(Staged staged, const compiletime::OptLevel
     const auto &decl = effective.entry->decl;
     c.entryArgs = flatParams(decl) ^ map([](const auto &a) { return a.named; });
   }
+  constexpr auto scratchMetaPrefix = "#arena_scratch_";
+  for (const auto &entry : effective.metadata)
+    if (entry.key.starts_with(scratchMetaPrefix))
+      c.scratch.emplace_back(fmt::format("{}|{}", entry.key.substr(std::string_view(scratchMetaPrefix).size()), entry.value));
   if (c.entryArgs ^ exists([](const auto &arg) { return arg.symbol == conventions::ErrorArg; }))
     c.features.emplace_back(conventions::ErrorArg);
   for (const auto &entry : effective.metadata)

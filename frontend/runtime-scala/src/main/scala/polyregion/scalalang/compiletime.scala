@@ -422,6 +422,26 @@ object compiletime {
     }
   }
 
+  private def scratchWrites(compilation: ct.Compilation): List[(String, Int, Long)] =
+    if (compilation.scratch.isEmpty) Nil
+    else {
+      val capture = compilation.layouts
+        .find(_.name == p.Conventions.TermCaptureStruct)
+        .getOrElse(throw RuntimeException("arena scratch has no capture layout"))
+      compilation.scratch.toList.map { entry =>
+        val Array(name, tpe) = entry.split("\\|", 2)
+        val offset = capture.members
+          .find(_.name == name)
+          .map(_.offsetInBytes.toInt)
+          .getOrElse(throw RuntimeException(s"arena scratch member $name is absent from the capture layout"))
+        val stride = compilation.layouts
+          .find(_.name == tpe)
+          .map(_.sizeInBytes)
+          .getOrElse(throw RuntimeException(s"arena scratch element $tpe has no layout"))
+        (name, offset, stride)
+      }
+    }
+
   private def captureWrites(using
       q: Quoted
   )(
@@ -697,10 +717,18 @@ object compiletime {
                         )
                       }
                     }
-                    val arenaAbi =
-                      compilations.find(_._1 == config).exists(_._2.entryArgs.contains(p.Conventions.ArenaRoot))
+                    val compilation = compilations.find(_._1 == config).map(_._2)
+                    val scratch     = compilation.toList.flatMap(c => scratchWrites(c))
+                    val arenaAbi    = compilation.exists(_.entryArgs.contains(p.Conventions.ArenaRoot))
+                    val scratchNamed = compilation.toList.flatMap { c =>
+                      c.scratch.toList.map { entry =>
+                        val Array(name, tpe) = entry.split("\\|", 2)
+                        p.Named(name, p.Type.Ptr(p.Type.Struct(p.Sym(tpe), Nil), p.Type.Space.Global))
+                      }
+                    }
+                    val configCaptureDef = captureStructDef.copy(members = captureStructDef.members ::: scratchNamed)
                     val captureLayout = layouts0.get(captureStructSym).map { raw =>
-                      StructLayouts.of(captureStructDef, raw, nameOf = _.fqcn)
+                      StructLayouts.of(configCaptureDef, raw, nameOf = _.fqcn)
                     }
                     val imageLayout = captureLayout.getOrElse(legacyCaptureLayout)
                     val imageSize   = imageLayout.size
@@ -766,6 +794,44 @@ object compiletime {
                               captureWrites(ctx, 'marshal, 'fnValues, capturesWithStructDefs, imageLayout),
                               '{ () }
                             )
+                          }
+                          ${
+                            if scratch.isEmpty then '{ () }
+                            else {
+                              val totalStride = Expr(scratch.map(_._3).sum)
+                              val offsets     = Expr(scratch.map(_._2).toArray)
+                              val strides     = Expr(scratch.map(_._3).toArray)
+                              '{
+                                val dimValue = $dim
+                                val scratchItems = java.math.BigInteger
+                                  .valueOf(dimValue.x)
+                                  .multiply(java.math.BigInteger.valueOf(dimValue.y))
+                                  .multiply(java.math.BigInteger.valueOf(dimValue.z))
+                                val scratchBytes = scratchItems.multiply(java.math.BigInteger.valueOf($totalStride))
+                                if scratchBytes.signum <= 0 || scratchBytes.bitLength > 31 then
+                                  throw new IllegalArgumentException(
+                                    s"arena scratch needs $scratchBytes bytes for $scratchItems items"
+                                  )
+                                val scratchOffsets = $offsets
+                                val scratchStrides = $strides
+                                val scratchBuffers = new Array[ByteBuffer](scratchOffsets.length)
+                                var scratchIndex   = 0
+                                while scratchIndex < scratchOffsets.length do {
+                                  val bytes = scratchItems
+                                    .multiply(java.math.BigInteger.valueOf(scratchStrides(scratchIndex)))
+                                    .intValue
+                                  scratchBuffers(scratchIndex) =
+                                    ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
+                                  fnValues.putLong(
+                                    scratchOffsets(scratchIndex),
+                                    rt.Context.addressOf(scratchBuffers(scratchIndex))
+                                  )
+                                  scratchIndex += 1
+                                }
+                                rt.Context.reachable(scratchBuffers)
+                                ()
+                              }
+                            }
                           }
                           val fnBytes = new Array[Byte](${ Expr(imageSize) })
                           fnValues.duplicate().get(fnBytes)

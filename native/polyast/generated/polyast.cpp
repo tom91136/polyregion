@@ -4868,9 +4868,10 @@ POLYREGION_EXPORT bool PassRunResult::operator==(const PassRunResult &rhs) const
 }
 
 CompileResult::CompileResult(std::optional<std::vector<int8_t>> binary, std::vector<std::string> features, std::vector<CompileEvent> events,
-                             std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs) noexcept
+                             std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs,
+                             std::vector<std::string> scratch) noexcept
     : binary(std::move(binary)), features(std::move(features)), events(std::move(events)), layouts(std::move(layouts)),
-      messages(std::move(messages)), entryArgs(std::move(entryArgs)) {}
+      messages(std::move(messages)), entryArgs(std::move(entryArgs)), scratch(std::move(scratch)) {}
 size_t CompileResult::hash_code() const {
   size_t seed = 0;
   seed ^= std::hash<decltype(binary)>()(binary) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -4879,30 +4880,34 @@ size_t CompileResult::hash_code() const {
   seed ^= std::hash<decltype(layouts)>()(layouts) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(messages)>()(messages) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(entryArgs)>()(entryArgs) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(scratch)>()(scratch) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   return seed;
 }
 CompileResult CompileResult::withBinary(const std::optional<std::vector<int8_t>> &v_) const {
-  return CompileResult(v_, features, events, layouts, messages, entryArgs);
+  return CompileResult(v_, features, events, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withFeatures(const std::vector<std::string> &v_) const {
-  return CompileResult(binary, v_, events, layouts, messages, entryArgs);
+  return CompileResult(binary, v_, events, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withEvents(const std::vector<CompileEvent> &v_) const {
-  return CompileResult(binary, features, v_, layouts, messages, entryArgs);
+  return CompileResult(binary, features, v_, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withLayouts(const std::vector<StructLayout> &v_) const {
-  return CompileResult(binary, features, events, v_, messages, entryArgs);
+  return CompileResult(binary, features, events, v_, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withMessages(const std::string &v_) const {
-  return CompileResult(binary, features, events, layouts, v_, entryArgs);
+  return CompileResult(binary, features, events, layouts, v_, entryArgs, scratch);
 }
 CompileResult CompileResult::withEntryArgs(const std::vector<Named> &v_) const {
-  return CompileResult(binary, features, events, layouts, messages, v_);
+  return CompileResult(binary, features, events, layouts, messages, v_, scratch);
+}
+CompileResult CompileResult::withScratch(const std::vector<std::string> &v_) const {
+  return CompileResult(binary, features, events, layouts, messages, entryArgs, v_);
 }
 POLYREGION_EXPORT bool CompileResult::operator!=(const CompileResult &rhs) const { return !(*this == rhs); }
 POLYREGION_EXPORT bool CompileResult::operator==(const CompileResult &rhs) const {
   return (binary == rhs.binary) && (features == rhs.features) && (events == rhs.events) && (layouts == rhs.layouts)
-         && (messages == rhs.messages) && (entryArgs == rhs.entryArgs);
+         && (messages == rhs.messages) && (entryArgs == rhs.entryArgs) && (scratch == rhs.scratch);
 }
 
 Interface::Interface(Sym name, std::vector<FunctionDecl> declarations, std::vector<MetaEntry> metadata) noexcept

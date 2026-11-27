@@ -246,7 +246,7 @@ public:
   static void drop(JNIEnv *env);
   Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jbyteArray program, jobjectArray features, jobjectArray entryArgs, jobjectArray events,
-                      jobjectArray layouts, jstring messages) const;
+                      jobjectArray layouts, jstring messages, jobjectArray scratch) const;
 };
 struct String {
   struct Instance {

@@ -10821,6 +10821,7 @@ struct POLYREGION_EXPORT CompileResult {
   std::vector<StructLayout> layouts;
   std::string messages;
   std::vector<Named> entryArgs;
+  std::vector<std::string> scratch;
   [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withBinary(const std::optional<std::vector<int8_t>> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withFeatures(const std::vector<std::string> &v_) const;
@@ -10828,6 +10829,7 @@ struct POLYREGION_EXPORT CompileResult {
   [[nodiscard]] POLYREGION_EXPORT CompileResult withLayouts(const std::vector<StructLayout> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withMessages(const std::string &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withEntryArgs(const std::vector<Named> &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT CompileResult withScratch(const std::vector<std::string> &v_) const;
   template <typename T, typename U>
   POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
     if constexpr (std::is_same_v<T, CompileResult>) {
@@ -10870,12 +10872,13 @@ struct POLYREGION_EXPORT CompileResult {
     for (auto it = entryArgs.begin(); it != entryArgs.end(); ++it) {
       entryArgs__.emplace_back((*it).modify_all<T>(f));
     }
-    return CompileResult(binary, features, events__, layouts__, messages, entryArgs__);
+    return CompileResult(binary, features, events__, layouts__, messages, entryArgs__, scratch);
   }
   [[nodiscard]] POLYREGION_EXPORT bool operator!=(const CompileResult &) const;
   [[nodiscard]] POLYREGION_EXPORT bool operator==(const CompileResult &) const;
   CompileResult(std::optional<std::vector<int8_t>> binary, std::vector<std::string> features, std::vector<CompileEvent> events,
-                std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs = {}) noexcept;
+                std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs = {},
+                std::vector<std::string> scratch = {}) noexcept;
 };
 
 struct POLYREGION_EXPORT Interface {

@@ -628,7 +628,8 @@ object PolyAST {
         events: List[Event],
         layouts: List[StructLayout],
         messages: String,
-        entryArgs: List[Named] = Nil
+        entryArgs: List[Named] = Nil,
+        scratch: List[String] = Nil
     ) derives MsgPack.Codec
   }
 

@@ -12,6 +12,7 @@ public final class Compilation {
   public final Event[] events;
   public final Layout[] layouts;
   public final String messages;
+  public final String[] scratch;
 
   Compilation(
       byte[] program,
@@ -19,13 +20,15 @@ public final class Compilation {
       String[] entryArgs,
       Event[] events,
       Layout[] layouts,
-      String messages) {
+      String messages,
+      String[] scratch) {
     this.program = Objects.requireNonNull(program);
     this.features = Objects.requireNonNull(features);
     this.entryArgs = Objects.requireNonNull(entryArgs);
     this.events = Objects.requireNonNull(events);
     this.layouts = Objects.requireNonNull(layouts);
     this.messages = Objects.requireNonNull(messages);
+    this.scratch = Objects.requireNonNull(scratch);
   }
 
   @Override
