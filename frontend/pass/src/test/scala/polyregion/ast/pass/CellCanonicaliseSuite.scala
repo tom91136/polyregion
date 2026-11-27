@@ -1,6 +1,7 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *}
+import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.Traversal.*
 import PassTest.*
 
 class CellCanonicaliseSuite extends munit.FunSuite {
@@ -12,7 +13,7 @@ class CellCanonicaliseSuite extends munit.FunSuite {
   private val slots = named("slots", p.Type.Ptr(p.Type.Ptr(shape, global), global))
   private val idx   = p.Term.IntS64Const(0)
 
-  private def cellPtr: p.Term.Select = CellPointer(slots, idx, shape, global)
+  private def cellPtr: p.Term.Select = CellPointer(selectT(slots), idx, shape, global)
 
   private def invoke(recv: p.Term): p.Expr.Invoke =
     p.Expr.Invoke(p.Type.FnRef(sym("Shape", "area")), Nil, Some(recv), Nil, i32)
@@ -29,7 +30,7 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val prelude = after.collectFirst { case p.Stmt.Var(n, Some(p.Expr.Alias(t: p.Term.Select)), false) => n -> t }
     assertEquals(
       prelude.map((n, t) => (n.tpe, t.steps)),
-      Some(p.Type.Ptr(shape, global) -> List(p.PathStep.IndexDyn(idx), p.PathStep.Field(CellPointer.SlotField)))
+      Some(p.Type.Ptr(shape, global) -> List(p.PathStep.IndexDyn(idx), p.PathStep.Field(p.Conventions.CellSlotField)))
     )
     val expected: Option[Option[p.Term]] = Some(Some(p.Term.Select(prelude.get._1, Nil, p.Type.Ptr(shape, global))))
     assertEquals(
@@ -75,7 +76,12 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val expected: Option[p.Term] = Some(
       p.Term.Select(
         slots,
-        List(p.PathStep.IndexDyn(idx), p.PathStep.Field(CellPointer.SlotField), p.PathStep.Field("x")),
+        List(
+          p.PathStep.IndexDyn(idx),
+          p.PathStep.Field(p.Conventions.CellSlotField),
+          p.PathStep.Deref,
+          p.PathStep.Field("x")
+        ),
         i32
       )
     )
@@ -86,11 +92,28 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     assert(!out.exists { case p.Stmt.Var(n, _, _) => n == q; case _ => false })
   }
 
+  test("cell-pointer alias keeps the deref of a whole-value read") {
+    val q = named("q", p.Type.Ptr(shape, global))
+    val v = named("v", shape)
+    val out = pe(
+      List(
+        p.Stmt.Var(q, Some(p.Expr.Alias(cellPtr)), false),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref), shape))), false),
+        p.Stmt.Return(p.Expr.Alias(selectT(v)))
+      )
+    )
+    val expected = p.Term.Select(slots, cellPtr.steps :+ p.PathStep.Deref, shape)
+    assert(
+      fn(out).collectAll[p.Term].contains(expected),
+      out.map(_.repr).mkString("\n")
+    )
+  }
+
   test("cell alias is kept when its index term is reassigned") {
     val i     = named("i", i32)
     val q     = named("q", p.Type.Ptr(shape, global))
     val v     = named("v", i32)
-    val alias = CellPointer(slots, selectT(i), shape, global)
+    val alias = CellPointer(selectT(slots), selectT(i), shape, global)
     val out = pe(
       List(
         p.Stmt.Var(q, Some(p.Expr.Alias(alias)), false),

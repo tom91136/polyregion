@@ -81,6 +81,7 @@ final case class SourceNameNormalise(metalKeywords: Boolean = false) extends Pro
     def renameSteps(root: p.Type, steps: List[p.PathStep]): List[p.PathStep] =
       steps
         .foldLeft(root -> List.empty[p.PathStep]) {
+          case ((current, renamedSteps), CellPointer.Marker) => current -> (CellPointer.Marker :: renamedSteps)
           case ((current, renamedSteps), p.PathStep.Field(name)) =>
             val owner = struct(current).map(_.name)
             val next = owner

@@ -1118,12 +1118,13 @@ object Compiler {
     )(unoptWired)
     specialisedTerms <- wireCaptures(specialised, includeModules = false)
     specialisedWired <- wireCaptures(DeadArgElimination(specialisedTerms, optPassLog))
+    inlined          <- wireCaptures(printPass(CallableInline)(specialisedWired, optPassLog), includeModules = false)
+    (monomorphicToPolymorphicSym, mono) <- MonoStruct(inlined, log).success
+    writable = monomorphicToPolymorphicSym.collect { case (m, poly) if q.writableStructs(poly) => m }.toSet
+    referenced <- CellReferences(mono, writable).fold(_.fail, _.success)
     opt = scala.Function.chain(
-      List[ProgramPass](printPass(CallableInline), ArithmeticGuard, PartialEval(), DeadArgElimination).map(p =>
-        p(_, optPassLog)
-      )
-    )(specialisedWired)
-    (monomorphicToPolymorphicSym, opt) <- MonoStruct(opt, log).success
+      List[ProgramPass](ArithmeticGuard, PartialEval(), DeadArgElimination).map(p => p(_, optPassLog))
+    )(referenced)
 
     opt <- wireCaptures(opt)
 

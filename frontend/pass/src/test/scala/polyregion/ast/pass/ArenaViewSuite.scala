@@ -61,6 +61,42 @@ class ArenaViewSuite extends munit.FunSuite {
     assertEquals(staleFieldSelects, Nil, result.entry.body.map(_.repr).mkString("\n"))
   }
 
+  private def slotCopy(marker: Boolean): p.Program = {
+    val ptr      = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val table: p.Term.Select =
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), p.Type.Ptr(ptr, p.Type.Space.Global))
+    def slot(i: Int, tail: List[p.PathStep], tpe: p.Type): p.Term.Select = {
+      val marked = CellPointer(table, p.Term.IntS32Const(i), nodeTpe)
+      val steps  = if (marker) marked.steps else marked.steps.init
+      p.Term.Select(marked.root, steps ::: tail, tpe)
+    }
+    val q = named("q", ptr)
+    PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(q, Some(p.Expr.Alias(slot(1, Nil, ptr)))),
+          p.Stmt.Update(table, p.Term.IntS32Const(0), selectT(q)),
+          p.Stmt.Mut(
+            slot(1, List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(42))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      p.StructDef(tableSym, Nil, List(named("slots", p.Type.Ptr(ptr, p.Type.Space.Global))), Nil) :: defs
+    )
+  }
+
+  test("a cell marker adds no hop to a slot access") {
+    def lowered(marker: Boolean) =
+      ArenaView(slotCopy(marker), NoopLog).entry.required.body.map(_.repr.replaceAll("(#[a-z]+)[0-9]+", "$1"))
+    assertEquals(lowered(marker = true), lowered(marker = false))
+  }
+
   test("removing the capture argument rebases boundary extents") {
     val base = buildEntry()
     val output = arg("output", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)).copy(

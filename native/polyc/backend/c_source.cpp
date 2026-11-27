@@ -368,6 +368,7 @@ std::optional<std::string> backend::CSource::mkArrayAliasDecl(const Type::Any &t
   for (const auto &step : select->steps)
     step.match_total(
         [&](const PathStep::Field &field) {
+          if (field.name == conventions::CellSlotField) return;
           if (const auto pointer = current.template get<Type::Ptr>()) space = pointer->space, current = pointer->comp;
           current = resolveFieldType(current, field.name);
         },
@@ -429,6 +430,7 @@ std::string backend::CSource::mkTerm(const Term::Any &term) {
                             for (const auto &step : x.steps) {
                               step.match_total(
                                   [&](const PathStep::Field &f) {
+                                    if (f.name == conventions::CellSlotField) return;
                                     if (auto p = current.template get<Type::Ptr>()) {
                                       acc = "(*" + acc + ")";
                                       current = p->comp;

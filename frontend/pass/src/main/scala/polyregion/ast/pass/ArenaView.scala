@@ -141,6 +141,7 @@ object ArenaView extends ProgramPass {
 
   private def typeAt(tpe: p.Type, steps: List[p.PathStep], members: Map[p.Sym, List[p.Named]]): Option[p.Type] =
     steps.foldLeft(Option(tpe)) {
+      case (current, CellPointer.Marker) => current
       case (Some(current), p.PathStep.Field(field)) =>
         pointee(current) match {
           case p.Type.Struct(symbol, _) => members.get(symbol).flatMap(_.find(_.symbol == field).map(_.tpe))
@@ -1333,6 +1334,7 @@ object ArenaView extends ProgramPass {
       def deref(off: p.Term, cur: p.Type): (p.Term, p.Type) = (loadAt(off, I64), pointee(cur))
       steps
         .foldLeft((off0, cur0)) {
+          case (at, CellPointer.Marker) => at
           case ((off, cur), p.PathStep.Field(field)) =>
             val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
             (
@@ -1366,6 +1368,7 @@ object ArenaView extends ProgramPass {
         if (i >= n) None
         else
           steps(i) match {
+            case CellPointer.Marker => go(cur, i + 1)
             case p.PathStep.Field(f) =>
               val c  = if (isPtr(cur)) pointee(cur) else cur
               val ft = structSym(c).fold(c)(s => memberTpe(s, f))

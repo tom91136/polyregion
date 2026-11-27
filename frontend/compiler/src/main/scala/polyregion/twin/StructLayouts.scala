@@ -35,7 +35,8 @@ object StructLayouts {
       nameOf: p.Sym => String = _.fqcn,
       descriptors: String => String = _ => "",
       readOnly: String => Boolean = _ => false,
-      readbackWritable: String => Boolean = _ => false
+      readbackWritable: String => Boolean = _ => false,
+      needsCells: Boolean = false
   ): Layout = {
     val laid = layout.members.map(m => m.name -> m).toMap
     val fields = sdef.members.flatMap { named =>
@@ -46,9 +47,10 @@ object StructLayouts {
           case _                   => Kind.PRIM
         }
         val element = (named.tpe match {
-          case p.Type.Struct(name, _)                => Some(name)
-          case p.Type.Ptr(p.Type.Struct(name, _), _) => Some(name)
-          case _                                     => None
+          case p.Type.Struct(name, _)                               => Some(name)
+          case p.Type.Ptr(p.Type.Struct(name, _), _)                => Some(name)
+          case p.Type.Ptr(p.Type.Ptr(p.Type.Struct(name, _), _), _) => Some(name)
+          case _                                                    => None
         }).fold("")(nameOf)
         val descriptor =
           Some(descriptors(named.symbol)).filter(_.nonEmpty).orElse(descriptorOf(named.tpe)).getOrElse("")
@@ -59,7 +61,7 @@ object StructLayouts {
           m.offsetInBytes.toInt,
           m.sizeInBytes.toInt,
           element,
-          readOnly(named.symbol),
+          readOnly(named.symbol) && kind != Kind.ARRAY,
           readbackWritable(named.symbol)
         )
       }
@@ -72,7 +74,8 @@ object StructLayouts {
       layout.alignment.toInt,
       tagOffset,
       if (tagOffset >= 0) tag.getOrElse(-1) else -1,
-      fields
+      fields,
+      needsCells
     )
   }
 }

@@ -2,6 +2,7 @@ package polyregion;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 import static polyregion.javalang.Runtime.offload;
 
 import java.nio.ByteBuffer;
@@ -345,19 +346,184 @@ public class StructTest extends BaseSuite {
   }
 
   static int reassignFirst(Point[] ps) {
-    ps[0] = new Point(100, 100);
+    ps[0] = ps[1];
     return 1;
   }
 
   @Test
-  public void refusesEvaluationOrderThatReassignsAnObjectElement() {
+  public void passesTheElementReadBeforeALaterArgumentReassignsItsSlot() {
+    Point u = new Point(1, 1);
+    Point v = new Point(5, 5);
+    Point[] ps = {u, v};
+    OffloadRunnable r = () -> bumpBy(ps[0], reassignFirst(ps));
+    polyregion.javalang.Runtime.offload(r);
+    assertEquals(2, u.x);
+    assertEquals(5, v.x);
+    assertSame(v, ps[0]);
+    assertSame(v, ps[1]);
+  }
+
+  @Test
+  public void keepsElementIdentityOnReadBack() {
+    Point a = new Point(1, 2);
+    Point b = new Point(3, 4);
+    Point[] ps = {a, b};
+    OffloadRunnable r =
+        () -> {
+          ps[0].x += 10;
+          ps[1].y += 20;
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertSame(a, ps[0]);
+    assertSame(b, ps[1]);
+    assertEquals(11, a.x);
+    assertEquals(24, b.y);
+  }
+
+  @Test
+  public void oneObjectInTwoSlotsIsOneObject() {
+    Point u = new Point(1, 1);
+    Point[] ps = {u, u};
+    int[] out = new int[1];
+    OffloadRunnable r =
+        () -> {
+          ps[0].x = 7;
+          out[0] = ps[1].x * 10 + (ps[0] == ps[1] ? 1 : 0);
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertEquals(71, out[0]);
+    assertEquals(7, u.x);
+    assertSame(u, ps[0]);
+    assertSame(u, ps[1]);
+  }
+
+  @Test
+  public void reassignedSlotLeavesTheSurvivingAlias() {
+    Point u = new Point(1, 1);
+    Point v = new Point(5, 5);
+    Point[] ps = {u, v};
+    int[] out = new int[1];
+    OffloadRunnable r =
+        () -> {
+          Point t = ps[0];
+          ps[0] = ps[1];
+          t.x = 9;
+          out[0] = ps[0].x * 100 + t.x;
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertEquals(509, out[0]);
+    assertEquals(9, u.x);
+    assertEquals(5, v.x);
+    assertSame(v, ps[0]);
+    assertSame(v, ps[1]);
+  }
+
+  @Test
+  public void swapsElementsThroughALocal() {
+    Point u = new Point(1, 1);
+    Point v = new Point(5, 5);
+    Point[] ps = {u, v};
+    OffloadRunnable r =
+        () -> {
+          Point t = ps[0];
+          ps[0] = ps[1];
+          ps[1] = t;
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertSame(v, ps[0]);
+    assertSame(u, ps[1]);
+  }
+
+  @Test
+  public void keepsAnElementReadAcrossALaterIndexChange() {
+    Point u = new Point(1, 1);
+    Point v = new Point(5, 5);
+    Point[] ps = {u, v};
+    OffloadRunnable r =
+        () -> {
+          int i = 0;
+          Point t = ps[i];
+          i = 1;
+          t.x = 7 + i;
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertEquals(8, u.x);
+    assertEquals(5, v.x);
+  }
+
+  @Test
+  public void writesThroughAConditionalElement() {
+    Point u = new Point(1, 1);
+    Point v = new Point(5, 5);
+    Point[] ps = {u, v};
+    OffloadRunnable r =
+        () -> {
+          Point t = ps[0].x > 0 ? ps[1] : ps[0];
+          t.y = 30;
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertEquals(30, v.y);
+    assertEquals(1, u.y);
+  }
+
+  static final class Tally {
+    int n;
+
+    void add(int k) {
+      n += k;
+    }
+  }
+
+  @Test
+  public void callsAMutatingMethodOnAnElement() {
+    Tally[] ts = {new Tally(), new Tally()};
+    Tally first = ts[0];
+    OffloadRunnable r =
+        () -> {
+          for (Tally t : ts) t.add(3);
+          ts[1].add(4);
+        };
+    polyregion.javalang.Runtime.offload(r);
+    assertSame(first, ts[0]);
+    assertEquals(3, ts[0].n);
+    assertEquals(7, ts[1].n);
+  }
+
+  @Test
+  public void refusesStoringANewObjectIntoASharedSlot() {
     Point[] ps = {new Point(1, 1)};
     assertRejected(
-        "an object element followed by a call argument",
+        "only a reference read from an array element",
         () -> {
-          bumpBy(ps[0], reassignFirst(ps));
+          ps[0] = new Point(9, 9);
           return 0;
         });
+  }
+
+  static final class Fixed {
+    final int x;
+
+    Fixed(int x) {
+      this.x = x;
+    }
+  }
+
+  static int reassignFixed(Fixed[] fs) {
+    fs[0] = fs[1];
+    return 1;
+  }
+
+  static int plus(Fixed f, int k) {
+    return f.x + k;
+  }
+
+  @Test
+  public void keepsImmutableElementsPacked() {
+    Fixed[] fs = {new Fixed(2), new Fixed(3)};
+    assertMatchesJdk(() -> fs[0].x * 10 + fs[1].x);
+    assertRejected(
+        "an object element followed by a call argument",
+        () -> plus(fs[0], reassignFixed(fs)));
   }
 
   static void overwritePrimitive(int x) {

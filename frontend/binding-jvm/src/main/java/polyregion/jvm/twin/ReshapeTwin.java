@@ -65,6 +65,11 @@ public final class ReshapeTwin extends Twin {
     }
   }
 
+  private boolean cellElements() {
+    if (unitElements || elementPrim != null) return false;
+    return twins.layout(dataField.element).needsCells;
+  }
+
   private static Method find(Class<?> type, String name, Class<?>... params) {
     for (Class<?> c = type; c != null; c = c.getSuperclass())
       for (Method m : c.getDeclaredMethods()) {
@@ -110,6 +115,19 @@ public final class ReshapeTwin extends Twin {
       dst.putLong(at + dataField.offset, known);
       return;
     }
+    if (cellElements()) {
+      Object[] rows = new Object[n];
+      for (int i = 0; i < n; i++) rows[i] = call(apply, root, i);
+      long pointer =
+          m.cells(
+              rows,
+              value -> twins.of(value, dataField.element),
+              elementSize,
+              layout.name + ".data",
+              data -> m.bindData(root, data));
+      dst.putLong(at + dataField.offset, pointer);
+      return;
+    }
     ByteBuffer elements = Marshal.allocate(n * elementSize);
     if (!unitElements)
       for (int i = 0; i < n; i++) {
@@ -142,7 +160,15 @@ public final class ReshapeTwin extends Twin {
     Method apply = find(root.getClass(), "apply", int.class);
     Method update = find(root.getClass(), "update", int.class, null);
     Class<?> valueType = update.getParameterTypes()[1];
-    Layout declared = elementPrim == null ? twins.layout(dataField.element) : null;
+    if (cellElements()) {
+      ByteBuffer slots = m.host(pointer, (long) n * Long.BYTES);
+      for (int i = 0; i < n; i++) {
+        Object value = m.cellElement(slots, i, layout.name + ".data");
+        if (value != null) call(update, root, i, coerce(value, valueType));
+      }
+      return;
+    }
+    Layout declared = elementPrim == null && !dataField.element.isEmpty() ? twins.layout(dataField.element) : null;
     boolean dispatchRoot = declared != null && declared.tagOffset >= 0 && declared.tag < 0;
     ByteBuffer elements = m.host(pointer, (long) n * elementSize);
     for (int i = 0; i < n; i++) {

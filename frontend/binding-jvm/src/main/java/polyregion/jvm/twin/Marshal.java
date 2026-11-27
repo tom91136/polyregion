@@ -1,5 +1,6 @@
 package polyregion.jvm.twin;
 
+import java.lang.reflect.Array;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -10,6 +11,8 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.LongConsumer;
 import polyregion.jvm.runtime.Completion;
 import polyregion.jvm.runtime.Context;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
@@ -171,6 +174,16 @@ public final class Marshal implements AutoCloseable {
   /** The number of buffers staged and not yet released. */
   public int stagedBuffers() {
     return staged.size();
+  }
+
+  /** Re-uploads a buffer already staged here after it was filled on the host. */
+  public void refresh(ByteBuffer host) {
+    requireOpen();
+    Queue.requireNotCompletionThread();
+    if (shared()) return;
+    Settled settled = new Settled();
+    queue.invalidate(host, settled);
+    settled.await();
   }
 
   /** Copies every staged buffer back to the host. */
@@ -344,7 +357,10 @@ public final class Marshal implements AutoCloseable {
       leave(root);
     }
     long pointer = stage(buffer);
+    Long cell = pointers.get(root);
+    if (cell != null) return cell;
     pointers.put(root, pointer);
+    objects.put(pointer, root);
     final Object target = root;
     readBacks.put(
         root,
@@ -411,6 +427,62 @@ public final class Marshal implements AutoCloseable {
     return stage(buffer);
   }
 
+  /**
+   * Stages elements that need reference identity: every distinct host element gets one cell, and the
+   * returned device array holds pointers to those cells, null for an absent element. Read-back gives
+   * each cell back to one host instance, so sharing and cycles survive the launch. {@code publish}
+   * receives the array before any element is written, so an element can refer back to its owner.
+   */
+  long cells(
+      Object[] rows,
+      Function<Object, Twin> twinOf,
+      int stride,
+      String where,
+      LongConsumer publish) {
+    requireOpen();
+    if (stride <= 0) throw new TwinException(where + " has no layout for cell elements");
+    final long size = (long) rows.length * stride;
+    ByteBuffer cells = allocate(rows.length * stride);
+    long base = stage(cells);
+    ByteBuffer slots = allocate(rows.length * Long.BYTES);
+    List<Object[]> pending = new ArrayList<>();
+    for (int i = 0; i < rows.length; i++) {
+      Object value = rows[i];
+      if (value == null) continue;
+      Long cell = pointers.get(value);
+      if (cell == null) {
+        int at = pending.size() * stride;
+        cell = base + at;
+        pointers.put(value, cell);
+        objects.put(cell, value);
+        pending.add(new Object[] {value, at});
+      }
+      slots.putLong(i * Long.BYTES, cell);
+    }
+    long slotPointer = stage(slots);
+    publish.accept(slotPointer);
+    for (Object[] entry : pending)
+      twinOf.apply(entry[0]).write(this, entry[0], cells, (Integer) entry[1]);
+    refresh(cells);
+    for (Object[] entry : pending) {
+      final Object owner = entry[0];
+      final int at = (Integer) entry[1];
+      final Twin twin = twinOf.apply(owner);
+      readBacks.put(owner, () -> twin.read(this, owner, host(base, size), at));
+    }
+    return slotPointer;
+  }
+
+  /** The host instance behind slot {@code i} of a cell array, null for a null slot. */
+  Object cellElement(ByteBuffer slots, int i, String where) {
+    long cell = slots.getLong(i * Long.BYTES);
+    if (cell == 0L) return null;
+    Object value = objects.get(cell);
+    if (value == null)
+      throw new TwinException("Slot " + i + " of " + where + " does not point at a captured element");
+    return value;
+  }
+
   private long structArray(Object[] source, String where, String element) {
     final Object[] rows = source.clone();
     Twin twin = null;
@@ -430,10 +502,47 @@ public final class Marshal implements AutoCloseable {
               + twin.layout().name);
     final Twin elementTwin = twin;
     final int stride = twin == null ? 0 : twin.layout().size;
+    if (twin != null && twin.layout().needsCells) {
+      final Class<?> declared = source.getClass().getComponentType();
+      if (element.isEmpty() && declared != rows[0].getClass())
+        throw new TwinException(
+            where
+                + " is an array of "
+                + declared.getName()
+                + " holding "
+                + rows[0].getClass().getName()
+                + "; an array of mutable objects holds exactly its element type");
+      long slotPointer =
+          cells(
+              source,
+              row -> elementTwin,
+              stride,
+              where,
+              pointer -> {
+                pointers.put(source, pointer);
+                bindData(source, pointer);
+              });
+      readBacks.put(
+          source,
+          () -> {
+            ByteBuffer slots = host(slotPointer, (long) source.length * Long.BYTES);
+            for (int i = 0; i < source.length; i++) {
+              Object value = cellElement(slots, i, where);
+              if (!declared.isInstance(value))
+                throw new TwinException(
+                    "Slot " + i + " of " + where + " does not point at a captured element");
+              Array.set(source, i, value);
+            }
+          });
+      return slotPointer;
+    }
     final ByteBuffer buffer = allocate(stride * rows.length);
     for (int i = 0; i < rows.length; i++)
       inline(rows[i], elementTwin, buffer, i * stride, where + "[" + i + "]");
     long pointer = stage(buffer);
+    if (elementTwin != null)
+      for (int i = 0; i < rows.length; i++)
+        if (rows[i] != null) bind(rows[i], pointer + (long) i * stride);
     readBacks.put(
         source,
         new ReadBack() {

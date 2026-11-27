@@ -120,6 +120,8 @@ object Retyper {
         }
         .toMap
 
+      if (clsSym.declaredFields.exists(_.flags.is(q.Flags.Mutable))) q.writableStructs += p.Sym(clsSym.fullName)
+
       // XXX there appears to be a bug where an assertion error is thrown if we call the start/end (but not the pos itself)
       // of certain type of trees returned from fieldMembers
       clsSym.fieldMembers

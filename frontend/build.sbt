@@ -634,6 +634,7 @@ lazy val cudaSuites =
   Set(
     "ArrayMemberSuite.scala",
     "AssertSuite.scala",
+    "CellSuite.scala",
     "ClosureDeviceSuite.scala",
     "CudaAliasSuite.scala",
     "CudaExactIntrinsicSuite.scala",

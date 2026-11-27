@@ -766,7 +766,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       s match {
         case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, steps, _))), false)
             if !reassigned(root.symbol) && !reassigned(n.symbol) &&
-              steps.lastOption.contains(p.PathStep.Field(CellPointer.SlotField)) &&
+              steps.lastOption.contains(CellPointer.Marker) &&
               stableAlias(root, steps, reassigned, statements) =>
           m + (n.symbol -> (root, steps))
         case _ => m
@@ -775,12 +775,10 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
     if (aliases.isEmpty) (f, 0)
     else {
       def resolve(t: p.Term): p.Term = t match {
-        case p.Term.Select(n, p.PathStep.Deref :: rest, tpe) if aliases.contains(n.symbol) =>
+        case p.Term.Select(n, steps, tpe)
+            if aliases.contains(n.symbol) && steps.headOption.forall(_ == p.PathStep.Deref) =>
           val (root, path) = aliases(n.symbol)
-          p.Term.Select(root, path ::: rest, tpe)
-        case p.Term.Select(n, Nil, tpe) if aliases.contains(n.symbol) =>
-          val (root, path) = aliases(n.symbol)
-          p.Term.Select(root, path, tpe)
+          p.Term.Select(root, path ::: steps, tpe)
         case other => other
       }
       val rewritten  = f.modifyAll[p.Term](resolve)

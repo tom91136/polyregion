@@ -11,6 +11,8 @@ class Quoted(val underlying: scala.quoted.Quotes) {
   export underlying.reflect.*
   given quotes: scala.quoted.Quotes = underlying
 
+  val writableStructs: scala.collection.mutable.Set[p.Sym] = scala.collection.mutable.Set.empty
+
   def rangeRepr: TypeRepr     = TypeRepr.of[scala.collection.immutable.Range]
   def rangeInfoRepr: TypeRepr = TypeRepr.of[RangeOps.Info]
 
@@ -89,7 +91,6 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       deps: Dependencies = Dependencies(),
       stmts: List[p.Stmt] = List.empty, // fn statements
       thisCls: Option[(ClassDef, p.Type.Struct)] = None,
-      elementLocals: Set[String] = Set.empty,
       tempCount: Int = 0
 //      symbolDefMap: Map[Symbol, Definition] = Map.empty
   ) {

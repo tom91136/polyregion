@@ -64,6 +64,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
     }
 
     def typeAt(root: p.Type, steps: List[p.PathStep]): p.Type = steps.foldLeft(root) {
+      case (current, CellPointer.Marker)     => current
       case (current, p.PathStep.Field(name)) => memberType(current, name).getOrElse(p.Type.Nothing)
       case (current, p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => element(current)
     }

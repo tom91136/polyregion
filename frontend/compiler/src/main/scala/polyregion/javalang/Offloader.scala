@@ -181,7 +181,8 @@ object Offloader {
               host.flatMap(h => tags.get(h.fqn)),
               nameOf,
               name => fields.get(name).fold("")(_.descriptor),
-              name => fields.get(name).exists(_.readOnly)
+              name => fields.get(name).exists(_.readOnly),
+              host.exists(h => JavaTyper.needsCells(h.elem))
             )
           }
         }

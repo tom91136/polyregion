@@ -346,7 +346,7 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
         continue;
       }
       const auto field = step.template get<PathStep::Field>();
-      if (!field) continue;
+      if (!field || field->name == conventions::CellSlotField) continue;
       if (const auto p = probeTpe.template get<Type::Ptr>()) {
         if (i > 0) preferredPointerStep = i;
         probeTpe = p->comp;
@@ -484,6 +484,7 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
     }
     const auto fieldStep = step.template get<PathStep::Field>();
     if (!fieldStep) throw BackendException("Unhandled PathStep variant" + fail());
+    if (fieldStep->name == conventions::CellSlotField) continue;
     // a Field on a Ptr type means implicit deref (load) then GEP
     if (auto p = tpe.template get<Type::Ptr>()) {
       flush();

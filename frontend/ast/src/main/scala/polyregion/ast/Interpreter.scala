@@ -458,6 +458,7 @@ object Interpreter {
     private def resolve(root: p.Named, steps: List[p.PathStep], fr: Frame): (Long, p.Type) =
       steps.foldLeft((fr.slots(root.symbol), root.tpe)) { case ((addr, t), s) => step(addr, t, s, fr) }
     private def step(addr: Long, t: p.Type, s: p.PathStep, fr: Frame): (Long, p.Type) = s match {
+      case CellPointer.Marker => (addr, t)
       case p.PathStep.Field(name) =>
         t match {
           case p.Type.Ptr(p.Type.Struct(sn, _), _) => (loadBits(addr, 8) + offsetOf(sn, name), memberTpe(sn, name))

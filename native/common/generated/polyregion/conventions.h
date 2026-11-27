@@ -66,6 +66,7 @@ inline constexpr auto ExceptionWhatSuffix = "#what";
 inline constexpr auto ExceptionCodeSuffix = "#code";
 inline constexpr auto ElementBoundary = "#element";
 inline constexpr auto BaseFieldPrefix = "#base";
+inline constexpr auto CellSlotField = "#cell";
 inline constexpr auto DispatchTag = "#tag";
 inline constexpr auto DispatchTagMeta = "#dispatch_tag:";
 inline constexpr auto EmptyStructStorageField = "#empty_struct_storage";

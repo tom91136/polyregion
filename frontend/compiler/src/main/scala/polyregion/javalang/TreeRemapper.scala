@@ -6,7 +6,7 @@ import com.sun.source.util.{TreeScanner, Trees}
 import com.sun.tools.javac.code.Symbol as JSymbol
 import com.sun.tools.javac.processing.JavacProcessingEnvironment
 import com.sun.tools.javac.tree.JCTree
-import polyregion.ast.{PolyAST as p, *}
+import polyregion.ast.{CellPointer, PolyAST as p, *}
 import polyregion.ast.pass.Devirtualise
 import polyregion.intrinsic.IntrinsicTable
 
@@ -401,6 +401,45 @@ object TreeRemapper {
     case _ => t
   }
 
+  private val SharedStoreRefusal =
+    "unsupported store into a shared object reference: only a reference read from an array element can be stored, " +
+      "a new or copied object has no storage that the array can share"
+
+  private def sharedElement(array: p.Type): Option[p.Type.Struct] = array match {
+    case p.Type.Ptr(p.Type.Ptr(s: p.Type.Struct, p.Type.Space.Global), _) => Some(s)
+    case _                                                                => None
+  }
+
+  private def sharedArray(t: ExpressionTree): Boolean =
+    JavaTyper.typer(jcType(t)).exists(sharedElement(_).isDefined)
+
+  // the slot pointer is bound where the element is read, so a later store to the slot cannot change it
+  private def slotRead(
+      scope: Scope,
+      buf: mutable.ListBuffer[p.Stmt],
+      array: p.Term.Select,
+      idx: p.Term,
+      comp: p.Type.Struct
+  ): p.Term.Select = {
+    val ref = scope.fresh(p.Type.Ptr(comp, p.Type.Space.Global))
+    buf += p.Stmt.Var(ref, Some(p.Expr.Alias(CellPointer(array, idx, comp))))
+    p.Term.Select(ref, Nil, ref.tpe)
+  }
+
+  private def referencedObject(t: p.Term): p.Term = t match {
+    case sel @ p.Term.Select(_, _, p.Type.Ptr(s @ p.Type.Struct(_, _), p.Type.Space.Global)) =>
+      p.Term.Select(sel.root, sel.steps :+ p.PathStep.Deref, s)
+    case _ => t
+  }
+
+  // a shared reference is stored only as itself, as a pointer to a temporary would dangle after the launch
+  private def requireShared(target: ExpressionTree, expected: p.Type, value: p.Term): Result[Unit] =
+    (jcType(target).getKind, expected) match {
+      case (TypeKind.DECLARED, p.Type.Ptr(p.Type.Struct(_, _), p.Type.Space.Global)) if value.tpe != expected =>
+        SharedStoreRefusal.fail
+      case _ => ().success
+    }
+
   private def isBoolean(t: p.Type): Boolean = t == p.Type.Bool1
 
   private def isArrayOfArrays(m: TypeMirror): Boolean = m match {
@@ -541,7 +580,12 @@ object TreeRemapper {
           base <- selectPath(scope, buf, aa.getExpression)
           idx  <- mapExpr(scope, buf, aa.getIndex).map(bind(scope, buf, _))
           comp <- JavaTyper.typer(jcType(aa))
-        } yield p.Term.Select(base.root, base.steps :+ p.PathStep.IndexDyn(idx), comp)
+        } yield sharedElement(base.tpe) match {
+          case Some(s) =>
+            val ref = slotRead(scope, buf, base, idx, s)
+            p.Term.Select(ref.root, List(p.PathStep.Deref), s)
+          case None => p.Term.Select(base.root, base.steps :+ p.PathStep.IndexDyn(idx), comp)
+        }
       case fa: MemberSelectTree if staticFieldOf(fa).isEmpty =>
         for {
           base <- selectPath(scope, buf, fa.getExpression)
@@ -557,7 +601,7 @@ object TreeRemapper {
         arr  <- mapExpr(scope, buf, aa.getExpression).map(bind(scope, buf, _)).flatMap(t => asSelect(p.Expr.Alias(t)))
         idx  <- mapExpr(scope, buf, aa.getIndex).map(bind(scope, buf, _))
         comp <- JavaTyper.typer(jcType(aa))
-      } yield Lvalue.Elem(arr, idx, comp)
+      } yield Lvalue.Elem(arr, idx, sharedElement(arr.tpe).fold(comp)(p.Type.Ptr(_, p.Type.Space.Global)))
     case _ =>
       staticFieldOf(t) match {
         case Some(v) if Option(v.getConstValue).isEmpty =>
@@ -709,7 +753,11 @@ object TreeRemapper {
         idx  <- mapExpr(scope, buf, aa.getIndex).map(bind(scope, buf, _))
         _    <- guardArrayAccess(scope, buf, aa.getExpression, idx)
         comp <- JavaTyper.typer(jcType(aa))
-      } yield p.Expr.Index(arr, idx, comp)
+        e <- sharedElement(arr.tpe) match {
+          case Some(s) => asSelect(p.Expr.Alias(arr)).map(a => p.Expr.Alias(slotRead(scope, buf, a, idx, s)))
+          case None    => p.Expr.Index(arr, idx, comp).success
+        }
+      } yield e
     case u: UnaryTree => unary(scope, buf, u)
     case b: BinaryTree if b.getKind == Tree.Kind.CONDITIONAL_AND || b.getKind == Tree.Kind.CONDITIONAL_OR =>
       val isAnd = b.getKind == Tree.Kind.CONDITIONAL_AND
@@ -753,9 +801,12 @@ object TreeRemapper {
               asSelect(p.Expr.Alias(slot)).flatMap { sel =>
                 inits.zipWithIndex
                   .traverse_ { (init, i) =>
-                    mapExpr(scope, buf, init).map { e =>
-                      buf += p.Stmt.Update(sel, p.Term.IntS32Const(i), coerce(scope, buf, bind(scope, buf, e), comp))
-                      ()
+                    mapExpr(scope, buf, init).flatMap { e =>
+                      val value = bind(scope, buf, e)
+                      requireShared(init, comp, value).map { _ =>
+                        buf += p.Stmt.Update(sel, p.Term.IntS32Const(i), coerce(scope, buf, value, comp))
+                        ()
+                      }
                     }
                   }
                   .map(_ => p.Expr.Alias(slot))
@@ -862,23 +913,30 @@ object TreeRemapper {
 
   private def ternary(scope: Scope, buf: mutable.ListBuffer[p.Stmt], c: ConditionalExpressionTree): Result[p.Expr] =
     for {
-      cond <- mapExpr(scope, buf, c.getCondition).map(bind(scope, buf, _))
-      tpe  <- JavaTyper.typer(jcType(c))
-      result  = scope.fresh(tpe)
-      _       = buf += p.Stmt.Var(result, None, isMutable = true)
+      cond     <- mapExpr(scope, buf, c.getCondition).map(bind(scope, buf, _))
+      declared <- JavaTyper.typer(jcType(c))
       thenBuf = mutable.ListBuffer.empty[p.Stmt]
       tThen <- mapExpr(scope, thenBuf, c.getTrueExpression).map(bind(scope, thenBuf, _))
-      _       = thenBuf += p.Stmt.Mut(selectTerm(Nil, result), p.Expr.Alias(coerce(scope, thenBuf, tThen, tpe)))
       elseBuf = mutable.ListBuffer.empty[p.Stmt]
       tElse <- mapExpr(scope, elseBuf, c.getFalseExpression).map(bind(scope, elseBuf, _))
-      _ = elseBuf += p.Stmt.Mut(selectTerm(Nil, result), p.Expr.Alias(coerce(scope, elseBuf, tElse, tpe)))
-      _ = buf += p.Stmt.Cond(cond, thenBuf.toList, elseBuf.toList)
+      tpe = (tThen.tpe, tElse.tpe) match {
+        case (a @ p.Type.Ptr(p.Type.Struct(_, _), p.Type.Space.Global), b)
+            if a == b && jcType(c).getKind == TypeKind.DECLARED =>
+          a
+        case _ => declared
+      }
+      result = scope.fresh(tpe)
+      _      = buf += p.Stmt.Var(result, None, isMutable = true)
+      _      = thenBuf += p.Stmt.Mut(selectTerm(Nil, result), p.Expr.Alias(coerce(scope, thenBuf, tThen, tpe)))
+      _      = elseBuf += p.Stmt.Mut(selectTerm(Nil, result), p.Expr.Alias(coerce(scope, elseBuf, tElse, tpe)))
+      _      = buf += p.Stmt.Cond(cond, thenBuf.toList, elseBuf.toList)
     } yield selectExpr(Nil, result)
 
   private def assign(scope: Scope, buf: mutable.ListBuffer[p.Stmt], a: AssignmentTree): Result[p.Expr] =
     for {
       lv  <- lvalue(scope, buf, a.getVariable)
       rhs <- mapExpr(scope, buf, a.getExpression).map(bind(scope, buf, _))
+      _   <- requireShared(a.getVariable, lv.tpe, rhs)
       _ <- (lv.tpe, rhs.tpe) match {
         case (l: p.Type.Struct, r: p.Type.Struct) if l != r =>
           s"Cannot assign a ${r.repr} to a ${l.repr}: an object here is stored by value".fail
@@ -1001,7 +1059,11 @@ object TreeRemapper {
       comp: p.Type,
       space: p.Type.Space,
       len: p.Term
-  ): Result[p.Term] = zeroOf(comp).flatMap { zero =>
+  ): Result[p.Term] = (comp match {
+    case p.Type.Ptr(s @ p.Type.Struct(_, _), p.Type.Space.Global) =>
+      s"Cannot allocate an array of ${s.repr} on the device: its elements are shared references".fail
+    case _ => zeroOf(comp)
+  }).flatMap { zero =>
     val slot                   = scope.fresh(p.Type.Ptr(comp, space))
     val slotSel: p.Term.Select = p.Term.Select(slot, Nil, slot.tpe)
     buf += p.Stmt.Var(slot, Some(p.Expr.Alloc(comp, len, space, p.Region.Opaque)))
@@ -1210,8 +1272,11 @@ object TreeRemapper {
                 p.Expr.Invoke(
                   p.Type.FnRef(p.Sym(fullName(impl))),
                   receiverTpeArgs,
-                  recv.map(byReference(scope, buf, _)),
-                  args.map(byReference(scope, buf, _)) ++ ls ++ ss,
+                  recv.map(r => byReference(scope, buf, referencedObject(r))),
+                  args
+                    .zip(impl.asType.getParameterTypes.asScala.toList)
+                    .map((a, t) => if (t.getKind == TypeKind.DECLARED) referencedObject(a) else a)
+                    .map(byReference(scope, buf, _)) ++ ls ++ ss,
                   rtn
                 )
               )
@@ -1755,8 +1820,9 @@ object TreeRemapper {
       case par: ParenthesizedTree => callArg(scope, buf, par.getExpression)
       case aa: ArrayAccessTree =>
         JavaTyper.typer(jcType(aa)).flatMap {
-          case p.Type.Struct(_, _) => selectPath(scope, buf, aa).map(p.Expr.Alias(_))
-          case _                   => mapExpr(scope, buf, a)
+          case p.Type.Struct(_, _) if !sharedArray(aa.getExpression) =>
+            selectPath(scope, buf, aa).map(p.Expr.Alias(_))
+          case _ => mapExpr(scope, buf, a)
         }
       case _ => mapExpr(scope, buf, a)
     }
@@ -1765,7 +1831,7 @@ object TreeRemapper {
   private def objectElementArg(a: ExpressionTree): Boolean = a match {
     case par: ParenthesizedTree => objectElementArg(par.getExpression)
     case aa: ArrayAccessTree =>
-      JavaTyper.typer(jcType(aa)).exists {
+      !sharedArray(aa.getExpression) && JavaTyper.typer(jcType(aa)).exists {
         case p.Type.Struct(_, _) => true
         case _                   => false
       }
@@ -1843,12 +1909,13 @@ object TreeRemapper {
       scope: Scope,
       buf: mutable.ListBuffer[p.Stmt],
       sym: JSymbol.MethodSymbol,
-      recv: Option[p.Term],
+      receiver: Option[p.Term],
       args: List[p.Term],
       argLengths: List[Option[p.Term]],
       rtn: p.Type,
       virtual: Boolean
-  ): Result[p.Expr] =
+  ): Result[p.Expr] = {
+    val recv = receiver.map(referencedObject)
     if (recv.isEmpty && isBytecodeCallee(scope.deps, sym))
       bytecodeCall(scope.deps, sym, args.map(byReference(scope, buf, _)), rtn).success
     else if (sym.name.toString == "<init>")
@@ -1898,6 +1965,7 @@ object TreeRemapper {
             p.Expr.Invoke(p.Type.FnRef(p.Sym(fullName(sym))), receiverTpeArgs, passed, passedA ++ ls ++ ss, rtn)
           )
       }
+  }
 
   private def mapStmt(scope: Scope, buf: mutable.ListBuffer[p.Stmt], t: StatementTree): Result[Unit] = t match {
     case b: BlockTree => b.getStatements.asScala.toList.traverse_(mapStmt(scope, buf, _))

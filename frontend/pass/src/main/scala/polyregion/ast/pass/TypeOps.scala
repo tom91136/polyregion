@@ -1,5 +1,6 @@
 package polyregion.ast.pass
 
+import polyregion.ast.CellPointer
 import polyregion.ast.PolyAST as p
 
 private[pass] object TypeOps {
@@ -67,6 +68,7 @@ private[pass] object TypeOps {
   }
 
   def pathType(defs: Map[p.Sym, p.StructDef], root: p.Type, steps: List[p.PathStep]): p.Type = steps.foldLeft(root) {
+    case (current, CellPointer.Marker)      => current
     case (current, p.PathStep.Field(field)) => fieldType(defs, current, field)
     case (p.Type.Ptr(component, _), p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => component
     case (p.Type.Arr(component, _, _), p.PathStep.Index(_) | p.PathStep.IndexDyn(_))                 => component

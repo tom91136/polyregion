@@ -131,6 +131,7 @@ object Verify {
                 case other =>
                   (acc ~ s"IndexDyn step on non-indexable type ${other.repr} in `$termRepr`", other)
               }
+            case CellPointer.Marker => (acc, currTpe)
             case p.PathStep.Field(name) =>
               currTpe match {
                 case s @ p.Type.Struct(sym, args) =>

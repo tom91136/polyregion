@@ -175,6 +175,21 @@ class TwinSuite extends munit.FunSuite {
       }
     }
 
+    test(s"[$label] one mutable element held by two slots is one cell") {
+      withContext(label, device) { ctx =>
+        val shared = Cell(1.0)
+        val cells  = mutable.ListBuffer(shared, shared)
+        val out    = Buffer.ofDim[Double](1)
+        launch(ctx) {
+          shared.v = 5.0
+          out(0) = cells(1).v
+        }
+        assertEquals(out(0), 5.0)
+        assert(cells(0) eq cells(1))
+        assertEquals(shared.v, 5.0)
+      }
+    }
+
     test(s"[$label] a buffer captured on its own and inside a case class is one buffer") {
       withContext(label, device) { ctx =>
         val points = Buffer.ofDim[Double](4)

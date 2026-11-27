@@ -18,6 +18,29 @@ class VerifySuite extends munit.FunSuite {
     assert(errs.forall(_._2.isEmpty), s"expected no errors, got: $errs")
   }
 
+  test("a cell marker keeps the slot pointer type") {
+    val cell: p.Type.Struct   = p.Type.Struct(sym("Cell"), Nil)
+    val ptr                   = p.Type.Ptr(cell, p.Type.Space.Global)
+    val slots                 = arg("slots", p.Type.Ptr(ptr, p.Type.Space.Global))
+    val marked: p.Term.Select = CellPointer(selectT(slots.named), p.Term.IntS32Const(0), cell)
+    val field: p.Term.Select = p.Term.Select(
+      slots.named,
+      marked.steps ::: List(p.PathStep.Deref, p.PathStep.Field("x")),
+      p.Type.IntS32
+    )
+    val e = entry(
+      args = List(slots),
+      body = List(
+        p.Stmt.Var(named("q", ptr), Some(p.Expr.Alias(marked))),
+        p.Stmt.Mut(field, p.Expr.Alias(p.Term.IntS32Const(1))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val defs = List(p.StructDef(cell.name, Nil, List(named("x")), Nil))
+    val errs = Verify(program(e, Nil, defs), NoopLog, verifyFunction = true)
+    assert(errs.forall(_._2.isEmpty), s"expected no errors, got: $errs")
+  }
+
   test("handler source identity is non-empty") {
     val invalid = p.Handler(Some(p.ExceptionKind(p.Type.IntS32, "  ")), None, Nil)
     val errs    = errors(List(p.Stmt.Try(Nil, List(invalid), Nil)))

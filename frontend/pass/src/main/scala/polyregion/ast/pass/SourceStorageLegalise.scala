@@ -67,6 +67,7 @@ final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean 
     def lvalueSpace(select: p.Term.Select, indexed: Boolean): p.Type.Space = {
       val (selected, space) = select.steps
         .foldLeft(select.root.tpe -> (p.Type.Space.Private: p.Type.Space)) {
+          case (at, CellPointer.Marker) => at
           case ((current, space), p.PathStep.Field(field)) =>
             val (owner, ownerSpace) = current match {
               case p.Type.Ptr(component, value) => component -> value

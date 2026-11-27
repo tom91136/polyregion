@@ -893,6 +893,7 @@ private[pass] object AddressRefinement {
       def member(tpe: p.Type, name: String): Option[p.Type] =
         structOf(tpe).flatMap(members.get).flatMap(_.get(name))
       def advance(tpe: p.Type, step: p.PathStep): p.Type = step match {
+        case CellPointer.Marker => tpe
         case p.PathStep.Field(name) =>
           baseByField
             .get(name)
@@ -1082,6 +1083,7 @@ private[pass] object AddressRefinement {
             val crossesStoredPointer = !isPtr(root.tpe) && steps
               .dropRight(1)
               .scanLeft(root.tpe) {
+                case (current, CellPointer.Marker) => current
                 case (p.Type.Struct(symbol, _), p.PathStep.Field(name)) =>
                   members.get(symbol).flatMap(_.get(name)).getOrElse(p.Type.Nothing)
                 case (p.Type.Arr(component, _, _), p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => component
@@ -1479,6 +1481,7 @@ private[pass] object AddressRefinement {
       case other                       => other
     }
     def stepType(current: p.Type, step: p.PathStep): p.Type = step match {
+      case CellPointer.Marker => current
       case p.PathStep.Field(name) =>
         pointee(current) match {
           case p.Type.Struct(symbol, _) => members.get(symbol).flatMap(_.get(name)).getOrElse(p.Type.Nothing)

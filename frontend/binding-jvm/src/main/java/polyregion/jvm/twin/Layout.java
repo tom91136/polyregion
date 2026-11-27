@@ -116,6 +116,9 @@ public final class Layout {
 
   public final Field[] fields;
 
+  /** Whether object elements of this layout are staged as individually addressable cells. */
+  public final boolean needsCells;
+
   public Layout(
       String name,
       String className,
@@ -124,6 +127,18 @@ public final class Layout {
       int tagOffset,
       int tag,
       Field[] fields) {
+    this(name, className, size, alignment, tagOffset, tag, fields, false);
+  }
+
+  public Layout(
+      String name,
+      String className,
+      int size,
+      int alignment,
+      int tagOffset,
+      int tag,
+      Field[] fields,
+      boolean needsCells) {
     this.name = Objects.requireNonNull(name);
     this.className = Objects.requireNonNull(className);
     this.size = size;
@@ -131,6 +146,7 @@ public final class Layout {
     this.tagOffset = tagOffset;
     this.tag = tag;
     this.fields = fields.clone();
+    this.needsCells = needsCells;
   }
 
   public Field field(String name) {
@@ -143,7 +159,7 @@ public final class Layout {
     return "Layout{" + name + ", size=" + size + ", fields=" + java.util.Arrays.toString(fields) + "}";
   }
 
-  private static final String VERSION = "TL2";
+  private static final String VERSION = "TL3";
 
   private static String escape(String s) {
     StringBuilder b = new StringBuilder(s.length());
@@ -178,12 +194,12 @@ public final class Layout {
     }
   }
 
-  /** {@code name:className:size:alignment:tagOffset:tag:member,member,...} with {@code member = name@offset:size:kind:descriptor:element:flags}, flags being {@code r} for a read-only field and {@code w} for a pointer field the native read-back may copy through. */
+  /** {@code name:className:size:alignment:tagOffset:tag:cells:member,member,...} with {@code member = name@offset:size:kind:descriptor:element:flags}, flags being {@code r} for a read-only field and {@code w} for a pointer field the native read-back may copy through; {@code cells} is {@code c} when object elements use cells. */
   public String encode() {
     StringBuilder b = new StringBuilder();
     b.append(escape(name)).append(':').append(escape(className)).append(':');
     b.append(size).append(':').append(alignment).append(':');
-    b.append(tagOffset).append(':').append(tag).append(':');
+    b.append(tagOffset).append(':').append(tag).append(':').append(needsCells ? "c" : "").append(':');
     for (int i = 0; i < fields.length; i++) {
       Field f = fields[i];
       if (i > 0) b.append(',');
@@ -202,11 +218,11 @@ public final class Layout {
   }
 
   public static Layout decode(String text) {
-    String[] head = text.split(":", 7);
-    if (head.length != 7) throw new TwinException("Malformed layout `" + text + "`");
+    String[] head = text.split(":", 8);
+    if (head.length != 8) throw new TwinException("Malformed layout `" + text + "`");
     List<Field> fields = new ArrayList<>();
-    if (!head[6].isEmpty())
-      for (String member : head[6].split(",")) {
+    if (!head[7].isEmpty())
+      for (String member : head[7].split(",")) {
         int at = member.indexOf('@');
         if (at < 0) throw new TwinException("Malformed layout member `" + member + "`");
         String[] rest = member.substring(at + 1).split(":", 6);
@@ -230,7 +246,8 @@ public final class Layout {
         parseInt(head[3], 10),
         parseInt(head[4], 10),
         parseInt(head[5], 10),
-        fields.toArray(new Field[0]));
+        fields.toArray(new Field[0]),
+        head[6].equals("c"));
   }
 
   public static Map<String, Layout> decodeAll(String text) {

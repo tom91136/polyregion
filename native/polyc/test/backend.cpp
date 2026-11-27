@@ -135,6 +135,39 @@ TEST_CASE("LLVM stores a proven private pointer in a generic pointer binding", "
   REQUIRE(compiled.binary);
 }
 
+TEST_CASE("backends follow a cell marker without a member lookup", "[backend][pointer]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Sym cellName({"Cell"});
+  const auto cell = Type::Struct(cellName, {}).widen();
+  const StructDef cellDef(cellName, {}, {Named("x", Type::IntS32())}, {}, false);
+  const auto pointer = Type::Ptr(cell, TypeSpace::Global()).widen();
+  const Named slots("slots", Type::Ptr(pointer, TypeSpace::Global())), q("q", pointer);
+  const auto marked = [&](const int32_t i, std::vector<PathStep::Any> tail, const Type::Any &tpe) {
+    std::vector<PathStep::Any> steps{PathStep::IndexDyn(Term::IntS32Const(i)), PathStep::Field(polyregion::conventions::CellSlotField)};
+    steps.insert(steps.end(), tail.begin(), tail.end());
+    return Term::Select(slots, steps, tpe);
+  };
+  const Function entry =
+      mkFn("kernel", {Arg(slots, {})}, Type::Unit0(),
+           {Var(q, Expr::Alias(marked(0, {}, pointer)).widen(), false).widen(),
+            Mut(marked(1, {PathStep::Deref(), PathStep::Field("x")}, Type::IntS32()), Expr::Alias(Term::IntS32Const(1)).widen()).widen(),
+            Mut(marked(1, {}, pointer), Expr::Alias(selectNamed(q)).widen()).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {cellDef}, PassPhase::Initial(), {});
+
+  for (const auto &[target, arch] : std::vector<std::pair<Target, std::string>>{
+           {Target::Object_LLVM_HOST, "native"}, {Target::Object_LLVM_NVPTX64, "sm_89"}, {Target::Source_C_OpenCL1_1, ""}}) {
+    INFO(static_cast<int>(target));
+    const auto compiled = polyregion::compiler::compile(program, {target, arch}, OptLevel::O0);
+    INFO(repr(compiled));
+    REQUIRE(compiled.binary);
+    if (target == Target::Source_C_OpenCL1_1)
+      CHECK_FALSE(std::string(compiled.binary->begin(), compiled.binary->end()) ^ contains_slice("cell"));
+  }
+}
+
 TEST_CASE("LLVM lowers aggregate atomic exchange through an integer of the same width", "[backend][atomic]") {
   polyregion::compiler::initialise();
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));

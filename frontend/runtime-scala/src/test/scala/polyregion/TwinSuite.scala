@@ -167,6 +167,42 @@ object TwinSuite {
     Field("inner", "", Kind.STRUCT, 0, 8, "Good")
   )
 
+  val cellInnerLayout: Layout =
+    Layout(
+      "CellInner",
+      classOf[Inner].getName,
+      16,
+      8,
+      -1,
+      -1,
+      Array(prim("a", 0, 4, "F"), prim("b", 8, 8, "D")),
+      needsCells = true
+    )
+  val cellNodeLayout: Layout =
+    Layout(
+      "CellNode",
+      classOf[Node].getName,
+      8,
+      8,
+      -1,
+      -1,
+      Array(ref("children", 0, "CellNode")),
+      needsCells = true
+    )
+  val immutableGoodLayout: Layout =
+    Layout(
+      "Good",
+      classOf[Good].getName,
+      8,
+      8,
+      -1,
+      -1,
+      Array(
+        Field("x", "I", Kind.PRIM, 0, 4, "", true),
+        Field("y", "I", Kind.PRIM, 4, 4, "", true)
+      )
+    )
+
   val all: List[Layout] = List(primsLayout, innerLayout, outerLayout, holderLayout, gridLayout, taggedLayout)
 }
 
@@ -427,6 +463,101 @@ class TwinSuite extends munit.FunSuite {
       }
     }
 
+    test(s"[${row.label}] cell staging keeps one host instance for the same object in two slots") {
+      withRow(row) { fx =>
+        val shared = Inner(1f, 2.0)
+        val cells  = Array(shared, shared)
+        val m      = Marshal(fx.queue, twins(List(cellInnerLayout)))
+        try {
+          val base = m.array(cells)
+          assertEquals(m.pointerOf(cells(0), 0L), m.pointerOf(cells(1), 0L))
+          val cell = m.pointerOf(shared, 0L)
+          assert(cell != 0L && cell != base)
+          fx.poke(cell, 0, _.putFloat(0, 9f), 4)
+          m.settle()
+          assertEquals(shared.a, 9f)
+          assert(cells(0) eq cells(1))
+          assert(cells(0) eq shared)
+        } finally m.close()
+      }
+    }
+
+    test(s"[${row.label}] cell staging closes a cycle through an array") {
+      withRow(row) { fx =>
+        val n = Node(null)
+        n.children = Array(n)
+        val m = Marshal(fx.queue, twins(List(cellNodeLayout)))
+        try {
+          assert(m.instance(n) != 0L)
+          m.settle()
+          assert(n.children(0) eq n)
+        } finally m.close()
+      }
+    }
+
+    test(s"[${row.label}] a slot reassignment leaves a surviving alias on its original cell") {
+      withRow(row) { fx =>
+        val a     = Inner(1f, 2.0)
+        val b     = Inner(3f, 4.0)
+        val cells = Array(a, b)
+        val m     = Marshal(fx.queue, twins(List(cellInnerLayout)))
+        try {
+          val slots = m.array(cells)
+          val pa    = m.pointerOf(a, 0L)
+          val pb    = m.pointerOf(b, 0L)
+          assert(pa != pb)
+          fx.poke(slots, 0, _.putLong(0, pb), 8)
+          fx.poke(pa, 0, _.putFloat(0, 77f), 4)
+          m.settle()
+          assert(cells(0) eq b)
+          assert(cells(1) eq b)
+          assertEquals(a.a, 77f)
+        } finally m.close()
+      }
+    }
+
+    test(s"[${row.label}] a capture staged before the array keeps its identity on readback") {
+      withRow(row) { fx =>
+        val a     = Inner(1f, 2.0)
+        val cells = Array(a)
+        val m     = Marshal(fx.queue, twins(List(cellInnerLayout)))
+        try {
+          val captured = m.instance(a)
+          val slots    = m.array(cells)
+          assert(slots != captured)
+          fx.poke(captured, 0, _.putFloat(0, 33f), 4)
+          m.settle()
+          assertEquals(a.a, 33f)
+          assert(cells(0) eq a)
+        } finally m.close()
+      }
+    }
+
+    test(s"[${row.label}] mutable objects in an array of another element type are rejected") {
+      withRow(row) { fx =>
+        val m = Marshal(fx.queue, twins(List(cellInnerLayout)))
+        try {
+          val e = intercept[TwinException](m.array(Array[AnyRef](Inner(1f, 2.0))))
+          assert(e.getMessage.contains("exactly its element type"), e.getMessage)
+        } finally m.close()
+      }
+    }
+
+    test(s"[${row.label}] an immutable element stays packed at its declared layout") {
+      withRow(row) { fx =>
+        val good  = Good(11, 22)
+        val items = Array[AnyRef](good)
+        val m     = Marshal(fx.queue, twins(List(immutableGoodLayout)))
+        try {
+          val base = m.array(items)
+          assertEquals(immutableGoodLayout.size, 8)
+          assertEquals(m.pointerOf(good, 0L), base)
+          val img = fx.device(base, 8)
+          assertEquals((img.getInt(0), img.getInt(4)), (11, 22))
+        } finally m.close()
+      }
+    }
+
     test(s"[${row.label}] an inline object reached through two parents is rejected") {
       withRow(row) { fx =>
         val shared = Inner(1f, 2.0)
@@ -558,8 +689,9 @@ class TwinSuite extends munit.FunSuite {
   }
 
   test("corrupt layout text fails with a twin exception") {
-    List("TL2~a:b:4:4:-1:-1:x@0:4:p:I:%0", "TL2~a:b:4:4:-1:-1:x:4:p:I:", "TL2~a:b:4:4:-1:-1:x@0:4::I:").foreach { text =>
-      intercept[TwinException](Layout.decodeAll(text))
+    List("TL3~a:b:4:4:-1:-1::x@0:4:p:I:%0", "TL3~a:b:4:4:-1:-1::x:4:p:I:", "TL3~a:b:4:4:-1:-1::x@0:4::I:").foreach {
+      text =>
+        intercept[TwinException](Layout.decodeAll(text))
     }
   }
 

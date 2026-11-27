@@ -4,11 +4,6 @@ import polyregion.ast.{PolyAST as p, *}
 
 object CellCanonicalise {
 
-  private def isCell(s: p.PathStep): Boolean = s match {
-    case p.PathStep.Field(name) => name == CellPointer.SlotField
-    case _                      => false
-  }
-
   def receivers(program: p.Program): p.Program =
     program.copy(entry = program.entry.map(receivers), functions = program.functions.map(receivers))
 
@@ -33,7 +28,7 @@ object CellCanonicalise {
     case ivk: p.Expr.Invoke =>
       ivk.receiver match {
         case Some(sel @ p.Term.Select(_, steps, tpe))
-            if steps.lastOption.exists(isCell) && tpe.isInstanceOf[p.Type.Ptr] =>
+            if steps.lastOption.contains(CellPointer.Marker) && tpe.isInstanceOf[p.Type.Ptr] =>
           val ptr = fresh(tpe)
           val pre = p.Stmt.Var(ptr, Some(p.Expr.Alias(sel)), false) :: Nil
           (pre, ivk.copy(receiver = Some(p.Term.Select(ptr, Nil, tpe))))

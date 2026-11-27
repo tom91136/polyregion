@@ -1,7 +1,7 @@
 package polyregion.scalalang
 
 import cats.syntax.all.*
-import polyregion.ast.pass.Devirtualise
+import polyregion.ast.pass.{CellReferences, Devirtualise}
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.javalang.TwinEmitter
@@ -243,9 +243,10 @@ object compiletime {
       val mutableNames = host.declaredFields.filter(_.flags.is(q.Flags.Mutable)).map(_.name).toSet
       val info         = StructInfo(sdef, widened, HostInfo(binaryName(host), mutableNames))
       info.sdef.members.flatMap {
-        case p.Named(member, p.Type.Struct(name, _), _)           => descend(name, member)
-        case p.Named(_, p.Type.Ptr(p.Type.Struct(name, _), _), _) => descendArrayElement(name)
-        case _                                                    => Nil
+        case p.Named(member, p.Type.Struct(name, _), _)                          => descend(name, member)
+        case p.Named(_, p.Type.Ptr(p.Type.Struct(name, _), _), _)                => descendArrayElement(name)
+        case p.Named(_, p.Type.Ptr(p.Type.Ptr(p.Type.Struct(name, _), _), _), _) => descendArrayElement(name)
+        case _                                                                   => Nil
       } ::: candidates ::: List(sdef.name -> info)
     }
     captures.flatMap {
@@ -680,6 +681,7 @@ object compiletime {
                       case p.Named(n, p.Type.Ptr(_, _), _) => n == field
                       case _                               => false
                     }
+                    val sharedElements = CellReferences.sharedElements(configDefs)
                     val layouts = configDefs.flatMap { sd =>
                       layouts0.get(sd.name).map { l =>
                         StructLayouts.of(
@@ -690,7 +692,8 @@ object compiletime {
                           nameOf = _.fqcn,
                           descriptors = field => descriptorsByName.getOrElse((sd.name, field), ""),
                           readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field)),
-                          readbackWritable = field => kernelWrites(sd, field)
+                          readbackWritable = field => kernelWrites(sd, field),
+                          needsCells = sharedElements(sd.name)
                         )
                       }
                     }

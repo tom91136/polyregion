@@ -3,6 +3,7 @@ package polyregion.javalang
 import cats.syntax.all.*
 import com.sun.tools.javac.code.Flags
 import com.sun.tools.javac.code.Symbol as JSymbol
+import polyregion.ast.pass.CellEligibility
 import polyregion.ast.{PolyAST as p, *}
 
 import javax.lang.model.`type`.{ArrayType, DeclaredType, TypeKind, TypeMirror}
@@ -109,6 +110,44 @@ object JavaTyper {
   def structFields(elem: TypeElement): List[(String, TypeMirror)] =
     structFieldElements(elem).map(f => f.getSimpleName.toString -> f.asType)
 
+  // the class a field of this type holds by value, which enums and boxes are not
+  private def heldByValue(m: TypeMirror): Option[TypeElement] = m match {
+    case d: DeclaredType if !reflectedArray(d) && typer(d).exists {
+          case p.Type.Struct(_, _) => true; case _ => false
+        } =>
+      Some(d.asElement).collect { case e: TypeElement => e }
+    case _ => None
+  }
+
+  def needsCells(elem: TypeElement): Boolean = {
+    def reach(e: TypeElement, seen: Map[p.Sym, TypeElement]): Map[p.Sym, TypeElement] = {
+      val name = p.Sym(structName(e))
+      if (seen.contains(name)) seen
+      else
+        structFields(e)
+          .flatMap((_, m) => heldByValue(m))
+          .foldLeft(seen.updated(name, e))((acc, c) => reach(c, acc))
+    }
+    val classes = reach(elem, Map.empty)
+    val defs = classes.map { (name, e) =>
+      val members = structFields(e).map { (field, m) =>
+        p.Named(field, heldByValue(m).fold(p.Type.Nothing)(c => p.Type.Struct(p.Sym(structName(c)), Nil)))
+      }
+      name -> p.StructDef(name, Nil, members, Nil)
+    }
+    val mutable = classes.toSet.flatMap { (name, e) =>
+      structFieldElements(e)
+        .filterNot(_.getModifiers.contains(Modifier.FINAL))
+        .map(f => name -> f.getSimpleName.toString)
+    }
+    CellEligibility.needsCells(p.Type.Struct(p.Sym(structName(elem)), Nil), defs, mutable)
+  }
+
+  // objects an array holds are shared by reference when they can be written, so its slots point at them
+  private def element(m: TypeMirror): Result[p.Type] = typer(m).map { t =>
+    if (heldByValue(m).exists(needsCells)) p.Type.Ptr(t, p.Type.Space.Global) else t
+  }
+
   def outerRefOf(sym: JSymbol): Option[(String, String)] = sym match {
     case f: JSymbol.VarSymbol if !f.isStatic && (f.flags() & Flags.SYNTHETIC) != 0 =>
       f.owner match {
@@ -157,7 +196,7 @@ object JavaTyper {
     case TypeKind.NULL    => p.Type.Nothing.success
     case TypeKind.ARRAY =>
       m match {
-        case array: ArrayType => typer(array.getComponentType).map(p.Type.Ptr(_, p.Type.Space.Global))
+        case array: ArrayType => element(array.getComponentType).map(p.Type.Ptr(_, p.Type.Space.Global))
         case _                => unlowerable(m)
       }
     case TypeKind.DECLARED =>
