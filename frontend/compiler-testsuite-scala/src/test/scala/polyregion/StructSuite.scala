@@ -215,8 +215,6 @@ class StructSuite extends BaseSuite {
   private def snapshot(bag: ListBuffer[RC], originals: List[RC]): (List[Int], List[Int], List[Int]) =
     (bag.map(_.x).toList, bag.toList.map(e => originals.indexWhere(_ eq e)), originals.map(_.x))
 
-  // runs the body on the device and on the JDK over separate collections, then compares the result, the values
-  // behind every slot, which original object every slot holds, and what the original objects ended up as
   private inline def testElements(inline name: String)(inline body: ListBuffer[RC] => Int) =
     if (Toggles.StructSuite) {
       test(name) {
@@ -430,8 +428,8 @@ class StructSuite extends BaseSuite {
         varWrite(bag(0), bag(1))
         ()
       }
-    """)
-    assert(errors.nonEmpty, errors.toString)
+    """).map(_.message)
+    assert(errors.exists(_.contains("SeqLiteral")), errors.toString)
   }
 
   test("storing-a-new-object-into-an-element-slot-is-refused") {
@@ -459,6 +457,29 @@ class StructSuite extends BaseSuite {
   case class NestedResult(inner: Float3, tag: Int)
 
   testExpr("nested-result-holder")(NestedResult(Float3(1, 2, 3), 7))
+
+  testExpr("fresh-mutable-return")(RC(37))
+
+  testExpr("fresh-mutable-return-from-local") {
+    val c = RC(37)
+    c
+  }
+
+  test("returning-a-fresh-object-through-a-shared-reference-is-refused") {
+    val errors = typeCheckErrors("""
+      import polyregion.scalalang.*
+      import polyregion.scalalang.blocking.Host
+      import polyregion.StructSuiteElements.*
+      val out = scala.collection.mutable.ListBuffer.tabulate[RC](1)(_ => RC(0))
+      compiletime.offload0(Host.context, _ => ()) {
+        out(0) = id(RC(3))
+      }
+    """).map(_.message)
+    assert(
+      errors.exists(_.contains("unsupported return of a new object where a shared object may be returned")),
+      errors.toString
+    )
+  }
 
 }
 

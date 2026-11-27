@@ -364,6 +364,12 @@ public class StructTest extends BaseSuite {
   }
 
   @Test
+  public void refusesEvaluationOrderThatReassignsAPackedElement() {
+    Fixed[] fs = {new Fixed(2), new Fixed(3)};
+    assertRejected("an object element followed by a call argument", () -> plus(fs[0], reassignFixed(fs)));
+  }
+
+  @Test
   public void keepsElementIdentityOnReadBack() {
     Point a = new Point(1, 2);
     Point b = new Point(3, 4);

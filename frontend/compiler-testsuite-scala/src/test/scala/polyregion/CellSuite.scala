@@ -76,12 +76,15 @@ class CellSuite extends munit.FunSuite {
       withContext(label, device) { ctx =>
         val items     = mutable.ListBuffer(Counter(1), Counter(2))
         val originals = items.toList
+        val out       = Buffer.ofDim[Int](1)
         launch(ctx) {
           val a = items(0)
           items(0) = items(1)
           a.n += 10
+          out(0) = a.n
           items(0).n += 1
         }
+        assertEquals(out(0), 11)
         assertSameElements(items, List(originals(1), originals(1)))
         assertEquals(originals.map(_.n), List(11, 3))
       }
