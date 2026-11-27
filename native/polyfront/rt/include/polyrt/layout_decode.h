@@ -59,7 +59,8 @@ inline size_t componentBytes(const std::string &descriptor) {
 
 inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &text) {
   const auto parts = split(text, '~');
-  if (parts.empty() || parts[0] != "TL2") throw std::runtime_error("unsupported layout text for marshalled launch");
+  const bool cells = !parts.empty() && parts[0] == "TL3";
+  if (parts.empty() || (!cells && parts[0] != "TL2")) throw std::runtime_error("unsupported layout text for marshalled launch");
   std::vector<std::unique_ptr<DecodedLayout>> decoded;
   for (const auto &[code, bytes] : {std::pair{'Z', 1}, std::pair{'B', 1}, std::pair{'C', 2}, std::pair{'S', 2}, std::pair{'I', 4},
                                     std::pair{'F', 4}, std::pair{'J', 8}, std::pair{'D', 8}}) {
@@ -73,11 +74,12 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
   }
   for (size_t i = 1; i < parts.size(); ++i) {
     if (parts[i].empty()) continue;
-    const auto head = split(parts[i], ':', 7);
-    if (head.size() != 7) throw std::runtime_error("malformed layout record");
+    const auto head = split(parts[i], ':', cells ? 8 : 7);
+    if (head.size() != (cells ? 8u : 7u)) throw std::runtime_error("malformed layout record");
+    const bool needsCells = cells && head[6].find('c') != std::string::npos;
     auto layout = std::make_unique<DecodedLayout>();
     layout->name = unescape(head[0]);
-    const auto members = head[6].empty() ? std::vector<std::string>{} : split(head[6], ',');
+    const auto members = head[cells ? 7 : 6].empty() ? std::vector<std::string>{} : split(head[cells ? 7 : 6], ',');
     std::vector<std::vector<std::string>> parsed;
     parsed.reserve(members.size());
     for (const auto &member : members) {
@@ -95,8 +97,8 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
       const auto &fields = parsed[j];
       layout->members.push_back(runtime::AggregateMember{
           layout->names[j].c_str(), static_cast<size_t>(std::stoull(fields[0])), static_cast<size_t>(std::stoull(fields[1])),
-          layout->kinds[j] == 'a' ? 1u : 0u, layout->kinds[j] == 'a' ? componentBytes(layout->descriptors[j]) : 0u, nullptr,
-          fields[5].find('w') == std::string::npos && fields[5].find('r') != std::string::npos, nullptr});
+          layout->kinds[j] == 'a' ? (needsCells ? 2u : 1u) : 0u, layout->kinds[j] == 'a' ? componentBytes(layout->descriptors[j]) : 0u,
+          nullptr, fields[5].find('w') == std::string::npos && fields[5].find('r') != std::string::npos, nullptr});
     }
     layout->layout.name = layout->name.c_str();
     layout->layout.sizeInBytes = static_cast<size_t>(std::stoull(head[2]));
