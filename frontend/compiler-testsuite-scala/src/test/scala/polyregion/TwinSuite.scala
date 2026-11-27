@@ -76,7 +76,11 @@ class TwinSuite extends munit.FunSuite {
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)
-      finally ctx.close()
+      catch {
+        case e: rt.PolyregionRuntimeException
+            if e.getMessage.contains("does not accept any of the following binaries") =>
+          assume(false, s"$label device cannot run the compiled targets")
+      } finally ctx.close()
   }
 
   private inline def cases(label: String, device: Option[rt.DeviceInfo]): Unit = {
