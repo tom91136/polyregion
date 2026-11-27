@@ -680,7 +680,7 @@ object compiletime {
                       }
                     }
                     val arenaAbi =
-                      compilations.find(_._1 == config).exists(_._2.entryArgs.contains(p.Conventions.CaptureArg))
+                      compilations.find(_._1 == config).exists(_._2.entryArgs.contains(p.Conventions.ArenaRoot))
                     val captureLayout = layouts0.get(captureStructSym).map { raw =>
                       StructLayouts.of(captureStructDef, raw, nameOf = _.fqcn)
                     }
@@ -741,7 +741,7 @@ object compiletime {
                           }
                           val fnValues =
                             ByteBuffer
-                              .allocate(${ Expr(imageSize) })
+                              .allocateDirect(${ Expr(imageSize) })
                               .order(ByteOrder.nativeOrder)
                           ${
                             Expr.block(
@@ -749,10 +749,12 @@ object compiletime {
                               '{ () }
                             )
                           }
+                          val fnBytes = new Array[Byte](${ Expr(imageSize) })
+                          fnValues.duplicate().get(fnBytes)
                           if (sys.env.contains(Env.PolyregionDebug)) {
                             println("Dispatch tid=" + Thread.currentThread.getId)
                             println(s"fnTpeOrdinals=${fnTpeOrdinals.toList}")
-                            println(s"fnValues.array=0x${fnValues.array.map(byte => f"$byte%02x").mkString(" ")}")
+                            println(s"fnValues.array=0x${fnBytes.map(byte => f"$byte%02x").mkString(" ")}")
                           }
                           ${
                             if arenaAbi then
@@ -767,7 +769,7 @@ object compiletime {
                                     $moduleName,
                                     $fnName,
                                     arenaTpeOrdinals,
-                                    fnValues.array,
+                                    fnBytes,
                                     rt.Policy($dim),
                                     layoutText,
                                     ${ Expr(imageLayout.name) },
@@ -784,7 +786,7 @@ object compiletime {
                                     $moduleName,
                                     $fnName,
                                     fnTpeOrdinals,
-                                    fnValues.array,
+                                    fnBytes,
                                     rt.Policy($dim)
                                   )
                                 )

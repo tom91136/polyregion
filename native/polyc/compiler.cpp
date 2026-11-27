@@ -524,6 +524,13 @@ polyast::Program namespaceRemoteEntries(polyast::Program program,
 
 } // namespace
 
+namespace polyregion::compiler {
+std::string packageEntryPipeline(const compiletime::Target target, const std::string &arch, const std::optional<int> stackDepth,
+                                 const bool jvm) {
+  return ::packageEntryPipeline(target, arch, stackDepth, jvm);
+}
+} // namespace polyregion::compiler
+
 std::vector<int8_t> compiler::package::bitcodeToObject(const std::vector<int8_t> &bitcode, const compiletime::Target target,
                                                        const std::string &arch, const compiletime::OptLevel opt) {
   initialise();

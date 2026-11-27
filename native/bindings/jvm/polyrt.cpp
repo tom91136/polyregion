@@ -19,6 +19,7 @@
 #include "polyregion/enums.h"
 #include "polyregion/env_keys.h"
 #include "polyregion/types.h"
+#include "polyrt/layout_decode.h"
 #include "polyrt/mem.hpp"
 #include "polyrt/rt.h"
 #include "polyrt/sma_runtime.hpp"
@@ -38,115 +39,7 @@ static constexpr const char *EX = "polyregion/jvm/runtime/PolyregionRuntimeExcep
 
 static JavaVM *CurrentVM = nullptr;
 
-namespace {
-
-std::vector<std::string> splitLayoutText(const std::string &text, const char sep) {
-  std::vector<std::string> out;
-  size_t from = 0;
-  for (;;) {
-    const auto at = text.find(sep, from);
-    out.push_back(text.substr(from, at == std::string::npos ? at : at - from));
-    if (at == std::string::npos) break;
-    from = at + 1;
-  }
-  return out;
-}
-
-std::string unescapeLayoutText(const std::string &text) {
-  std::string out;
-  for (size_t i = 0; i < text.size(); ++i)
-    if (text[i] == '%' && i + 4 < text.size()) {
-      out.push_back(static_cast<char>(std::stoul(text.substr(i + 1, 4), nullptr, 16)));
-      i += 4;
-    } else out.push_back(text[i]);
-  return out;
-}
-
-struct DecodedLayout {
-  std::string name;
-  std::vector<std::string> names, descriptors, elements;
-  std::vector<char> kinds;
-  std::vector<runtime::AggregateMember> members;
-  runtime::TypeLayout layout{};
-};
-
-size_t componentBytes(const std::string &descriptor) {
-  if (descriptor.size() < 2 || descriptor[0] != '[') return 8;
-  switch (descriptor[1]) {
-    case 'Z':
-    case 'B': return 1;
-    case 'C':
-    case 'S': return 2;
-    case 'I':
-    case 'F': return 4;
-    default: return 8;
-  }
-}
-
-std::vector<std::unique_ptr<DecodedLayout>> decodeLayoutText(const std::string &text) {
-  const auto parts = splitLayoutText(text, '~');
-  if (parts.empty() || parts[0] != "TL2") throw std::runtime_error("unsupported layout text for marshalled launch");
-  std::vector<std::unique_ptr<DecodedLayout>> decoded;
-  for (const auto &[code, bytes] : {std::pair{'Z', 1}, std::pair{'B', 1}, std::pair{'C', 2}, std::pair{'S', 2}, std::pair{'I', 4},
-                                    std::pair{'F', 4}, std::pair{'J', 8}, std::pair{'D', 8}}) {
-    auto prim = std::make_unique<DecodedLayout>();
-    prim->name = std::string("#prim_") + code;
-    prim->layout.name = prim->name.c_str();
-    prim->layout.sizeInBytes = static_cast<size_t>(bytes);
-    prim->layout.alignmentInBytes = static_cast<size_t>(bytes);
-    prim->layout.attrs = runtime::LayoutAttrs::Primitive;
-    decoded.push_back(std::move(prim));
-  }
-  for (size_t i = 1; i < parts.size(); ++i) {
-    if (parts[i].empty()) continue;
-    const auto head = splitLayoutText(parts[i], ':');
-    if (head.size() != 7) throw std::runtime_error("malformed layout record");
-    auto layout = std::make_unique<DecodedLayout>();
-    layout->name = unescapeLayoutText(head[0]);
-    const auto members = head[6].empty() ? std::vector<std::string>{} : splitLayoutText(head[6], ',');
-    for (const auto &member : members) {
-      const auto at = member.find('@');
-      if (at == std::string::npos) throw std::runtime_error("malformed layout member");
-      const auto fields = splitLayoutText(member.substr(at + 1), ':');
-      if (fields.size() != 6 || fields[2].size() != 1) throw std::runtime_error("malformed layout member");
-      layout->names.push_back(unescapeLayoutText(member.substr(0, at)));
-      layout->kinds.push_back(fields[2][0]);
-      layout->descriptors.push_back(unescapeLayoutText(fields[3]));
-      layout->elements.push_back(unescapeLayoutText(fields[4]));
-      layout->members.push_back(runtime::AggregateMember{layout->names.back().c_str(), static_cast<size_t>(std::stoull(fields[0])),
-                                                         static_cast<size_t>(std::stoull(fields[1])), layout->kinds.back() == 'a' ? 1u : 0u,
-                                                         layout->kinds.back() == 'a' ? componentBytes(layout->descriptors.back()) : 0u,
-                                                         nullptr, fields[5].find('r') != std::string::npos, nullptr});
-    }
-    layout->layout.name = layout->name.c_str();
-    layout->layout.sizeInBytes = static_cast<size_t>(std::stoull(head[2]));
-    layout->layout.alignmentInBytes = static_cast<size_t>(std::stoull(head[3]));
-    layout->layout.attrs = runtime::LayoutAttrs::None;
-    layout->layout.memberCount = layout->members.size();
-    layout->layout.members = layout->members.data();
-    const auto tagOffset = static_cast<long long>(std::stoll(head[4]));
-    layout->layout.tagOffsetInBytes = tagOffset < 0 ? 0 : static_cast<size_t>(tagOffset);
-    layout->layout.tagMask = tagOffset < 0 ? 0 : ~size_t{0};
-    layout->layout.tagValue = tagOffset < 0 ? 0 : static_cast<size_t>(std::stoll(head[5]));
-    decoded.push_back(std::move(layout));
-  }
-  const auto find = [&](const std::string &name) -> runtime::TypeLayout * {
-    for (auto &entry : decoded)
-      if (entry->name == name) return &entry->layout;
-    return nullptr;
-  };
-  for (auto &entry : decoded)
-    for (size_t i = 0; i < entry->members.size(); ++i) {
-      const auto &element = entry->elements[i];
-      runtime::TypeLayout *nested = element.empty() ? nullptr : find(element);
-      if (!nested && entry->kinds[i] == 'a' && entry->descriptors[i].size() >= 2)
-        nested = find(std::string("#prim_") + entry->descriptors[i][1]);
-      entry->members[i].type = nested;
-    }
-  return decoded;
-}
-
-} // namespace
+using polyregion::polyrt::layout_decode::decode;
 
 namespace {
 
@@ -832,7 +725,7 @@ void Context::launchMarshalled0(JNIEnv *env, jclass, jlong context,             
     for (const auto t : types)
       rawTypes.emplace_back(static_cast<uint8_t>(t));
 
-    const auto decoded = decodeLayoutText(fromJni(env, layouts));
+    const auto decoded = decode(fromJni(env, layouts));
     const auto captureName = fromJni(env, captureLayout);
     const auto it = std::find_if(decoded.begin(), decoded.end(), [&](const auto &d) { return d->name == captureName; });
     if (it == decoded.end()) throw std::runtime_error("marshalled launch layout not found: " + captureName);

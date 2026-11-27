@@ -180,8 +180,7 @@ struct CodeGen {
   [[nodiscard]] bool spirvStructByMemcpy() const { return C.isSpirvKernel(); }
   // structs travel by pointer on every SPIR-V target (no legalisable aggregate load)
   [[nodiscard]] bool structByPtr() const { return spirvStructByMemcpy() || C.isVulkan(); }
-  // Bool1 and Unit0 are i1 as SSA values, but occupy a byte in memory on SPIR-V. Every store and load
-  // goes through this mapping so a value's SSA width and its slot width cannot disagree.
+  // Bool1 and Unit0 are i1 in SSA and a byte in memory on SPIR-V; all stores and loads use this mapping.
   [[nodiscard]] llvm::Type *boolMemoryType();
   [[nodiscard]] llvm::Value *asMemoryValue(llvm::Value *value, llvm::Type *slotTy);
   void copyStruct(llvm::Value *dst, llvm::Value *src, const AnyType &tpe);

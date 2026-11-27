@@ -32,6 +32,7 @@
 #include "polyregion/conventions.h"
 #include "polyregion/show.hpp"
 #include "polyrt/assert_buffer.hpp"
+#include "polyrt/layout_decode.h"
 #include "polyrt/mem.hpp"
 #include "polyrt/rt.h"
 #include "polyrt/sma_runtime.hpp"
@@ -3726,4 +3727,30 @@ TEST_CASE("skip probe: no device", "[.probe]") {
                                                  nullptr};
   REQUIRE_FALSE(polyregion::polyrt::loadKernelObject("deviceless", object));
   polyregion::polyrt::noCompatibleKernelExit(__func__);
+}
+
+TEST_CASE("layout decode keeps short member names after later members move", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL2~inner::16:8:-1:-1:~outer::32:8:-1:-1:a@0:8:p:I::,b@8:8:p:J::,c@16:8:s:Linner;:inner:,d@24:8:p:I::");
+  const auto outer = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "outer"; });
+  REQUIRE(outer != decoded.end());
+  REQUIRE((*outer)->layout.memberCount == 4);
+  CHECK(std::string((*outer)->layout.members[0].name) == "a");
+  CHECK(std::string((*outer)->layout.members[3].name) == "d");
+  CHECK((*outer)->layout.members[2].type != nullptr);
+  CHECK((*outer)->layout.members[0].type == nullptr);
+}
+
+TEST_CASE("layout decode rejects an unresolved nested element", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  bool threw = false;
+  std::string what;
+  try {
+    decode("TL2~outer::8:8:-1:-1:x@0:8:s:Lmissing;:missing:");
+  } catch (const std::runtime_error &e) {
+    threw = true;
+    what = e.what();
+  }
+  CHECK(threw);
+  CHECK(what.find("unresolved element layout missing") != std::string::npos);
 }

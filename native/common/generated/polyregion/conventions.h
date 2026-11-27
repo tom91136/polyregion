@@ -56,6 +56,7 @@ inline constexpr auto EntryName = "_main";
 inline constexpr auto ThisReceiver = "#this";
 inline constexpr auto CaptureArg = "#capture";
 inline constexpr auto TermCaptureStruct = "#term_capture";
+inline constexpr auto ArenaRoot = "#aroot";
 inline constexpr auto ErrorArg = "#error";
 inline constexpr auto AssertedFlag = "#asserted";
 inline constexpr auto ExceptionValue = "#exception";

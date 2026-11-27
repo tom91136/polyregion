@@ -1857,10 +1857,8 @@ void llvmc::normaliseConstantAggregateForTest(llvm::Module &M) {
     if (!F.isDeclaration() && !F.getEntryBlock().empty()) normaliseConstantAggregateAccesses(F, M.getDataLayout());
 }
 
-// Inlined vendor bitcode (LLVM libc's sin/cos range-reduction structs) leaves zero-fills of stack slots that
-// are never read. Logical SPIR-V cannot lower a memset through a generic pointer, so drop those dead fills
-// after inlining instead of handing them to the backend.
-static void dropDeadAggregateZeroing(llvm::Module &M) {
+// Drop fills of stack slots that are never read; logical SPIR-V cannot lower them.
+void llvmc::dropDeadAggregateZeroing(llvm::Module &M) {
   for (auto &fn : M)
     for (auto &block : fn)
       for (auto it = block.begin(); it != block.end();) {
@@ -1874,7 +1872,9 @@ static void dropDeadAggregateZeroing(llvm::Module &M) {
         for (auto *user : slot->users()) {
           if (auto *use = llvm::dyn_cast<llvm::CallInst>(user)) {
             const auto uid = use->getIntrinsicID();
-            if (uid == llvm::Intrinsic::lifetime_start || uid == llvm::Intrinsic::lifetime_end || uid == id) continue;
+            if (uid == llvm::Intrinsic::lifetime_start || uid == llvm::Intrinsic::lifetime_end) continue;
+            if ((uid == llvm::Intrinsic::memset || uid == llvm::Intrinsic::memcpy) && use->getArgOperand(0)->stripPointerCasts() == slot)
+              continue;
           }
           dead = false;
           break;
@@ -1899,7 +1899,7 @@ static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bo
   llvm::ModulePassManager inlineLinked;
   inlineLinked.addPass(llvm::AlwaysInlinerPass());
   inlineLinked.run(M, MAM);
-  dropDeadAggregateZeroing(M);
+  llvmc::dropDeadAggregateZeroing(M);
   // Drop unreachable inlined definitions before per-function passes; they still translate.
   bool dropped = true;
   while (dropped) {

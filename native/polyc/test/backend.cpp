@@ -5782,3 +5782,40 @@ attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
   REQUIRE(compiled.binary);
   polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_dead_zeroing");
 }
+
+TEST_CASE("dead aggregate cleanup keeps a memcpy that reads the slot", "[backend][spirv][aggregate]") {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"(
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define void @copy_after_fill(ptr %g, ptr %out) {
+  %s = alloca [16 x i8], align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %s)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %s, ptr align 8 %g, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %s, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %s)
+  ret void
+}
+
+define void @zero_then_copy(ptr %out) {
+  %s = alloca [16 x i8], align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %s)
+  call void @llvm.memset.p0.i64(ptr align 8 %s, i8 0, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %s, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %s)
+  ret void
+}
+)",
+                                          diagnostic, ctx);
+  REQUIRE(module);
+  polyregion::backend::llvmc::dropDeadAggregateZeroing(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("llvm.memcpy") != std::string::npos);
+  CHECK(ir.find("ptr align 8 %s, ptr align 8 %g") != std::string::npos);
+}

@@ -21,6 +21,8 @@ using TimePoint = std::chrono::steady_clock::time_point;
 [[nodiscard]] int64_t nowMs();
 
 POLYREGION_EXPORT void initialise();
+[[nodiscard]] POLYREGION_EXPORT std::string packageEntryPipeline(compiletime::Target target, const std::string &arch,
+                                                                 const std::optional<int> stackDepth, bool jvm);
 
 inline constexpr auto DefaultPipelineSpec = "FullOpt;StructuredExit";
 inline constexpr auto JvmPipelineSpec = "ArithmeticGuard;FullOpt;EscapeAnalysis(refuse=true);ZeroAlloc;PartialEval;StructuredExit";
