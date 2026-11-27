@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.jvm.runtime.Context
 import polyregion.jvm.runtime.HostArray
 import polyregion.scalalang.OffloadRuntime
 
@@ -50,6 +51,7 @@ class RuntimeLoweringSuite extends munit.FunSuite {
           j += 1
         }
       }
+      val launches = Context.current().stats().launches
       OffloadRuntime(f)
       assertEquals(out.toList, (3 until 11).toList)
       i = 0
@@ -59,6 +61,7 @@ class RuntimeLoweringSuite extends munit.FunSuite {
       }
       OffloadRuntime(f)
       assertEquals(out.toList, List.fill(8)(9))
+      assertEquals(launches + 2, Context.current().stats().launches)
     } finally reflected.close()
   }
 }

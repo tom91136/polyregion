@@ -2,6 +2,7 @@ package polyregion.javalang;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.IOException;
 import java.net.URL;
@@ -14,7 +15,11 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import polyregion.jvm.runtime.Context;
+import polyregion.jvm.runtime.DoubleHostArray;
+import polyregion.jvm.runtime.FloatHostArray;
 import polyregion.jvm.runtime.IntHostArray;
+import polyregion.jvm.runtime.LongHostArray;
+import polyregion.jvm.runtime.PolyregionRuntimeException;
 
 public class RuntimeHostArrayTest {
 
@@ -24,6 +29,9 @@ public class RuntimeHostArrayTest {
           "package external;",
           "import polyregion.javalang.OffloadRunnable;",
           "import polyregion.jvm.runtime.IntHostArray;",
+          "import polyregion.jvm.runtime.LongHostArray;",
+          "import polyregion.jvm.runtime.FloatHostArray;",
+          "import polyregion.jvm.runtime.DoubleHostArray;",
           "public final class HostKernels {",
           "  public static OffloadRunnable copy(IntHostArray xs, int[] out, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i); };",
@@ -36,6 +44,55 @@ public class RuntimeHostArrayTest {
           "  }",
           "  public static OffloadRunnable paired(IntHostArray xs, int[] out, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i) * 2; };",
+          "  }",
+          "  public static int read(IntHostArray xs, int i) { return xs.getInt(i); }",
+          "  public static void write(IntHostArray xs, int i, int v) { xs.set(i, v); }",
+          "  public static OffloadRunnable viaHelper(IntHostArray xs, int[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) write(xs, i, i + 5);",
+          "      for (int i = 0; i < n; i++) out[i] = read(xs, i);",
+          "    };",
+          "  }",
+          "  public static OffloadRunnable viaLocal(IntHostArray xs, int[] out, int n) {",
+          "    return () -> {",
+          "      IntHostArray local = xs;",
+          "      for (int i = 0; i < n; i++) out[i] = local.getInt(i);",
+          "    };",
+          "  }",
+          "  public static OffloadRunnable factory(int[] out, int n) {",
+          "    return () -> {",
+          "      IntHostArray made = IntHostArray.ofInt(n);",
+          "      for (int i = 0; i < n; i++) made.set(i, i);",
+          "      for (int i = 0; i < n; i++) out[i] = made.getInt(i);",
+          "    };",
+          "  }",
+          "  static IntHostArray shared = IntHostArray.ofInt(8);",
+          "  public static OffloadRunnable field(int[] out, int n) {",
+          "    return () -> { for (int i = 0; i < n; i++) out[i] = shared.getInt(i); };",
+          "  }",
+          "  public static OffloadRunnable length(IntHostArray xs, int[] out) {",
+          "    return () -> { out[0] = xs.length(); };",
+          "  }",
+          "  public static OffloadRunnable close(IntHostArray xs, int[] out) {",
+          "    return () -> { xs.close(); out[0] = 1; };",
+          "  }",
+          "  public static OffloadRunnable longs(LongHostArray xs, long[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) xs.set(i, 10L + i);",
+          "      for (int i = 0; i < n; i++) out[i] = xs.getLong(i);",
+          "    };",
+          "  }",
+          "  public static OffloadRunnable floats(FloatHostArray xs, float[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) xs.set(i, 2.5f + i);",
+          "      for (int i = 0; i < n; i++) out[i] = xs.getFloat(i);",
+          "    };",
+          "  }",
+          "  public static OffloadRunnable doubles(DoubleHostArray xs, double[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) xs.set(i, 3.5 + i);",
+          "      for (int i = 0; i < n; i++) out[i] = xs.getDouble(i);",
+          "    };",
           "  }",
           "}",
           "");
@@ -75,6 +132,17 @@ public class RuntimeHostArrayTest {
   private static OffloadRunnable runnable(String method, Class<?>[] types, Object... args) throws Exception {
     return (OffloadRunnable)
         loader.loadClass("external.HostKernels").getDeclaredMethod(method, types).invoke(null, args);
+  }
+
+  private static void refused(String method, Class<?>[] types, Object[] args, String... fragments) throws Exception {
+    OffloadRunnable f = runnable(method, types, args);
+    try {
+      Runtime.offload(f);
+      fail("a HostArray origin outside a capture must be refused");
+    } catch (PolyregionRuntimeException e) {
+      String message = e.getMessage();
+      for (String fragment : fragments) assertTrue(message, message.contains(fragment));
+    }
   }
 
   @Test
@@ -126,13 +194,6 @@ public class RuntimeHostArrayTest {
       Context.Stats before = ctx.stats();
       Runtime.offload(sum);
       Context.Stats after = ctx.stats();
-      System.out.println(
-          "BT1-D outside resident: h2d="
-              + (after.hostToDevice - before.hostToDevice)
-              + " d2h="
-              + (after.deviceToHost - before.deviceToHost)
-              + " mirrors="
-              + (after.mirrorAllocations - before.mirrorAllocations));
       for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
       assertEquals(before.launches + 1, after.launches);
       assertEquals(before.mirrorAllocations, after.mirrorAllocations);
@@ -142,13 +203,6 @@ public class RuntimeHostArrayTest {
       Context.Stats residentBefore = ctx.stats();
       ctx.resident(new Object[] {heap}, scope -> Runtime.offload(sum));
       Context.Stats residentAfter = ctx.stats();
-      System.out.println(
-          "BT1-D inside resident: h2d="
-              + (residentAfter.hostToDevice - residentBefore.hostToDevice)
-              + " d2h="
-              + (residentAfter.deviceToHost - residentBefore.deviceToHost)
-              + " mirrors="
-              + (residentAfter.mirrorAllocations - residentBefore.mirrorAllocations));
       assertEquals(residentBefore.launches + 1, residentAfter.launches);
       assertEquals(residentBefore.mirrorAllocations, residentAfter.mirrorAllocations);
       assertEquals("resident upload missing", 1, residentAfter.hostToDevice - residentBefore.hostToDevice);
@@ -162,13 +216,6 @@ public class RuntimeHostArrayTest {
       assertEquals(writeBefore.launches + 1, writeAfter.launches);
       assertEquals(writeBefore.mirrorAllocations, writeAfter.mirrorAllocations);
       for (int i = 0; i < 8; i++) assertEquals(77 + i, xs.getInt(i));
-      System.out.println(
-          "BT1-D device write: h2d="
-              + (writeAfter.hostToDevice - writeBefore.hostToDevice)
-              + " d2h="
-              + (writeAfter.deviceToHost - writeBefore.deviceToHost)
-              + " shared="
-              + ctx.sharedAddressSpace());
     } finally {
       xs.close();
     }
@@ -196,6 +243,118 @@ public class RuntimeHostArrayTest {
     } finally {
       first.close();
       second.close();
+    }
+  }
+
+  @Test
+  public void aCapturedHostArrayReachesAHelperAndALocal() throws Exception {
+    IntHostArray xs = IntHostArray.ofInt(8);
+    int[] out = new int[8];
+    try {
+      for (int i = 0; i < 8; i++) xs.set(i, 1);
+      Class<?>[] types = new Class<?>[] {IntHostArray.class, int[].class, int.class};
+      long launches = Context.current().stats().launches;
+      Runtime.offload(runnable("viaHelper", types, xs, out, 8));
+      for (int i = 0; i < 8; i++) assertEquals(5 + i, out[i]);
+      for (int i = 0; i < 8; i++) xs.set(i, 1);
+      Runtime.offload(runnable("viaLocal", types, xs, out, 8));
+      for (int i = 0; i < 8; i++) assertEquals(1, out[i]);
+      assertEquals("two launches expected", 2, Context.current().stats().launches - launches);
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aHostArrayMadeInsideTheLambdaIsRefused() throws Exception {
+    int[] out = new int[8];
+    refused(
+        "factory",
+        new Class<?>[] {int[].class, int.class},
+        new Object[] {out, 8},
+        "ofInt",
+        "not supported at run time",
+        "capture it instead");
+  }
+
+  @Test
+  public void aHostArrayReadFromAFieldIsRefused() throws Exception {
+    int[] out = new int[8];
+    refused(
+        "field",
+        new Class<?>[] {int[].class, int.class},
+        new Object[] {out, 8},
+        "shared",
+        "field",
+        "not supported at run time");
+  }
+
+  @Test
+  public void unsupportedHostArrayMethodsAreRefused() throws Exception {
+    IntHostArray xs = IntHostArray.ofInt(8);
+    int[] out = new int[8];
+    try {
+      refused(
+          "length",
+          new Class<?>[] {IntHostArray.class, int[].class},
+          new Object[] {xs, out},
+          "length",
+          "not supported at run time");
+      refused(
+          "close",
+          new Class<?>[] {IntHostArray.class, int[].class},
+          new Object[] {xs, out},
+          "close",
+          "not supported at run time");
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aLongHostArrayCaptureKeepsItsWidth() throws Exception {
+    LongHostArray xs = LongHostArray.ofLong(8);
+    long[] out = new long[8];
+    try {
+      long launches = Context.current().stats().launches;
+      Runtime.offload(runnable("longs", new Class<?>[] {LongHostArray.class, long[].class, int.class}, xs, out, 8));
+      for (int i = 0; i < 8; i++) assertEquals(10L + i, xs.getLong(i));
+      for (int i = 0; i < 8; i++) assertEquals(10L + i, out[i]);
+      assertEquals("one launch expected", 1, Context.current().stats().launches - launches);
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aFloatHostArrayCaptureKeepsItsWidth() throws Exception {
+    FloatHostArray xs = FloatHostArray.ofFloat(8);
+    float[] out = new float[8];
+    try {
+      long launches = Context.current().stats().launches;
+      Runtime.offload(
+          runnable("floats", new Class<?>[] {FloatHostArray.class, float[].class, int.class}, xs, out, 8));
+      for (int i = 0; i < 8; i++) assertEquals(2.5f + i, xs.getFloat(i), 0.0f);
+      for (int i = 0; i < 8; i++) assertEquals(2.5f + i, out[i], 0.0f);
+      assertEquals("one launch expected", 1, Context.current().stats().launches - launches);
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aDoubleHostArrayCaptureKeepsItsWidth() throws Exception {
+    DoubleHostArray xs = DoubleHostArray.ofDouble(8);
+    double[] out = new double[8];
+    try {
+      long launches = Context.current().stats().launches;
+      Runtime.offload(
+          runnable("doubles", new Class<?>[] {DoubleHostArray.class, double[].class, int.class}, xs, out, 8));
+      for (int i = 0; i < 8; i++) assertEquals(3.5 + i, xs.getDouble(i), 0.0);
+      for (int i = 0; i < 8; i++) assertEquals(3.5 + i, out[i], 0.0);
+      assertEquals("one launch expected", 1, Context.current().stats().launches - launches);
+    } finally {
+      xs.close();
     }
   }
 }

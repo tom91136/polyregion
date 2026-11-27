@@ -3,6 +3,7 @@ package polyregion.scalalang
 import cats.syntax.all.*
 import polyregion.ast.generated.PolyPackageWireSchema
 import polyregion.ast.{MsgPack, PolyAST as p, *}
+import polyregion.javalang.JavaTyper
 import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.jvm.{compiler as ct, runtime as rt}
 
@@ -43,12 +44,11 @@ object LaunchMacro {
 
   private def reflected(using q: Quotes): List[(q.reflect.TypeRepr, p.Type, Int, String)] = {
     import q.reflect.*
-    List(
-      (TypeRepr.of[rt.IntHostArray], p.Type.IntS32, 4, "int"),
-      (TypeRepr.of[rt.LongHostArray], p.Type.IntS64, 8, "long"),
-      (TypeRepr.of[rt.FloatHostArray], p.Type.Float32, 4, "float"),
-      (TypeRepr.of[rt.DoubleHostArray], p.Type.Float64, 8, "double")
-    )
+    JavaTyper.ReflectedPrims.toList.flatMap { case (qualified, component) =>
+      prims
+        .collectFirst { case (_, tpe, size, name) if tpe == component => (size, name) }
+        .map { case (size, name) => (Symbol.requiredClass(qualified).typeRef, component, size, name) }
+    }
   }
 
   private def classify(using q: Quotes)(expr: Expr[Any]): Result[Argument] = {

@@ -36,6 +36,11 @@ object BytecodeRemapper {
     "java/lang/Boolean"   -> ("boolean", p.Type.Bool1)
   )
 
+  private def reflectedOf(t: VarType): Option[p.Type] =
+    Option
+      .when(t.arrayDim == 0 && t.`type` == CodeType.OBJECT)(JavaTyper.ReflectedPrims.get(t.value.replace('/', '.')))
+      .flatten
+
   private def boxedOf(t: VarType): Option[p.Type] =
     Option.when(t.arrayDim == 0 && t.`type` == CodeType.OBJECT)(Boxes.get(t.value).map(_._2)).flatten
 
@@ -164,12 +169,11 @@ object BytecodeRemapper {
           "outside the JDK travel to a device").fail
       else struct(internal).map(d => p.Type.Ptr(p.Type.Struct(d.name, Nil), p.Type.Space.Private))
 
-    def typeOf(t: VarType): Result[p.Type] =
-      if (t.arrayDim == 0 && t.`type` == CodeType.OBJECT)
-        JavaTyper.ReflectedPrims
-          .get(t.value.replace('/', '.'))
-          .fold(reference(t.value))(element => p.Type.Ptr(element, Global).success)
-      else ClassLayouts.typeOf(t)
+    def typeOf(t: VarType): Result[p.Type] = reflectedOf(t) match {
+      case Some(element)                                          => p.Type.Ptr(element, Global).success
+      case None if t.arrayDim == 0 && t.`type` == CodeType.OBJECT => reference(t.value)
+      case None                                                   => ClassLayouts.typeOf(t)
+    }
 
     // an object lives in the frame of the method that built it, so it cannot leave through a return
     def returned(t: VarType, what: String): Result[p.Type] = boxedOf(t).fold(typeOf(t).flatMap {
@@ -306,6 +310,11 @@ object BytecodeRemapper {
       if (i.getClassname == "java/lang/Object") p.Term.Unit0Const.success
       else
         for {
+          _ <-
+            if (JavaTyper.ReflectedPrims.contains(i.getClassname.replace('/', '.')))
+              (s"a HostArray allocated by `${i.getClassname.replace('/', '.')}` is not supported at run time; " +
+                "capture it instead").fail
+            else ().success
           ref  <- classes.reference(i.getClassname)
           self <- expr(i.getInstance, buf)
           _ <- construct(
@@ -320,7 +329,13 @@ object BytecodeRemapper {
     private def callStatic(callee: MethodRef, args: List[p.Term], buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] =
       boxing(callee).zip(args.headOption) match {
         case Some((tpe, value)) => coerce(buf, value, tpe).success
-        case None               => callResolved(callee, args, buf)
+        case None =>
+          for {
+            _ <- reflectedOf(MethodDescriptor.parseDescriptor(callee.desc).ret).fold(().success)(_ =>
+              s"a HostArray made by `${callee.repr}` is not supported at run time; capture it instead".fail
+            )
+            call <- callResolved(callee, args, buf)
+          } yield call
       }
 
     private def callResolved(callee: MethodRef, args: List[p.Term], buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] = {
@@ -398,7 +413,6 @@ object BytecodeRemapper {
 
     // a call through a receiver is direct where nothing can override it: a final class or method, or a private one
     // any other is left for the shared devirtualiser, to be given the classes the region can see
-    // a reflected host block is a pointer on the device, so its accessors are index operations on that pointer
     private def reflectedAccess(
         i: InvocationExprent,
         recv: p.Term,
@@ -414,7 +428,7 @@ object BytecodeRemapper {
             val args = i.getLstParameters.asScala.toList
             val base = p.Type.Ptr(element, Global)
             (i.getName, args.size) match {
-              case ("get" | "getInt", 1) =>
+              case ("get" | "getInt" | "getLong" | "getFloat" | "getDouble", 1) =>
                 Some(
                   for {
                     index <- expr(args.head, buf)
@@ -435,7 +449,11 @@ object BytecodeRemapper {
                     )
                   case _ => None
                 }
-              case _ => None
+              case _ =>
+                Some(
+                  (s"method `$owner.${i.getName}` on a captured HostArray is not supported at run time; " +
+                    "only get, getInt and set are lowered").fail
+                )
             }
           }
         case _ => None
@@ -498,20 +516,22 @@ object BytecodeRemapper {
     private def fieldSelect(f: FieldExprent, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term.Select] = {
       val where                                 = s"${f.getClassname.replace('/', '.')}.${f.getName}"
       def refused(why: String): Result[Nothing] = s"Unsupported field access `$where`; $why".fail
-      if (f.isStatic) refused("static fields have no device storage")
-      else
-        for {
-          ref  <- classes.reference(f.getClassname)
-          sdef <- classes.struct(f.getClassname)
-          member <- sdef.members
-            .find(_.symbol == f.getName)
-            .fold(refused("the layout of its class does not carry it"))(_.success)
-          base <- expr(f.getInstance, buf)
-          sel <- base match {
-            case s: p.Term.Select if s.tpe == ref => s.success
-            case other                            => refused(s"the receiver is `${other.tpe.repr}`, not `${ref.repr}`")
-          }
-        } yield p.Term.Select(sel.root, sel.steps :+ p.PathStep.Deref :+ p.PathStep.Field(member.symbol), member.tpe)
+      for {
+        _ <- reflectedOf(f.getDescriptor().`type`).fold(().success)(_ =>
+          refused("a HostArray read from a field is not supported at run time; capture it instead")
+        )
+        _    <- if (f.isStatic) refused("static fields have no device storage") else ().success
+        ref  <- classes.reference(f.getClassname)
+        sdef <- classes.struct(f.getClassname)
+        member <- sdef.members
+          .find(_.symbol == f.getName)
+          .fold(refused("the layout of its class does not carry it"))(_.success)
+        base <- expr(f.getInstance, buf)
+        sel <- base match {
+          case s: p.Term.Select if s.tpe == ref => s.success
+          case other                            => refused(s"the receiver is `${other.tpe.repr}`, not `${ref.repr}`")
+        }
+      } yield p.Term.Select(sel.root, sel.steps :+ p.PathStep.Deref :+ p.PathStep.Field(member.symbol), member.tpe)
     }
 
     private def newObject(n: NewExprent, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] = {
