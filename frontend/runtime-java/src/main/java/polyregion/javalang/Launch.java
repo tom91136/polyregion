@@ -596,21 +596,36 @@ public final class Launch {
     }
   }
 
-  private static byte[] classBytes(ClassLoader loader, String internalName) {
+  public static byte[] lookupClassBytes(ClassLoader loader, String internalName) {
     String resource = internalName + ".class";
-    try (InputStream in = loader.getResourceAsStream(resource)) {
-      if (in == null)
-        throw new PolyregionRuntimeException(
-            "Cannot read the class file of `"
-                + internalName.replace('/', '.')
-                + "` from its class loader");
+    InputStream in = loader.getResourceAsStream(resource);
+    if (in == null) {
+      try {
+        in = Class.forName(internalName.replace('/', '.'), false, loader).getResourceAsStream("/" + resource);
+      } catch (ClassNotFoundException ignored) {
+      }
+    }
+    if (in == null) return null;
+    try (InputStream stream = in) {
       java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
       byte[] buffer = new byte[8192];
-      for (int n = in.read(buffer); n >= 0; n = in.read(buffer)) out.write(buffer, 0, n);
+      for (int n = stream.read(buffer); n >= 0; n = stream.read(buffer)) out.write(buffer, 0, n);
       return out.toByteArray();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
+  }
+
+  public static byte[] classBytes(ClassLoader loader, String internalName) {
+    byte[] bytes = lookupClassBytes(loader, internalName);
+    if (bytes == null)
+      throw new PolyregionRuntimeException(
+          "Cannot read the class file of `"
+              + internalName.replace('/', '.')
+              + "` from class loader `"
+              + loader
+              + "`");
+    return bytes;
   }
 
   private static void trace(SerializedLambda lambda) {

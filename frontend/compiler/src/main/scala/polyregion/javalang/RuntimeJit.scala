@@ -29,26 +29,32 @@ object RuntimeJit {
     )
   }
 
-  private def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = {
-    val own = BytecodeResolver.loaderClasses(loader)
-    owner => own(owner).orElse(BytecodeResolver.runtimeClasses(owner))
-  }
+  private def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = owner =>
+    Option(Launch.lookupClassBytes(loader, owner.replace('.', '/')))
+      .orElse(BytecodeResolver.runtimeClasses(owner))
 
   private def captureKind(tpe: p.Type): Option[Char] = tpe match {
     case p.Type.Ptr(component, _) if PrimOfType.contains(component) => Some('a')
     case other                                                      => PrimOfType.get(other).map(_.code)
   }
 
+  private def fingerprint(bytes: Array[Byte]): String = {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    digest.update(bytes)
+    digest.digest().take(8).map(b => f"${b & 0xff}%02x").mkString
+  }
+
   def compile(lambda: SerializedLambda, loader: ClassLoader): Result[(String, Array[Byte])] = {
     val owner      = lambda.getImplClass.replace('/', '.')
     val name       = lambda.getImplMethodName
-    val entryName  = LaunchCore.normalise(s"${owner}_$name")
-    val fqcn       = s"${LaunchSite.PACKAGE}.$entryName"
-    val symbol     = s"${entryName}_callable0"
     val describe   = s"`$owner.$name`"
     val bytesOf    = classBytes(loader)
     val parameters = lambda.getCapturedArgCount
     for {
+      implBytes <- bytesOf(owner).failIfEmpty(s"No class file for `$owner` while lowering $describe")
+      entryName = LaunchCore.normalise(s"${owner}_$name") + "_" + fingerprint(implBytes)
+      fqcn      = s"${LaunchSite.PACKAGE}.$entryName"
+      symbol    = s"${entryName}_callable0"
       loaded <- config.leftMap(CompilerException(_))
       _      <- if (loaded.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
       hostOnly = loaded.copy(targets = (LaunchConfig.Default.targets ::: loaded.targets).distinct)

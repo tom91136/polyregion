@@ -42,10 +42,7 @@ object BytecodeResolver {
     }
 
   def loaderClasses(loaders: ClassLoader*): ClassBytes = owner =>
-    loaders.view.flatMap(l => Option(l.getResourceAsStream(classFile(owner)))).headOption.map { in =>
-      try in.readAllBytes()
-      finally in.close()
-    }
+    loaders.view.flatMap(l => Option(Launch.lookupClassBytes(l, owner.replace('.', '/')))).headOption
 
   // a nested class is named with dots by the Scala frontend and with a dollar by its class file
   def locate(dotted: String, bytesOf: ClassBytes): Result[String] = {
