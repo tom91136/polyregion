@@ -185,12 +185,18 @@ static VmaAllocator createAllocator(const vk::raii::Instance &instance, const vk
   return allocator;
 }
 
-static vk::raii::Device createDevice(const vk::raii::PhysicalDevice &dev, uint32_t computeQueueId, uint32_t transferQueueId) {
-  float priority = 1.0F;
+static vk::raii::Device createDevice(const vk::raii::PhysicalDevice &dev,             //
+                                     const std::pair<uint32_t, size_t> &computeQueue, //
+                                     const std::pair<uint32_t, size_t> &transferQueue) {
+  std::vector<float> computePriorities(computeQueue.second, 1.0F);
+  std::vector<float> transferPriorities(transferQueue.second, 1.0F);
   std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
   queueCreateInfos.reserve(2);
-  queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), computeQueueId, 1, &priority);
-  if (computeQueueId != transferQueueId) queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), transferQueueId, 1, &priority);
+  queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), computeQueue.first, static_cast<uint32_t>(computePriorities.size()),
+                                computePriorities.data());
+  if (computeQueue.first != transferQueue.first)
+    queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), transferQueue.first, static_cast<uint32_t>(transferPriorities.size()),
+                                  transferPriorities.data());
 
   auto features = dev.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFloat16Int8Features,
                                    vk::PhysicalDevice16BitStorageFeatures, vk::PhysicalDevice8BitStorageFeatures>();
@@ -225,7 +231,7 @@ VulkanDevice::VulkanDevice(vk::raii::Instance &instance,              //
     : computeQueueId(computeQueueId),   //
       transferQueueId(transferQueueId), //
       device(std::move(device_)),       //
-      ctx(createDevice(device, computeQueueId.first, transferQueueId.first)), allocator(createAllocator(instance, device, ctx)),
+      ctx(createDevice(device, computeQueueId, transferQueueId)), allocator(createAllocator(instance, device, ctx)),
       deviceMaxAllocSize(hostSize(device.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMaintenance3Properties>()
                                       .get<vk::PhysicalDeviceMaintenance3Properties>()
                                       .maxMemoryAllocationSize)),
