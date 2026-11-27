@@ -165,7 +165,11 @@ object BytecodeRemapper {
       else struct(internal).map(d => p.Type.Ptr(p.Type.Struct(d.name, Nil), p.Type.Space.Private))
 
     def typeOf(t: VarType): Result[p.Type] =
-      if (t.arrayDim == 0 && t.`type` == CodeType.OBJECT) reference(t.value) else ClassLayouts.typeOf(t)
+      if (t.arrayDim == 0 && t.`type` == CodeType.OBJECT)
+        JavaTyper.ReflectedPrims
+          .get(t.value.replace('/', '.'))
+          .fold(reference(t.value))(element => p.Type.Ptr(element, Global).success)
+      else ClassLayouts.typeOf(t)
 
     // an object lives in the frame of the method that built it, so it cannot leave through a return
     def returned(t: VarType, what: String): Result[p.Type] = boxedOf(t).fold(typeOf(t).flatMap {
@@ -394,10 +398,53 @@ object BytecodeRemapper {
 
     // a call through a receiver is direct where nothing can override it: a final class or method, or a private one
     // any other is left for the shared devirtualiser, to be given the classes the region can see
+    // a reflected host block is a pointer on the device, so its accessors are index operations on that pointer
+    private def reflectedAccess(
+        i: InvocationExprent,
+        recv: p.Term,
+        buf: mutable.ListBuffer[p.Stmt]
+    ): Option[Result[p.Term]] =
+      recv.tpe match {
+        case p.Type.Ptr(element, _) if JavaTyper.ReflectedPrims.values.exists(_ == element) =>
+          val owner = i.getClassname.replace('/', '.')
+          val reflected =
+            JavaTyper.ReflectedPrims.contains(owner) || owner == "polyregion.jvm.runtime.HostArray"
+          if (!reflected) None
+          else {
+            val args = i.getLstParameters.asScala.toList
+            val base = p.Type.Ptr(element, Global)
+            (i.getName, args.size) match {
+              case ("get" | "getInt", 1) =>
+                Some(
+                  for {
+                    index <- expr(args.head, buf)
+                    self  <- coerce(buf, recv, base).success
+                  } yield bind(buf, p.Expr.Index(self, index, element))
+                )
+              case ("set", 2) =>
+                recv match {
+                  case self: p.Term.Select if self.tpe == base =>
+                    Some(
+                      for {
+                        index <- expr(args.head, buf)
+                        value <- expr(args(1), buf)
+                      } yield {
+                        buf += p.Stmt.Update(self, index, coerce(buf, value, element))
+                        p.Term.Unit0Const
+                      }
+                    )
+                  case _ => None
+                }
+              case _ => None
+            }
+          }
+        case _ => None
+      }
+
     private def callInstance(i: InvocationExprent, recv: p.Term, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] =
       Boxes.get(i.getClassname).filter((primitive, _) => i.getName == s"${primitive}Value") match {
         case Some((_, tpe)) => coerce(buf, recv, tpe).success
-        case None           => callMember(i, recv, buf)
+        case None           => reflectedAccess(i, recv, buf).getOrElse(callMember(i, recv, buf))
       }
 
     private def callMember(i: InvocationExprent, recv: p.Term, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] = {

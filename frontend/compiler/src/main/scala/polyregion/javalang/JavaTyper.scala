@@ -37,7 +37,7 @@ object JavaTyper {
     case _ => false
   }
 
-  private val ReflectedPrims: Map[String, p.Type] = Map(
+  val ReflectedPrims: Map[String, p.Type] = Map(
     "polyregion.jvm.runtime.IntHostArray"    -> p.Type.IntS32,
     "polyregion.jvm.runtime.LongHostArray"   -> p.Type.IntS64,
     "polyregion.jvm.runtime.FloatHostArray"  -> p.Type.Float32,
