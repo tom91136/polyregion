@@ -55,9 +55,12 @@ public final class Layout {
     /** Whether the kernel never changes the field, so a host {@code final} field is allowed. */
     public final boolean readOnly;
 
+    /** Whether the native read-back may copy through a pointer field marked {@link #readOnly}. */
+    public final boolean readbackWritable;
+
     public Field(
         String name, String descriptor, Kind kind, int offset, int size, String element) {
-      this(name, descriptor, kind, offset, size, element, false);
+      this(name, descriptor, kind, offset, size, element, false, false);
     }
 
     public Field(
@@ -68,6 +71,18 @@ public final class Layout {
         int size,
         String element,
         boolean readOnly) {
+      this(name, descriptor, kind, offset, size, element, readOnly, false);
+    }
+
+    public Field(
+        String name,
+        String descriptor,
+        Kind kind,
+        int offset,
+        int size,
+        String element,
+        boolean readOnly,
+        boolean readbackWritable) {
       this.name = Objects.requireNonNull(name);
       this.descriptor = Objects.requireNonNull(descriptor);
       this.kind = Objects.requireNonNull(kind);
@@ -75,6 +90,7 @@ public final class Layout {
       this.size = size;
       this.element = Objects.requireNonNull(element);
       this.readOnly = readOnly;
+      this.readbackWritable = readbackWritable;
     }
 
     @Override
@@ -162,7 +178,7 @@ public final class Layout {
     }
   }
 
-  /** {@code name:className:size:alignment:tagOffset:tag:member,member,...} with {@code member = name@offset:size:kind:descriptor:element:flags}, flags being {@code r} for a read-only field. */
+  /** {@code name:className:size:alignment:tagOffset:tag:member,member,...} with {@code member = name@offset:size:kind:descriptor:element:flags}, flags being {@code r} for a read-only field and {@code w} for a pointer field the native read-back may copy through. */
   public String encode() {
     StringBuilder b = new StringBuilder();
     b.append(escape(name)).append(':').append(escape(className)).append(':');
@@ -173,7 +189,7 @@ public final class Layout {
       if (i > 0) b.append(',');
       b.append(escape(f.name)).append('@').append(f.offset).append(':').append(f.size).append(':');
       b.append(f.kind.code).append(':').append(escape(f.descriptor)).append(':').append(escape(f.element));
-      b.append(':').append(f.readOnly ? "r" : "");
+      b.append(':').append(f.readOnly ? "r" : "").append(f.readbackWritable ? "w" : "");
     }
     return b.toString();
   }
@@ -204,7 +220,8 @@ public final class Layout {
                 parseInt(rest[0], 10),
                 parseInt(rest[1], 10),
                 unescape(rest[4]),
-                rest[5].equals("r")));
+                rest[5].indexOf('r') >= 0,
+                rest[5].indexOf('w') >= 0));
       }
     return new Layout(
         unescape(head[0]),

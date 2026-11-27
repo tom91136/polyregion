@@ -34,7 +34,8 @@ object StructLayouts {
       tag: Option[Int] = None,
       nameOf: p.Sym => String = _.fqcn,
       descriptors: String => String = _ => "",
-      readOnly: String => Boolean = _ => false
+      readOnly: String => Boolean = _ => false,
+      readbackWritable: String => Boolean = _ => false
   ): Layout = {
     val laid = layout.members.map(m => m.name -> m).toMap
     val fields = sdef.members.flatMap { named =>
@@ -58,7 +59,8 @@ object StructLayouts {
           m.offsetInBytes.toInt,
           m.sizeInBytes.toInt,
           element,
-          readOnly(named.symbol)
+          readOnly(named.symbol),
+          readbackWritable(named.symbol)
         )
       }
     }.toArray

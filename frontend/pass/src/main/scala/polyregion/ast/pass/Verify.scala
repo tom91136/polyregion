@@ -114,7 +114,7 @@ object Verify {
     def validatePath(c: Context, term: p.Term.Select): Context = {
       val termRepr = term.repr
       val initial  = c !! (term.root, termRepr)
-      term.steps
+      val folded = term.steps
         .foldLeft((initial, term.root.tpe: p.Type)) { case ((acc, currTpe), step) =>
           step match {
             case step @ (p.PathStep.Deref | p.PathStep.Index(_)) =>
@@ -156,7 +156,9 @@ object Verify {
               }
           }
         }
-        ._1
+      val (checks, finalTpe) = folded
+      if (finalTpe == term.tpe) checks
+      else checks ~ s"Path folds to ${finalTpe.repr} but the select declares ${term.tpe.repr} in `$termRepr`"
     }
 
     def validateTerm(c: Context, t: p.Term): Context = t match {

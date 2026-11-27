@@ -591,7 +591,17 @@ object compiletime {
 
       val arenaTpeOrdinalsExpr = Expr(Array[Byte](rt.Type.PTR.value))
       val captureStructSym     = p.Sym(p.Conventions.TermCaptureStruct)
-      val captureStructDef     = p.StructDef(captureStructSym, Nil, capturesWithStructDefs.map(_._1), Nil)
+      val captureStructDef = p.StructDef(
+        captureStructSym,
+        Nil,
+        capturesWithStructDefs.map { case (named, _, _) =>
+          named.tpe match {
+            case s: p.Type.Struct => named.copy(tpe = p.Type.Ptr(s, p.Type.Space.Global))
+            case _                => named
+          }
+        },
+        Nil
+      )
       val legacyCaptureLayout = {
         val fields = captureTpeSizes.scan(0)(_ + _).zip(capturesWithStructDefs).map { case (offset, (named, _, _)) =>
           new Layout.Field(
@@ -666,6 +676,10 @@ object compiletime {
                     val descriptorsByName = graph.values.flatMap { info =>
                       info.sdef.members.map(m => (info.sdef.name, m.symbol) -> memberDescriptor(info.repr, m.symbol))
                     }.toMap
+                    def kernelWrites(sd: p.StructDef, field: String): Boolean = sd.members.exists {
+                      case p.Named(n, p.Type.Ptr(_, _), _) => n == field
+                      case _                               => false
+                    }
                     val layouts = configDefs.flatMap { sd =>
                       layouts0.get(sd.name).map { l =>
                         StructLayouts.of(
@@ -675,7 +689,8 @@ object compiletime {
                           tag = tags.get(sd.name),
                           nameOf = _.fqcn,
                           descriptors = field => descriptorsByName.getOrElse((sd.name, field), ""),
-                          readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field))
+                          readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field)),
+                          readbackWritable = field => kernelWrites(sd, field)
                         )
                       }
                     }
