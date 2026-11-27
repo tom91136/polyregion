@@ -1330,34 +1330,45 @@ object ArenaView extends ProgramPass {
 
     // arena byte-offset walk from a base offset + pointee type; a Field/Index on a loaded pointer field
     // auto-derefs it (the `ptr->field` idiom carries no explicit Deref), an explicit Deref does its own load
-    def offsetFrom(off0: p.Term, cur0: p.Type, steps: List[p.PathStep]): p.Term = {
+    def offsetFrom(off0: p.Term, cur0: p.Type, steps: List[p.PathStep], atBase: Boolean = true): p.Term = {
       def deref(off: p.Term, cur: p.Type): (p.Term, p.Type) = (loadAt(off, I64), pointee(cur))
+      def indexed(off: p.Term, cur: p.Type, index: p.Term, base: Boolean): (p.Term, p.Type) = {
+        val (o, component) = cur match {
+          case p.Type.Ptr(p.Type.Arr(element, _, _), _) if !base => (loadAt(off, I64), element)
+          case p.Type.Ptr(pointed, _) if !base                   => (loadAt(off, I64), pointed)
+          case p.Type.Arr(element, _, _)                         => (off, element)
+          case _                                                 => (off, cur)
+        }
+        (add(o, mulBytes(index, component)), component)
+      }
       steps
-        .foldLeft((off0, cur0)) {
+        .foldLeft((off0, cur0, atBase)) {
           case (at, CellPointer.Marker) => at
-          case ((off, cur), p.PathStep.Field(field)) =>
+          case ((off, cur, _), p.PathStep.Field(field)) =>
             val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
             (
               add(o, asI64(bind("of", p.Expr.OffsetOf(c, field)))),
-              structSym(c).fold(c)(s => memberTpe(s, field))
+              structSym(c).fold(c)(s => memberTpe(s, field)),
+              false
             )
-          case ((off, cur), p.PathStep.Deref) => deref(off, cur)
-          case ((off, cur), p.PathStep.Index(k)) =>
-            val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
-            (add(o, mulBytes(i64(k.toLong), elem(c))), elem(c))
-          case ((off, cur), p.PathStep.IndexDyn(idx)) =>
-            val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
-            (add(o, mulBytes(rwTerm(idx), elem(c))), elem(c))
+          case ((off, cur, _), p.PathStep.Deref) =>
+            val (o, c) = deref(off, cur)
+            (o, c, false)
+          case ((off, cur, base), p.PathStep.Index(k)) =>
+            val (o, c) = indexed(off, cur, i64(k.toLong), base)
+            (o, c, false)
+          case ((off, cur, base), p.PathStep.IndexDyn(idx)) =>
+            val (o, c) = indexed(off, cur, rwTerm(idx), base)
+            (o, c, false)
         }
         ._1
     }
     def offsetTo(root: p.Named, steps: List[p.PathStep]): p.Term = {
       val (o, c) = base(root)
-      val through = steps match {
-        case p.PathStep.Deref :: rest if retypedI64(root.symbol) => rest
-        case _                                                   => steps
+      steps match {
+        case p.PathStep.Deref :: rest if retypedI64(root.symbol) => offsetFrom(o, c, rest, atBase = false)
+        case _                                                   => offsetFrom(o, c, steps)
       }
-      offsetFrom(o, c, through)
     }
 
     // first pointer field a later step dereferences - the local->arena crossing in a Select rooted at a

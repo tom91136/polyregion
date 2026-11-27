@@ -97,6 +97,37 @@ class ArenaViewSuite extends munit.FunSuite {
     assertEquals(lowered(marker = true), lowered(marker = false))
   }
 
+  test("a slot access loads the slot at pointer stride, from the capture or from a local table") {
+    val ptr      = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val tableTpe = p.Type.Ptr(ptr, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val field: p.Term.Select = p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), tableTpe)
+    val local                = named("t", tableTpe)
+    List(field, selectT(local)).foreach { table =>
+      val body = List(
+        p.Stmt.Var(local, Some(p.Expr.Alias(field))),
+        p.Stmt.Var(named("q", ptr), Some(p.Expr.Alias(CellPointer(table, p.Term.IntS32Const(1), nodeTpe)))),
+        p.Stmt.Mut(
+          p.Term.Select(named("q", ptr), List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+          p.Expr.Alias(p.Term.IntS32Const(42))
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+      val program = PassTest.program(
+        entry(args = List(capArg), body = body),
+        Nil,
+        p.StructDef(tableSym, Nil, List(named("slots", tableTpe)), Nil) :: defs
+      )
+      val lowered = ArenaView(program, NoopLog).entry.required
+      val reprs   = lowered.body.map(_.repr).mkString("\n")
+      val strides = lowered.collectAll[p.Expr].collect { case p.Expr.SizeOf(t) => t }
+      assert(!strides.contains(nodeTpe), reprs)
+      // the table pointer, then the slot
+      assertEquals(lowered.collectAll[p.Expr].count { case _: p.Expr.Index => true; case _ => false }, 2, reprs)
+    }
+  }
+
   test("removing the capture argument rebases boundary extents") {
     val base = buildEntry()
     val output = arg("output", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)).copy(
