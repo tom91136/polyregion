@@ -10,6 +10,7 @@ import polyregion.jvm.twin.Layout
 import polyregion.scalalang.LaunchConfig
 
 import java.io.{ByteArrayOutputStream, DataOutputStream}
+import java.nio.file.{Files, Path, Paths}
 import javax.lang.model.`type`.TypeKind
 import scala.jdk.CollectionConverters.*
 
@@ -303,6 +304,23 @@ object LaunchCore {
     bytes.toByteArray
   }
 
+  private val dumpDir: Option[Path] =
+    sys.env.get(Env.PolyregionAstDump).filter(_.nonEmpty).map(Paths.get(_))
+
+  private def dumpAssembly(
+      name: String,
+      request: p.Program.LinkRequest,
+      encoded: Array[Byte],
+      binary: Array[Byte]
+  ): Unit =
+    dumpDir.foreach { root =>
+      val dir = root.resolve(normalise(name))
+      Files.createDirectories(dir)
+      Files.writeString(dir.resolve("polyast.txt"), request.consumer.repr)
+      Files.write(dir.resolve("polyast.msgpack"), encoded)
+      Files.write(dir.resolve("module.bin"), binary)
+    }
+
   def specOf(environment: Option[Environment]): String =
     environment.fold("C0:") { e =>
       s"C${e.size}:${e.fields.map(f => s"${f.offset}${f.kind}${f.source}").mkString(",")}"
@@ -352,6 +370,10 @@ object LaunchCore {
       layouts = Layout.encodeAll(a.callables.flatMap(_.layouts).asJava)
       descriptor =
         s"$entryName|${a.rtnCode}|${a.specs.mkString(";")}|${a.regionResult}|$layouts|${twins.map(_.fqcn).mkString(",")}"
-    } yield Assembled(descriptor, encodeGroups(groups), twins)
+    } yield {
+      val binary = encodeGroups(groups)
+      dumpAssembly(entryName, request, encoded, binary)
+      Assembled(descriptor, binary, twins)
+    }
   }
 }
