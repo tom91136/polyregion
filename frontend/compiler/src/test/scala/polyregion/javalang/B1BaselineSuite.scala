@@ -1,8 +1,10 @@
 package polyregion.javalang
 
-import polyregion.ast.Env
+import scala.concurrent.duration.*
 
 class B1BaselineSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   private def locationOf(cls: Class[?]): String =
     java.nio.file.Path.of(cls.getProtectionDomain.getCodeSource.getLocation.toURI).toString
@@ -15,7 +17,6 @@ class B1BaselineSuite extends munit.FunSuite {
   private val capabilities = sys.env.getOrElse("POLYFRONT_LIBRARY_CAPABILITIES", "spectra.dpl@host")
 
   test("fixed stream chains lower into site classes") {
-    assume(sys.env.contains(Env.PolyregionAstDump), "kernel dumps are opt-in")
     assume(libraryPath.nonEmpty, "no package directory is available")
     val source =
       """package diag;
