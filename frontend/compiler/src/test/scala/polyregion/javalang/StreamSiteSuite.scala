@@ -1,5 +1,9 @@
 package polyregion.javalang
 
+import java.io.File
+import java.nio.file.{Files, Path}
+import scala.jdk.CollectionConverters.*
+
 class StreamSiteSuite extends munit.FunSuite {
 
   private def locationOf(cls: Class[?]): String =
@@ -33,6 +37,66 @@ class StreamSiteSuite extends munit.FunSuite {
       )
       ""
     } catch { case e: RuntimeException => e.getMessage }
+
+  private def withoutOps: Path = {
+    val target = Files.createTempDirectory("bt1b-no-ops")
+    def place(name: String, write: Path => Unit): Unit =
+      if (!name.startsWith("polyregion/javalang/Ops")) {
+        val copy = target.resolve(name)
+        Files.createDirectories(copy.getParent)
+        if (!Files.exists(copy)) write(copy)
+      }
+    classpath.split(File.pathSeparator).map(Path.of(_)).foreach { root =>
+      if (Files.isDirectory(root)) {
+        Files
+          .walk(root)
+          .iterator()
+          .asScala
+          .toList
+          .filter(Files.isRegularFile(_))
+          .foreach(file => place(root.relativize(file).toString, copy => Files.copy(file, copy)))
+      } else {
+        val jar = new java.util.jar.JarFile(root.toFile)
+        try
+          jar.entries().asScala.toList.filterNot(_.isDirectory).foreach { entry =>
+            place(entry.getName, copy => Files.write(copy, jar.getInputStream(entry).readAllBytes()))
+          }
+        finally jar.close()
+      }
+    }
+    assert(Files.exists(target.resolve("polyregion/javalang/Par.class")), s"no Par.class in $target")
+    target
+  }
+
+  test("a .par chain whose Ops class is missing is a compile error naming the class") {
+    val options = List(
+      "-g",
+      "-classpath",
+      withoutOps.toString,
+      "-Apolyregion.library.path=/nonexistent/polyregion"
+    ) ++ Option.when(java.lang.Runtime.version.feature >= 21)("-proc:full")
+    val errors =
+      try {
+        JavaInMemory.compile(
+          "diag.Chains",
+          """package diag;
+            |
+            |import polyregion.javalang.Par;
+            |
+            |public class Chains {
+            |  public static int run(int[] xs) {
+            |    return Par.ints(xs).map(x -> x + 1).sum();
+            |  }
+            |}
+            |""".stripMargin,
+          options,
+          List(Processor())
+        )
+        ""
+      } catch { case e: RuntimeException => e.getMessage }
+    assert(errors.contains("error: [PolyRegion] Cannot lower"), errors)
+    assert(errors.contains("`polyregion.javalang.Ops` is not on the compile classpath"), errors)
+  }
 
   test("a jdk stream chain compiles without a diagnostic when the launch library is missing") {
     val errors = diagnostics("""  public static int run(int[] xs) {
@@ -84,6 +148,16 @@ class StreamSiteSuite extends munit.FunSuite {
                                |    return Par.ints(xs).map(x -> x + bias).sum();
                                |  }""".stripMargin)
     assert(errors.contains("a stream lambda cannot bind a receiver"), errors)
+  }
+
+  test("a stream lambda that reads a static array is a compile error") {
+    val errors = diagnostics("""  static int[] buf = {1, 2, 3};
+                                |
+                                |  public static int run(int[] xs) {
+                                |    return Par.ints(xs).map(x -> buf[x % 3]).sum();
+                                |  }""".stripMargin)
+    assert(errors.contains("error: [PolyRegion] Cannot lower"), errors)
+    assert(errors.contains("only primitives can travel to the device"), errors)
   }
 
   test("forEachOrdered is not part of the .par api") {

@@ -106,15 +106,6 @@ object StreamSites {
           val fqcn = Streams.siteName(provisional, role)
           LaunchCore.normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
         }
-        def helper(callable: Callable): Callable =
-          callable.copy(function =
-            callable.function.copy(
-              decl = callable.function.decl.copy(
-                affinity = p.Function.Affinity.Offload
-              ),
-              visibility = p.Function.Visibility.Exported
-            )
-          )
         for {
           steps <- plan(chain)
           bindings <- chain.lams.traverse { lam =>
@@ -136,7 +127,7 @@ object StreamSites {
                 Mode.Helper,
                 Some(lam.symbol)
               )
-            } yield LamBinding(lam, helper(callable))
+            } yield LamBinding(lam, StreamProgram.helper(callable))
           }
           opNames = steps.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }.flatten).distinct
           ops <- opNames.traverse { name =>
@@ -154,17 +145,7 @@ object StreamSites {
                 Mode.Helper
               )
               target = p.Sym(synth.symbolOf(impl))
-              real <- lowered.dependencies
-                .find(_.name == target)
-                .toRight(CompilerException(s"`${target.repr}` was not lowered as a stage helper"))
-              callable = lowered.copy(
-                function = real.copy(
-                  decl = real.decl.copy(affinity = p.Function.Affinity.Offload),
-                  visibility = p.Function.Visibility.Exported
-                ),
-                dependencies = lowered.dependencies.filterNot(_.name == target),
-                environment = None
-              )
+              callable <- StreamProgram.stageHelper(lowered, target)
             } yield name -> callable
           }
           frame = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, ops.toMap)
@@ -224,9 +205,9 @@ object StreamSites {
         import synth.make
         for {
           src <- site.decoded.source match {
-            case array :: Nil if chain.source.isRange == false => List(array).success
-            case lo :: hi :: Nil                               => List(lo, hi).traverse(boxed(synth, _))
-            case _                                             => Nil.success
+            case array :: Nil if !chain.source.isRange => List(array).success
+            case lo :: hi :: Nil                       => List(lo, hi).traverse(boxed(synth, _))
+            case _                                     => Nil.success
           }
           extras <- site.decoded.neutral.fold(List.empty[JCTree.JCExpression].success)(boxed(synth, _).map(List(_)))
           captured <- chain.lams

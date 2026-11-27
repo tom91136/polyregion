@@ -21,6 +21,12 @@ public class StreamLaunchTest {
 
   private static final int N = 5000;
 
+  private static int sharedBias = 9;
+
+  public static class StaticHolder {
+    public static int factor = 4;
+  }
+
   @Rule
   public final TestRule kernels =
       LaunchRule.requireLaunch(
@@ -516,5 +522,19 @@ public class StreamLaunchTest {
     long transformedTwice =
         launches(() -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).map(x -> x * 3).toArray().length);
     assertEquals("two maps to an array are one launch", transformed, transformedTwice);
+  }
+
+  @Test
+  public void readsAPrimitiveStaticInAStage() {
+    int[] xs = ints(28);
+    int expected = Arrays.stream(xs).map(x -> x + sharedBias).sum();
+    assertEquals(expected, Arrays.stream(xs).parallel().map(x -> x + sharedBias).sum());
+  }
+
+  @Test
+  public void readsANestedClassStaticInAStage() {
+    int[] xs = ints(29);
+    int expected = Arrays.stream(xs).map(x -> x * StaticHolder.factor).sum();
+    assertEquals(expected, Arrays.stream(xs).parallel().map(x -> x * StaticHolder.factor).sum());
   }
 }

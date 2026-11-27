@@ -192,6 +192,12 @@ object LaunchSites {
     case other => PrimOfType.get(other).map(_.code)
   }
 
+  private def staticSource(arg: p.Arg, owner: String, name: String): Result[String] = arg.named.tpe match {
+    case p.Type.Ptr(component, _) if PrimOfType.contains(component) => s"$owner#$name".success
+    case other =>
+      s"Unsupported static field `$owner.$name` of type `${other.repr}`; only primitives can travel to the device".fail
+  }
+
   def lowerCallable(
       sources: TreeRemapper.Sources,
       config: LaunchConfig,
@@ -263,8 +269,10 @@ object LaunchSites {
           case TreeRemapper.Capture.Arg(i) if mode == Mode.Helper    => Right(Param(arg, i)).success
           case TreeRemapper.Capture.Length(i) if mode == Mode.Helper => Right(Param(arg, i)).success
           case TreeRemapper.Capture.StaticField(owner, name) if mode == Mode.Helper =>
-            val marked = arg.copy(named = arg.named.copy(origin = p.Origin(source = Some(s"$owner#$name"))))
-            Right(Param(marked, Int.MaxValue)).success
+            staticSource(arg, owner, name).map { source =>
+              val marked = arg.copy(named = arg.named.copy(origin = p.Origin(source = Some(source))))
+              Right(Param(marked, Int.MaxValue))
+            }
           case TreeRemapper.Capture.Arg(i) if mode == Mode.Region || i < captured =>
             env(kindOfCapture(arg.named.tpe, mode), i.toString)
           case TreeRemapper.Capture.Arg(i) => Right(Param(arg, i)).success
@@ -272,7 +280,7 @@ object LaunchSites {
             env(kindOfCapture(arg.named.tpe, mode).map(_ => 'l'), i.toString)
           case TreeRemapper.Capture.RowLengths(i) if mode == Mode.Region => env(Some('R'), i.toString)
           case TreeRemapper.Capture.StaticField(owner, name) if mode == Mode.Region =>
-            env(Some('s'), s"$owner#$name")
+            staticSource(arg, owner, name).flatMap(source => env(Some('s'), source))
           case other => inexpressible(s"launch callable `${impl.name}` uses an unsupported capture $other")
         }
       }

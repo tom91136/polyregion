@@ -267,6 +267,12 @@ object TreeRemapper {
     case o                      => Option(o).fold("")(_.toString)
   }
 
+  // reflection resolves statics by binary name, which keeps member-class owners distinct from their package path
+  private def binaryOwnerName(sym: JSymbol): String = sym.owner match {
+    case c: JSymbol.ClassSymbol => c.flatName.toString
+    case o                      => Option(o).fold("")(_.toString)
+  }
+
   private def fullName(sym: JSymbol): String = {
     val owner = ownerName(sym)
     if (owner.isEmpty) sym.name.toString else s"$owner.${sym.name}"
@@ -2412,7 +2418,9 @@ object TreeRemapper {
       ),
       scope.staticFields.keys.toList,
       receiver.map(r => Captured(r.named.symbol, Capture.Receiver)).toList ++ argSources ++
-        scope.staticFields.map((v, named) => Captured(named.symbol, Capture.StaticField(ownerName(v), v.name.toString)))
+        scope.staticFields.map((v, named) =>
+          Captured(named.symbol, Capture.StaticField(binaryOwnerName(v), v.name.toString))
+        )
     )
   }
 

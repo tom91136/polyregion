@@ -153,6 +153,28 @@ object StreamProgram {
 
   case class LamBinding(desc: Lam, callable: Callable)
 
+  def helper(callable: Callable): Callable =
+    callable.copy(function =
+      callable.function.copy(
+        decl = callable.function.decl.copy(affinity = p.Function.Affinity.Offload),
+        visibility = p.Function.Visibility.Exported
+      )
+    )
+
+  def stageHelper(lowered: Callable, target: p.Sym): Result[Callable] =
+    lowered.dependencies
+      .find(_.name == target)
+      .toRight(CompilerException(s"`${target.repr}` was not lowered as a stage helper"))
+      .map { real =>
+        helper(
+          lowered.copy(
+            function = real,
+            dependencies = lowered.dependencies.filterNot(_.name == target),
+            environment = None
+          )
+        )
+      }
+
   case class Frame(
       entryName: String,
       config: LaunchConfig,
