@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.jvm.runtime.HostArray
 import polyregion.scalalang.OffloadRuntime
 
 class RuntimeLoweringSuite extends munit.FunSuite {
@@ -31,5 +32,33 @@ class RuntimeLoweringSuite extends munit.FunSuite {
     }
     OffloadRuntime(f)
     assertEquals(xs.toList, List.fill(8)(2))
+  }
+
+  test("a stored scala lambda captures a host array") {
+    val reflected = HostArray.ofInt(8)
+    val out       = Array.fill(8)(0)
+    try {
+      var i = 0
+      while (i < 8) {
+        reflected.set(i, 3 + i)
+        i += 1
+      }
+      val f: OffloadRuntime.Runnable = () => {
+        var j = 0
+        while (j < 8) {
+          out(j) = reflected.getInt(j)
+          j += 1
+        }
+      }
+      OffloadRuntime(f)
+      assertEquals(out.toList, (3 until 11).toList)
+      i = 0
+      while (i < 8) {
+        reflected.set(i, 9)
+        i += 1
+      }
+      OffloadRuntime(f)
+      assertEquals(out.toList, List.fill(8)(9))
+    } finally reflected.close()
   }
 }
