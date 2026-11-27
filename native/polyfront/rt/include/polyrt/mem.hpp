@@ -315,6 +315,7 @@ class SynchronisedMemAllocation {
       } else {
         const bool visited = !localSyncVisited.insert(alloc->remote.ptr).second;
         const auto &effLayout = alloc->layout ? *alloc->layout : l;
+        if (!hostReadOnly) alloc->hostReadOnly = false;
         const bool ro = hostReadOnly || alloc->hostReadOnly;
         const char *baseLocalPtr = hostData - offsetInBytes;
         if (visited && !alloc->localModified) {
@@ -1065,6 +1066,7 @@ public:
     if (cacheHit) {
       if (sz <= query->first->remote.sizeInBytes) {
         auto *alloc = query->first;
+        if (!readOnly) alloc->hostReadOnly = false;
         if (scalarPointee && !alloc->layout && !alloc->hasDevicePtrs) alloc->layout = &plainLayout;
         if (localSyncVisited.insert(alloc->remote.ptr).second || alloc->localModified) {
           const auto *base = static_cast<const char *>(local) - query->second;

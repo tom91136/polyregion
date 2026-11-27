@@ -1646,12 +1646,7 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
           const auto e = emptyStruct();
           all ^= append(
               StructLayoutMember{Named(fieldName, Type::Struct(e->name, {})), static_cast<int64_t>(context.getFieldOffset(field) / 8), 0});
-        } else {
-          const auto fieldTpe = field->getType();
-          if (const auto *const ptr = fieldTpe->getAs<clang::PointerType>(); ptr && ptr->getPointeeType().isConstQualified())
-            readOnlyMembers[name].emplace(fieldName);
-          all ^= append(resolveField(field, fieldName, annotateLocalSpace(field, r)));
-        }
+        } else all ^= append(resolveField(field, fieldName, annotateLocalSpace(field, r)));
         continue;
       }
       const auto bitWidth = static_cast<uint64_t>(field->getBitWidthValue());

@@ -13,7 +13,13 @@ final case class WriteSetAnalysis() extends ProgramPass derives PassArgCodec {
     program.copy(defs = program.defs.map { d =>
       written.get(d.name) match {
         case Some(ws) =>
-          val ptrMembers = d.members.collect { case m if m.tpe.isInstanceOf[p.Type.Ptr] => m.symbol }.toSet
+          val ptrMembers = d.members.collect {
+            case m if m.tpe.isInstanceOf[p.Type.Ptr] && {
+                  val c = m.tpe.asInstanceOf[p.Type.Ptr].comp
+                  !c.isInstanceOf[p.Type.Struct] && !c.isInstanceOf[p.Type.Ptr]
+                } =>
+              m.symbol
+          }.toSet
           d.copy(readOnlyMembers = d.readOnlyMembers.toSet.union(ptrMembers.diff(ws)).toList.sorted)
         case None => d
       }
@@ -29,7 +35,7 @@ object WriteSetAnalysis {
     private val entryCaptures =
       program.entry.toList.flatMap(f => f.args ++ f.termCaptures ++ f.moduleCaptures).map(_.named).toSet
 
-    private val thisStructs: Set[p.Sym] = (program.entry.toList ++ program.functions).flatMap { f =>
+    private def captureStructs(f: p.Function): Set[p.Sym] =
       (f.receiver.toList ++ f.args ++ f.termCaptures ++ f.moduleCaptures).flatMap { a =>
         a.named.tpe match {
           case p.Type.Ptr(p.Type.Struct(s, _), _)
@@ -40,8 +46,9 @@ object WriteSetAnalysis {
             List(s.name)
           case _ => Nil
         }
-      }
-    }.toSet
+      }.toSet
+
+    private val thisStructs: Set[p.Sym] = (program.entry.toList ++ program.functions).flatMap(captureStructs).toSet
 
     private val structOf: Map[String, p.Sym] = entryCaptures.flatMap { n =>
       n.tpe match {
@@ -49,13 +56,21 @@ object WriteSetAnalysis {
         case s: p.Type.Struct                   => Some(n.symbol -> s.name)
         case _                                  => None
       }
-    }.toMap ++ thisStructs.map(s => p.Conventions.ThisReceiver -> s)
+    }.toMap
+
+    private var currentStructs: Set[p.Sym] = Set.empty
 
     private val written = mutable.Map.empty[p.Sym, mutable.Set[String]]
     private val aliases = mutable.Map.empty[(p.Sym, String), mutable.Set[(p.Sym, String)]]
-    private val locals  = mutable.Map.empty[(String, String), mutable.Set[(p.Sym, String)]]
+    private val locals  = mutable.Map.empty[(p.Sym, String), mutable.Set[(p.Sym, String)]]
 
-    private val summaries = mutable.Map.empty[p.Sym, Set[Int]]
+    private val summaries              = mutable.Map.empty[p.Sym, Set[Int]]
+    private val ReceiverIndex          = -1
+    private var currentFunction: p.Sym = p.Sym(List(p.Conventions.EntryName))
+
+    private def paramIndex(name: String, params: Map[String, Int]): Option[Int] =
+      if name == p.Conventions.ThisReceiver || name == p.Conventions.CaptureArg then Some(ReceiverIndex)
+      else params.get(name)
 
     private def rootNames(t: p.Term): Set[String] = t match {
       case p.Term.Select(root, steps, _) =>
@@ -86,16 +101,19 @@ object WriteSetAnalysis {
           case Some(f) =>
             val params                           = f.args.zipWithIndex.map { case (a, i) => a.named.symbol -> i }.toMap
             val out                              = mutable.Set.empty[Int]
-            def markNames(ns: Set[String]): Unit = ns.foreach(n => params.get(n).foreach(out += _))
+            def markNames(ns: Set[String]): Unit = ns.foreach(n => paramIndex(n, params).foreach(out += _))
             def walk(s: p.Stmt): Unit = s match {
               case p.Stmt.Var(n, expr, _) =>
                 expr.foreach(e =>
                   e match {
                     case p.Expr.Invoke(p.Type.FnRef(callee), _, recv, args, _) =>
-                      recv.foreach(r => if (rootNames(r).exists(params.contains)) out += 0)
+                      val calleeWrites = functionSummary(callee, visiting + name)
+                      if calleeWrites.contains(ReceiverIndex) then
+                        recv.foreach(r =>
+                          if (rootNames(r).exists(paramIndex(_, params).contains(ReceiverIndex))) out += ReceiverIndex
+                        )
                       args.zipWithIndex.foreach { case (a, i) =>
-                        if (rootNames(a).exists(params.contains))
-                          functionSummary(callee, visiting + name).foreach(idx => out += (idx + i))
+                        if calleeWrites.contains(i) then rootNames(a).flatMap(paramIndex(_, params)).foreach(out += _)
                       }
                     case _ => ()
                   }
@@ -117,13 +135,12 @@ object WriteSetAnalysis {
 
     private def roots(t: p.Term): Set[(p.Sym, String)] = t match {
       case p.Term.Select(root, steps, _) =>
-        val base = locals.getOrElse(("entry", root.symbol), Set.empty[(p.Sym, String)])
-        val direct = structOf
-          .get(root.symbol)
-          .flatMap { s =>
-            steps.headOption.collect { case p.PathStep.Field(name) => (s, name) }
-          }
-          .toSet
+        val base  = locals.getOrElse((currentFunction, root.symbol), Set.empty[(p.Sym, String)])
+        val field = steps.headOption.collect { case p.PathStep.Field(name) => name }.toSet
+        val direct =
+          if root.symbol == p.Conventions.ThisReceiver || root.symbol == p.Conventions.CaptureArg then
+            currentStructs.flatMap(s => field.map(s -> _))
+          else structOf.get(root.symbol).toSet.flatMap(s => field.map(s -> _))
         if (base.nonEmpty) base.toSet else direct
       case _ => Set.empty
     }
@@ -156,17 +173,39 @@ object WriteSetAnalysis {
         aliases.getOrElseUpdate(y, mutable.Set.empty) += x
       }
 
+    private val structDefs = program.defs.map(d => d.name -> d).toMap
+
+    private def markUnknownPointers(): Unit =
+      mark(currentStructs.flatMap { s =>
+        structDefs.get(s).toSet.flatMap(_.members.collect { case m if m.tpe.isInstanceOf[p.Type.Ptr] => (s, m.symbol) })
+      })
+
+    private def markOver(e: p.Term, rs: Set[(p.Sym, String)]): Unit =
+      if rs.isEmpty && (e.tpe.isInstanceOf[p.Type.Ptr] || e.tpe.isInstanceOf[p.Type.Struct]) then markUnknownPointers()
+      else mark(rs)
+
+    private def hasWrite(s: p.Stmt): Boolean = s match {
+      case _: p.Stmt.Mut | _: p.Stmt.Update => true
+      case p.Stmt.Cond(_, t, f)             => (t ++ f).exists(hasWrite)
+      case p.Stmt.While(_, b)               => b.exists(hasWrite)
+      case p.Stmt.ForRange(_, _, _, _, b)   => b.exists(hasWrite)
+      case p.Stmt.Annotated(inner, _, _)    => hasWrite(inner)
+      case p.Stmt.Try(b, hs, fin) => b.exists(hasWrite) || hs.exists(_.body.exists(hasWrite)) || fin.exists(hasWrite)
+      case _                      => false
+    }
+
     private def opaqueWrite(e: p.Expr): Unit = e match {
       case p.Expr.Invoke(p.Type.FnRef(callee), _, recv, args, _) =>
-        if (!functions.contains(callee)) mark(recv.toList.flatMap(roots).toSet ++ args.flatMap(roots).toSet, "opaque")
+        if (!functions.contains(callee)) (recv ++ args).foreach(a => markOver(a, roots(a)))
+        else if (functions(callee).body.exists(hasWrite)) (recv ++ args).foreach(a => markOver(a, roots(a)))
         else {
           val indices = functionSummary(callee, Set.empty)
-          if (indices.contains(0)) recv.foreach(r => mark(roots(r), "callee"))
-          args.zipWithIndex.foreach { case (a, i) => if (indices.contains(i + 1)) mark(roots(a), "callee") }
+          if (indices.contains(ReceiverIndex)) recv.foreach(r => markOver(r, roots(r)))
+          args.zipWithIndex.foreach { case (a, i) => if (indices.contains(i)) markOver(a, roots(a)) }
         }
       case p.Expr.Invoke(_, _, recv, args, _) =>
-        mark(recv.toList.flatMap(roots).toSet ++ args.flatMap(roots).toSet, "opaque")
-      case p.Expr.ForeignCall(_, args, _) => mark(args.flatMap(roots).toSet, "foreign")
+        (recv ++ args).foreach(a => markOver(a, roots(a)))
+      case p.Expr.ForeignCall(_, args, _) => args.foreach(a => markOver(a, roots(a)))
       case p.Expr.SpecOp(op) =>
         op match {
           case _: p.Spec.GpuAtomicRMW | _: p.Spec.GpuAtomicCAS | _: p.Spec.GpuVolatileStore =>
@@ -180,17 +219,21 @@ object WriteSetAnalysis {
     private def stmt(s: p.Stmt): Unit = s match {
       case p.Stmt.Var(n, expr, _) =>
         expr.foreach(opaqueWrite)
-        locals(("entry", n.symbol)) = mutable.Set.empty[(p.Sym, String)] ++ expr.toList.flatMap(rootsOf)
+        locals((currentFunction, n.symbol)) = mutable.Set.empty[(p.Sym, String)] ++ expr.toList.flatMap(rootsOf)
       case p.Stmt.Mut(target, value) =>
         opaqueWrite(value)
         val through = target.steps.exists {
           case p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_) => true
           case _                                                               => false
         }
-        if (through) mark(roots(target), "mut")
-        alias(roots(target), rootsOf(value))
+        val rs = roots(target)
+        if (rs.isEmpty && target.root.tpe.isInstanceOf[p.Type.Ptr]) markUnknownPointers()
+        if (through) mark(rs, "mut")
+        alias(rs, rootsOf(value))
       case p.Stmt.Update(lhs, idx, value) =>
-        mark(roots(lhs) ++ roots(idx) ++ roots(value), "update")
+        val rs = roots(lhs) ++ roots(idx) ++ roots(value)
+        if (rs.isEmpty && lhs.root.tpe.isInstanceOf[p.Type.Ptr]) markUnknownPointers()
+        mark(rs, "update")
         alias(roots(lhs), roots(value))
       case p.Stmt.Cond(_, t, f)              => t.foreach(stmt); f.foreach(stmt)
       case p.Stmt.While(_, body)             => body.foreach(stmt)
@@ -203,7 +246,11 @@ object WriteSetAnalysis {
     }
 
     def result: Map[p.Sym, Set[String]] = {
-      functions.values.toList.foreach(f => f.body.foreach(stmt))
+      functions.values.toList.foreach { f =>
+        currentFunction = f.decl.name
+        currentStructs = captureStructs(f)
+        f.body.foreach(stmt)
+      }
       thisStructs.foreach(s => written.getOrElseUpdate(s, mutable.Set.empty))
       written.view.mapValues(_.toSet).toMap
     }

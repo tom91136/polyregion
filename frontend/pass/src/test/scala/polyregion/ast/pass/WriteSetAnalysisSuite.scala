@@ -81,4 +81,73 @@ class WriteSetAnalysisSuite extends munit.FunSuite {
     val out = WriteSetAnalysis()(in, NoopLog)
     assertEquals(out.defs.find(_.name == outerSym).get.readOnlyMembers, Nil)
   }
+
+  private def fnWith(name: String, args: List[p.Arg], body: List[p.Stmt]): p.Function =
+    fn(name, args, p.Type.Unit0, body)
+
+  private def call(callee: p.Sym, args: List[p.Term]): p.Expr =
+    p.Expr.Invoke(p.Type.FnRef(callee), Nil, None, args, p.Type.Unit0)
+
+  private def store(name: p.Named): p.Stmt = p.Stmt.Update(p.Term.Select(name, Nil, pi), int(0), int(1))
+
+  test("a write through a two-level call chain marks the caller field written") {
+    val hSym = sym("h")
+    val gSym = sym("g")
+    val fSym = sym("f")
+    val y    = arg("y", pi)
+    val x    = arg("x", pi)
+    val a    = arg("a", pi)
+    val h    = fnWith("h", List(y), List(store(y.named)))
+    val g = fnWith("g", List(x), List(p.Stmt.Var(named("v0", p.Type.Unit0), Some(call(hSym, List(selectT(x.named)))))))
+    val f = fnWith("f", List(a), List(p.Stmt.Var(named("v1", p.Type.Unit0), Some(call(gSym, List(selectT(a.named)))))))
+    val s = sym("Sink")
+    val sdef   = p.StructDef(s, Nil, List(named("target", pi)), Nil)
+    val sink   = arg("sink", p.Type.Ptr(p.Type.Struct(s, Nil), p.Type.Space.Global))
+    val target = fieldOf(sink.named)("target", pi)
+    val in = program(
+      entry(args = List(sink), body = List(p.Stmt.Var(named("v2", p.Type.Unit0), Some(call(fSym, List(target)))))),
+      List(h, g, f),
+      List(sdef)
+    )
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s, Set.empty), Set("target"))
+  }
+
+  test("a callee write maps back to the caller argument it came from") {
+    val gSym = sym("g2")
+    val fSym = sym("f2")
+    val pArg = arg("p", pi)
+    val a    = arg("a", pi)
+    val b    = arg("b", pi)
+    val g    = fnWith("g2", List(pArg), List(store(pArg.named)))
+    val f =
+      fnWith("f2", List(a, b), List(p.Stmt.Var(named("v0", p.Type.Unit0), Some(call(gSym, List(selectT(b.named)))))))
+    val s    = sym("Pair")
+    val sdef = p.StructDef(s, Nil, List(named("x", pi), named("y", pi)), Nil)
+    val cap2 = arg("pair", p.Type.Ptr(p.Type.Struct(s, Nil), p.Type.Space.Global))
+    val x    = fieldOf(cap2.named)("x", pi)
+    val y    = fieldOf(cap2.named)("y", pi)
+    val in = program(
+      entry(args = List(cap2), body = List(p.Stmt.Var(named("v1", p.Type.Unit0), Some(call(fSym, List(x, y)))))),
+      List(g, f),
+      List(sdef)
+    )
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s, Set.empty), Set("y"))
+  }
+
+  test("a local name in another function does not supply provenance") {
+    val s1    = sym("S1")
+    val s2    = sym("S2")
+    val s1def = p.StructDef(s1, Nil, List(named("src", pi)), Nil)
+    val s2def = p.StructDef(s2, Nil, List(named("ro", pi)), Nil)
+    val c1    = arg("one", p.Type.Ptr(p.Type.Struct(s1, Nil), g))
+    val c2    = arg("two", p.Type.Ptr(p.Type.Struct(s2, Nil), g))
+    val tmp   = named("tmp", pi)
+    val body = List(
+      p.Stmt.Var(tmp, Some(read(fieldOf(c1.named)("src", pi)))),
+      p.Stmt.Return(p.Expr.Alias(int(0)))
+    )
+    val writer = fnWith("writer", List(c2), List(store(tmp)))
+    val in     = program(entry(args = List(c1), body = body), List(writer), List(s1def, s2def))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s1, Set.empty), Set.empty)
+  }
 }

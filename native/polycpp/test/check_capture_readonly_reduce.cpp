@@ -1,4 +1,5 @@
 #pragma region case: capture_readonly_reduce
+#pragma region targets: host cuda
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -o {output} {input}
 #pragma region do: POLYRT_RESIDENT=0 {output}
 #pragma region requires: pass
@@ -25,7 +26,7 @@ int main() {
   int *data = xs.data();
 
   const auto base = stats();
-  const int total = __polyregion_offload_f1__([&]() {
+  const int total = __polyregion_offload_f1__([=]() {
     int acc = 0;
     for (std::int32_t i = 0; i < n; ++i)
       acc += data[i];
