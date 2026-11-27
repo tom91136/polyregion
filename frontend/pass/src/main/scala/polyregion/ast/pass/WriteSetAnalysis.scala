@@ -227,9 +227,12 @@ object WriteSetAnalysis {
           case _                                                               => false
         }
         val rs = roots(target)
+        val vs = rootsOf(value)
         if (rs.isEmpty && target.root.tpe.isInstanceOf[p.Type.Ptr]) markUnknownPointers()
         if (through) mark(rs, "mut")
-        alias(rs, rootsOf(value))
+        else if (target.tpe.isInstanceOf[p.Type.Ptr] && vs.isEmpty)
+          mark(rs, "opaque pointer store")
+        alias(rs, vs)
       case p.Stmt.Update(lhs, idx, value) =>
         val rs = roots(lhs) ++ roots(idx) ++ roots(value)
         if (rs.isEmpty && lhs.root.tpe.isInstanceOf[p.Type.Ptr]) markUnknownPointers()
