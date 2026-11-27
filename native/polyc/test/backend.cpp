@@ -5762,3 +5762,23 @@ TEST_CASE("Vulkan bool locals use the physical i8 representation", "[backend][sp
   CHECK_FALSE(ir.find("store i1 ") != std::string::npos);
   CHECK_FALSE(ir.find("load i1 ") != std::string::npos);
 }
+
+TEST_CASE("Vulkan drops dead aggregate zeroing before translation", "[backend][spirv][vulkan][aggregate]") {
+  const auto compiled = compileRawVulkanModule(R"(
+%pair = type { double, double }
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @k() #0 {
+  %s = alloca %pair, align 8
+  call void @llvm.lifetime.start.p0(ptr %s)
+  call void @llvm.memset.p0.i64(ptr align 8 %s, i8 0, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(ptr %s)
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary);
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_dead_zeroing");
+}
