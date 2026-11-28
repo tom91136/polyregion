@@ -15,6 +15,7 @@ public final class DeviceInfo {
   public final boolean systemPaging;
   public final long globalMemoryBytes;
   public final long computeUnits;
+  public final long maxStorageBufferRange;
   public final String name;
 
   DeviceInfo(
@@ -29,6 +30,7 @@ public final class DeviceInfo {
       boolean systemPaging,
       long globalMemoryBytes,
       long computeUnits,
+      long maxStorageBufferRange,
       String name) {
     this.platform = platform;
     this.index = index;
@@ -41,6 +43,7 @@ public final class DeviceInfo {
     this.systemPaging = systemPaging;
     this.globalMemoryBytes = globalMemoryBytes;
     this.computeUnits = computeUnits;
+    this.maxStorageBufferRange = maxStorageBufferRange;
     this.name = Objects.requireNonNull(name);
   }
 

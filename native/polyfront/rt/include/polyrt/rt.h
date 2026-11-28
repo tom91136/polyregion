@@ -174,12 +174,14 @@ struct PolyrtDeviceInfo {
   int32_t systemPaging;
   uint64_t globalMemoryBytes;
   uint64_t computeUnits;
+  uint64_t maxStorageBufferRange;
   char name[128];
 };
 
 static_assert(sizeof(PolyrtPlatformInfo) == 76 && offsetof(PolyrtPlatformInfo, name) == 12);
-static_assert(sizeof(PolyrtDeviceInfo) == 176 && offsetof(PolyrtDeviceInfo, globalMemoryBytes) == 32
-              && offsetof(PolyrtDeviceInfo, computeUnits) == 40 && offsetof(PolyrtDeviceInfo, name) == 48);
+static_assert(sizeof(PolyrtDeviceInfo) == 184 && offsetof(PolyrtDeviceInfo, globalMemoryBytes) == 32
+              && offsetof(PolyrtDeviceInfo, computeUnits) == 40 && offsetof(PolyrtDeviceInfo, maxStorageBufferRange) == 48
+              && offsetof(PolyrtDeviceInfo, name) == 56);
 
 // a handle from polyrt_context_create is freed by polyrt_context_destroy, never polyrt_context_release
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_platform_count(int32_t *count) noexcept;

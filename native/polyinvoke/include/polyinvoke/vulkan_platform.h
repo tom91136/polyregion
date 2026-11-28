@@ -144,6 +144,7 @@ public:
   POLYREGION_EXPORT uintptr_t mallocDevice(size_t size, Access access) override;
   POLYREGION_EXPORT void freeDevice(uintptr_t ptr) override;
   POLYREGION_EXPORT std::optional<HeapLimits> heapLimits() override;
+  POLYREGION_EXPORT std::optional<size_t> maxStorageBufferRange() override;
   POLYREGION_EXPORT uintptr_t reserveDevice(size_t maxBytes, size_t committedBytes) override;
   POLYREGION_EXPORT void growDevice(uintptr_t handle, size_t committedBytes) override;
   POLYREGION_EXPORT std::optional<void *> mallocShared(size_t size, Access access) override;

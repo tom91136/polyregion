@@ -390,9 +390,10 @@ jlongArray Context::deviceInfo0(JNIEnv *env, jclass, jint platform, jint device)
                             info.cudaArchitectureMinor,
                             info.systemPaging,
                             static_cast<jlong>(info.globalMemoryBytes),
-                            static_cast<jlong>(info.computeUnits)};
-    auto *array = env->NewLongArray(9);
-    env->SetLongArrayRegion(array, 0, 9, values);
+                            static_cast<jlong>(info.computeUnits),
+                            static_cast<jlong>(info.maxStorageBufferRange)};
+    auto *array = env->NewLongArray(10);
+    env->SetLongArrayRegion(array, 0, 10, values);
     return array;
   });
 }

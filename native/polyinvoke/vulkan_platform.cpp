@@ -412,7 +412,8 @@ uintptr_t VulkanDevice::mallocDevice(size_t size, Access) {
   POLYINVOKE_TRACE();
   // XXX a buffer past maxMemoryAllocationSize is unaddressable (lavapipe's SSBO byte offset is 32-bit -> reads
   // past ~2GB silently return 0), but the alloc itself does not fail, so check explicitly here.
-  // maxStorageBufferRange is not a reliable bound - lavapipe reports 128MB yet binds far larger ranges fine
+  // maxStorageBufferRange is not a reliable bound - lavapipe reports 128MB yet binds far larger ranges fine,
+  // so the arena binding check uses the reported value even where the driver happens to permit more
   if (size > deviceMaxAllocSize)
     POLYINVOKE_FATAL(PREFIX,
                      "device buffer of %zu bytes exceeds maxMemoryAllocationSize (%zu); the marshalling arena is too large for this device",
@@ -441,6 +442,11 @@ std::optional<HeapLimits> VulkanDevice::heapLimits() {
   constexpr size_t widestScalarView = 8, vectorAccess = 16;
   const auto alignment = std::max<vk::DeviceSize>({props.limits.minStorageBufferOffsetAlignment, vectorAccess, widestScalarView});
   return HeapLimits{.maxBytes = maxBytes, .alignment = static_cast<size_t>(alignment)};
+}
+
+std::optional<size_t> VulkanDevice::maxStorageBufferRange() {
+  POLYINVOKE_TRACE();
+  return static_cast<size_t>(device.getProperties().limits.maxStorageBufferRange);
 }
 
 uintptr_t VulkanDevice::reserveDevice(size_t maxBytes, size_t committedBytes) {

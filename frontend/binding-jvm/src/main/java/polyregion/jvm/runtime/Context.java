@@ -232,6 +232,7 @@ public final class Context implements AutoCloseable {
                 device[6] != 0,
                 device[7],
                 device[8],
+                device[9],
                 deviceName0(p, d));
       }
       platforms[p] = new PlatformInfo(p, (int) info[0], (int) info[1], platformName0(p), devices);

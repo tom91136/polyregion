@@ -539,6 +539,7 @@ struct POLYREGION_EXPORT Device {
   virtual POLYREGION_EXPORT void freeDevice(uintptr_t ptr) = 0;
 
   [[nodiscard]] virtual POLYREGION_EXPORT std::optional<HeapLimits> heapLimits() { return std::nullopt; }
+  [[nodiscard]] virtual POLYREGION_EXPORT std::optional<size_t> maxStorageBufferRange() { return std::nullopt; }
   [[nodiscard]] virtual POLYREGION_EXPORT uintptr_t reserveDevice(size_t maxBytes, size_t committedBytes) {
     throw std::logic_error("device does not support growable allocations");
   }

@@ -172,6 +172,7 @@ template <typename SMA>
 POLYREGION_RT_PROTECT inline ArenaImage arenaMarshal(SMA &sma, const void *capture, const runtime::TypeLayout &layout,
                                                      ArenaPlacement placement, invoke::Device &device) {
   const auto table = sma.exclusive();
+  sma.setMaxArenaBinding(device.maxStorageBufferRange());
   sma.genArenaAdopt(std::move(placement));
   sma.genArenaReset();
   sma.genArenaObjectSlack = invoke::overReadPadBytes(device.features());

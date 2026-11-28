@@ -1497,7 +1497,15 @@ public:
     return off;
   }
 
+  std::optional<size_t> maxArenaBindingBytes;
+  void setMaxArenaBinding(const std::optional<size_t> bytes) { maxArenaBindingBytes = bytes; }
+
   void genArenaPlaceWindow(const size_t capacity) {
+    if (maxArenaBindingBytes && capacity > *maxArenaBindingBytes)
+      throw std::length_error("arena buffer of " + std::to_string(capacity)
+                              + " bytes exceeds the device "
+                                "maxStorageBufferRange of "
+                              + std::to_string(*maxArenaBindingBytes) + " bytes");
     if (!genArenaPlacement.heap()) {
       // the resident leaves carry kernel outputs (not in staging), so preserve the live device image across
       // the realloc instead of re-uploading stale staging - else a growth (a later kernel's new leaf) clobbers

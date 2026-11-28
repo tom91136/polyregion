@@ -737,6 +737,7 @@ POLYREGION_EXPORT extern "C" bool polyrt_device_info(const int32_t platform, con
              .systemPaging = hasFeature(target, polyregion::runtime::SystemPagingFeature),
              .globalMemoryBytes = target.globalMemoryBytes(),
              .computeUnits = target.computeUnits(),
+             .maxStorageBufferRange = target.maxStorageBufferRange().value_or(0),
              .name = {}};
     copyName(info->name, target.name());
   });
