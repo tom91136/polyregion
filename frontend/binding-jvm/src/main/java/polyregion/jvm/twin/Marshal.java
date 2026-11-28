@@ -243,14 +243,6 @@ public final class Marshal implements AutoCloseable {
     dataPointers.put(owner, pointer);
   }
 
-  public Object objectAt(long pointer) {
-    return objects.get(pointer);
-  }
-
-  public void bindObject(long pointer, Object root) {
-    objects.put(pointer, root);
-  }
-
   public Twins twins() {
     if (twins == null) throw new TwinException("This marshal was created without twins");
     return twins;
