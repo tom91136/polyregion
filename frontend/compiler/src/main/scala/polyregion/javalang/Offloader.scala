@@ -182,6 +182,11 @@ object Offloader {
               nameOf,
               name => fields.get(name).fold("")(_.descriptor),
               name => fields.get(name).exists(_.readOnly),
+              name =>
+                sdef.members.exists {
+                  case p.Named(n, p.Type.Ptr(_, _), _) => n == name
+                  case _                               => false
+                },
               host.exists(h => JavaTyper.needsCells(h.elem))
             )
           }

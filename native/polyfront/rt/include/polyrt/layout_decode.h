@@ -76,7 +76,6 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
     if (parts[i].empty()) continue;
     const auto head = split(parts[i], ':', depthPerField ? 8 : 7);
     if (head.size() != (depthPerField ? 8u : 7u)) throw std::runtime_error("malformed layout record");
-    const bool needsCells = head[6].find('c') != std::string::npos;
     auto layout = std::make_unique<DecodedLayout>();
     layout->name = unescape(head[0]);
     const auto &memberText = head[depthPerField ? 7 : 6];
@@ -98,7 +97,7 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
       const auto &fields = parsed[j];
       layout->members.push_back(runtime::AggregateMember{
           layout->names[j].c_str(), static_cast<size_t>(std::stoull(fields[0])), static_cast<size_t>(std::stoull(fields[1])),
-          (depthPerField ? static_cast<uint32_t>(std::stoull(fields[6])) : (layout->kinds[j] == 'a' ? (needsCells ? 2u : 1u) : 0u)),
+          (depthPerField ? static_cast<uint32_t>(std::stoull(fields[6])) : (layout->kinds[j] == 'a' ? 1u : 0u)),
           layout->kinds[j] == 'a'
               ? (depthPerField && std::stoull(fields[6]) > 1 ? sizeof(uintptr_t) : componentBytes(layout->descriptors[j]))
               : 0u,
