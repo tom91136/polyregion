@@ -43,6 +43,17 @@ public class RuntimeHostArrayTest {
           "  public static OffloadRunnable sum(IntHostArray xs, int[] out, int[] heap, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i) + heap[i]; };",
           "  }",
+          "  public static OffloadRunnable mark(int[] heap, int[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) {",
+          "        heap[i] = i + 7;",
+          "        out[i] = heap[i];",
+          "      }",
+          "    };",
+          "  }",
+          "  public static OffloadRunnable mixed(int[] heap, int[] scratch, int[] out, int n) {",
+          "    return () -> { for (int i = 0; i < n; i++) out[i] = heap[i] + scratch[i]; };",
+          "  }",
           "  public static OffloadRunnable paired(IntHostArray xs, int[] out, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i) * 2; };",
           "  }",
@@ -291,6 +302,96 @@ public class RuntimeHostArrayTest {
     } finally {
       xs.close();
     }
+  }
+
+  @Test
+  public void aResidentCaptureWriteBackWaitsForScopeExit() throws Exception {
+    int[] heap = new int[8];
+    int[] out = new int[8];
+    for (int i = 0; i < 8; i++) heap[i] = 1;
+    Class<?>[] types = new Class<?>[] {int[].class, int[].class, int.class};
+    OffloadRunnable mark = runnable("mark", types, heap, out, 8);
+    Context ctx = Context.current();
+    ctx.resident(
+        new Object[] {heap},
+        scope -> {
+          Runtime.offload(mark);
+          for (int i = 0; i < 8; i++) assertEquals(i + 7, out[i]);
+          if (!ctx.sharedAddressSpace())
+            for (int i = 0; i < 8; i++)
+              assertEquals("device write reached the host before scope exit", 1, heap[i]);
+        });
+    for (int i = 0; i < 8; i++)
+      assertEquals("scope exit did not write back the device state", i + 7, heap[i]);
+  }
+
+  @Test
+  public void aResidentCaptureSyncMakesDeviceWritesVisible() throws Exception {
+    int[] heap = new int[8];
+    int[] out = new int[8];
+    for (int i = 0; i < 8; i++) heap[i] = 1;
+    Class<?>[] types = new Class<?>[] {int[].class, int[].class, int.class};
+    OffloadRunnable mark = runnable("mark", types, heap, out, 8);
+    Context ctx = Context.current();
+    ctx.resident(
+        new Object[] {heap},
+        scope -> {
+          Runtime.offload(mark);
+          if (!ctx.sharedAddressSpace())
+            for (int i = 0; i < 8; i++)
+              assertEquals("device write reached the host before sync", 1, heap[i]);
+          scope.sync(heap);
+          for (int i = 0; i < 8; i++)
+            assertEquals("sync did not write back the device state", i + 7, heap[i]);
+        });
+    for (int i = 0; i < 8; i++)
+      assertEquals("scope exit lost the synced state", i + 7, heap[i]);
+  }
+
+  @Test
+  public void aNonResidentCaptureStillUploadsAndReadsBackInAResidentLaunch() throws Exception {
+    int[] heap = new int[8];
+    int[] scratch = new int[8];
+    int[] out = new int[8];
+    for (int i = 0; i < 8; i++) {
+      heap[i] = 10;
+      scratch[i] = i + 1;
+    }
+    Class<?>[] types = new Class<?>[] {int[].class, int[].class, int[].class, int.class};
+    OffloadRunnable mixed = runnable("mixed", types, heap, scratch, out, 8);
+    Context ctx = Context.current();
+    ctx.resident(
+        new Object[] {heap},
+        scope -> {
+          Runtime.offload(mixed);
+          for (int i = 0; i < 8; i++)
+            assertEquals("a non-resident capture was not uploaded or read back", 11 + i, out[i]);
+          if (!ctx.sharedAddressSpace())
+            for (int i = 0; i < 8; i++)
+              assertEquals("the resident capture was overwritten on the host", 10, heap[i]);
+        });
+    for (int i = 0; i < 8; i++) assertEquals("the scope exit changed the resident capture", 10, heap[i]);
+  }
+
+  @Test
+  public void aHostWriteInsideTheResidentScopeNeedsInvalidate() throws Exception {
+    int[] heap = new int[8];
+    int[] zero = new int[8];
+    int[] out = new int[8];
+    for (int i = 0; i < 8; i++) heap[i] = 2;
+    Class<?>[] types = new Class<?>[] {int[].class, int[].class, int[].class, int.class};
+    OffloadRunnable mixed = runnable("mixed", types, heap, zero, out, 8);
+    Context.current()
+        .resident(
+            new Object[] {heap},
+            scope -> {
+              for (int i = 0; i < 8; i++) heap[i] = 5;
+              Runtime.offload(mixed);
+              for (int i = 0; i < 8; i++) assertEquals("an untracked host write reached the device", 2, out[i]);
+              scope.invalidate(heap);
+              Runtime.offload(mixed);
+              for (int i = 0; i < 8; i++) assertEquals("invalidate did not upload the host write", 5, out[i]);
+            });
   }
 
   @Test
