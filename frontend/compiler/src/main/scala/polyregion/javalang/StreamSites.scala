@@ -114,70 +114,45 @@ object StreamSites {
           val synth       = new Synth(javac)
           val shape       = shapeOf(chain)
           val provisional = provisionalKey(chain, shape)
-          val entryOfStep = (role: String) => {
-            val fqcn = Streams.siteName(provisional, role)
-            LaunchCore.normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
-          }
+          val lowerLam = (lam: Lam, _: String, _: Int) =>
+            for {
+              impl <- site.decoded.lambdas
+                .get(lam.symbol)
+                .fold[Result[(JSymbol.MethodSymbol, List[JCTree.JCExpression])]](
+                  s"no lambda for `${lam.symbol}`".fail
+                )(_.success)
+              tree <- LaunchSites.treeOf(sources, impl._1)
+              callable <- LaunchSites.lowerCallable(
+                sources,
+                config,
+                lam.symbol,
+                0,
+                tree,
+                impl._1,
+                0,
+                Mode.Helper,
+                Some(lam.symbol)
+              )
+            } yield StreamProgram.helper(callable)
+          val lowerHelper = (name: String, entryName: String, index: Int, mode: Mode) =>
+            for {
+              impl <- synth.method(OpsClass, name)
+              tree <- LaunchSites.treeOf(sources, impl)
+              lowered <- LaunchSites.lowerCallable(
+                sources,
+                config,
+                if (mode == Mode.Helper) s"helper_$name" else entryName,
+                index,
+                tree,
+                impl,
+                0,
+                mode
+              )
+              result <-
+                if (mode == Mode.Helper) stageHelper(lowered, p.Sym(synth.symbolOf(impl))) else lowered.success
+            } yield result
           for {
-            steps <- plan(chain)
-            bindings <- chain.lams.traverse { lam =>
-              for {
-                impl <- site.decoded.lambdas
-                  .get(lam.symbol)
-                  .fold[Result[(JSymbol.MethodSymbol, List[JCTree.JCExpression])]](
-                    s"no lambda for `${lam.symbol}`".fail
-                  )(_.success)
-                tree <- LaunchSites.treeOf(sources, impl._1)
-                callable <- LaunchSites.lowerCallable(
-                  sources,
-                  config,
-                  lam.symbol,
-                  0,
-                  tree,
-                  impl._1,
-                  0,
-                  Mode.Helper,
-                  Some(lam.symbol)
-                )
-              } yield LamBinding(lam, StreamProgram.helper(callable))
-            }
-            opNames = steps.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }.flatten).distinct
-            ops <- opNames.traverse { name =>
-              for {
-                impl <- synth.method(OpsClass, name)
-                tree <- LaunchSites.treeOf(sources, impl)
-                lowered <- LaunchSites.lowerCallable(
-                  sources,
-                  config,
-                  s"helper_$name",
-                  0,
-                  tree,
-                  impl,
-                  0,
-                  Mode.Helper
-                )
-                target = p.Sym(synth.symbolOf(impl))
-                callable <- StreamProgram.stageHelper(lowered, target)
-              } yield name -> callable
-            }
-            frame = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, ops.toMap)
-            lowered <- steps.traverse { step =>
-              val entryName = entryOfStep(step.role)
-              step.args.zipWithIndex
-                .traverse {
-                  case (Arg.Scalar(kind), _) => StepArg.Scalar(prim(kind)).success
-                  case (Arg.Array(kind), _)  => StepArg.Array(prim(kind)).success
-                  case (Arg.Forward(name), i) =>
-                    for {
-                      impl     <- synth.method(OpsClass, name)
-                      tree     <- LaunchSites.treeOf(sources, impl)
-                      callable <- LaunchSites.lowerCallable(sources, config, entryName, i, tree, impl, 0, Mode.Site)
-                    } yield StepArg.Fn(callable)
-                  case (Arg.Fn(spec), i) =>
-                    program(frame, s"stream_${step.role}_$i", spec, entryName, i).map(StepArg.Fn(_))
-                }
-                .map(step -> _)
-            }
+            lowered <- compose(chain, config, provisional, lowerLam, lowerHelper)
             key = finalKey(provisional, lowered)
             classes <- lowered.traverse { (step, args) =>
               val fqcn = Streams.siteName(key, step.role)

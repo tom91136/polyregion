@@ -29,16 +29,16 @@ object RuntimeJit {
     )
   }
 
-  private def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = owner =>
+  def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = owner =>
     Option(Launch.lookupClassBytes(loader, owner.replace('.', '/')))
       .orElse(BytecodeResolver.runtimeClasses(owner))
 
-  private def captureKind(tpe: p.Type): Option[Char] = tpe match {
+  def captureKind(tpe: p.Type): Option[Char] = tpe match {
     case p.Type.Ptr(component, _) if PrimOfType.contains(component) => Some('a')
     case other                                                      => PrimOfType.get(other).map(_.code)
   }
 
-  private def fingerprint(bytes: Array[Byte]): String = {
+  def fingerprint(bytes: Array[Byte]): String = {
     val digest = java.security.MessageDigest.getInstance("SHA-256")
     digest.update(bytes)
     digest.digest().take(8).map(b => f"${b & 0xff}%02x").mkString
@@ -147,7 +147,7 @@ object RuntimeJit {
 }
 
 // lowers a lambda that has no generated launch site, from the class file of its implementation method
-class RuntimeJit extends RuntimeLowering {
+abstract class RuntimeJit extends RuntimeLowering {
 
   override def configuration(): String =
     RuntimeJit.config.fold(identity, c => s"${c.targetList}|${c.opt}|${c.roots}|${c.capabilityList}")
@@ -160,20 +160,4 @@ class RuntimeJit extends RuntimeLowering {
         (descriptor, binary) => RuntimeLowering.Compiled(descriptor, binary)
       )
 
-  override def lowerChain(
-      shape: String,
-      steps: Array[SerializedLambda],
-      loader: ClassLoader
-  ): RuntimeLowering.ChainCompiled =
-    RuntimeStreams
-      .compile(shape, steps.toList, loader)
-      .fold(
-        e => throw PolyregionRuntimeException(e.getMessage),
-        compiled =>
-          RuntimeLowering.ChainCompiled(
-            compiled.map(_.role).toArray,
-            compiled.map(_.descriptor).toArray,
-            compiled.map(_.binary).toArray
-          )
-      )
 }

@@ -28,6 +28,7 @@ import java.util.Map;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -551,6 +552,34 @@ public final class Launch {
 
   static final AtomicLong LOWERINGS = new AtomicLong();
 
+  private static Plan planOf(String descriptor, byte[] binary) {
+    return decode(
+        new LaunchSite() {
+          @Override
+          public String descriptor() {
+            return descriptor;
+          }
+
+          @Override
+          public byte[] binary() {
+            return binary;
+          }
+        });
+  }
+
+  private static Object lowered(String key, Supplier<Object> compile) {
+    return LOWERED.computeIfAbsent(
+        key,
+        k -> {
+          LOWERINGS.incrementAndGet();
+          try {
+            return compile.get();
+          } catch (PolyregionRuntimeException e) {
+            return e.getMessage();
+          }
+        });
+  }
+
   private static String descriptorOf(Class<?> cls) {
     if (cls == boolean.class) return "Z";
     if (cls == byte.class) return "B";
@@ -569,25 +598,24 @@ public final class Launch {
     return value == null ? "<null>" : descriptorOf(value.getClass());
   }
 
-  private static String digestOf(
-      RuntimeLowering lowering, SerializedLambda lambda, byte[] implClass, Object[] captured) {
+  private static String[] implParts(SerializedLambda lambda) {
+    return new String[] {
+      lambda.getImplClass(),
+      lambda.getImplMethodName(),
+      lambda.getImplMethodSignature(),
+      Integer.toString(lambda.getImplMethodKind())
+    };
+  }
+
+  private static String digest(String[] parts, byte[][] blobs) {
     try {
       MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      for (String part :
-          new String[] {
-            lowering.configuration(),
-            lambda.getImplClass(),
-            lambda.getImplMethodName(),
-            lambda.getImplMethodSignature(),
-            Integer.toString(lambda.getImplMethodKind())
-          }) {
+      for (String part : parts) {
         digest.update(part.getBytes(StandardCharsets.UTF_8));
         digest.update((byte) 0);
       }
-      digest.update(implClass);
-      digest.update((byte) 0);
-      for (Object value : captured) {
-        digest.update(captureOf(value).getBytes(StandardCharsets.UTF_8));
+      for (byte[] blob : blobs) {
+        digest.update(blob);
         digest.update((byte) 0);
       }
       StringBuilder hex = new StringBuilder();
@@ -598,34 +626,26 @@ public final class Launch {
     }
   }
 
+  private static String digestOf(
+      RuntimeLowering lowering, SerializedLambda lambda, byte[] implClass, Object[] captured) {
+    List<String> parts = new ArrayList<>();
+    parts.add(lowering.configuration());
+    parts.addAll(Arrays.asList(implParts(lambda)));
+    for (Object value : captured) parts.add(captureOf(value));
+    return digest(parts.toArray(new String[0]), new byte[][] {implClass});
+  }
+
   private static String chainDigestOf(
       RuntimeLowering lowering, String shape, SerializedLambda[] steps, ClassLoader loader) {
-    try {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      for (String part : new String[] {lowering.configuration(), shape}) {
-        digest.update(part.getBytes(StandardCharsets.UTF_8));
-        digest.update((byte) 0);
-      }
-      for (SerializedLambda lambda : steps) {
-        for (String part :
-            new String[] {
-              lambda.getImplClass(),
-              lambda.getImplMethodName(),
-              lambda.getImplMethodSignature(),
-              Integer.toString(lambda.getImplMethodKind())
-            }) {
-          digest.update(part.getBytes(StandardCharsets.UTF_8));
-          digest.update((byte) 0);
-        }
-        digest.update(classBytes(loader, lambda.getImplClass()));
-        digest.update((byte) 0);
-      }
-      StringBuilder hex = new StringBuilder();
-      for (byte b : digest.digest()) hex.append(String.format("%02x", b));
-      return hex.toString();
-    } catch (NoSuchAlgorithmException e) {
-      throw new AssertionError(e);
+    List<String> parts = new ArrayList<>();
+    parts.add(lowering.configuration());
+    parts.add(shape);
+    List<byte[]> blobs = new ArrayList<>();
+    for (SerializedLambda lambda : steps) {
+      parts.addAll(Arrays.asList(implParts(lambda)));
+      blobs.add(classBytes(loader, lambda.getImplClass()));
     }
+    return digest(parts.toArray(new String[0]), blobs.toArray(new byte[0][]));
   }
 
   public static byte[] lookupClassBytes(ClassLoader loader, String internalName) {
@@ -713,28 +733,12 @@ public final class Launch {
     ClassLoader scope = loader != null ? loader : defaultLoader();
     String key = digestOf(lowering, lambda, classBytes(scope, lambda.getImplClass()), captured);
     Object entry =
-        LOWERED.computeIfAbsent(
+        lowered(
             key,
-            k -> {
-              LOWERINGS.incrementAndGet();
+            () -> {
               trace(lambda);
-              try {
-                RuntimeLowering.Compiled compiled = lowering.lower(lambda, scope);
-                return decode(
-                    new LaunchSite() {
-                      @Override
-                      public String descriptor() {
-                        return compiled.descriptor;
-                      }
-
-                      @Override
-                      public byte[] binary() {
-                        return compiled.binary;
-                      }
-                    });
-              } catch (PolyregionRuntimeException e) {
-                return e.getMessage();
-              }
+              RuntimeLowering.Compiled compiled = lowering.lower(lambda, scope);
+              return planOf(compiled.descriptor, compiled.binary);
             });
     if (entry instanceof String) throw new PolyregionRuntimeException((String) entry);
     return region((Plan) entry, captured);
@@ -766,36 +770,15 @@ public final class Launch {
     }
     String key = chainDigestOf(lowering, shape, lambdas, scope);
     Object entry =
-        LOWERED.computeIfAbsent(
+        lowered(
             key,
-            k -> {
-              LOWERINGS.incrementAndGet();
+            () -> {
               for (SerializedLambda lambda : lambdas) trace(lambda);
-              try {
-                RuntimeLowering.ChainCompiled compiled = lowering.lowerChain(shape, lambdas, scope);
-                Map<String, Plan> plans = new HashMap<>();
-                for (int i = 0; i < compiled.roles.length; i++) {
-                  final String descriptor = compiled.descriptors[i];
-                  final byte[] binary = compiled.binaries[i];
-                  plans.put(
-                      compiled.roles[i],
-                      decode(
-                          new LaunchSite() {
-                            @Override
-                            public String descriptor() {
-                              return descriptor;
-                            }
-
-                            @Override
-                            public byte[] binary() {
-                              return binary;
-                            }
-                          }));
-                }
-                return plans;
-              } catch (PolyregionRuntimeException e) {
-                return e.getMessage();
-              }
+              RuntimeLowering.ChainCompiled compiled = lowering.lowerChain(shape, lambdas, scope);
+              Map<String, Plan> plans = new HashMap<>();
+              for (int i = 0; i < compiled.roles.length; i++)
+                plans.put(compiled.roles[i], planOf(compiled.descriptors[i], compiled.binaries[i]));
+              return plans;
             });
     if (entry instanceof String) throw new PolyregionRuntimeException((String) entry);
     @SuppressWarnings("unchecked")

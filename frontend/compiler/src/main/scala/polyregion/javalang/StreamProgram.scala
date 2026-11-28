@@ -161,19 +161,22 @@ object StreamProgram {
       )
     )
 
-  def stageHelper(lowered: Callable, target: p.Sym): Result[Callable] =
+  def stageHelper(lowered: Callable, target: p.Sym): Result[Callable] = {
+    def matches(name: p.Sym): Boolean =
+      name == target || name.repr.startsWith(target.repr + ".$")
     lowered.dependencies
-      .find(_.name == target)
+      .find(d => matches(d.name))
       .toRight(CompilerException(s"`${target.repr}` was not lowered as a stage helper"))
       .map { real =>
         helper(
           lowered.copy(
             function = real,
-            dependencies = lowered.dependencies.filterNot(_.name == target),
+            dependencies = lowered.dependencies.filterNot(d => matches(d.name)),
             environment = None
           )
         )
       }
+  }
 
   case class Frame(
       entryName: String,
@@ -908,4 +911,39 @@ object StreamProgram {
         s"${step.role}:${step.identity}:${step.result}:${parts.mkString(",")}"
       }).mkString("\n")
     )
+
+  def compose(
+      chain: Chain,
+      config: LaunchConfig,
+      key: String,
+      lowerLam: (Lam, String, Int) => Result[Callable],
+      lowerHelper: (String, String, Int, Mode) => Result[Callable]
+  ): Result[List[(Step, List[StepArg])]] = {
+    val entryOfStep = (role: String) => normalise(Streams.siteName(key, role).split("\\.").last)
+    for {
+      steps <- plan(chain)
+      bindings <- chain.lams.zipWithIndex.traverse { case (lam, i) =>
+        lowerLam(lam, entryOfStep(Streams.MAIN), i).map(c => LamBinding(lam, c))
+      }
+      frame  = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, Map.empty[String, Callable])
+      allOps = steps.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }).flatten.distinct
+      ops <- allOps.traverse { name =>
+        lowerHelper(name, entryOfStep(Streams.MAIN), 0, Mode.Helper).map(c => name -> c)
+      }
+      frameWithOps = frame.copy(ops = ops.toMap)
+      lowered <- steps.traverse { step =>
+        val entryName = entryOfStep(step.role)
+        step.args.zipWithIndex
+          .traverse {
+            case (Arg.Scalar(kind), _) => StepArg.Scalar(prim(kind)).success
+            case (Arg.Array(kind), _)  => StepArg.Array(prim(kind)).success
+            case (Arg.Forward(name), i) =>
+              lowerHelper(name, entryName, i, Mode.Site).map(StepArg.Fn(_))
+            case (Arg.Fn(spec), i) =>
+              program(frameWithOps, s"stream_${step.role}_$i", spec, entryName, i).map(StepArg.Fn(_))
+          }
+          .map(step -> _)
+      }
+    } yield lowered
+  }
 }

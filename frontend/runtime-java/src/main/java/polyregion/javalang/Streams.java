@@ -277,7 +277,7 @@ public final class Streams {
       Object[] tail = Arrays.copyOfRange(values, at, values.length);
       if (tail.length == 1 && tail[0] instanceof Stored) {
         stored = (Stored) tail[0];
-        captured = null;
+        captured = new Object[0];
       } else {
         stored = null;
         captured = tail;
@@ -478,15 +478,14 @@ public final class Streams {
     }
 
     Object[] flat(Object base, Object neutral) {
-      int held = captured == null ? 0 : captured.length;
-      Object[] all = new Object[held + 2];
+      Object[] all = new Object[captured.length + 2];
       all[0] = base;
       all[1] = neutral == null ? zero(NO_NEUTRAL) : neutral;
-      if (held > 0) System.arraycopy(captured, 0, all, 2, held);
+      System.arraycopy(captured, 0, all, 2, captured.length);
       return all;
     }
 
-    Object step(String role, Object base, Object neutral, Object[] args, Object[] values) {
+    Object step(String role, Object[] args, Object[] values) {
       if (stored == null) return Launch.step(home, site(role), context, args, values);
       return Launch.chain(home, shape, role, context, args, values, stored.callables);
     }
@@ -500,7 +499,7 @@ public final class Streams {
         double[] out = new double[4 * blocks];
         Object[] all = java.util.Arrays.copyOf(flat(base(offset), length), captured.length + 3);
         all[all.length - 1] = out;
-        step(SUMS, base(offset), length, new Object[] {(long) blocks, null}, all);
+        step(SUMS, new Object[] {(long) blocks, null}, all);
         for (int b = 0; b < blocks; b++) {
           long count = (long) out[4 * b + 3];
           if (count == 0) continue;
@@ -525,7 +524,7 @@ public final class Streams {
         Object[] all = Arrays.copyOf(flat(base(offset), length), captured.length + 4);
         all[captured.length + 2] = values;
         all[captured.length + 3] = counts;
-        step(EXT, base(offset), length, new Object[] {(long) blocks, null}, all);
+        step(EXT, new Object[] {(long) blocks, null}, all);
         for (int b = 0; b < blocks; b++) {
           long kept = counts[2 * b + 1];
           if (kept == 0) continue;
@@ -539,7 +538,7 @@ public final class Streams {
     }
 
     Object launch(String role, Object base, Object neutral, Object... args) {
-      return step(role, base, neutral, args, flat(base, neutral));
+      return step(role, args, flat(base, neutral));
     }
 
     static Object zero(char type) {

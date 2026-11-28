@@ -10,7 +10,6 @@ import polyregion.scalalang.LaunchConfig
 
 import java.lang.invoke.SerializedLambda
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
 
 object RuntimeStreams {
 
@@ -18,47 +17,17 @@ object RuntimeStreams {
 
   private val Ops = "polyregion.javalang.Ops"
 
-  private def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = owner =>
-    Option(Launch.lookupClassBytes(loader, owner.replace('.', '/')))
-      .orElse(BytecodeResolver.runtimeClasses(owner))
-
-  private def fingerprint(bytes: Array[Byte]): String = {
-    val digest = MessageDigest.getInstance("SHA-256")
-    digest.update(bytes)
-    digest.digest().take(8).map(b => f"${b & 0xff}%02x").mkString
-  }
-
   private def chainKey(shape: String, steps: List[SerializedLambda]): String = {
     val text = shape + "|" + steps
       .map { lambda =>
         s"${lambda.getImplClass}.${lambda.getImplMethodName}.${lambda.getImplMethodSignature}.${lambda.getImplMethodKind}"
       }
       .mkString(",")
-    fingerprint(text.getBytes(StandardCharsets.UTF_8))
-  }
-
-  private def config: Either[String, LaunchConfig] = {
-    def value(key: String, env: String): Option[String] =
-      sys.props.get(key).orElse(sys.env.get(env)).map(_.trim).filter(_.nonEmpty)
-    def listed(key: String, env: String): List[String] =
-      value(key, env).toList.flatMap(_.split(',')).map(_.trim).filter(_.nonEmpty)
-    LaunchConfig.fromSettings(
-      listed(LaunchConfig.TargetsKey, "POLYREGION_TARGETS").map(LaunchConfig.TargetsKey + "=" + _) ++
-        value(LaunchConfig.OptKey, "POLYREGION_OPT").map(LaunchConfig.OptKey + "=" + _) ++
-        value(LaunchConfig.RootsKey, "POLYFRONT_LIBRARY_PATH").map(LaunchConfig.RootsKey + "=" + _) ++
-        listed(LaunchConfig.CapabilitiesKey, "POLYFRONT_LIBRARY_CAPABILITIES").map(
-          LaunchConfig.CapabilitiesKey + "=" + _
-        )
-    )
+    RuntimeJit.fingerprint(text.getBytes(StandardCharsets.UTF_8))
   }
 
   private def arity(descriptor: String): Int =
     MethodDescriptor.parseDescriptor(descriptor).params.length
-
-  private def captureKind(tpe: p.Type): Option[Char] = tpe match {
-    case p.Type.Ptr(component, _) if PrimOfType.contains(component) => Some('a')
-    case other                                                      => PrimOfType.get(other).map(_.code)
-  }
 
   private def terminalHasLam(op: Streams.Op): Boolean = op match {
     case Streams.Op.SUM | Streams.Op.COUNT | Streams.Op.MIN | Streams.Op.MAX | Streams.Op.AVERAGE |
@@ -153,7 +122,8 @@ object RuntimeStreams {
         if (entryFn.args.sizeIs >= captured) ().success
         else s"`${root.repr}` takes ${entryFn.args.size} parameters but captures $captured".fail
       _ <- entryFn.args.take(captured).zipWithIndex.traverse { (arg, i) =>
-        captureKind(arg.named.tpe)
+        RuntimeJit
+          .captureKind(arg.named.tpe)
           .toRight(
             CompilerException(
               s"capture ${i + 1} of type `${arg.named.tpe.repr}` is not supported at run time; " +
@@ -218,71 +188,52 @@ object RuntimeStreams {
     } yield desc
 
   def compile(shape: String, steps: List[SerializedLambda], loader: ClassLoader): Result[List[CompiledStep]] = {
-    val bytesOf = classBytes(loader)
+    val bytesOf = RuntimeJit.classBytes(loader)
     for {
       (chain, constructs) <- chainOf(shape, steps)
-      loaded              <- config.leftMap(CompilerException(_))
+      loaded              <- RuntimeJit.config.leftMap(CompilerException(_))
       _                   <- if (loaded.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
-      config      = loaded.copy(targets = (LaunchConfig.Default.targets ::: loaded.targets).distinct)
-      key         = chainKey(shape, steps)
-      entryOfStep = (role: String) => normalise(Streams.siteName(key, role).split("\\.").last)
+      launchConfig = loaded.copy(targets = (LaunchConfig.Default.targets ::: loaded.targets).distinct)
+      key          = chainKey(shape, steps)
       planned <- plan(chain).leftMap(e =>
         CompilerException(s"`${shape.split(":")(0).toLowerCase}` step, shape `$shape`: ${e.getMessage}", e)
       )
-      bindings <- chain.lams.zip(steps).zipWithIndex.traverse { case ((lam, lambda), i) =>
-        val owner = lambda.getImplClass.replace('/', '.')
-        val root  = MethodRef(owner, lambda.getImplMethodName, lambda.getImplMethodSignature)
-        val bytes = bytesOf(owner).getOrElse(Array.emptyByteArray)
-        val name  = normalise(s"${owner}_${root.name}") + "_" + fingerprint(bytes)
-        lower(root, bytesOf, config, entryOfStep(Streams.MAIN), i, name, Mode.Helper, lam.captured)
-          .leftMap(e => CompilerException(s"`${constructs(i)}` step: ${e.getMessage}", e))
-          .map(c => LamBinding(lam, StreamProgram.helper(c)))
+      lamRole = planned.flatMap { step =>
+        step.args.collect { case Arg.Fn(spec) => lamsOf(spec).map(_ -> step.role) }.flatten
+      }.toMap
+      lowerLam = (lam: Lam, entryName: String, i: Int) => {
+        val lambda = steps(i)
+        val owner  = lambda.getImplClass.replace('/', '.')
+        val root   = MethodRef(owner, lambda.getImplMethodName, lambda.getImplMethodSignature)
+        val bytes  = bytesOf(owner).getOrElse(Array.emptyByteArray)
+        val name   = normalise(s"${owner}_${root.name}") + "_" + RuntimeJit.fingerprint(bytes)
+        lower(root, bytesOf, launchConfig, entryName, i, name, Mode.Helper, lam.captured)
+          .leftMap(e =>
+            CompilerException(
+              s"step `${lamRole.getOrElse(lam, "unknown")}` (`${constructs(i)}`): ${e.getMessage}",
+              e
+            )
+          )
+          .map(StreamProgram.helper)
       }
-      frame  = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, Map.empty[String, Callable])
-      allOps = planned.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }).flatten.distinct
-      ops <- allOps.traverse { name =>
+      lowerHelper = (name: String, entryName: String, i: Int, mode: Mode) =>
         for {
           desc <- descriptorOf(name, bytesOf)
           callable <- lower(
             MethodRef(Ops, name, desc),
             bytesOf,
-            config,
-            entryOfStep(Streams.MAIN),
-            0,
-            s"helper_$name",
-            Mode.Helper,
+            launchConfig,
+            entryName,
+            i,
+            if (mode == Mode.Helper) s"helper_$name" else s"${entryName}_forward$name",
+            mode,
             0
           )
-          helper <- stageHelper(callable, BytecodeRemapper.symbolOf(Ops, name))
-        } yield name -> helper
-      }
-      frameWithOps = frame.copy(ops = ops.toMap)
-      lowered <- planned.traverse { step =>
-        val entryName = entryOfStep(step.role)
-        step.args.zipWithIndex
-          .traverse {
-            case (Arg.Scalar(kind), _) => StepArg.Scalar(prim(kind)).success
-            case (Arg.Array(kind), _)  => StepArg.Array(prim(kind)).success
-            case (Arg.Forward(name), i) =>
-              for {
-                desc <- descriptorOf(name, bytesOf)
-                callable <- lower(
-                  MethodRef(Ops, name, desc),
-                  bytesOf,
-                  config,
-                  entryName,
-                  i,
-                  s"${entryName}_forward$name",
-                  Mode.Site,
-                  0
-                )
-              } yield StepArg.Fn(callable)
-            case (Arg.Fn(spec), i) =>
-              program(frameWithOps, s"stream_${step.role}_$i", spec, entryName, i).map(StepArg.Fn(_))
-          }
-          .leftMap(e => CompilerException(s"step `${step.role}`: ${e.getMessage}", e))
-          .map(step -> _)
-      }
+          result <-
+            if (mode == Mode.Helper) stageHelper(callable, BytecodeRemapper.symbolOf(Ops, name))
+            else callable.success
+        } yield result
+      lowered <- compose(chain, launchConfig, key, lowerLam, lowerHelper)
       assembled <- lowered.traverse { (step, args) =>
         val parsed         = LaunchCore.Identity.parse(step.identity)
         val (rtn, rtnCode) = step.result.fold((p.Type.Unit0: p.Type, 'V'))(k => (prim(k).tpe, prim(k).code))
@@ -304,7 +255,7 @@ object RuntimeStreams {
           identity <- parsed
           built <- LaunchCore.assembleParts(
             LaunchCore.Assembly(
-              config,
+              launchConfig,
               Streams.siteName(key, step.role),
               identity,
               rtn,
