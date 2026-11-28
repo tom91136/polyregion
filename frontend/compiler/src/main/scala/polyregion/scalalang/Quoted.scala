@@ -2,18 +2,22 @@ package polyregion.scalalang
 
 import cats.kernel.Monoid
 import polyregion.ast.{PolyAST as p, *}
+import polyregion.scalalang.intrinsics
 
 import scala.annotation.targetName
+import scala.collection.immutable.Range
+import scala.collection.mutable
+import scala.quoted.Quotes
 
-class Quoted(val underlying: scala.quoted.Quotes) {
+class Quoted(val underlying: Quotes) {
 
   import underlying.reflect.*
   export underlying.reflect.*
-  given quotes: scala.quoted.Quotes = underlying
+  given quotes: Quotes = underlying
 
-  val writableStructs: scala.collection.mutable.Set[p.Sym] = scala.collection.mutable.Set.empty
+  val writableStructs: mutable.Set[p.Sym] = mutable.Set.empty
 
-  def rangeRepr: TypeRepr     = TypeRepr.of[scala.collection.immutable.Range]
+  def rangeRepr: TypeRepr     = TypeRepr.of[Range]
   def rangeInfoRepr: TypeRepr = TypeRepr.of[RangeOps.Info]
 
   // // TODO rename to FnScope
@@ -39,11 +43,11 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       resolvedFunctions: List[p.Function] = Nil
   ) {
     @targetName("witness_module")
-    def witness(x: Symbol, tpe: p.Type.Struct) = copy(modules = modules + (x -> tpe))
-    def witness(x: ClassDef, application: p.Type.Struct) = {
+    def witness(x: Symbol, tpe: p.Type.Struct): Dependencies = copy(modules = modules + (x -> tpe))
+    def witness(x: ClassDef, application: p.Type.Struct): Dependencies = {
       val sym      = x.symbol
       val fullName = sym.fullName
-      if (TypeRepr.of[polyregion.scalalang.intrinsics.type].typeSymbol.fullName == fullName) {
+      if (TypeRepr.of[intrinsics.type].typeSymbol.fullName == fullName) {
         this
       } else if (sym.flags.is(Flags.Module)) {
         report.errorAndAbort(s"Witness illegal module ClassDef $sym ($fullName)")
@@ -55,13 +59,13 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       }
     }
 
-    def witness(x: DefDef, application: p.Expr.Invoke) =
+    def witness(x: DefDef, application: p.Expr.Invoke): Dependencies =
       copy(functions = functions.updatedWith(x.symbol) {
         case Some(ivks) => Some(ivks + application)
         case None       => Some(Set(application))
       })
 
-    def witness(f: p.Function) = copy(resolvedFunctions = f :: resolvedFunctions)
+    def witness(f: p.Function): Dependencies = copy(resolvedFunctions = f :: resolvedFunctions)
   }
 
   given Monoid[Dependencies] = Monoid.instance(
@@ -94,12 +98,13 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       tempCount: Int = 0
 //      symbolDefMap: Map[Symbol, Definition] = Map.empty
   ) {
+    @targetName("trace_tree")
     infix def !!(t: Tree): RemapContext = copy(traces = t :: traces)
     def down(t: Tree): RemapContext     = !!(t).copy(depth = depth + 1)
-    def named(tpe: p.Type): p.Named     = p.Named(s"_v${depth}", tpe)
+    def named(tpe: p.Type): p.Named     = p.Named(s"_v$depth", tpe)
 
     def freshNamed(tpe: p.Type): (p.Named, RemapContext) =
-      (p.Named(s"_e${tempCount}", tpe), copy(tempCount = tempCount + 1))
+      (p.Named(s"_e$tempCount", tpe), copy(tempCount = tempCount + 1))
 
     def mkName(s: Symbol): (String, RemapContext) = {
       def indexedName(ord: Int) = ord match {
@@ -148,6 +153,7 @@ class Quoted(val underlying: scala.quoted.Quotes) {
 
     def noStmts: RemapContext = copy(stmts = Nil)
     // def mark(s: p.Signature, d: DefDef) = copy(defs = defs + (s -> d))
+    @targetName("append_stmts")
     infix def ::=(xs: p.Stmt*): RemapContext = copy(stmts = stmts ++ xs)
 //    infix def withFunction(xs: p.Function*): RemapContext                  = copy(functions = functions ++ xs)
     def replaceStmts(xs: Seq[p.Stmt]): RemapContext               = copy(stmts = xs.toList)
@@ -159,7 +165,7 @@ class Quoted(val underlying: scala.quoted.Quotes) {
       case Some((oldSym, oldTpe)) => s"Cannot witness different this type: $oldSym != $x ($oldTpe != $tpe)".fail
     }
 
-    def fail[A](reason: String) =
+    def fail[A](reason: String): Result[A] =
       s"""[depth=$depth] $reason
 		 |[Refs]:
 		 |  -> ${refs.mkString("\n  -> ")}
@@ -185,7 +191,7 @@ class Quoted(val underlying: scala.quoted.Quotes) {
   //     )
   // )
 
-  def collectTree[A](in: Tree)(f: Tree => List[A]) = {
+  def collectTree[A](in: Tree)(f: Tree => List[A]): List[A] = {
     val acc = new TreeAccumulator[List[A]] {
       def foldTree(xs: List[A], tree: Tree)(owner: Symbol): List[A] =
         foldOverTree(f(tree) ::: xs, tree)(owner)

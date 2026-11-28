@@ -31,14 +31,14 @@ object Remapper {
       case v @ p.Type.Var(name, _) =>
         tpeTable.getOrElse(name, v)
       case p.Type.Struct(name, args) =>
-        p.Type.Struct(name, args.map(resolve))
+        p.Type.Struct(name, args.map(resolve(_)))
       case p.Type.Ptr(comp, space)         => p.Type.Ptr(resolve(comp), space)
       case p.Type.Arr(comp, length, space) => p.Type.Arr(resolve(comp), length, space)
       case p.Type.Exec(innerVars, args, rtn) =>
-        p.Type.Exec(innerVars, args.map(resolve), resolve(rtn))
+        p.Type.Exec(innerVars, args.map(resolve(_)), resolve(rtn))
       case x => x
     }
-    p.Type.Exec(Nil, exec.args.map(resolve), resolve(exec.rtn).asInstanceOf[p.Type])
+    p.Type.Exec(Nil, exec.args.map(resolve(_)), resolve(exec.rtn))
   }
 
   @tailrec private def collectExecArgLists(exec: p.Type, out: List[List[p.Type]] = Nil): List[List[p.Type]] =
@@ -391,8 +391,8 @@ object Remapper {
           c // FIXME restore statements!!!
         )
 
-      case q.Import(_, _)        => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
-      case q.TypeDef(name, tree) => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
+      case q.Import(_, _)  => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
+      case q.TypeDef(_, _) => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
       case q.ClassDef(name, ctor, parents, selfTpeValDef, body) => (p.Expr.Alias(p.Term.Unit0Const), c).success
       case t: q.Term                                            => (c !! tree).mapTerm(t)
 
@@ -533,8 +533,8 @@ object Remapper {
 
           stmts = fieldNames.zip(args).map { (name, rhs) =>
             val appliedTpe = rhs.tpe.mapLeaf {
-              case variable @ p.Type.Var(name, _) => tpeVarTable.getOrElse(name, variable)
-              case x                              => x
+              case variable @ p.Type.Var(varName, _) => tpeVarTable.getOrElse(varName, variable)
+              case x                                 => x
             }
             val fieldSelect: p.Term.Select = p.Term.Select(
               instanceSelect.root,
@@ -549,8 +549,8 @@ object Remapper {
           throw RuntimeException("Why is recv empty???")
 
         val receiverTpeArgs = receiver.map(_.tpe).fold(Nil) {
-          case p.Type.Struct(_, tpeArgs) => tpeArgs
-          case _                         => Nil
+          case p.Type.Struct(_, structTpeArgs) => structTpeArgs
+          case _                               => Nil
         }
 
         // termCaptures filled by Compiler.patchFn after this pass.
@@ -654,7 +654,7 @@ object Remapper {
                   case Some(dd) => invokeClosureDef(c, dd, tpe, tpeArgs, termArgss)
                   case None     => for (s <- select) yield s -> c
                 }
-              case illegal => s"unexpected invoke/select receiver ${illegal}".fail
+              case illegal => s"unexpected invoke/select receiver $illegal".fail
             }
 
           // We handle any reference to arbitrarily nested objects/modules (including direct ident with no nesting, as produced by `inline` calls)
@@ -771,15 +771,15 @@ object Remapper {
                   .getOrElse {
                     def synthesiseSelectOnMethodWithReceiver(classSym: q.Symbol) =
                       Retyper.clsSymTyper0(classSym).map(classSym.tree -> _).flatMap {
-                        case (clsDef: q.ClassDef, s @ p.Type.Struct(_, _)) =>
-                          c.bindThis(clsDef, s).flatMap { c =>
-                            val self = p.Named("this", s)
+                        case (clsDef: q.ClassDef, structTpe @ p.Type.Struct(_, _)) =>
+                          c.bindThis(clsDef, structTpe).flatMap { c =>
+                            val self = p.Named("this", structTpe)
                             invokeOrSelect(c)(sym, Some(selectExpr(Nil, self)))(
                               selectExpr(self :: Nil, local).success
                             )
                           }
-                        case (illegal, tpe) =>
-                          s"Unexpected tree $illegal with type $tpe when resolving local dummy".fail
+                        case (illegal, badTpe) =>
+                          s"Unexpected tree $illegal with type $badTpe when resolving local dummy".fail
                       }
 
                     val symOwner = sym.maybeOwner
@@ -805,7 +805,7 @@ object Remapper {
                           .failIfEmpty(s"$sym does not contain an implementation")
                           .flatMap(synthesiseSelectOnMethodWithReceiver(_))
                       } else {
-                        throw RuntimeException(s"Unexpected ${sym}, not a valdef or defdef!")
+                        throw RuntimeException(s"Unexpected $sym, not a valdef or defdef!")
                       }
 
                     }
@@ -822,8 +822,9 @@ object Remapper {
                   // We discard the context here because it binds `this` to the wrong class.
                   (thisCls, _) <- mkThisVar(superSym)
                   c <- (superSym.tree, thisCls.tpe) match {
-                    case (clsDef: q.ClassDef, tpe: p.Type.Struct) => c.updateDeps(_.witness(clsDef, tpe)).success
-                    case (bad, tpe) => s"super class $tpe is not backed by a class tree: $bad".fail
+                    case (clsDef: q.ClassDef, structTpe: p.Type.Struct) =>
+                      c.updateDeps(_.witness(clsDef, structTpe)).success
+                    case (bad, badSuperTpe) => s"super class $badSuperTpe is not backed by a class tree: $bad".fail
                   }
 
                   // we're gonna case this down to the base
@@ -863,13 +864,13 @@ object Remapper {
                   .getOrElse {
                     // Otherwise we go through the usual path of resolution  (nested classes where each instance has an `this` reference to the owning class)
                     c.mapTerm(root).flatMap {
-                      case (root @ p.Expr.Alias(prev: p.Term.Select), c) =>
+                      case (resRoot @ p.Expr.Alias(prev: p.Term.Select), resCtx) =>
                         // fuse with previous select if we got one: append a Field step.
                         val fused: p.Term.Select =
                           p.Term.Select(prev.root, prev.steps :+ p.PathStep.Field(named.symbol), named.tpe)
-                        invokeOrSelect(c)(select.symbol, Some(root))(p.Expr.Alias(fused).success)
-                      case (root, c) =>
-                        invokeOrSelect(c)(select.symbol, Some(root))(
+                        invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(p.Expr.Alias(fused).success)
+                      case (resRoot, resCtx) =>
+                        invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(
                           "illegal selection of a non DefDef symbol from a primitive term (i.e `{ 1.$name }` )".fail
                         )
                     }
@@ -979,8 +980,8 @@ object Remapper {
                   }
                 case q.Apply(q.Select(q.New(_), _), _) => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
                 case _: q.Ref                          => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
-                case q.Apply(fn, _)
-                    if fn.symbol.fullName.startsWith("scala.") || fn.symbol.fullName.startsWith("java.") =>
+                case q.Apply(raisedFn, _)
+                    if raisedFn.symbol.fullName.startsWith("scala.") || raisedFn.symbol.fullName.startsWith("java.") =>
                   (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c1).success
                 case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
               }
@@ -1028,23 +1029,23 @@ object Remapper {
                 case (None -> illegal, _)    => "`this` isn't typed as a struct type".fail
               }
             case (
-                  tpeArgs,
-                  termArgss,
-                  q.TypeApply(term, args)
+                  _,
+                  innerTermArgss,
+                  q.TypeApply(appliedTerm, args)
                 ) => // *single* application of some types: `$term[$args...]`
               for {
-                (args, c) <- c1.typerNAndWitness(args.map(_.tpe))
-                (term, c) <- c.mapTerm(term, tpeArgs = args.map(_._2), termArgss = termArgss)
-              } yield (term, c)
-            case (tpeArgs, termArgs, r: q.Ref) =>
+                (args, c)    <- c1.typerNAndWitness(args.map(_.tpe))
+                (applied, c) <- c.mapTerm(appliedTerm, tpeArgs = args.map(_._2), termArgss = innerTermArgss)
+              } yield (applied, c)
+            case (refTpeArgs, refTermArgs, r: q.Ref) =>
               c1.refs.get(r.symbol) match {
-                case Some(term) =>
+                case Some(refTerm) =>
                   val repr = if (isScalaRange(r.tpe)) q.rangeInfoRepr else r.tpe
                   c1.typerAndWitness(repr).flatMap { case (_ -> tpe, c) =>
-                    if (term.tpe != tpe) s"Ref type mismatch (${term.tpe} != $tpe)".fail
-                    else (term, c !! r).success
+                    if (refTerm.tpe != tpe) s"Ref type mismatch (${refTerm.tpe} != $tpe)".fail
+                    else (refTerm, c !! r).success
                   }
-                case None => (c !! r).mapRef0(r, tpeArgs, termArgs)
+                case None => (c !! r).mapRef0(r, refTpeArgs, refTermArgs)
               }
             case (Nil, Nil, q.New(tpt)) => // new instance *without* arg application: `new $tpt`
               typedVar(tpt.tpe)
@@ -1092,7 +1093,7 @@ object Remapper {
                   (c1 !! ap).mapTerm(q.If(requirement, q.Literal(q.UnitConstant()), raise))
               }
             case (
-                  tpeArgs,
+                  appliedTpeArgs,
                   termArgs0,
                   ap @ q.Apply(fun, args)
                 ) => // *single* application of some terms: `$fun($args...)`
@@ -1106,12 +1107,12 @@ object Remapper {
                     (_, c)        <- (c1 !! ap).mapTerm(fun)
                     (args, c)     <- c.down(ap).mapTerms(args)
                     (_ -> tpe, c) <- c.typerAndWitness(fun.tpe)
-                    (res, c)      <- invokeClosureDef(c, dd, tpe, tpeArgs, args :: termArgs0)
+                    (res, c)      <- invokeClosureDef(c, dd, tpe, appliedTpeArgs, args :: termArgs0)
                   } yield (res, c)
                 case None =>
                   for {
                     (args, c) <- c1.down(ap).mapTerms(args)
-                    (fun, c)  <- (c !! ap).mapTerm(fun, tpeArgs = tpeArgs, termArgss = args :: termArgs0)
+                    (fun, c)  <- (c !! ap).mapTerm(fun, tpeArgs = appliedTpeArgs, termArgss = args :: termArgs0)
                   } yield (fun, c)
               }
             case (_, _, q.Block(stat, expr)) => // block expression: `{ $stmts...; $expr }`
@@ -1126,10 +1127,10 @@ object Remapper {
                 (lhsRef, c) <- c1.down(term).mapTerm(lhs) // go down here
                 (rhsRef, c) <- (c !! term).mapTerm(rhs)
                 r <- (lhsRef, rhsRef) match {
-                  case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), rhs) =>
-                    val (xs, c0) = c.mkMut(term, s, rhs)
+                  case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), assignedRhs) =>
+                    val (xs, c0) = c.mkMut(term, s, assignedRhs)
                     (p.Expr.Alias(p.Term.Unit0Const), c0.::=(xs*)).success
-                  case (lhs, rhs) => c.fail(s"Illegal assign LHS,RHS: lhs=${lhs.repr} rhs=$rhs")
+                  case (lhsTerm, rhsTerm) => c.fail(s"Illegal assign LHS,RHS: lhs=${lhsTerm.repr} rhs=$rhsTerm")
                 }
               } yield r
             case (Nil, Nil, q.If(cond, thenTerm, elseTerm)) => // conditional: `if($cond) then $thenTerm else $elseTerm`
@@ -1140,7 +1141,7 @@ object Remapper {
                 (elseTerm, elseCtx) <- thenCtx.noStmts.down(elseTerm).mapTerm(elseTerm)
 
                 _ <-
-                  if (condTerm.tpe != p.Type.Bool1) s"Cond must be a Bool ref, got ${condTerm}".fail
+                  if (condTerm.tpe != p.Type.Bool1) s"Cond must be a Bool ref, got $condTerm".fail
                   else ().success
 
                 mkCondStmts = (tpe: p.Type) => {
