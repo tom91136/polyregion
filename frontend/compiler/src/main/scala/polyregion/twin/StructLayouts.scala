@@ -66,7 +66,7 @@ object StructLayouts {
           m.offsetInBytes.toInt,
           m.sizeInBytes.toInt,
           element,
-          readOnly(named.symbol) && kind != Kind.ARRAY,
+          readOnly(named.symbol),
           readbackWritable(named.symbol),
           pointerDepth(named.tpe)
         )
