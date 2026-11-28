@@ -164,4 +164,24 @@ class WriteSetAnalysisSuite extends munit.FunSuite {
     val in                  = program(entry(args = List(holder), body = Nil), List(ctor), List(holderDef, viewDef))
     assertEquals(WriteSetAnalysis.written(in).getOrElse(viewSym, Set.empty), Set("data"))
   }
+
+  test("a store before a throw keeps the payload field writeable") {
+    val payloadSym          = sym("Payload")
+    val payloadDef          = p.StructDef(payloadSym, Nil, List(named("data", pi)), Nil)
+    val recv                = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(payloadSym, Nil), g))
+    val data: p.Term.Select = p.Term.Select(recv.named, List(p.PathStep.Field("data")), pi)
+    val unknown             = p.Term.Select(named("opaqueSource", pi), Nil, pi)
+    val thrower = fnWith(
+      "thrower",
+      List(recv),
+      List(p.Stmt.Mut(data, read(unknown)), p.Stmt.Raise(int(7), p.ExceptionKind(i32, "int")))
+    )
+    val holderSym = sym("Holder")
+    val holderDef = p.StructDef(holderSym, Nil, List(named("payload", p.Type.Struct(payloadSym, Nil))), Nil)
+    val holder    = arg("holder", p.Type.Ptr(p.Type.Struct(holderSym, Nil), g))
+    val in        = program(entry(args = List(holder), body = Nil), List(thrower), List(holderDef, payloadDef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(payloadSym, Set.empty), Set("data"))
+    val out = WriteSetAnalysis()(in, NoopLog)
+    assertEquals(out.defs.find(_.name == payloadSym).get.readOnlyMembers, Nil)
+  }
 }
