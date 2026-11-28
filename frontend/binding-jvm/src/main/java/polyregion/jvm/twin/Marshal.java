@@ -100,7 +100,12 @@ public final class Marshal implements AutoCloseable {
 
   /** A marshal whose pointers are host addresses: nothing is uploaded and no queue is involved. */
   public static Marshal inPlace(Context context, Twins twins, HostView foreign) {
-    Marshal m = new Marshal(null, context, twins, foreign, null);
+    return inPlace(context, twins, foreign, null);
+  }
+
+  /** An in-place marshal that reuses device copies already held by a queue's residents. */
+  public static Marshal inPlace(Context context, Twins twins, HostView foreign, ResidentPointer residentPointer) {
+    Marshal m = new Marshal(null, context, twins, foreign, residentPointer);
     m.shared = Boolean.TRUE;
     return m;
   }
@@ -397,6 +402,13 @@ public final class Marshal implements AutoCloseable {
     Long known = pointers.get(array);
     if (known != null) return known;
     Class<?> component = array.getClass().getComponentType();
+    if (component.isPrimitive()) {
+      long resident = residentPointer(array);
+      if (resident != 0L) {
+        pointers.put(array, resident);
+        return resident;
+      }
+    }
     enter(array, where);
     try {
       long pointer;

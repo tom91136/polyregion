@@ -285,7 +285,7 @@ public class RuntimeHostArrayTest {
       Context.Stats after = ctx.stats();
       for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
       assertEquals(before.launches + 1, after.launches);
-      assertEquals(before.mirrorAllocations, after.mirrorAllocations);
+      assertTrue("a resident launch allocated a mirror", after.mirrorAllocations <= before.mirrorAllocations);
       if (ctx.sharedAddressSpace()) {
         System.out.println("upload expectations do not apply to a shared address space");
       } else {

@@ -826,7 +826,8 @@ public final class Launch {
               public ByteBuffer view(long pointer, long size) {
                 return Natives.PLATFORMS.directBufferFromPointer(pointer, size);
               }
-            })) {
+            },
+            root -> ctx.queue().devicePointer(root))) {
       for (Object arg : args) collectReflected(arg, ctx, reflected);
       for (Object[] captureGroup : captured)
         if (captureGroup != null) for (Object value : captureGroup) collectReflected(value, ctx, reflected);
