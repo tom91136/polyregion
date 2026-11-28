@@ -6,8 +6,10 @@ import static org.junit.Assert.fail;
 
 import java.io.Serializable;
 import java.util.Arrays;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.function.DoublePredicate;
 import java.util.function.IntPredicate;
-import org.junit.BeforeClass;
 import org.junit.Test;
 import polyregion.jvm.runtime.Context;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
@@ -15,6 +17,8 @@ import polyregion.jvm.runtime.PolyregionRuntimeException;
 public class StoredStepTest {
 
   interface Even extends IntPredicate, Serializable {}
+
+  interface EvenDouble extends DoublePredicate, Serializable {}
 
   interface Divisible extends IntPredicate, Serializable {}
 
@@ -27,11 +31,6 @@ public class StoredStepTest {
   }
 
   interface Boxed extends IntPredicate, Serializable {}
-
-  @BeforeClass
-  public static void reportPlatform() {
-    System.out.println("B2PLATFORM selection=" + System.getenv("POLYRT_PLATFORM") + " platforms=" + java.util.Arrays.toString(Context.platforms()));
-  }
 
   private static Divisible divisible(int k) {
     return x -> x % k == 0;
@@ -63,6 +62,40 @@ public class StoredStepTest {
   }
 
   @Test
+  public void aStoredDoubleSumIsLoweredAtRunTime() {
+    EvenDouble even = x -> x % 2 == 0;
+    double[] xs = {1, 2, 3, 4, 5, 6};
+    long beforeLaunches = Context.current().stats().launches;
+    long beforeLowerings = Launch.LOWERINGS.get();
+    assertEquals(12.0, Arrays.stream(xs).parallel().filter(even).sum(), 0.0);
+    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
+    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+  }
+
+  @Test
+  public void aStoredDoubleAverageIsLoweredAtRunTime() {
+    EvenDouble even = x -> x % 2 == 0;
+    double[] xs = {1, 2, 3, 4, 5, 6};
+    long beforeLaunches = Context.current().stats().launches;
+    long beforeLowerings = Launch.LOWERINGS.get();
+    assertEquals(OptionalDouble.of(4.0), Arrays.stream(xs).parallel().filter(even).average());
+    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
+    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+  }
+
+  @Test
+  public void aStoredFilteredExtremaAreLoweredAtRunTime() {
+    Even even = x -> x % 2 == 0;
+    int[] xs = {1, 2, 3, 4, 5, 6};
+    long beforeLaunches = Context.current().stats().launches;
+    long beforeLowerings = Launch.LOWERINGS.get();
+    assertEquals(OptionalInt.of(2), Arrays.stream(xs).parallel().filter(even).min());
+    assertEquals(OptionalInt.of(6), Arrays.stream(xs).parallel().filter(even).max());
+    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
+    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+  }
+
+  @Test
   public void anUnsupportedStoredCaptureIsRefusedWithADiagnostic() {
     Box box = new Box(2);
     int[] xs = {1, 2, 3, 4};
@@ -72,6 +105,7 @@ public class StoredStepTest {
     } catch (PolyregionRuntimeException e) {
       assertTrue(e.getMessage(), e.getMessage().contains("not supported at run time"));
       assertTrue(e.getMessage(), e.getMessage().contains("filter"));
+      assertTrue(e.getMessage(), e.getMessage().contains("main"));
     }
   }
 }
