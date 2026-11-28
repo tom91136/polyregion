@@ -76,6 +76,7 @@ inline std::vector<std::unique_ptr<DecodedLayout>> decode(const std::string &tex
     if (parts[i].empty()) continue;
     const auto head = split(parts[i], ':', depthPerField ? 8 : 7);
     if (head.size() != (depthPerField ? 8u : 7u)) throw std::runtime_error("malformed layout record");
+    const bool needsCells = head[6].find('c') != std::string::npos;
     auto layout = std::make_unique<DecodedLayout>();
     layout->name = unescape(head[0]);
     const auto &memberText = head[depthPerField ? 7 : 6];
