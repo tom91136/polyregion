@@ -134,7 +134,7 @@ public final class Context implements AutoCloseable {
 
   public static final class Stats {
     public final long launches, hostToDevice, deviceToHost, remoteMallocs, remoteAllocations;
-    public final long mirrorAllocations, hostReleaseWaits, hostBlocks, hostRecords, hostForgets;
+    public final long mirrorAllocations, hostReleaseWaits, hostBlocks, hostRecords, hostForgets, hostToDeviceBytes;
 
     Stats(
         long launches,
@@ -146,7 +146,8 @@ public final class Context implements AutoCloseable {
         long hostReleaseWaits,
         long hostBlocks,
         long hostRecords,
-        long hostForgets) {
+        long hostForgets,
+        long hostToDeviceBytes) {
       this.launches = launches;
       this.hostToDevice = hostToDevice;
       this.deviceToHost = deviceToHost;
@@ -157,6 +158,7 @@ public final class Context implements AutoCloseable {
       this.hostBlocks = hostBlocks;
       this.hostRecords = hostRecords;
       this.hostForgets = hostForgets;
+      this.hostToDeviceBytes = hostToDeviceBytes;
     }
   }
 
@@ -425,7 +427,8 @@ public final class Context implements AutoCloseable {
   public Stats stats() {
     requireOpen();
     long[] values = stats0(handle);
-    return new Stats(values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8], values[9]);
+    return new Stats(
+        values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8], values[9], values[10]);
   }
 
   /**

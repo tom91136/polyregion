@@ -517,7 +517,7 @@ PolyrtStats snapshotStats(polyregion::polyrt::ExecutionContext &execution) {
           .arenaLaunches = counters.arenaLaunches.load(),
           .arenaWindowMoves = counters.arenaWindowMoves.load(),
           .d2dCopies = counters.d2dCopies.load(),
-          .h2dCopies = counters.h2dCopies.load(),
+          .h2dCopies = execution.queue->h2dCopies.load(),
           .d2hCopies = counters.d2hCopies.load(),
           .waits = counters.waits.load(),
           .remoteMallocs = counters.remoteMallocs.load(),
@@ -525,7 +525,7 @@ PolyrtStats snapshotStats(polyregion::polyrt::ExecutionContext &execution) {
           .heapBytesCommitted = heap.committed.load(),
           .heapGrowths = heap.growths.load(),
           .remoteAllocationsLive = execution.remoteAllocations.size(),
-          .h2dBytes = counters.h2dBytes.load(),
+          .h2dBytes = execution.queue->h2dBytes.load(),
           .d2hBytes = counters.d2hBytes.load(),
           .mirrorAllocationsLive = mirrorAllocationsLive()};
 }
@@ -556,7 +556,7 @@ void polyregion::polyrt::copyToDevice(DeviceQueue &queue, const void *src, const
     owner->copyHostToDevice(src, dst, dstOffset, bytes);
     owner->settle();
   } else {
-    queue.enqueueHostToDeviceAsync(src, dst, dstOffset, bytes, {});
+    queue.enqueueHostToDevice(src, dst, dstOffset, bytes, {});
     queue.settle();
   }
 }
@@ -1138,7 +1138,7 @@ POLYREGION_EXPORT extern "C" void polyrt_device_memset(void *context, void *dst,
   const auto size = static_cast<size_t>(count);
   const std::vector<char> hostBuffer(size, static_cast<char>(value));
   auto &execution = requireContext(context, __func__);
-  execution.queue->enqueueHostToDeviceAsync(hostBuffer.data(), reinterpret_cast<uintptr_t>(dst), 0, size, {});
+  execution.queue->enqueueHostToDevice(hostBuffer.data(), reinterpret_cast<uintptr_t>(dst), 0, size, {});
   execution.settle();
 }
 

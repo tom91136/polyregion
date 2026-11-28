@@ -457,10 +457,18 @@ template <> constexpr std::optional<Access> POLYREGION_EXPORT from_underlying<Ac
 
 struct POLYREGION_EXPORT DeviceQueue {
 
+  std::atomic<uint64_t> h2dCopies{}, h2dBytes{};
+
   virtual POLYREGION_EXPORT ~DeviceQueue() = default;
 
   virtual POLYREGION_EXPORT void enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
                                                             const MaybeCallback &cb) = 0;
+
+  void enqueueHostToDevice(const void *src, uintptr_t dst, size_t dstOffset, size_t bytes, const MaybeCallback &cb) {
+    h2dCopies.fetch_add(1, std::memory_order_relaxed);
+    h2dBytes.fetch_add(bytes, std::memory_order_relaxed);
+    enqueueHostToDeviceAsync(src, dst, dstOffset, bytes, cb);
+  }
 
   virtual POLYREGION_EXPORT void enqueueHostToDeviceAsync(const void *src, uintptr_t dst, size_t dstOffset, size_t bytes,
                                                           const MaybeCallback &cb) = 0;
@@ -468,7 +476,7 @@ struct POLYREGION_EXPORT DeviceQueue {
   template <typename T>
   POLYREGION_EXPORT void enqueueHostToDeviceAsyncTyped(const T *src, uintptr_t dst, size_t count, const MaybeCallback &cb = {}) {
     static_assert(sizeof(T) != 0);
-    enqueueHostToDeviceAsync(src, dst, 0, count * sizeof(T), cb);
+    enqueueHostToDevice(src, dst, 0, count * sizeof(T), cb);
   }
 
   virtual POLYREGION_EXPORT void enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, void *dst, size_t bytes,

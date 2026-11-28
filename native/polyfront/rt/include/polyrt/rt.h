@@ -66,8 +66,7 @@ struct ExecutionContext {
 
   struct Counters {
     // NOLINTNEXTLINE(readability-redundant-member-init)
-    std::atomic<uint64_t> launches{}, arenaLaunches{}, arenaWindowMoves{}, d2dCopies{}, h2dCopies{}, d2hCopies{}, waits{}, remoteMallocs{},
-        h2dBytes{}, d2hBytes{};
+    std::atomic<uint64_t> launches{}, arenaLaunches{}, arenaWindowMoves{}, d2dCopies{}, d2hCopies{}, waits{}, remoteMallocs{}, d2hBytes{};
   } counters;
   HeapCounters heapCounters;
   std::unique_ptr<DeviceHeap> heap;
@@ -87,9 +86,7 @@ struct ExecutionContext {
     queue->enqueueDeviceToDeviceAsync(src, srcOffset, dst, dstOffset, bytes, cb);
   }
   void copyHostToDevice(const void *src, uintptr_t dst, size_t dstOffset, size_t bytes, const invoke::MaybeCallback &cb = {}) {
-    counters.h2dCopies.fetch_add(1, std::memory_order_relaxed);
-    counters.h2dBytes.fetch_add(bytes, std::memory_order_relaxed);
-    queue->enqueueHostToDeviceAsync(src, dst, dstOffset, bytes, cb);
+    queue->enqueueHostToDevice(src, dst, dstOffset, bytes, cb);
   }
   void copyDeviceToHost(uintptr_t src, size_t srcOffset, void *dst, size_t bytes, const invoke::MaybeCallback &cb = {}) {
     counters.d2hCopies.fetch_add(1, std::memory_order_relaxed);

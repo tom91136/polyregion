@@ -719,13 +719,20 @@ private:
       return false;
     return reinterpret_cast<const guard::WriteWatchHeader *>(header)->magic == guard::WriteWatchMagic;
   }
+  static size_t writeWatchBytes(const size_t bytes) {
+    const size_t page = guard::pageSize();
+    return bytes == 0 ? 0 : ((bytes - 1) / page + 1) * page;
+  }
   static bool writeWatchClean(const char *local, const size_t bytes) {
     PVOID addresses[1]{};
     ULONG_PTR count = 1;
     ULONG granularity = 0;
-    return ::GetWriteWatch(WRITE_WATCH_FLAG_RESET, const_cast<char *>(local), bytes, addresses, &count, &granularity) == 0 && count == 0;
+    return ::GetWriteWatch(WRITE_WATCH_FLAG_RESET, const_cast<char *>(local), writeWatchBytes(bytes), addresses, &count, &granularity) == 0
+           && count == 0;
   }
-  static void resetWriteWatch(const char *local, const size_t bytes) { ::ResetWriteWatch(const_cast<char *>(local), bytes); }
+  static void resetWriteWatch(const char *local, const size_t bytes) {
+    ::ResetWriteWatch(const_cast<char *>(local), writeWatchBytes(bytes));
+  }
 #else
   static bool writeWatchBlock(const char *) { return false; }
   static bool writeWatchClean(const char *, const size_t) { return false; }

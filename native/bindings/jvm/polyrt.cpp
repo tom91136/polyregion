@@ -563,7 +563,7 @@ jlong Context::hostAlloc0(JNIEnv *env, jclass, jlong bytes) {
     auto &host = hostBlocks();
     {
       const std::scoped_lock lock(host.mutex);
-      host.blocks[reinterpret_cast<uintptr_t>(p)] = HostBlock{size, mapped, 1, !eagerHostBlocks(), eagerHostBlocks()};
+      host.blocks[reinterpret_cast<uintptr_t>(p)] = HostBlock{static_cast<size_t>(bytes), mapped, 1, !eagerHostBlocks(), eagerHostBlocks()};
     }
     return static_cast<jlong>(reinterpret_cast<uintptr_t>(p));
   });
@@ -571,18 +571,17 @@ jlong Context::hostAlloc0(JNIEnv *env, jclass, jlong bytes) {
 
 void Context::hostFree0(JNIEnv *env, jclass, jlong address) {
   wrapException(env, EX, [&] {
-    size_t bytes = 0, mapped = 0;
+    size_t mapped = 0;
     {
       auto &host = hostBlocks();
       const std::scoped_lock lock(host.mutex);
       const auto found = host.blocks.find(static_cast<uintptr_t>(address));
       if (found == host.blocks.end()) throw std::runtime_error("hostFree: block was not allocated here");
-      bytes = found->second.bytes;
       mapped = found->second.mapped;
       host.blocks.erase(found);
     }
     void *const p = reinterpret_cast<void *>(static_cast<uintptr_t>(address));
-    polyrt::sma::forEachMarshal([&](auto &marshal) { marshal.forget(p, bytes); });
+    polyrt::sma::forEachMarshal([&](auto &marshal) { marshal.forget(p, mapped); });
     pageFree(p, mapped);
   });
 }
@@ -649,9 +648,10 @@ jlongArray Context::stats0(JNIEnv *env, jclass, jlong context) {
                             }()),
                             static_cast<jlong>(blocks),
                             static_cast<jlong>(records),
-                            static_cast<jlong>(hostForgets.load(std::memory_order_relaxed))};
-    auto *array = env->NewLongArray(10);
-    env->SetLongArrayRegion(array, 0, 10, values);
+                            static_cast<jlong>(hostForgets.load(std::memory_order_relaxed)),
+                            static_cast<jlong>(stats.h2dBytes)};
+    auto *array = env->NewLongArray(11);
+    env->SetLongArrayRegion(array, 0, 11, values);
     return array;
   });
 }
