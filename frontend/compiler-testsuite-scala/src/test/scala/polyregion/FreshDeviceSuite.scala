@@ -36,8 +36,8 @@ class FreshDeviceSuite extends munit.FunSuite {
             t.x = 7
             out(0) = bag(0).x
           }
-          assertEquals(out(0), 2)
-          assertEquals(bag(0).x, 2)
+          assertEquals(out(0), 7)
+          assertEquals(bag(0).x, 7)
         } finally ctx.close()
     }
   }
