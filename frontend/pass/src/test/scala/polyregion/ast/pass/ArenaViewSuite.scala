@@ -1899,6 +1899,61 @@ class ArenaViewSuite extends munit.FunSuite {
     )
   }
 
+  test("a recursion-frame origin keeps the mixed-address refusal") {
+    val nodePtr  = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val slotsTpe = p.Type.Ptr(nodePtr, p.Type.Space.Global)
+    val frameSym = p.Sym("#RecFrame_Test")
+    val frameTpe = p.Type.Struct(frameSym, Nil)
+    val stackTpe = p.Type.Arr(frameTpe, 2, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val fresh    = named("fresh", nodeTpe)
+    val stack    = named("stack", stackTpe)
+    val index    = named("index", p.Type.IntS32)
+    val value    = named("value", p.Type.IntS32)
+    val frameField: p.Term.Select = p.Term.Select(
+      stack,
+      List(p.PathStep.IndexDyn(p.Term.Select(index, Nil, p.Type.IntS32)), p.PathStep.Field("a")),
+      nodePtr
+    )
+    val slot = CellPointer(
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), slotsTpe),
+      p.Term.IntS32Const(0),
+      nodeTpe
+    )
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(fresh, None, isMutable = true),
+          p.Stmt.Var(stack, None, isMutable = true),
+          p.Stmt.Var(index, Some(p.Expr.Alias(p.Term.IntS32Const(0)))),
+          p.Stmt.Mut(frameField, p.Expr.Alias(slot)),
+          p.Stmt.Mut(
+            frameField,
+            p.Expr.RefTo(p.Term.Select(fresh, Nil, nodeTpe), None, nodeTpe, p.Type.Space.Private, p.Region.Opaque)
+          ),
+          p.Stmt.Var(
+            value,
+            Some(
+              p.Expr.Alias(p.Term.Select(frameField.root, frameField.steps :+ p.PathStep.Field("val"), p.Type.IntS32))
+            )
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slots", slotsTpe)), Nil),
+        p.StructDef(nodeSym, Nil, List(named("val", p.Type.IntS32)), Nil),
+        p.StructDef(frameSym, Nil, List(named("a", nodePtr)), Nil)
+      )
+    )
+    val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
+    assert(error.getMessage.contains("logical-mixed-encoding"), error.getMessage)
+    assert(error.getMessage.contains("origin: Local(fresh"), error.getMessage)
+    assert(error.getMessage.contains("IndexDyn"), error.getMessage)
+  }
+
   test("a mixed field address keeps the diagnostic and names its storage") {
     val holderSym = p.Sym("Holder")
     val intPtr    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)

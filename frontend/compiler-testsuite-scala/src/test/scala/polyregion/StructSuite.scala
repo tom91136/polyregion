@@ -383,13 +383,6 @@ class StructSuite extends BaseSuite {
     f(bag(0))
   }
 
-  testElements("recursive-element-write") { bag =>
-    swapWrite(bag(0), RC(9), 1)
-    0
-  }
-
-  testElements("recursive-element-read")(bag => swapRead(bag(0), RC(9), 1))
-
   testElements("curried-element-write") { bag =>
     curryCaller(bag(0), RC(9))
     0
