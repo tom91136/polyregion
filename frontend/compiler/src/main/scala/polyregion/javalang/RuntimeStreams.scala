@@ -3,12 +3,14 @@ package polyregion.javalang
 import cats.syntax.all.*
 import org.jetbrains.java.decompiler.struct.gen.MethodDescriptor
 import polyregion.ast.pass.{Devirtualise, PluginEntry}
-import polyregion.ast.{PolyAST as p, given, *}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.javalang.LaunchCore.{Callable, Mode, Param, PrimOfType, Split, Twinned, callableOf, normalise}
 import polyregion.javalang.StreamProgram.*
 import polyregion.scalalang.LaunchConfig
 
 import java.lang.invoke.SerializedLambda
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 
 object RuntimeStreams {
 
@@ -21,7 +23,7 @@ object RuntimeStreams {
       .orElse(BytecodeResolver.runtimeClasses(owner))
 
   private def fingerprint(bytes: Array[Byte]): String = {
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val digest = MessageDigest.getInstance("SHA-256")
     digest.update(bytes)
     digest.digest().take(8).map(b => f"${b & 0xff}%02x").mkString
   }
@@ -32,11 +34,26 @@ object RuntimeStreams {
         s"${lambda.getImplClass}.${lambda.getImplMethodName}.${lambda.getImplMethodSignature}.${lambda.getImplMethodKind}"
       }
       .mkString(",")
-    fingerprint(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    fingerprint(text.getBytes(StandardCharsets.UTF_8))
+  }
+
+  private def config: Either[String, LaunchConfig] = {
+    def value(key: String, env: String): Option[String] =
+      sys.props.get(key).orElse(sys.env.get(env)).map(_.trim).filter(_.nonEmpty)
+    def listed(key: String, env: String): List[String] =
+      value(key, env).toList.flatMap(_.split(',')).map(_.trim).filter(_.nonEmpty)
+    LaunchConfig.fromSettings(
+      listed(LaunchConfig.TargetsKey, "POLYREGION_TARGETS").map(LaunchConfig.TargetsKey + "=" + _) ++
+        value(LaunchConfig.OptKey, "POLYREGION_OPT").map(LaunchConfig.OptKey + "=" + _) ++
+        value(LaunchConfig.RootsKey, "POLYFRONT_LIBRARY_PATH").map(LaunchConfig.RootsKey + "=" + _) ++
+        listed(LaunchConfig.CapabilitiesKey, "POLYFRONT_LIBRARY_CAPABILITIES").map(
+          LaunchConfig.CapabilitiesKey + "=" + _
+        )
+    )
   }
 
   private def arity(descriptor: String): Int =
-    MethodDescriptor.parseDescriptor(descriptor).params.size
+    MethodDescriptor.parseDescriptor(descriptor).params.length
 
   private def captureKind(tpe: p.Type): Option[Char] = tpe match {
     case p.Type.Ptr(component, _) if PrimOfType.contains(component) => Some('a')
@@ -97,9 +114,9 @@ object RuntimeStreams {
           val captured = lambda.getCapturedArgCount
           Lam(s"$$stored$i", s"stored$i", captured, arity(lambda.getImplMethodSignature) - captured, stored = true)
         }
-        kinds = in :: pattern.toList.scanLeft(in) { (kind, ch) =>
+        kinds = (in +: pattern.toList.scanLeft(in) { (kind, ch) =>
           if (ch == Streams.FILTER_STAGE) kind else ch
-        }
+        }).toVector
         stages = lams
           .take(stageCount)
           .zipWithIndex
@@ -108,7 +125,6 @@ object RuntimeStreams {
             val ch   = pattern.charAt(i)
             if (ch == Streams.FILTER_STAGE) Stage.Filter(lam, from) else Stage.Map(lam, from, kinds(i + 1))
           }
-          .toList
         sortedStages = if (op == Streams.Op.SORTED) List(Stage.Sorted(in)) else Nil
         terminal <- terminalOf(op, lams.drop(stageCount).headOption)
         constructs = pattern.toList.map(ch => if (ch == Streams.FILTER_STAGE) "filter" else "map") :+
@@ -205,7 +221,7 @@ object RuntimeStreams {
     val bytesOf = classBytes(loader)
     for {
       (chain, constructs) <- chainOf(shape, steps)
-      loaded              <- RuntimeJit.config.leftMap(CompilerException(_))
+      loaded              <- config.leftMap(CompilerException(_))
       _                   <- if (loaded.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
       config      = loaded.copy(targets = (LaunchConfig.Default.targets ::: loaded.targets).distinct)
       key         = chainKey(shape, steps)

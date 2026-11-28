@@ -170,7 +170,7 @@ class RuntimeJit extends RuntimeLowering {
       .fold(
         e => throw PolyregionRuntimeException(e.getMessage),
         compiled =>
-          new RuntimeLowering.ChainCompiled(
+          RuntimeLowering.ChainCompiled(
             compiled.map(_.role).toArray,
             compiled.map(_.descriptor).toArray,
             compiled.map(_.binary).toArray

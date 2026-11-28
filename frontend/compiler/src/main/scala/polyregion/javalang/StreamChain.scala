@@ -118,10 +118,18 @@ object StreamChain {
           recorder.lambdas(symbol) = (impl, args)
           Right(Lam(symbol, s"$symbol:${impl.`type`}", args.size, impl.`type`.getParameterTypes.size))
         } else s"a stream lambda cannot bind a receiver, `${impl.owner}.${impl.name}` is an instance method".fail
-      case _ if Option(tree.`type`).exists(serializable) =>
+      case _ if Option(tree.`type`).exists(tpe => serializable(tpe)) =>
         val symbol = s"$$stored${recorder.stored.size}"
         recorder.stored(symbol) = tree
-        Right(Lam(symbol, s"$symbol:stored", 0, 1, stored = true))
+        Right(
+          Lam(
+            symbol = symbol,
+            key = s"$symbol:stored",
+            captured = 0,
+            params = 1,
+            stored = true
+          )
+        )
       case _ => "a stream operation must take a lambda expression or a static method reference".fail
     }
 
