@@ -89,91 +89,104 @@ object StreamSites {
     }
   }
 
-  case class Compiled(key: String, shape: String, classes: List[(String, Offloader.Executable)])
+  case class Compiled(
+      key: String,
+      shape: String,
+      classes: List[(String, Offloader.Executable)],
+      runtime: Boolean = false
+  )
 
   def compile(
       sources: TreeRemapper.Sources,
       config: LaunchConfig,
       site: Site,
       chain: Chain
-  ): Result[Compiled] =
-    sources.env match {
-      case javac: JavacProcessingEnvironment =>
-        val synth       = new Synth(javac)
-        val shape       = shapeOf(chain)
-        val provisional = provisionalKey(chain, shape)
-        val entryOfStep = (role: String) => {
-          val fqcn = Streams.siteName(provisional, role)
-          LaunchCore.normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
-        }
-        for {
-          steps <- plan(chain)
-          bindings <- chain.lams.traverse { lam =>
-            for {
-              impl <- site.decoded.lambdas
-                .get(lam.symbol)
-                .fold[Result[(JSymbol.MethodSymbol, List[JCTree.JCExpression])]](
-                  s"no lambda for `${lam.symbol}`".fail
-                )(_.success)
-              tree <- LaunchSites.treeOf(sources, impl._1)
-              callable <- LaunchSites.lowerCallable(
-                sources,
-                config,
-                lam.symbol,
-                0,
-                tree,
-                impl._1,
-                0,
-                Mode.Helper,
-                Some(lam.symbol)
-              )
-            } yield LamBinding(lam, StreamProgram.helper(callable))
+  ): Result[Compiled] = {
+    val stored = site.decoded.stored
+    if (stored.nonEmpty && chain.lams.exists(lam => !stored.contains(lam.symbol)))
+      "a stream chain cannot mix stored and inline steps".fail
+    else if (stored.nonEmpty) {
+      val id = StreamProgram.identify(chain)
+      Compiled(id.key, id.shape, Nil, runtime = true).success
+    } else
+      sources.env match {
+        case javac: JavacProcessingEnvironment =>
+          val synth       = new Synth(javac)
+          val shape       = shapeOf(chain)
+          val provisional = provisionalKey(chain, shape)
+          val entryOfStep = (role: String) => {
+            val fqcn = Streams.siteName(provisional, role)
+            LaunchCore.normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
           }
-          opNames = steps.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }.flatten).distinct
-          ops <- opNames.traverse { name =>
-            for {
-              impl <- synth.method(OpsClass, name)
-              tree <- LaunchSites.treeOf(sources, impl)
-              lowered <- LaunchSites.lowerCallable(
-                sources,
-                config,
-                s"helper_$name",
-                0,
-                tree,
-                impl,
-                0,
-                Mode.Helper
-              )
-              target = p.Sym(synth.symbolOf(impl))
-              callable <- StreamProgram.stageHelper(lowered, target)
-            } yield name -> callable
-          }
-          frame = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, ops.toMap)
-          lowered <- steps.traverse { step =>
-            val entryName = entryOfStep(step.role)
-            step.args.zipWithIndex
-              .traverse {
-                case (Arg.Scalar(kind), _) => StepArg.Scalar(prim(kind)).success
-                case (Arg.Array(kind), _)  => StepArg.Array(prim(kind)).success
-                case (Arg.Forward(name), i) =>
-                  for {
-                    impl     <- synth.method(OpsClass, name)
-                    tree     <- LaunchSites.treeOf(sources, impl)
-                    callable <- LaunchSites.lowerCallable(sources, config, entryName, i, tree, impl, 0, Mode.Site)
-                  } yield StepArg.Fn(callable)
-                case (Arg.Fn(spec), i) =>
-                  program(frame, s"stream_${step.role}_$i", spec, entryName, i).map(StepArg.Fn(_))
-              }
-              .map(step -> _)
-          }
-          key = finalKey(provisional, lowered)
-          classes <- lowered.traverse { (step, args) =>
-            val fqcn = Streams.siteName(key, step.role)
-            LaunchSites.compileStep(config, fqcn, step.identity, args, step.result.map(prim(_))).map(fqcn -> _)
-          }
-        } yield Compiled(key, shape, classes)
-      case _ => "stream chains need the javac processing environment".fail
-    }
+          for {
+            steps <- plan(chain)
+            bindings <- chain.lams.traverse { lam =>
+              for {
+                impl <- site.decoded.lambdas
+                  .get(lam.symbol)
+                  .fold[Result[(JSymbol.MethodSymbol, List[JCTree.JCExpression])]](
+                    s"no lambda for `${lam.symbol}`".fail
+                  )(_.success)
+                tree <- LaunchSites.treeOf(sources, impl._1)
+                callable <- LaunchSites.lowerCallable(
+                  sources,
+                  config,
+                  lam.symbol,
+                  0,
+                  tree,
+                  impl._1,
+                  0,
+                  Mode.Helper,
+                  Some(lam.symbol)
+                )
+              } yield LamBinding(lam, StreamProgram.helper(callable))
+            }
+            opNames = steps.flatMap(_.args.collect { case Arg.Fn(spec) => opsOf(spec) }.flatten).distinct
+            ops <- opNames.traverse { name =>
+              for {
+                impl <- synth.method(OpsClass, name)
+                tree <- LaunchSites.treeOf(sources, impl)
+                lowered <- LaunchSites.lowerCallable(
+                  sources,
+                  config,
+                  s"helper_$name",
+                  0,
+                  tree,
+                  impl,
+                  0,
+                  Mode.Helper
+                )
+                target = p.Sym(synth.symbolOf(impl))
+                callable <- StreamProgram.stageHelper(lowered, target)
+              } yield name -> callable
+            }
+            frame = Frame(entryOfStep(Streams.MAIN), config, chain, bindings, ops.toMap)
+            lowered <- steps.traverse { step =>
+              val entryName = entryOfStep(step.role)
+              step.args.zipWithIndex
+                .traverse {
+                  case (Arg.Scalar(kind), _) => StepArg.Scalar(prim(kind)).success
+                  case (Arg.Array(kind), _)  => StepArg.Array(prim(kind)).success
+                  case (Arg.Forward(name), i) =>
+                    for {
+                      impl     <- synth.method(OpsClass, name)
+                      tree     <- LaunchSites.treeOf(sources, impl)
+                      callable <- LaunchSites.lowerCallable(sources, config, entryName, i, tree, impl, 0, Mode.Site)
+                    } yield StepArg.Fn(callable)
+                  case (Arg.Fn(spec), i) =>
+                    program(frame, s"stream_${step.role}_$i", spec, entryName, i).map(StepArg.Fn(_))
+                }
+                .map(step -> _)
+            }
+            key = finalKey(provisional, lowered)
+            classes <- lowered.traverse { (step, args) =>
+              val fqcn = Streams.siteName(key, step.role)
+              LaunchSites.compileStep(config, fqcn, step.identity, args, step.result.map(prim(_))).map(fqcn -> _)
+            }
+          } yield Compiled(key, shape, classes)
+        case _ => "stream chains need the javac processing environment".fail
+      }
+  }
 
   private def boxed(synth: Synth, tree: JCTree.JCExpression): Result[JCTree.JCExpression] =
     if (Option(tree.`type`).exists(_.isPrimitive)) {
@@ -210,17 +223,33 @@ object StreamSites {
             case _                                     => Nil.success
           }
           extras <- site.decoded.neutral.fold(List.empty[JCTree.JCExpression].success)(boxed(synth, _).map(List(_)))
-          captured <- chain.lams
-            .flatMap(lam => site.decoded.lambdas.get(lam.symbol).fold(List.empty[JCTree.JCExpression])(_._2))
-            .traverse(boxed(synth, _))
+          tail <-
+            if (compiled.runtime) {
+              val callables = chain.lams.map(lam => site.decoded.stored(lam.symbol))
+              val array = {
+                val a = make.NewArray(
+                  make.Type(synth.syms.objectType),
+                  JList.nil[JCTree.JCExpression](),
+                  JList.from(callables.asJava)
+                )
+                a.`type` = JType.ArrayType(synth.syms.objectType, synth.syms.arrayClass)
+                a
+              }
+              synth
+                .method(StreamsClass, "stored", _.`type`.getParameterTypes.size == 1)
+                .map(m => List(synth.call(m, List(array))))
+            } else
+              chain.lams
+                .flatMap(lam => site.decoded.lambdas.get(lam.symbol).fold(List.empty[JCTree.JCExpression])(_._2))
+                .traverse(boxed(synth, _))
           context <- site.decoded.context.fold(
             synth
               .method("polyregion.jvm.runtime.Context", "current", _.`type`.getParameterTypes.isEmpty)
               .map(synth.call(_, Nil))
           )(_.success)
           values =
-            if (chain.contextFirst) context :: src ::: extras ::: captured
-            else src ::: context :: extras ::: captured
+            if (chain.contextFirst) context :: src ::: extras ::: tail
+            else src ::: context :: extras ::: tail
           entry <- synth.method(StreamsClass, entryOf(chain), _.`type`.getParameterTypes.size == 4)
           array = {
             val a = make.NewArray(

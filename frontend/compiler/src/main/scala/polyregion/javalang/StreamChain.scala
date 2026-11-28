@@ -1,6 +1,6 @@
 package polyregion.javalang
 
-import com.sun.tools.javac.code.Symbol as JSymbol
+import com.sun.tools.javac.code.{Symbol as JSymbol, Type as JType}
 import com.sun.tools.javac.tree.{JCTree, TreeInfo}
 import polyregion.ast.*
 
@@ -17,11 +17,13 @@ object StreamChain {
       source: List[JCTree.JCExpression],
       neutral: Option[JCTree.JCExpression],
       lambdas: Map[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])],
-      context: Option[JCTree.JCExpression]
+      context: Option[JCTree.JCExpression],
+      stored: Map[String, JCTree.JCExpression]
   )
 
   private final class Recorder {
     val lambdas                           = mutable.Map.empty[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])]
+    val stored                            = mutable.Map.empty[String, JCTree.JCExpression]
     var source: List[JCTree.JCExpression] = Nil
     var neutral: Option[JCTree.JCExpression] = None
     var context: Option[JCTree.JCExpression] = None
@@ -89,6 +91,14 @@ object StreamChain {
 
   private def typeName(tree: JCTree.JCExpression): String = Option(tree.`type`).fold("")(_.toString)
 
+  private def serializable(tpe: JType): Boolean =
+    tpe.tsym.flatName.toString == "java.io.Serializable" ||
+      (tpe.tsym match {
+        case cls: JSymbol.ClassSymbol =>
+          cls.getInterfaces.asScala.exists(i => serializable(i.asInstanceOf[JType]))
+        case _ => false
+      })
+
   private def kindOfStream(tree: JCTree.JCExpression): Option[(Via, Char)] =
     Option(tree.`type`).map(_.tsym.flatName.toString).flatMap { name =>
       JdkKinds.get(name).map(Via.Jdk -> _).orElse(ParKinds.get(name).map(Via.Par -> _))
@@ -108,6 +118,10 @@ object StreamChain {
           recorder.lambdas(symbol) = (impl, args)
           Right(Lam(symbol, s"$symbol:${impl.`type`}", args.size, impl.`type`.getParameterTypes.size))
         } else s"a stream lambda cannot bind a receiver, `${impl.owner}.${impl.name}` is an instance method".fail
+      case _ if Option(tree.`type`).exists(serializable) =>
+        val symbol = s"$$stored${recorder.stored.size}"
+        recorder.stored(symbol) = tree
+        Right(Lam(symbol, s"$symbol:stored", 0, 1, stored = true))
       case _ => "a stream operation must take a lambda expression or a static method reference".fail
     }
 
@@ -202,7 +216,8 @@ object StreamChain {
           summon[Recorder].source,
           summon[Recorder].neutral,
           summon[Recorder].lambdas.toMap,
-          summon[Recorder].context
+          summon[Recorder].context,
+          summon[Recorder].stored.toMap
         )
       }
     }

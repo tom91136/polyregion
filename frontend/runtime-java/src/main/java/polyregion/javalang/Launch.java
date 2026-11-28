@@ -22,7 +22,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.ServiceConfigurationError;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -596,6 +598,36 @@ public final class Launch {
     }
   }
 
+  private static String chainDigestOf(
+      RuntimeLowering lowering, String shape, SerializedLambda[] steps, ClassLoader loader) {
+    try {
+      MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      for (String part : new String[] {lowering.configuration(), shape}) {
+        digest.update(part.getBytes(StandardCharsets.UTF_8));
+        digest.update((byte) 0);
+      }
+      for (SerializedLambda lambda : steps) {
+        for (String part :
+            new String[] {
+              lambda.getImplClass(),
+              lambda.getImplMethodName(),
+              lambda.getImplMethodSignature(),
+              Integer.toString(lambda.getImplMethodKind())
+            }) {
+          digest.update(part.getBytes(StandardCharsets.UTF_8));
+          digest.update((byte) 0);
+        }
+        digest.update(classBytes(loader, lambda.getImplClass()));
+        digest.update((byte) 0);
+      }
+      StringBuilder hex = new StringBuilder();
+      for (byte b : digest.digest()) hex.append(String.format("%02x", b));
+      return hex.toString();
+    } catch (NoSuchAlgorithmException e) {
+      throw new AssertionError(e);
+    }
+  }
+
   public static byte[] lookupClassBytes(ClassLoader loader, String internalName) {
     String resource = internalName + ".class";
     InputStream in = loader.getResourceAsStream(resource);
@@ -706,6 +738,83 @@ public final class Launch {
             });
     if (entry instanceof String) throw new PolyregionRuntimeException((String) entry);
     return region((Plan) entry, captured);
+  }
+
+  static Object chain(
+      Class<?> home,
+      String shape,
+      String role,
+      Context context,
+      Object[] args,
+      Object[] values,
+      Object[] stored) {
+    RuntimeLowering lowering = Lowerings.INSTANCE;
+    if (lowering == null) {
+      String what = "a stored stream chain has no launch site";
+      if (Lowerings.FAILURE != null)
+        throw new PolyregionRuntimeException(
+            what + " and the runtime-java-jit artefact could not be loaded: " + Lowerings.FAILURE.getMessage());
+      throw new PolyregionRuntimeException(
+          what + "; add the runtime-java-jit artefact to the class path to lower it at run time");
+    }
+    ClassLoader scope = home.getClassLoader() != null ? home.getClassLoader() : defaultLoader();
+    SerializedLambda[] lambdas = new SerializedLambda[stored.length];
+    int captures = 0;
+    for (int i = 0; i < stored.length; i++) {
+      lambdas[i] = serialised(stored[i]);
+      captures += lambdas[i].getCapturedArgCount();
+    }
+    String key = chainDigestOf(lowering, shape, lambdas, scope);
+    Object entry =
+        LOWERED.computeIfAbsent(
+            key,
+            k -> {
+              LOWERINGS.incrementAndGet();
+              for (SerializedLambda lambda : lambdas) trace(lambda);
+              try {
+                RuntimeLowering.ChainCompiled compiled = lowering.lowerChain(shape, lambdas, scope);
+                Map<String, Plan> plans = new HashMap<>();
+                for (int i = 0; i < compiled.roles.length; i++) {
+                  final String descriptor = compiled.descriptors[i];
+                  final byte[] binary = compiled.binaries[i];
+                  plans.put(
+                      compiled.roles[i],
+                      decode(
+                          new LaunchSite() {
+                            @Override
+                            public String descriptor() {
+                              return descriptor;
+                            }
+
+                            @Override
+                            public byte[] binary() {
+                              return binary;
+                            }
+                          }));
+                }
+                return plans;
+              } catch (PolyregionRuntimeException e) {
+                return e.getMessage();
+              }
+            });
+    if (entry instanceof String) throw new PolyregionRuntimeException((String) entry);
+    @SuppressWarnings("unchecked")
+    Map<String, Plan> plans = (Map<String, Plan>) entry;
+    Plan plan = plans.get(role);
+    if (plan == null)
+      throw new PolyregionRuntimeException("No compiled step `" + role + "` for shape `" + shape + "`");
+    if (plan.specs.length != args.length)
+      throw new IllegalStateException(
+          "`" + role + "` was compiled for " + plan.specs.length + " arguments, called with " + args.length);
+    Object[] captured = new Object[values.length + captures];
+    System.arraycopy(values, 0, captured, 0, Math.min(2, values.length));
+    int at = 2;
+    for (SerializedLambda lambda : lambdas)
+      for (int c = 0; c < lambda.getCapturedArgCount(); c++) captured[at++] = lambda.getCapturedArg(c);
+    if (values.length > 2) System.arraycopy(values, 2, captured, at, values.length - 2);
+    Object[][] each = new Object[plan.specs.length][];
+    java.util.Arrays.fill(each, captured);
+    return execute(plan, context, args, each);
   }
 
   private static Object region(Plan plan, Object[] captured) {

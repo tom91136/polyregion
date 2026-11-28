@@ -1,5 +1,6 @@
 package polyregion.javalang;
 
+import java.io.Serializable;
 import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -143,6 +144,18 @@ public final class Streams {
     return LaunchSite.PACKAGE + ".Stream$" + key + "$" + role;
   }
 
+  public static final class Stored implements Serializable {
+    public final Object[] callables;
+
+    public Stored(Object[] callables) {
+      this.callables = callables;
+    }
+  }
+
+  public static Stored stored(Object[] callables) {
+    return new Stored(callables);
+  }
+
   public static int i(Class<?> home, String key, String shape, Object[] values) {
     return (Integer) run(home, key, shape, values);
   }
@@ -213,6 +226,8 @@ public final class Streams {
   private static final class Chain {
     final Class<?> home;
     final String key;
+    final String shape;
+    final Stored stored;
     final Op op;
     final char source;
     final char in;
@@ -231,6 +246,7 @@ public final class Streams {
       String[] parts = shape.split(":", -1);
       this.home = home;
       this.key = key;
+      this.shape = shape;
       this.op = Op.valueOf(parts[0]);
       this.source = parts[1].charAt(0);
       this.in = parts[2].charAt(0);
@@ -258,7 +274,14 @@ public final class Streams {
       this.context = contextFirst ? selected : (Context) values[at++];
       extra = op.extras > 0 ? coerce(values[at], out) : null;
       at += op.extras;
-      captured = Arrays.copyOfRange(values, at, values.length);
+      Object[] tail = Arrays.copyOfRange(values, at, values.length);
+      if (tail.length == 1 && tail[0] instanceof Stored) {
+        stored = (Stored) tail[0];
+        captured = null;
+      } else {
+        stored = null;
+        captured = tail;
+      }
     }
 
     static Object coerce(Object value, char type) {
@@ -455,11 +478,17 @@ public final class Streams {
     }
 
     Object[] flat(Object base, Object neutral) {
-      Object[] all = new Object[captured.length + 2];
+      int held = captured == null ? 0 : captured.length;
+      Object[] all = new Object[held + 2];
       all[0] = base;
       all[1] = neutral == null ? zero(NO_NEUTRAL) : neutral;
-      System.arraycopy(captured, 0, all, 2, captured.length);
+      if (held > 0) System.arraycopy(captured, 0, all, 2, held);
       return all;
+    }
+
+    Object step(String role, Object base, Object neutral, Object[] args, Object[] values) {
+      if (stored == null) return Launch.step(home, site(role), context, args, values);
+      return Launch.chain(home, shape, role, context, args, values, stored.callables);
     }
 
     Ops.Sum compensated(long[] kept) {
@@ -471,7 +500,7 @@ public final class Streams {
         double[] out = new double[4 * blocks];
         Object[] all = java.util.Arrays.copyOf(flat(base(offset), length), captured.length + 3);
         all[all.length - 1] = out;
-        Launch.step(home, site(SUMS), context, new Object[] {(long) blocks, null}, all);
+        step(SUMS, base(offset), length, new Object[] {(long) blocks, null}, all);
         for (int b = 0; b < blocks; b++) {
           long count = (long) out[4 * b + 3];
           if (count == 0) continue;
@@ -496,7 +525,7 @@ public final class Streams {
         Object[] all = Arrays.copyOf(flat(base(offset), length), captured.length + 4);
         all[captured.length + 2] = values;
         all[captured.length + 3] = counts;
-        Launch.step(home, site(EXT), context, new Object[] {(long) blocks, null}, all);
+        step(EXT, base(offset), length, new Object[] {(long) blocks, null}, all);
         for (int b = 0; b < blocks; b++) {
           long kept = counts[2 * b + 1];
           if (kept == 0) continue;
@@ -510,7 +539,7 @@ public final class Streams {
     }
 
     Object launch(String role, Object base, Object neutral, Object... args) {
-      return Launch.step(home, site(role), context, args, flat(base, neutral));
+      return step(role, base, neutral, args, flat(base, neutral));
     }
 
     static Object zero(char type) {

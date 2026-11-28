@@ -159,4 +159,21 @@ class RuntimeJit extends RuntimeLowering {
         e => throw PolyregionRuntimeException(e.getMessage),
         (descriptor, binary) => RuntimeLowering.Compiled(descriptor, binary)
       )
+
+  override def lowerChain(
+      shape: String,
+      steps: Array[SerializedLambda],
+      loader: ClassLoader
+  ): RuntimeLowering.ChainCompiled =
+    RuntimeStreams
+      .compile(shape, steps.toList, loader)
+      .fold(
+        e => throw PolyregionRuntimeException(e.getMessage),
+        compiled =>
+          new RuntimeLowering.ChainCompiled(
+            compiled.map(_.role).toArray,
+            compiled.map(_.descriptor).toArray,
+            compiled.map(_.binary).toArray
+          )
+      )
 }

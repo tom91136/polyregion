@@ -34,7 +34,7 @@ object StreamProgram {
     case Par
   }
 
-  case class Lam(symbol: String, key: String, captured: Int, params: Int)
+  case class Lam(symbol: String, key: String, captured: Int, params: Int, stored: Boolean = false)
 
   enum Source {
     case Array(kind: Char)

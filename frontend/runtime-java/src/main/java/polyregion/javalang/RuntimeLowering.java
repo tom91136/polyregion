@@ -21,6 +21,19 @@ public interface RuntimeLowering {
     }
   }
 
+  /** The compiled steps of a stored chain, indexed by the launch role each step serves. */
+  final class ChainCompiled {
+    public final String[] roles;
+    public final String[] descriptors;
+    public final byte[][] binaries;
+
+    public ChainCompiled(String[] roles, String[] descriptors, byte[][] binaries) {
+      this.roles = roles;
+      this.descriptors = descriptors;
+      this.binaries = binaries;
+    }
+  }
+
   /** Everything besides the lambda that changes the compiled result, e.g. targets and libraries. */
   String configuration();
 
@@ -28,4 +41,9 @@ public interface RuntimeLowering {
    * @throws polyregion.jvm.runtime.PolyregionRuntimeException when the method cannot be lowered
    */
   Compiled lower(SerializedLambda lambda, ClassLoader loader);
+
+  /**
+   * @throws polyregion.jvm.runtime.PolyregionRuntimeException when a stage or terminal cannot be lowered
+   */
+  ChainCompiled lowerChain(String shape, SerializedLambda[] steps, ClassLoader loader);
 }
