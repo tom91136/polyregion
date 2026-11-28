@@ -184,4 +184,122 @@ class WriteSetAnalysisSuite extends munit.FunSuite {
     val out = WriteSetAnalysis()(in, NoopLog)
     assertEquals(out.defs.find(_.name == payloadSym).get.readOnlyMembers, Nil)
   }
+
+  test("an unknown-provenance rebind keeps the real pointer target writeable") {
+    val s    = sym("S")
+    val sdef = p.StructDef(s, Nil, List(named("m_p", pi), named("m_q", pi)), Nil)
+    val recv = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(s, Nil), g))
+    def member(name: String, steps: List[p.PathStep], t: p.Type): p.Term.Select =
+      p.Term.Select(recv.named, p.PathStep.Field(name) :: steps, t)
+    val getQ = fnWith(
+      "get_q",
+      List(recv),
+      List(p.Stmt.Return(p.Expr.Alias(member("m_q", Nil, pi))))
+    )
+    val f = fnWith(
+      "f",
+      List(recv),
+      List(
+        p.Stmt.Mut(member("m_p", Nil, pi), call(sym("get_q"), List(selectT(recv.named)))),
+        p.Stmt.Update(member("m_p", List(p.PathStep.Index(0)), i32), int(0), int(7))
+      )
+    )
+    val in = program(entry(), List(getQ, f), List(sdef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s, Set.empty), Set("m_p", "m_q"))
+  }
+
+  test("a local rebound from an unknown value keeps the real pointer target writeable") {
+    val s    = sym("S")
+    val sdef = p.StructDef(s, Nil, List(named("m_p", pi), named("m_q", pi), named("m_r", pi)), Nil)
+    val recv = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(s, Nil), g))
+    def member(name: String): p.Term.Select = fieldOf(recv.named)(name, pi)
+    val getR = fnWith("get_r", List(recv), List(p.Stmt.Return(p.Expr.Alias(member("m_r")))))
+    val q    = named("q", pi)
+    val f = fnWith(
+      "f",
+      List(recv),
+      List(
+        p.Stmt.Var(q, Some(p.Expr.Alias(member("m_p")))),
+        p.Stmt.Mut(p.Term.Select(q, Nil, pi), call(sym("get_r"), List(selectT(recv.named)))),
+        p.Stmt.Update(p.Term.Select(q, Nil, pi), int(0), int(7))
+      )
+    )
+    val in = program(entry(), List(getR, f), List(sdef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s, Set.empty), Set("m_p", "m_q", "m_r"))
+  }
+
+  test("a write through nested struct steps marks every field on the path") {
+    val s    = sym("S")
+    val t    = sym("T")
+    val sdef = p.StructDef(s, Nil, List(named("m_p", p.Type.Ptr(p.Type.Struct(t, Nil), g))), Nil)
+    val tdef = p.StructDef(t, Nil, List(named("m_q", pi)), Nil)
+    val recv = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(s, Nil), g))
+    val path: p.Term.Select = p.Term.Select(
+      recv.named,
+      List(p.PathStep.Field("m_p"), p.PathStep.Deref, p.PathStep.Field("m_q"), p.PathStep.Index(0)),
+      i32
+    )
+    val f    = fnWith("f", List(recv), List(p.Stmt.Update(path, int(0), int(7))))
+    val in   = program(entry(), List(f), List(sdef, tdef))
+    val seen = WriteSetAnalysis.written(in)
+    assertEquals(seen.getOrElse(s, Set.empty), Set("m_p"))
+    assertEquals(seen.getOrElse(t, Set.empty), Set("m_q"))
+  }
+
+  test("a write into an embedded struct marks the nested pointer member") {
+    val outer               = sym("Outer")
+    val inner               = sym("Inner")
+    val outerDef            = p.StructDef(outer, Nil, List(named("inner", p.Type.Struct(inner, Nil))), Nil)
+    val innerDef            = p.StructDef(inner, Nil, List(named("ptr", pi)), Nil)
+    val recv                = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(outer, Nil), g))
+    val path: p.Term.Select = p.Term.Select(recv.named, List(p.PathStep.Field("inner"), p.PathStep.Field("ptr")), pi)
+    val f                   = fnWith("f", List(recv), List(p.Stmt.Update(path, int(0), int(7))))
+    val in                  = program(entry(), List(f), List(outerDef, innerDef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(inner, Set.empty), Set("ptr"))
+  }
+
+  test("a struct-valued store with unknown provenance marks its pointer members") {
+    val outer                 = sym("Outer")
+    val inner                 = sym("Inner")
+    val outerDef              = p.StructDef(outer, Nil, List(named("inner", p.Type.Struct(inner, Nil))), Nil)
+    val innerDef              = p.StructDef(inner, Nil, List(named("ptr", pi)), Nil)
+    val recv                  = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(outer, Nil), g))
+    val target: p.Term.Select = p.Term.Select(recv.named, List(p.PathStep.Field("inner")), p.Type.Struct(inner, Nil))
+    val value                 = p.Expr.ForeignCall("opaque", Nil, p.Type.Struct(inner, Nil))
+    val f                     = fnWith("f", List(recv), List(p.Stmt.Mut(target, value)))
+    val in                    = program(entry(), List(f), List(outerDef, innerDef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(inner, Set.empty), Set("ptr"))
+  }
+
+  test("marks reach aliases at any depth") {
+    val s    = sym("S")
+    val sdef = p.StructDef(s, Nil, List(named("m_p", pi), named("m_q", pi), named("m_r", pi)), Nil)
+    val recv = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(s, Nil), g))
+    def member(name: String): p.Term.Select = fieldOf(recv.named)(name, pi)
+    val f = fnWith(
+      "f",
+      List(recv),
+      List(
+        p.Stmt.Mut(member("m_q"), p.Expr.Alias(member("m_r"))),
+        p.Stmt.Mut(member("m_p"), p.Expr.Alias(member("m_q"))),
+        p.Stmt.Update(member("m_p"), int(0), int(7))
+      )
+    )
+    val in = program(entry(), List(f), List(sdef))
+    assertEquals(WriteSetAnalysis.written(in).getOrElse(s, Set.empty), Set("m_p", "m_q", "m_r"))
+  }
+
+  test("a known-provenance pointer store keeps both fields read-only") {
+    val s    = sym("S")
+    val sdef = p.StructDef(s, Nil, List(named("p", pi), named("q", pi)), Nil)
+    val recv = arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(s, Nil), g))
+    val f = fnWith(
+      "f",
+      List(recv),
+      List(p.Stmt.Mut(fieldOf(recv.named)("p", pi), p.Expr.Alias(fieldOf(recv.named)("q", pi))))
+    )
+    val in  = program(entry(), List(f), List(sdef))
+    val out = WriteSetAnalysis()(in, NoopLog)
+    assertEquals(out.defs.find(_.name == s).get.readOnlyMembers.toSet, Set("p", "q"))
+  }
 }

@@ -133,15 +133,44 @@ object WriteSetAnalysis {
         }
     )
 
+    private def ownerOf(tpe: p.Type): Set[p.Sym] = tpe match {
+      case p.Type.Struct(s, _)                   => Set(s)
+      case p.Type.Ptr(p.Type.Struct(s, _), _)    => Set(s)
+      case p.Type.Arr(p.Type.Struct(s, _), _, _) => Set(s)
+      case _                                     => Set.empty
+    }
+
+    private def pathRoots(owners: Set[p.Sym], steps: List[p.PathStep]): Set[(p.Sym, String)] = {
+      var current = owners
+      var result  = Set.empty[(p.Sym, String)]
+      steps.foreach {
+        case p.PathStep.Field(name) =>
+          result ++= current.map(s => s -> name)
+          current = current.flatMap { s =>
+            structDefs.get(s).toSet.flatMap(_.members.find(_.symbol == name)).flatMap(m => ownerOf(m.tpe))
+          }
+        case p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_) => ()
+      }
+      result
+    }
+
     private def roots(t: p.Term): Set[(p.Sym, String)] = t match {
       case p.Term.Select(root, steps, _) =>
-        val base  = locals.getOrElse((currentFunction, root.symbol), Set.empty[(p.Sym, String)])
-        val field = steps.headOption.collect { case p.PathStep.Field(name) => name }.toSet
-        val direct =
-          if root.symbol == p.Conventions.ThisReceiver || root.symbol == p.Conventions.CaptureArg then
-            currentStructs.flatMap(s => field.map(s -> _))
-          else structOf.get(root.symbol).toSet.flatMap(s => field.map(s -> _))
-        if (base.nonEmpty) base.toSet else direct
+        val base: Set[(p.Sym, String)] = locals.getOrElse((currentFunction, root.symbol), mutable.Set.empty).toSet
+        if (base.nonEmpty) {
+          if (steps.isEmpty) base
+          else {
+            val owners: Set[p.Sym] = base.flatMap { case (s, f) =>
+              structDefs.get(s).toSet.flatMap(_.members.find(_.symbol == f)).flatMap(m => ownerOf(m.tpe))
+            }.toSet
+            base ++ pathRoots(owners, steps)
+          }
+        } else {
+          val owners =
+            if root.symbol == p.Conventions.ThisReceiver || root.symbol == p.Conventions.CaptureArg then currentStructs
+            else structOf.get(root.symbol).toSet
+          pathRoots(owners, steps)
+        }
       case _ => Set.empty
     }
 
@@ -159,9 +188,16 @@ object WriteSetAnalysis {
       case _                                  => Set.empty
     }
 
-    private def mark(rs: Set[(p.Sym, String)], why: String = "write"): Unit = rs.foreach { key =>
-      val closure = aliases.getOrElse(key, mutable.Set.empty[(p.Sym, String)]).toSet + key
-      closure.foreach { case (s, m) => written.getOrElseUpdate(s, mutable.Set.empty) += m }
+    private def mark(rs: Set[(p.Sym, String)], why: String = "write"): Unit = {
+      val pending = mutable.Queue.from(rs)
+      val seen    = mutable.Set.empty[(p.Sym, String)]
+      while (pending.nonEmpty) {
+        val key = pending.dequeue()
+        if (seen.add(key)) {
+          written.getOrElseUpdate(key._1, mutable.Set.empty) += key._2
+          pending.enqueueAll(aliases.getOrElse(key, mutable.Set.empty))
+        }
+      }
     }
 
     private def alias(a: Set[(p.Sym, String)], b: Set[(p.Sym, String)]): Unit =
@@ -179,6 +215,20 @@ object WriteSetAnalysis {
       mark(currentStructs.flatMap { s =>
         structDefs.get(s).toSet.flatMap(_.members.collect { case m if m.tpe.isInstanceOf[p.Type.Ptr] => (s, m.symbol) })
       })
+
+    private def pointerFields(tpe: p.Type, seen: Set[p.Sym] = Set.empty): Set[(p.Sym, String)] = tpe match {
+      case p.Type.Struct(s, _) if !seen(s) =>
+        structDefs.get(s).toSet.flatMap { d =>
+          d.members.flatMap { m =>
+            m.tpe match {
+              case _: p.Type.Ptr         => Set(s -> m.symbol)
+              case nested: p.Type.Struct => pointerFields(nested, seen + s)
+              case _                     => Set.empty
+            }
+          }
+        }
+      case _ => Set.empty
+    }
 
     private def markOver(e: p.Term, rs: Set[(p.Sym, String)]): Unit =
       if rs.isEmpty && (e.tpe.isInstanceOf[p.Type.Ptr] || e.tpe.isInstanceOf[p.Type.Struct]) then markUnknownPointers()
@@ -230,8 +280,12 @@ object WriteSetAnalysis {
         val vs = rootsOf(value)
         if (rs.isEmpty && target.root.tpe.isInstanceOf[p.Type.Ptr]) markUnknownPointers()
         if (through) mark(rs, "mut")
-        else if (target.tpe.isInstanceOf[p.Type.Ptr] && vs.isEmpty)
-          mark(rs, "opaque pointer store")
+        else if (target.tpe.isInstanceOf[p.Type.Ptr] && vs.isEmpty) markUnknownPointers()
+        else if (target.tpe.isInstanceOf[p.Type.Struct] && vs.isEmpty) mark(rs ++ pointerFields(target.tpe))
+        if (
+          target.steps.isEmpty && target.root.symbol != p.Conventions.ThisReceiver && target.root.symbol != p.Conventions.CaptureArg
+        )
+          locals((currentFunction, target.root.symbol)) = mutable.Set.from(vs)
         alias(rs, vs)
       case p.Stmt.Update(lhs, idx, value) =>
         val rs = roots(lhs) ++ roots(idx) ++ roots(value)
