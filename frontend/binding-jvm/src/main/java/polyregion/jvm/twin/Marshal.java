@@ -68,6 +68,7 @@ public final class Marshal implements AutoCloseable {
   private final IdentityHashMap<Object, Long> dataPointers = new IdentityHashMap<>();
   private final Map<Long, Object> objects = new HashMap<>();
   private final IdentityHashMap<Object, ReadBack> readBacks = new IdentityHashMap<>();
+  private final IdentityHashMap<Object, byte[]> snapshots = new IdentityHashMap<>();
   private final IdentityHashMap<Object, String> writing = new IdentityHashMap<>();
   private final IdentityHashMap<Object, Boolean> inlined = new IdentityHashMap<>();
   private final IdentityHashMap<Object, Map<String, Object>> children = new IdentityHashMap<>();
@@ -218,6 +219,21 @@ public final class Marshal implements AutoCloseable {
       throw new TwinException(
           "Device pointer 0x" + Long.toHexString(pointer) + " is not inside any staged buffer");
     return foreign.view(pointer, size);
+  }
+
+  /** Records the staged bytes of {@code root} for this launch only. */
+  public byte[] snapshot(Object root, ByteBuffer buffer) {
+    byte[] before = new byte[buffer.capacity()];
+    ByteBuffer copy = buffer.duplicate();
+    copy.clear();
+    copy.get(before);
+    snapshots.put(root, before);
+    return before;
+  }
+
+  /** The staged bytes of {@code root} in this launch, or null when none were recorded. */
+  public byte[] snapshot(Object root) {
+    return snapshots.get(root);
   }
 
   /** The device pointer {@code root} was written at, or {@code absent}. */
@@ -459,11 +475,21 @@ public final class Marshal implements AutoCloseable {
     for (Object[] entry : pending)
       twinOf.apply(entry[0]).write(this, entry[0], cells, (Integer) entry[1]);
     refresh(cells);
+    byte[] before = snapshot(rows, cells);
     for (Object[] entry : pending) {
       final Object owner = entry[0];
       final int at = (Integer) entry[1];
       final Twin twin = twinOf.apply(owner);
-      readBacks.put(owner, () -> twin.read(this, owner, host(base, size), at));
+      readBacks.put(
+          owner,
+          () -> {
+            ByteBuffer view = cells.duplicate();
+            for (int i = 0; i < stride; i++)
+              if (view.get(at + i) != before[at + i]) {
+                twin.read(this, owner, host(base, size), at);
+                return;
+              }
+          });
     }
     return slotPointer;
   }
@@ -587,6 +613,7 @@ public final class Marshal implements AutoCloseable {
     dataPointers.clear();
     objects.clear();
     readBacks.clear();
+    snapshots.clear();
     writing.clear();
     inlined.clear();
     children.clear();
