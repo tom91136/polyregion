@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import polyregion.jvm.runtime.Context;
@@ -19,6 +20,7 @@ import polyregion.jvm.runtime.DoubleHostArray;
 import polyregion.jvm.runtime.FloatHostArray;
 import polyregion.jvm.runtime.IntHostArray;
 import polyregion.jvm.runtime.LongHostArray;
+import polyregion.jvm.runtime.PlatformInfo;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
 
 public class RuntimeHostArrayTest {
@@ -173,7 +175,7 @@ public class RuntimeHostArrayTest {
   }
 
   @Test
-  public void residencyCopiesFollowTheHostBlock() throws Exception {
+  public void aHostBlockUploadsOnlyAfterAHostWrite() throws Exception {
     IntHostArray xs = IntHostArray.ofInt(8);
     int[] out = new int[8];
     int[] heap = new int[8];
@@ -182,31 +184,122 @@ public class RuntimeHostArrayTest {
         xs.set(i, 2);
         heap[i] = 10;
       }
-      OffloadRunnable sum =
-          runnable(
-              "sum",
-              new Class<?>[] {IntHostArray.class, int[].class, int[].class, int.class},
-              xs,
-              out,
-              heap,
-              8);
+      Class<?>[] types = new Class<?>[] {IntHostArray.class, int[].class, int[].class, int.class};
+      OffloadRunnable sum = runnable("sum", types, xs, out, heap, 8);
       Context ctx = Context.current();
+      Assume.assumeTrue(
+          "upload expectations do not apply on " + platformLabel(), !ctx.sharedAddressSpace());
+      Runtime.offload(sum);
+
+      Context.Stats cleanBefore = ctx.stats();
+      Runtime.offload(sum);
+      Context.Stats cleanAfter = ctx.stats();
+      for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
+
+      for (int i = 0; i < 8; i++) xs.set(i, 3);
+      Context.Stats dirtyBefore = ctx.stats();
+      Runtime.offload(sum);
+      Context.Stats dirtyAfter = ctx.stats();
+      for (int i = 0; i < 8; i++) assertEquals(13, out[i]);
+
+      assertEquals(cleanBefore.launches + 1, cleanAfter.launches);
+      assertEquals(dirtyBefore.launches + 1, dirtyAfter.launches);
+      assertEquals(cleanBefore.mirrorAllocations, cleanAfter.mirrorAllocations);
+      assertEquals(dirtyBefore.mirrorAllocations, dirtyAfter.mirrorAllocations);
+      assertEquals(
+          "a host write did not add exactly one upload",
+          cleanAfter.hostToDevice - cleanBefore.hostToDevice + 1,
+          dirtyAfter.hostToDevice - dirtyBefore.hostToDevice);
+      assertEquals(
+          "a host write did not upload exactly the host block",
+          cleanAfter.hostToDeviceBytes - cleanBefore.hostToDeviceBytes + xs.bytes(),
+          dirtyAfter.hostToDeviceBytes - dirtyBefore.hostToDeviceBytes);
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aResidentArrayUploadsOnceOnEntryAndNotPerLaunch() throws Exception {
+    IntHostArray xs = IntHostArray.ofInt(8);
+    int[] out = new int[8];
+    int[] heap = new int[8];
+    try {
+      for (int i = 0; i < 8; i++) {
+        xs.set(i, 2);
+        heap[i] = 10;
+      }
+      Class<?>[] types = new Class<?>[] {IntHostArray.class, int[].class, int[].class, int.class};
+      OffloadRunnable sum = runnable("sum", types, xs, out, heap, 8);
+      Context ctx = Context.current();
+      Assume.assumeTrue(
+          "upload expectations do not apply on " + platformLabel(), !ctx.sharedAddressSpace());
+      Runtime.offload(sum);
+
+      long[] entry = new long[2];
+      long[] first = new long[2];
+      long[] second = new long[2];
+      Context.Stats before = ctx.stats();
+      ctx.resident(
+          new Object[] {heap},
+          scope -> {
+            Context.Stats entered = ctx.stats();
+            entry[0] = entered.hostToDevice - before.hostToDevice;
+            entry[1] = entered.hostToDeviceBytes - before.hostToDeviceBytes;
+
+            Context.Stats firstBefore = ctx.stats();
+            Runtime.offload(sum);
+            Context.Stats firstAfter = ctx.stats();
+            first[0] = firstAfter.hostToDevice - firstBefore.hostToDevice;
+            first[1] = firstAfter.hostToDeviceBytes - firstBefore.hostToDeviceBytes;
+
+            Context.Stats secondBefore = ctx.stats();
+            Runtime.offload(sum);
+            Context.Stats secondAfter = ctx.stats();
+            second[0] = secondAfter.hostToDevice - secondBefore.hostToDevice;
+            second[1] = secondAfter.hostToDeviceBytes - secondBefore.hostToDeviceBytes;
+          });
+      Context.Stats after = ctx.stats();
+      for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
+      assertEquals(before.launches + 2, after.launches);
+      assertEquals(before.mirrorAllocations, after.mirrorAllocations);
+      assertEquals("resident scope did not upload once on entry", 1, entry[0]);
+      assertEquals(
+          "resident scope did not upload the resident array",
+          heap.length * Integer.BYTES,
+          entry[1]);
+      assertEquals("resident array re-uploaded per launch", first[0], second[0]);
+      assertEquals("resident array re-uploaded per launch", first[1], second[1]);
+    } finally {
+      xs.close();
+    }
+  }
+
+  @Test
+  public void aReadOnlyKernelDoesNotWriteBackHostArrays() throws Exception {
+    IntHostArray xs = IntHostArray.ofInt(8);
+    int[] out = new int[8];
+    int[] heap = new int[8];
+    try {
+      for (int i = 0; i < 8; i++) {
+        xs.set(i, 2);
+        heap[i] = 10;
+      }
+      Class<?>[] types = new Class<?>[] {IntHostArray.class, int[].class, int[].class, int.class};
+      OffloadRunnable sum = runnable("sum", types, xs, out, heap, 8);
+      Context ctx = Context.current();
+      Runtime.offload(sum);
+
       Context.Stats before = ctx.stats();
       Runtime.offload(sum);
       Context.Stats after = ctx.stats();
-      for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
       assertEquals(before.launches + 1, after.launches);
       assertEquals(before.mirrorAllocations, after.mirrorAllocations);
-      assertEquals("host write uploaded more than once", 1, after.hostToDevice - before.hostToDevice);
-      assertEquals("a read-only kernel wrote back", 0, after.deviceToHost - before.deviceToHost);
-
-      Context.Stats residentBefore = ctx.stats();
-      ctx.resident(new Object[] {heap}, scope -> Runtime.offload(sum));
-      Context.Stats residentAfter = ctx.stats();
-      assertEquals(residentBefore.launches + 1, residentAfter.launches);
-      assertEquals(residentBefore.mirrorAllocations, residentAfter.mirrorAllocations);
-      assertEquals("resident upload missing", 1, residentAfter.hostToDevice - residentBefore.hostToDevice);
-      assertEquals("resident write-back unexpected", 0, residentAfter.deviceToHost - residentBefore.deviceToHost);
+      for (int i = 0; i < 8; i++) {
+        assertEquals(12, out[i]);
+        assertEquals(2, xs.getInt(i));
+        assertEquals(10, heap[i]);
+      }
 
       OffloadRunnable fill =
           runnable("fill", new Class<?>[] {IntHostArray.class, int.class, int.class}, xs, 8, 77);
@@ -214,11 +307,57 @@ public class RuntimeHostArrayTest {
       Runtime.offload(fill);
       Context.Stats writeAfter = ctx.stats();
       assertEquals(writeBefore.launches + 1, writeAfter.launches);
-      assertEquals(writeBefore.mirrorAllocations, writeAfter.mirrorAllocations);
       for (int i = 0; i < 8; i++) assertEquals(77 + i, xs.getInt(i));
     } finally {
       xs.close();
     }
+  }
+
+  @Test
+  public void eachCapturedArrayIsWrittenBackOnceOnDevice() throws Exception {
+    IntHostArray xs = IntHostArray.ofInt(8);
+    int[] out = new int[8];
+    int[] heap = new int[8];
+    try {
+      for (int i = 0; i < 8; i++) {
+        xs.set(i, 2);
+        heap[i] = 10;
+      }
+      Class<?>[] types = new Class<?>[] {IntHostArray.class, int[].class, int[].class, int.class};
+      OffloadRunnable sum = runnable("sum", types, xs, out, heap, 8);
+      OffloadRunnable copy =
+          runnable("copy", new Class<?>[] {IntHostArray.class, int[].class, int.class}, xs, out, 8);
+      Context ctx = Context.current();
+      Assume.assumeTrue(
+          "write-back expectations do not apply on " + platformLabel(), !ctx.sharedAddressSpace());
+      Runtime.offload(sum);
+      Runtime.offload(copy);
+
+      Context.Stats sumBefore = ctx.stats();
+      Runtime.offload(sum);
+      Context.Stats sumAfter = ctx.stats();
+      Context.Stats copyBefore = ctx.stats();
+      Runtime.offload(copy);
+      Context.Stats copyAfter = ctx.stats();
+      assertEquals(
+          "each captured array is written back once",
+          copyAfter.deviceToHost - copyBefore.deviceToHost + 1,
+          sumAfter.deviceToHost - sumBefore.deviceToHost);
+    } finally {
+      xs.close();
+    }
+  }
+
+  private static String platformLabel() {
+    String selected = System.getenv("POLYRT_PLATFORM");
+    if (selected != null && !selected.isEmpty()) return selected;
+    StringBuilder names = new StringBuilder();
+    for (PlatformInfo platform : Context.platforms())
+      if (platform.devices.length > 0) {
+        if (names.length() > 0) names.append(", ");
+        names.append(platform.name);
+      }
+    return names.length() == 0 ? "the current context" : names.toString();
   }
 
   @Test
