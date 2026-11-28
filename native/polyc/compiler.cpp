@@ -653,15 +653,19 @@ compiler::package::compile(polyast::ProgramLinkRequest request, const compiletim
   const auto host = hostCompile.get();
   if (!host->binary) return {.value = {}, .errors = {"linked consumer program compilation failed: " + host->messages}};
   std::vector<polyast::CompileModule> remoteModules;
+  std::vector<std::string> scratchNeeds;
   for (const auto &[moduleName, target, result] : deviceCompiles) {
     const auto device = result.get();
     if (!device->binary)
       return {.value = {}, .errors = {"linked consumer entry compilation failed for " + moduleName + ": " + device->messages}};
+    for (const auto &entry : device->scratch)
+      scratchNeeds.emplace_back(fmt::format("arena scratch staging is unavailable to this launcher: {}", entry));
     const auto format = runtime::moduleFormatOf(target);
     if (!format) continue;
     remoteModules.emplace_back(moduleName, static_cast<int32_t>(*format), static_cast<int32_t>(runtime::targetPlatformKind(target)),
                                static_cast<int32_t>(magic_enum::enum_integer(target)), device->features, std::move(*device->binary));
   }
+  unfit.insert(unfit.end(), scratchNeeds.begin(), scratchNeeds.end());
   return {.value = polyast::CompileBundle(std::move(*host->binary), std::move(remoteModules), std::move(implementations), std::move(unfit),
                                           std::move(compileRootInfo)),
           .errors = {}};

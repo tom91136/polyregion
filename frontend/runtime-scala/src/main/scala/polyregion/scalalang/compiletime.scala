@@ -795,41 +795,40 @@ object compiletime {
                               '{ () }
                             )
                           }
-                          ${
-                            if scratch.isEmpty then '{ () }
+                          val scratchBuffers = ${
+                            if scratch.isEmpty then '{ Array.empty[ByteBuffer] }
                             else {
                               val totalStride = Expr(scratch.map(_._3).sum)
                               val offsets     = Expr(scratch.map(_._2).toArray)
                               val strides     = Expr(scratch.map(_._3).toArray)
                               '{
                                 val dimValue = $dim
+                                if dimValue.x == 0 || dimValue.y == 0 || dimValue.z == 0 then
+                                  throw new IllegalArgumentException("arena scratch needs a non-empty launch range")
                                 val scratchItems = java.math.BigInteger
                                   .valueOf(dimValue.x)
                                   .multiply(java.math.BigInteger.valueOf(dimValue.y))
                                   .multiply(java.math.BigInteger.valueOf(dimValue.z))
                                 val scratchBytes = scratchItems.multiply(java.math.BigInteger.valueOf($totalStride))
-                                if scratchBytes.signum <= 0 || scratchBytes.bitLength > 31 then
+                                if scratchBytes.bitLength > 31 then
                                   throw new IllegalArgumentException(
                                     s"arena scratch needs $scratchBytes bytes for $scratchItems items"
                                   )
                                 val scratchOffsets = $offsets
                                 val scratchStrides = $strides
-                                val scratchBuffers = new Array[ByteBuffer](scratchOffsets.length)
+                                val buffers        = new Array[ByteBuffer](scratchOffsets.length)
                                 var scratchIndex   = 0
                                 while scratchIndex < scratchOffsets.length do {
                                   val bytes = scratchItems
                                     .multiply(java.math.BigInteger.valueOf(scratchStrides(scratchIndex)))
                                     .intValue
-                                  scratchBuffers(scratchIndex) =
-                                    ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
-                                  fnValues.putLong(
-                                    scratchOffsets(scratchIndex),
-                                    rt.Context.addressOf(scratchBuffers(scratchIndex))
-                                  )
+                                  buffers(scratchIndex) = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
+                                  rt.Context.recordHost(buffers(scratchIndex))
+                                  fnValues
+                                    .putLong(scratchOffsets(scratchIndex), rt.Context.addressOf(buffers(scratchIndex)))
                                   scratchIndex += 1
                                 }
-                                rt.Context.reachable(scratchBuffers)
-                                ()
+                                buffers
                               }
                             }
                           }
@@ -878,6 +877,12 @@ object compiletime {
                           }
                           marshal.settle()
                           residents.read()
+                          rt.Context.reachable(scratchBuffers)
+                          var scratchRelease = 0
+                          while scratchRelease < scratchBuffers.length do {
+                            $ctx.releaseHost(scratchBuffers(scratchRelease))
+                            scratchRelease += 1
+                          }
                           if (sys.env.contains(Env.PolyregionDebug))
                             println("Kernel completed, tid=" + Thread.currentThread.getId + " cb=" + cb_)
                           Right(())
