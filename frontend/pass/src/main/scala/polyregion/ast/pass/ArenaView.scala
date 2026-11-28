@@ -43,8 +43,6 @@ object ArenaView extends ProgramPass {
     case _                                  => t
   }
 
-  // A private pointer to a pointer slot is still a pointer: only its pointee holds an arena offset. A private
-  // pointer to an object homed in the arena carries the offset itself and becomes a flat i64.
   private def encodedType(t: p.Type): p.Type = t match {
     case p.Type.Ptr(_, p.Type.Space.Global) => I64
     case p.Type.Ptr(c, s) if isPtr(c)       => p.Type.Ptr(encodedType(c), s)
@@ -915,16 +913,23 @@ object ArenaView extends ProgramPass {
     }
   }
 
-  // Home a fresh struct local in one arena slot per launch item. A pointer to that slot gives the
-  // local's address the same encoding as a cell slot, so refinement can join them without a mixed fact.
+  // Scratch slots share the arena encoding with cell slots, so refinement can join their addresses.
   private def homeFreshLocals(
       entry: p.Function,
       defs: List[p.StructDef],
       analysis: AddressRefinement.Solution,
       startIndex: Int
   ): Option[(p.Function, List[p.StructDef], List[p.Named])] = {
-    val locals = entry.collectAll[p.Stmt].iterator.collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
+    val locals      = entry.collectAll[p.Stmt].iterator.collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
+    val frameFields = defs.iterator.filter(_.name.fqcn.startsWith("#RecFrame_")).flatMap(_.members.map(_.symbol)).toSet
     val homed = analysis.mixed.iterator
+      .filterNot { fact =>
+        fact.token match {
+          case AddressRefinement.Query.Slot(_, p.PathStep.IndexDyn(_) :: p.PathStep.Field(field) :: _) =>
+            frameFields(field)
+          case _ => false
+        }
+      }
       .flatMap(_.origins)
       .collect {
         case AddressRefinement.Provenance.Local(symbol, Nil)
@@ -944,19 +949,40 @@ object ArenaView extends ProgramPass {
         def ptrOf(symbol: String): p.Named =
           locals(symbol).copy(tpe = p.Type.Ptr(locals(symbol).tpe, Global))
         def scratchInit(symbol: String): (List[p.Stmt], p.Expr) = {
-          val tpe = locals(symbol).tpe
-          val tid = p.Named(s"#scratch_tid${ctr.incrementAndGet()}", p.Type.IntU32)
-          val index = p.Stmt.Var(
-            tid,
-            Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0)))),
-            isMutable = false
+          val tpe            = locals(symbol).tpe
+          val u32            = p.Type.IntU32
+          def idx(dim: Int)  = p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(dim)))
+          def size(dim: Int) = p.Expr.SpecOp(p.Spec.GpuGlobalSize(p.Term.IntU32Const(dim)))
+          def dimValue(hint: String, e: p.Expr) = {
+            val n = p.Named(s"#scratch_$hint${ctr.incrementAndGet()}", u32)
+            (n, p.Stmt.Var(n, Some(e), isMutable = false))
+          }
+          val (x, sx)   = dimValue("x", idx(0))
+          val (y, sy)   = dimValue("y", idx(1))
+          val (z, sz)   = dimValue("z", idx(2))
+          val (wx, swx) = dimValue("wx", size(0))
+          val (wy, swy) = dimValue("wy", size(1))
+          val (yz, syz) = dimValue(
+            "yz",
+            p.Expr.IntrOp(p.Intr.Mul(p.Term.Select(wy, Nil, u32), p.Term.Select(z, Nil, u32), u32))
           )
+          val (row, srow) =
+            dimValue("row", p.Expr.IntrOp(p.Intr.Add(p.Term.Select(y, Nil, u32), p.Term.Select(yz, Nil, u32), u32)))
+          val (flat, sflat) = dimValue(
+            "flat",
+            p.Expr.IntrOp(p.Intr.Mul(p.Term.Select(wx, Nil, u32), p.Term.Select(row, Nil, u32), u32))
+          )
+          val (tid, stid) =
+            dimValue("tid", p.Expr.IntrOp(p.Intr.Add(p.Term.Select(x, Nil, u32), p.Term.Select(flat, Nil, u32), u32)))
           val base = p.Term.Select(
             capN,
             List(p.PathStep.Field(scratch(symbol).symbol)),
             p.Type.Ptr(p.Type.Ptr(tpe, Global), Global)
           )
-          (List(index), p.Expr.RefTo(base, Some(p.Term.Select(tid, Nil, tid.tpe)), tpe, Global, p.Region.Opaque))
+          (
+            List(sx, sy, sz, swx, swy, syz, srow, sflat, stid),
+            p.Expr.RefTo(base, Some(p.Term.Select(tid, Nil, u32)), tpe, Global, p.Region.Opaque)
+          )
         }
         def rewriteExpr(e: p.Expr): p.Expr = e match {
           case p.Expr.RefTo(p.Term.Select(root, Nil, _), idx, comp, space, region) if scratch.contains(root.symbol) =>
@@ -971,20 +997,19 @@ object ArenaView extends ProgramPass {
             p.Term.Select(ptrOf(root.symbol), steps, tpe)
           case other => other
         }
-        val body = entry.body
-          .flatMap {
-            case p.Stmt.Var(n, _, mutable) if scratch.contains(n.symbol) =>
-              val (prefix, init) = scratchInit(n.symbol)
-              prefix :+ p.Stmt.Var(ptrOf(n.symbol), Some(init), mutable)
-            case p.Stmt.Mut(p.Term.Select(n, Nil, _), value) if scratch.contains(n.symbol) =>
-              List(
-                p.Stmt.Mut(
-                  p.Term.Select(ptrOf(n.symbol), List(p.PathStep.Deref), locals(n.symbol).tpe),
-                  rewriteExpr(value)
-                )
+        val body = mapStmtsRec(entry.body) {
+          case p.Stmt.Var(n, _, mutable) if scratch.contains(n.symbol) =>
+            val (prefix, init) = scratchInit(n.symbol)
+            prefix :+ p.Stmt.Var(ptrOf(n.symbol), Some(init), mutable)
+          case p.Stmt.Mut(p.Term.Select(n, Nil, _), value) if scratch.contains(n.symbol) =>
+            List(
+              p.Stmt.Mut(
+                p.Term.Select(ptrOf(n.symbol), List(p.PathStep.Deref), locals(n.symbol).tpe),
+                rewriteExpr(value)
               )
-            case other => List(other)
-          }
+            )
+          case other => List(other)
+        }
           .map(_.modifyAll[p.Expr](rewriteExpr).modifyAll[p.Term](rewriteTerm))
         val newDefs = defs.map { d =>
           if (d.name == capTpe.name) d.copy(members = d.members ::: scratch.values.toList) else d
