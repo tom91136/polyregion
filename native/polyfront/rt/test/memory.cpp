@@ -2721,7 +2721,7 @@ TEST_CASE("resident arena leaves keep kernel output on the device until the host
     f.allocation.genArenaReset();
     f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
     auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
-    const uint64_t off = *reinterpret_cast<const uint64_t *>(base + offsetof(Rec, xs));
+    const uint64_t off = *reinterpret_cast<const uintptr_t *>(base + offsetof(Rec, xs));
     kernel(reinterpret_cast<int32_t *>(base + off));
     f.allocation.genArenaReadback();
   };
@@ -2767,7 +2767,7 @@ TEST_CASE("gen-arena-mirror") {
   auto &arena = f.allocation.genArenaStaging;
   CHECK(off == 0);
   CHECK(arena.size() == sizeof(Rec) + 4);
-  CHECK(*reinterpret_cast<const uint64_t *>(arena.data() + offsetof(Rec, p)) == sizeof(Rec));
+  CHECK(*reinterpret_cast<const uintptr_t *>(arena.data() + offsetof(Rec, p)) == sizeof(Rec));
   CHECK(*reinterpret_cast<const uint64_t *>(arena.data() + offsetof(Rec, len)) == 3);
   CHECK(std::memcmp(arena.data() + sizeof(Rec), "abc", 3) == 0);
 
@@ -2776,7 +2776,7 @@ TEST_CASE("gen-arena-mirror") {
   f.allocation.genArenaReset();
   rec->p = nullptr;
   f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
-  CHECK(*reinterpret_cast<const uint64_t *>(f.allocation.genArenaStaging.data() + offsetof(Rec, p)) == 0);
+  CHECK(*reinterpret_cast<const uintptr_t *>(f.allocation.genArenaStaging.data() + offsetof(Rec, p)) == 0);
 }
 
 TEST_CASE("an arena pointee starting inside its allocation copies only the host bytes") {
@@ -2824,7 +2824,7 @@ TEST_CASE("a straddling arena pointee reads back only the host bytes") {
   f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
   auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
   const int64_t value = 42;
-  std::memcpy(base + *reinterpret_cast<const uint64_t *>(base + offsetof(Capture, wide)), &value, sizeof(value));
+  std::memcpy(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, wide)), &value, sizeof(value));
   f.allocation.genArenaReadback();
   CHECK(*reinterpret_cast<const int32_t *>(block + 4) == 42);
 }
