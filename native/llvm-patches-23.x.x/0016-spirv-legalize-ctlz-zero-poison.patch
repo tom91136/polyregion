@@ -1,0 +1,237 @@
+--- a/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.cpp
+@@ -549,6 +549,9 @@
+ 
+     // Struct return types become a single scalar, so cannot easily legalize.
+     getActionDefinitionsBuilder({G_SMULH, G_UMULH}).alwaysLegal();
++  } else {
++    getActionDefinitionsBuilder({G_CTLZ, G_CTLZ_ZERO_POISON})
++        .customForCartesianProduct({s32, s64}, {s32, s64});
+   }
+ 
+   getActionDefinitionsBuilder(G_IS_FPCLASS).custom();
+@@ -724,6 +727,9 @@
+     return true;
+   case TargetOpcode::G_BITCAST:
+     return legalizeBitcast(Helper, MI);
++  case TargetOpcode::G_CTLZ:
++  case TargetOpcode::G_CTLZ_ZERO_POISON:
++    return legalizeCtlz(Helper, MI);
+   case TargetOpcode::G_EXTRACT_VECTOR_ELT:
+     return legalizeExtractVectorElt(Helper, MI);
+   case TargetOpcode::G_INSERT_VECTOR_ELT:
+@@ -1005,6 +1011,68 @@
+   MI.eraseFromParent();
+   return true;
+ }
++
++bool SPIRVLegalizerInfo::legalizeCtlz(LegalizerHelper &Helper,
++                                      MachineInstr &MI) const {
++  auto &MIRBuilder = Helper.MIRBuilder;
++  MachineRegisterInfo &MRI = MIRBuilder.getMF().getRegInfo();
++  Register DstReg = MI.getOperand(0).getReg();
++  Register SrcReg = MI.getOperand(1).getReg();
++  LLT DstTy = MRI.getType(DstReg);
++  unsigned Bits = DstTy.getScalarSizeInBits();
++
++  SPIRVTypeInst SpvTy = GR->getOrCreateSPIRVType(
++      IntegerType::get(MIRBuilder.getContext(), Bits), MIRBuilder,
++      SPIRV::AccessQualifier::ReadWrite, true);
++
++  unsigned MsbBits = Bits == 64 ? 32 : Bits;
++  LLT MsbTy = LLT::scalar(MsbBits);
++  SPIRVTypeInst SpvMsbTy = GR->getOrCreateSPIRVType(
++      IntegerType::get(MIRBuilder.getContext(), MsbBits), MIRBuilder,
++      SPIRV::AccessQualifier::ReadWrite, true);
++  Register MsbReg = MRI.createGenericVirtualRegister(MsbTy);
++  MRI.setRegClass(MsbReg, GR->getRegClass(SpvMsbTy));
++  GR->assignSPIRVTypeToVReg(SpvMsbTy, MsbReg, MIRBuilder.getMF());
++  MIRBuilder.buildIntrinsic(Intrinsic::spv_firstbituhigh,
++                            ArrayRef<Register>{MsbReg})
++      .addUse(SrcReg);
++  if (MsbBits != Bits) {
++    Register ExtReg = MRI.createGenericVirtualRegister(DstTy);
++    MRI.setRegClass(ExtReg, GR->getRegClass(SpvTy));
++    GR->assignSPIRVTypeToVReg(SpvTy, ExtReg, MIRBuilder.getMF());
++    MIRBuilder.buildZExt(ExtReg, MsbReg);
++    MsbReg = ExtReg;
++  }
++
++  auto MaxCst = MIRBuilder.buildConstant(DstTy, Bits - 1);
++  GR->assignSPIRVTypeToVReg(SpvTy, MaxCst.getReg(0), MIRBuilder.getMF());
++
++  if (MI.getOpcode() == TargetOpcode::G_CTLZ_ZERO_POISON) {
++    MIRBuilder.buildSub(DstReg, MaxCst, MsbReg);
++    MI.eraseFromParent();
++    return true;
++  }
++
++  auto ClzReg = MRI.createGenericVirtualRegister(DstTy);
++  MRI.setRegClass(ClzReg, GR->getRegClass(SpvTy));
++  GR->assignSPIRVTypeToVReg(SpvTy, ClzReg, MIRBuilder.getMF());
++  MIRBuilder.buildSub(ClzReg, MaxCst, MsbReg);
++
++  auto ZeroCst = MIRBuilder.buildConstant(DstTy, 0);
++  auto BitsCst = MIRBuilder.buildConstant(DstTy, Bits);
++  GR->assignSPIRVTypeToVReg(SpvTy, ZeroCst.getReg(0), MIRBuilder.getMF());
++  GR->assignSPIRVTypeToVReg(SpvTy, BitsCst.getReg(0), MIRBuilder.getMF());
++  auto Cond = MIRBuilder.buildICmp(CmpInst::ICMP_EQ, LLT::scalar(1), SrcReg,
++                                   ZeroCst.getReg(0));
++  SPIRVTypeInst BoolTy = GR->getOrCreateSPIRVType(
++      IntegerType::get(MIRBuilder.getContext(), 1), MIRBuilder,
++      SPIRV::AccessQualifier::ReadWrite, true);
++  GR->assignSPIRVTypeToVReg(BoolTy, Cond.getReg(0), MIRBuilder.getMF());
++  MIRBuilder.buildSelect(DstReg, Cond, BitsCst, ClzReg);
++
++  MI.eraseFromParent();
++  return true;
++}
+ 
+ // Note this code was copied from LegalizerHelper::lowerISFPCLASS and adjusted
+ // to ensure that all instructions created during the lowering have SPIR-V types
+--- a/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.h
++++ b/llvm/lib/Target/SPIRV/SPIRVLegalizerInfo.h
+@@ -35,6 +35,7 @@
+   SPIRVLegalizerInfo(const SPIRVSubtarget &ST);
+ 
+ private:
++  bool legalizeCtlz(LegalizerHelper &Helper, MachineInstr &MI) const;
+   bool legalizeIsFPClass(LegalizerHelper &Helper, MachineInstr &MI,
+                          LostDebugLocObserver &LocObserver) const;
+   bool legalizeBitcast(LegalizerHelper &Helper, MachineInstr &MI) const;
+--- a/llvm/lib/Target/SPIRV/SPIRVInstructionSelector.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVInstructionSelector.cpp
+@@ -4795,17 +4795,32 @@
+   return true;
+ }
+ 
++static bool isUndefDef(const MachineInstr *Def) {
++  if (!Def)
++    return false;
++  if (Def->getOpcode() == TargetOpcode::G_IMPLICIT_DEF)
++    return true;
++  const auto *GIntr = dyn_cast<GIntrinsic>(Def);
++  return GIntr && (GIntr->getIntrinsicID() == Intrinsic::spv_undef ||
++                   GIntr->getIntrinsicID() == Intrinsic::spv_poison);
++}
++
+ bool SPIRVInstructionSelector::selectInsertVal(Register ResVReg,
+                                                SPIRVTypeInst ResType,
+                                                MachineInstr &I) const {
+   MachineBasicBlock &BB = *I.getParent();
++  Register Composite = I.getOperand(2).getReg();
++  SPIRVTypeInst CompositeTy = GR.getSPIRVTypeForVReg(Composite);
++  if (CompositeTy != ResType &&
++      (!CompositeTy || isUndefDef(getDef(I.getOperand(2), MRI))))
++    Composite = GR.getOrCreateUndef(I, ResType, TII);
+   auto MIB = BuildMI(BB, I, I.getDebugLoc(), TII.get(SPIRV::OpCompositeInsert))
+                  .addDef(ResVReg)
+                  .addUse(GR.getSPIRVTypeID(ResType))
+                  // object to insert
+                  .addUse(I.getOperand(3).getReg())
+                  // composite to insert into
+-                 .addUse(I.getOperand(2).getReg());
++                 .addUse(Composite);
+   for (unsigned i = 4; i < I.getNumOperands(); i++)
+     MIB.addImm(foldImm(I.getOperand(i), MRI));
+   MIB.constrainAllUses(TII, TRI, RBI);
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/ctlz-zero-poison.ll
+@@ -0,0 +1,71 @@
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - | FileCheck %s --check-prefix=GLCOMPUTE
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv64v1.3-unknown-unknown %s -o - | FileCheck %s --check-prefix=KERNEL
++
++; GLCOMPUTE: OpExtInstImport "GLSL.std.450"
++; GLCOMPUTE-DAG: OpConstant %{{[0-9]+}} 31
++; GLCOMPUTE-DAG: OpConstant %{{[0-9]+}} 63
++; GLCOMPUTE-DAG: OpConstant %{{[0-9]+}} 32
++; GLCOMPUTE-DAG: OpConstant %{{[0-9]+}} 0
++; KERNEL: OpExtInstImport "OpenCL.std"
++
++define i32 @ctlz_zero_poison_i32(i32 %x) {
++; GLCOMPUTE-LABEL: Begin function ctlz_zero_poison_i32
++; GLCOMPUTE: [[a1:%[0-9]+]] = OpFunctionParameter
++; GLCOMPUTE: [[msb1:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} FindUMsb [[a1]]
++; GLCOMPUTE: [[r1:%[0-9]+]] = OpISub %{{[0-9]+}} %{{[0-9]+}} [[msb1]]
++; GLCOMPUTE: OpReturnValue [[r1]]
++; KERNEL-LABEL: Begin function ctlz_zero_poison_i32
++; KERNEL: [[k1:%[0-9]+]] = OpFunctionParameter
++; KERNEL: [[kr1:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} clz [[k1]]
++; KERNEL: OpReturnValue [[kr1]]
++  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)
++  ret i32 %r
++}
++
++define i64 @ctlz_zero_poison_i64(i64 %x) {
++; GLCOMPUTE-LABEL: Begin function ctlz_zero_poison_i64
++; GLCOMPUTE: [[a2:%[0-9]+]] = OpFunctionParameter
++; GLCOMPUTE: [[msb2:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} FindUMsb
++; GLCOMPUTE: [[r2:%[0-9]+]] = OpISub %{{[0-9]+}} %{{[0-9]+}} %{{[0-9]+}}
++; GLCOMPUTE: OpReturnValue [[r2]]
++; KERNEL-LABEL: Begin function ctlz_zero_poison_i64
++; KERNEL: [[k2:%[0-9]+]] = OpFunctionParameter
++; KERNEL: [[kr2:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} clz [[k2]]
++; KERNEL: OpReturnValue [[kr2]]
++  %r = call i64 @llvm.ctlz.i64(i64 %x, i1 true)
++  ret i64 %r
++}
++
++define i32 @ctlz_i32(i32 %x) {
++; GLCOMPUTE-LABEL: Begin function ctlz_i32
++; GLCOMPUTE: [[a3:%[0-9]+]] = OpFunctionParameter
++; GLCOMPUTE: [[msb3:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} FindUMsb [[a3]]
++; GLCOMPUTE: [[sub3:%[0-9]+]] = OpISub %{{[0-9]+}} %{{[0-9]+}} [[msb3]]
++; GLCOMPUTE: [[cmp3:%[0-9]+]] = OpIEqual
++; GLCOMPUTE: [[r3:%[0-9]+]] = OpSelect %{{[0-9]+}} [[cmp3]] %{{[0-9]+}} [[sub3]]
++; GLCOMPUTE: OpReturnValue [[r3]]
++; KERNEL-LABEL: Begin function ctlz_i32
++; KERNEL: [[kr3:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} clz
++; KERNEL: OpReturnValue [[kr3]]
++  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
++  ret i32 %r
++}
++
++define i64 @ctlz_i64(i64 %x) {
++; GLCOMPUTE-LABEL: Begin function ctlz_i64
++; GLCOMPUTE: [[a4:%[0-9]+]] = OpFunctionParameter
++; GLCOMPUTE: [[v4:%[0-9]+]] = OpBitcast %{{[0-9]+}} [[a4]]
++; GLCOMPUTE: OpExtInst %{{[0-9]+}} %{{[0-9]+}} FindUMsb [[v4]]
++; GLCOMPUTE: [[sub4:%[0-9]+]] = OpISub %{{[0-9]+}} %{{[0-9]+}} %{{[0-9]+}}
++; GLCOMPUTE: [[cmp4:%[0-9]+]] = OpIEqual %{{[0-9]+}} [[a4]] %{{[0-9]+}}
++; GLCOMPUTE: [[r4:%[0-9]+]] = OpSelect %{{[0-9]+}} [[cmp4]] %{{[0-9]+}} [[sub4]]
++; GLCOMPUTE: OpReturnValue [[r4]]
++; KERNEL-LABEL: Begin function ctlz_i64
++; KERNEL: [[kr4:%[0-9]+]] = OpExtInst %{{[0-9]+}} %{{[0-9]+}} clz
++; KERNEL: OpReturnValue [[kr4]]
++  %r = call i64 @llvm.ctlz.i64(i64 %x, i1 false)
++  ret i64 %r
++}
++
++declare i32 @llvm.ctlz.i32(i32, i1)
++declare i64 @llvm.ctlz.i64(i64, i1)
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/ctlz-vector-zero-poison.ll
+@@ -0,0 +1,10 @@
++; RUN: not llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - 2>&1 | FileCheck %s
++
++; CHECK: LLVM ERROR: unable to legalize instruction: {{.*}} = G_CTLZ_ZERO_POISON
++
++declare <2 x i32> @llvm.ctlz.v2i32(<2 x i32>, i1)
++
++define <2 x i32> @ctlz_vec_zero_poison(<2 x i32> %x) {
++  %r = call <2 x i32> @llvm.ctlz.v2i32(<2 x i32> %x, i1 true)
++  ret <2 x i32> %r
++}
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/ctlz-vector-zero-defined.ll
+@@ -0,0 +1,10 @@
++; RUN: not llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - 2>&1 | FileCheck %s
++
++; CHECK: LLVM ERROR: unable to legalize instruction: {{.*}} = G_CTLZ %
++
++declare <2 x i32> @llvm.ctlz.v2i32(<2 x i32>, i1)
++
++define <2 x i32> @ctlz_vec_zero_defined(<2 x i32> %x) {
++  %r = call <2 x i32> @llvm.ctlz.v2i32(<2 x i32> %x, i1 false)
++  ret <2 x i32> %r
++}
