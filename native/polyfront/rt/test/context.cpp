@@ -80,6 +80,8 @@ Selection find(const int32_t backend) {
   return {};
 }
 
+bool isGpuocelot(const Selection &selection) { return std::strstr(selection.info.name, "Ocelot") != nullptr; }
+
 struct Created {
   void *context = nullptr;
   explicit Created(const Selection &selection) { REQUIRE(polyrt_context_create(selection.platform, selection.device, &context)); }
@@ -684,6 +686,7 @@ TEST_CASE("a second Vulkan context launches a kernel after the first is destroye
 TEST_CASE("a CUDA device heap exhaustion raises and the context stays usable") {
   const auto cuda = find(CudaBackend);
   if (!cuda) SKIP("no CUDA device");
+  if (isGpuocelot(cuda)) SKIP("gpuocelot has no device malloc heap to exhaust");
   const auto kernel = compileAllocKernel();
   Created created(cuda);
   REQUIRE(polyrt_context_acquire(created.context));
