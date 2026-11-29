@@ -45,12 +45,10 @@ class CompileConcurrencySuite extends munit.FunSuite {
     MsgPack.encode(MsgPack.Versioned(PolyPackageWireSchema.Hash, link))
   }
 
-  test("concurrent interface compilations keep the pass service usable") {
-    assume(roots.nonEmpty, "no package directory is available")
+  private def contend(rounds: Range): Unit = {
     val config =
       LaunchConfig(List(LaunchConfig.DeviceTarget("host", "native")), Opt.O2, false, roots, List(capabilities))
     val threads = 8
-    val rounds  = 6
     val start   = new CountDownLatch(1)
     val errors  = ConcurrentLinkedQueue[Throwable]()
     val workers = (0 until threads).map { worker =>
@@ -58,8 +56,7 @@ class CompileConcurrencySuite extends munit.FunSuite {
         val compiler = Compiler.create()
         try {
           start.await()
-          var round = 0
-          while (round < rounds) {
+          rounds.foreach { round =>
             val entry = s"concurrent_${worker}_$round"
             val bundles = compiler.compileInterface(
               "spectra",
@@ -73,7 +70,6 @@ class CompileConcurrencySuite extends munit.FunSuite {
               0
             )
             assert(bundles.nonEmpty, s"$entry produced no bundles")
-            round += 1
           }
         } catch {
           case error: Throwable =>
@@ -86,5 +82,12 @@ class CompileConcurrencySuite extends munit.FunSuite {
     start.countDown()
     workers.foreach(_.join())
     assert(errors.isEmpty, errors.toString)
+  }
+
+  (0 until 6 by 2).foreach { first =>
+    test(s"concurrent interface compilations keep the pass service usable, rounds $first to ${first + 1}") {
+      assume(roots.nonEmpty, "no package directory is available")
+      contend(first until first + 2)
+    }
   }
 }
