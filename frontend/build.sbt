@@ -729,6 +729,7 @@ def deviceSuiteProject(
       polyregionSettings(targets),
       compilerTestsuiteSettings(projectName),
       Test / javaOptions ++= Seq(
+        s"-Dpolyregion.targets=${polyregionTargets.value.mkString(",")}",
         s"-Dpolyregion.library.path=${polyregionLibraryPath.value}",
         s"-Dpolyregion.library.capabilities=${polyregionCapabilities.value.mkString(",")}"
       ),
