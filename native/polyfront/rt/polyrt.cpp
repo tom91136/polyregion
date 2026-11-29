@@ -1203,6 +1203,15 @@ POLYREGION_EXPORT extern "C" void polyrt_remote_fallback(const char *site) noexc
   log(DebugLevel::Debug, "<%s> No kernel object matched the device, running the interface fallback", site);
 }
 
+POLYREGION_EXPORT extern "C" bool polyrt_take_package_assert(uint32_t *code, char *message, const size_t capacity) {
+  const auto reason = polyregion::polyrt::takePackageAssert();
+  if (!reason || !reason->raised || capacity == 0) return false;
+  *code = reason->code;
+  std::memcpy(message, reason->message.data(), std::min(reason->message.size(), capacity - 1));
+  message[std::min(reason->message.size(), capacity - 1)] = '\0';
+  return true;
+}
+
 static const std::vector<uint8_t> &zeroErrorBlock() {
   static const std::vector<uint8_t> zero(polyregion::polyrt::assertBufferBytes, 0);
   return zero;
@@ -1295,6 +1304,7 @@ static void remoteLaunch(void *context, const char *moduleName, const char *kern
       polyregion::polyrt::releaseErrorBlock(value, std::exchange(error, 0), dirty);
       const auto reason = polyregion::polyrt::decodeAssertBuffer(reported.data());
       polyregion::polyrt::logAssertReason(reason, __func__, moduleName);
+      polyregion::polyrt::capturePackageAssert(reason);
       if (reason.raised) __polyregion_builtin_assert(reason.code, reason.message.c_str());
     }
   } catch (...) {

@@ -7,6 +7,8 @@
 
 #include "polyinvoke/runtime.h"
 
+POLYREGION_EXPORT extern "C" void polyregion_polystl_rethrow_package_assert(bool begin);
+
 // XXX polystl-static bundles polyinvoke + LLVM Support; downstream linking goes through
 // polycpp at runtime so the Windows system imports must be auto-linked from every TU.
 #ifdef _MSC_VER

@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "polyregion/conventions.h"
@@ -22,6 +24,14 @@ struct AssertReason {
   std::string message;
   bool truncated;
 };
+
+inline thread_local std::optional<AssertReason> packageAssert{};
+
+inline void capturePackageAssert(const AssertReason &reason) {
+  if (reason.raised && reason.code == static_cast<uint32_t>(invoke::AssertCode::Exception) && !packageAssert) packageAssert = reason;
+}
+
+inline std::optional<AssertReason> takePackageAssert() { return std::exchange(packageAssert, std::nullopt); }
 
 class AssertSink {
   mutable std::mutex mutex;

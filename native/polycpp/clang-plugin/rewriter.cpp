@@ -521,6 +521,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
   }
   auto *contextAcquire = mkExternCppFn(C, "polyrt_context_acquire_or_throw", C.VoidTy, {C.VoidPtrTy});
   auto *contextRelease = mkExternCppFn(C, "polyrt_context_release_or_throw", C.VoidTy, {C.VoidPtrTy});
+  auto *rethrowAssert = mkExternCFn(C, "polyregion_polystl_rethrow_package_assert", C.VoidTy, {C.BoolTy});
   auto *fallback = hasInterfaceFallback(site.callee) ? site.callee->getBody() : nullptr;
   const auto boolLit = [&](const bool value) { return new (C) clang::CXXBoolLiteralExpr(value, C.BoolTy, {}); };
   std::vector<clang::Stmt *> statements;
@@ -532,6 +533,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
     boundDecl->setInit(boolLit(false));
     statements.emplace_back(new (C) clang::DeclStmt(clang::DeclGroupRef(boundDecl), {}, {}));
   }
+  statements.emplace_back(mkCall(C, rethrowAssert, {boolLit(true)}));
   statements.emplace_back(mkCall(C, contextAcquire, {contextArg}));
   const auto protectedBegin = statements.size();
   auto *remoteLoad = mkExternCFn(C, "polyrt_remote_load", C.BoolTy,
@@ -594,6 +596,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
     for (auto *required : requireAllLoaded(0))
       statements.emplace_back(required);
     statements.emplace_back(entryCall(0));
+    statements.emplace_back(mkCall(C, rethrowAssert, {boolLit(false)}));
   } else {
     std::vector<size_t> order(groups.size());
     std::iota(order.begin(), order.end(), size_t{0});
@@ -610,7 +613,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
       chain = clang::CompoundStmt::Create(C, miss, {}, {}, {});
     }
     for (const auto group : order ^ reverse()) {
-      std::vector<clang::Stmt *> run{entryCall(group)};
+      std::vector<clang::Stmt *> run{entryCall(group), mkCall(C, rethrowAssert, {boolLit(false)})};
       if (fallback) run.emplace_back(S.CreateBuiltinBinOp({}, clang::BO_Assign, mkDeclRef(C, boundDecl), boolLit(true)).get());
       chain = clang::IfStmt::Create(C, {}, clang::IfStatementKind::Ordinary, nullptr, nullptr, allLoaded(group), {}, {},
                                     clang::CompoundStmt::Create(C, run, {}, {}, {}), {}, chain);

@@ -83,6 +83,16 @@ polystl::details::AssertRecord toRecord(const polyrt::AssertReason &r) {
 
 POLYREGION_EXPORT extern "C" void __polyregion_builtin_assert(uint32_t code, const char *message) { g_assert.record(code, message); }
 
+POLYREGION_EXPORT extern "C" bool polyrt_take_package_assert(uint32_t *code, char *message, size_t capacity);
+
+POLYREGION_EXPORT extern "C" void polyregion_polystl_rethrow_package_assert(const bool begin) {
+  uint32_t code = 0;
+  char message[polyregion::conventions::AssertMessageLimit + 1] = {};
+  if (!polyrt_take_package_assert(&code, message, sizeof(message))) return;
+  if (begin) return;
+  polyregion::polystl::details::rethrowIfDeviceException({true, code, message, false});
+}
+
 POLYREGION_EXPORT polystl::details::AssertRecord polystl::details::lastAssert() { return toRecord(g_assert.reason()); }
 
 polystl::details::DeviceException::DeviceException(std::string type, std::string payload)
