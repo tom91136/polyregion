@@ -25,6 +25,21 @@
 #pragma region compile-fails: -fstdpar-require-offload rejects
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-require-offload -DCHECK_KIND=3 -o {output} {input}
 
+#pragma region case: const-value-fill-rejected
+#pragma region offload-only
+#pragma region compile-fails: -fstdpar-require-offload rejects
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-require-offload -DCHECK_KIND=5 -o {output} {input}
+
+#pragma region case: const-value-fill-n-rejected
+#pragma region offload-only
+#pragma region compile-fails: -fstdpar-require-offload rejects
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-require-offload -DCHECK_KIND=6 -o {output} {input}
+
+#pragma region case: parallel-for-each-rejected
+#pragma region offload-only
+#pragma region compile-fails: -fstdpar-require-offload rejects
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-require-offload -DCHECK_KIND=7 -o {output} {input}
+
 #pragma region case: non-random-access-results
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=4 -o {output} {input}
 #pragma region do: {output}
@@ -79,6 +94,18 @@ int main() {
   const auto product =
       std::transform_reduce(std::execution::par_unseq, ys.begin(), ys.end(), zs.begin(), 1, std::multiplies<>(), std::plus<>());
   std::printf("%d %d %d %d %d", ys.front(), ws.front(), sum, dot, product);
+#elif CHECK_KIND == 5
+  const int zero = 0;
+  std::fill(std::execution::par, xs.begin(), xs.end(), zero);
+  std::printf("%d", xs.front());
+#elif CHECK_KIND == 6
+  const int zero = 0;
+  std::fill_n(std::execution::par, xs.begin(), xs.size(), zero);
+  std::printf("%d", xs.front());
+#elif CHECK_KIND == 7
+  int ys[4] = {};
+  std::for_each(std::execution::par, ys, ys + 4, [](int &x) { x = 2; });
+  std::printf("%d", ys[0]);
 #endif
   return 0;
 }

@@ -351,7 +351,7 @@ template <typename T> constexpr bool is_execution_policy_v = is_execution_policy
 #endif
 
 // XXX par_unseq overloads use the concrete policy type so partial ordering routes them here;
-// other policies defer to the stdlib or the polyfill below.
+// other policies defer to the fallbacks below.
 
 template <class ForwardIt, class UnaryFunction, polyregion::polystl::details::random_access_t<ForwardIt> = 0>
 void for_each(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last, UnaryFunction f) {
@@ -500,69 +500,62 @@ T reduce(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last
       last - first, init, [first](int64_t idx) -> T { return *(first + idx); }, [op](T l, T r) -> T { return op(l, r); });
 }
 
-// Sequential fallbacks for par/seq/unseq when no stdlib <execution> is available.
-#if !(defined(_HAS_CXX17) && _HAS_CXX17) && !defined(__cpp_lib_execution)
 template <class ExecutionPolicy, class ForwardIt, class UnaryFunction>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, void> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, void> //
 for_each(ExecutionPolicy &&, ForwardIt first, ForwardIt last, UnaryFunction f) {
   std::for_each(first, last, f);
 }
 
-template <class ExecutionPolicy, class ForwardIt, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, void> //
-fill(ExecutionPolicy &&, ForwardIt first, ForwardIt last, const T &value) {
-  std::fill(first, last, value);
-}
-
 template <class ExecutionPolicy, class ForwardIt, class Size, class UnaryFunction>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
 for_each_n(ExecutionPolicy &&, ForwardIt first, Size n, UnaryFunction f) {
   return std::for_each_n(first, n, f);
 }
 
-template <class ExecutionPolicy, class ForwardIt, class Size, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
-fill_n(ExecutionPolicy &&, ForwardIt first, Size n, const T &value) {
-  return std::fill_n(first, n, value);
-}
-
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
 copy(ExecutionPolicy &&, ForwardIt1 first, ForwardIt1 last, ForwardIt2 d_first) {
   return std::copy(first, last, d_first);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class UnaryOperation>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
 transform(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 d_first, UnaryOperation unary_op) {
   return std::transform(first1, last1, d_first, unary_op);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class ForwardIt3, class BinaryOperation>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt3> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt3> //
 transform(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, ForwardIt3 d_first, BinaryOperation binary_op) {
   return std::transform(first1, last1, first2, d_first, binary_op);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, T init) {
   return std::transform_reduce(first1, last1, first2, init);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class T, class BinaryReductionOp, class BinaryTransformOp>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, T init, BinaryReductionOp reduce,
                  BinaryTransformOp transform) {
   return std::transform_reduce(first1, last1, first2, init, reduce, transform);
 }
 
 template <class ExecutionPolicy, class ForwardIt, class T, class BinaryReductionOp, class UnaryTransformOp>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt first, ForwardIt last, T init, BinaryReductionOp reduce, UnaryTransformOp transform) {
   return std::transform_reduce(first, last, init, reduce, transform);
 }
-#endif
 
 // every other parallel algorithm runs its sequential form on the host; the polycpp plugin reports each use
 #define POLYSTL_HOST_ALGORITHM(name)                                                                                                       \
