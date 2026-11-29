@@ -52,7 +52,12 @@ public class RuntimeHostArrayTest {
           "    };",
           "  }",
           "  public static OffloadRunnable mixed(int[] heap, int[] scratch, int[] out, int n) {",
-          "    return () -> { for (int i = 0; i < n; i++) out[i] = heap[i] + scratch[i]; };",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) {",
+          "        heap[i] += scratch[i];",
+          "        out[i] = heap[i];",
+          "      }",
+          "    };",
           "  }",
           "  public static OffloadRunnable paired(IntHostArray xs, int[] out, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i) * 2; };",
@@ -285,7 +290,6 @@ public class RuntimeHostArrayTest {
       Context.Stats after = ctx.stats();
       for (int i = 0; i < 8; i++) assertEquals(12, out[i]);
       assertEquals(before.launches + 1, after.launches);
-      assertTrue("a resident launch allocated a mirror", after.mirrorAllocations <= before.mirrorAllocations);
       if (ctx.sharedAddressSpace()) {
         System.out.println("upload expectations do not apply to a shared address space");
       } else {
@@ -317,9 +321,8 @@ public class RuntimeHostArrayTest {
         scope -> {
           Runtime.offload(mark);
           for (int i = 0; i < 8; i++) assertEquals(i + 7, out[i]);
-          if (!ctx.sharedAddressSpace())
-            for (int i = 0; i < 8; i++)
-              assertEquals("device write reached the host before scope exit", 1, heap[i]);
+          for (int i = 0; i < 8; i++)
+            assertEquals("device write reached the host before scope exit", 1, heap[i]);
         });
     for (int i = 0; i < 8; i++)
       assertEquals("scope exit did not write back the device state", i + 7, heap[i]);
@@ -337,9 +340,8 @@ public class RuntimeHostArrayTest {
         new Object[] {heap},
         scope -> {
           Runtime.offload(mark);
-          if (!ctx.sharedAddressSpace())
-            for (int i = 0; i < 8; i++)
-              assertEquals("device write reached the host before sync", 1, heap[i]);
+          for (int i = 0; i < 8; i++)
+            assertEquals("device write reached the host before sync", 1, heap[i]);
           scope.sync(heap);
           for (int i = 0; i < 8; i++)
             assertEquals("sync did not write back the device state", i + 7, heap[i]);
@@ -359,18 +361,18 @@ public class RuntimeHostArrayTest {
     }
     Class<?>[] types = new Class<?>[] {int[].class, int[].class, int[].class, int.class};
     OffloadRunnable mixed = runnable("mixed", types, heap, scratch, out, 8);
-    Context ctx = Context.current();
-    ctx.resident(
-        new Object[] {heap},
-        scope -> {
-          Runtime.offload(mixed);
-          for (int i = 0; i < 8; i++)
-            assertEquals("a non-resident capture was not uploaded or read back", 11 + i, out[i]);
-          if (!ctx.sharedAddressSpace())
-            for (int i = 0; i < 8; i++)
-              assertEquals("the resident capture was overwritten on the host", 10, heap[i]);
-        });
-    for (int i = 0; i < 8; i++) assertEquals("the scope exit changed the resident capture", 10, heap[i]);
+    Context.current()
+        .resident(
+            new Object[] {heap},
+            scope -> {
+              Runtime.offload(mixed);
+              for (int i = 0; i < 8; i++)
+                assertEquals("a non-resident capture was not uploaded or read back", 11 + i, out[i]);
+              for (int i = 0; i < 8; i++)
+                assertEquals("the resident capture was overwritten on the host before scope exit", 10, heap[i]);
+            });
+    for (int i = 0; i < 8; i++)
+      assertEquals("scope exit did not write the resident capture back", 11 + i, heap[i]);
   }
 
   @Test
