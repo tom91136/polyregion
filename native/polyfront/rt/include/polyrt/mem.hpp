@@ -1550,7 +1550,8 @@ public:
   uintptr_t genArenaFinish() {
     const auto table = exclusive();
     const size_t need = genArenaStaging.size() + 1;
-    if (!genArenaActive || need > genArenaDevCapacity) genArenaPlaceWindow(std::max(need, genArenaDevCapacity * 2));
+    const size_t headroom = maxArenaBindingBytes ? std::min(genArenaDevCapacity * 2, *maxArenaBindingBytes) : genArenaDevCapacity * 2;
+    if (!genArenaActive || need > genArenaDevCapacity) genArenaPlaceWindow(std::max(need, headroom));
     if (genArenaWindow)
       for (const auto &[off, width] : genArenaSlots)
         writeSlot(genArenaStaging.data() + off, readSlot(genArenaStaging.data() + off, width) + genArenaWindow, width);
