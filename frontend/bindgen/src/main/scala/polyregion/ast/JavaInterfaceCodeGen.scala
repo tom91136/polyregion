@@ -82,6 +82,8 @@ private[ast] object JavaInterfaceCodeGen {
 
   private val Primitives: List[Prim] = List(p.Type.IntS32, p.Type.IntS64, p.Type.Float32, p.Type.Float64).map(Prims)
 
+  private val EntriesPerPart = 64
+
   private enum Choice {
     case Primitive(prim: Prim)
     case Ref
@@ -460,7 +462,24 @@ private[ast] object JavaInterfaceCodeGen {
       comment + surfaceCall(prefix, args)
     }
     val contextDeclaration =
-      config.region.fold("")(region => s"    ${region.contextType} $ContextParameter = null;\n")
+      config.region.fold("")(region => s"      ${region.contextType} $ContextParameter = null;\n")
+    val entries = calls ++ sugarSurface(config, decls)
+    val parts = entries.grouped(EntriesPerPart).toList.zipWithIndex.map { (group, index) =>
+      s"""  private static final class Part$index {
+         |    public static void compile() {
+         |      int n = 4;
+         |      int[] ints = new int[n];
+         |      long[] longs = new long[n];
+         |      float[] floats = new float[n];
+         |      double[] doubles = new double[n];
+         |      Value[] values = new Value[n];
+         |$contextDeclaration
+         |${group.map(indented).mkString("\n\n")}
+         |    }
+         |  }
+         |""".stripMargin
+    }
+    val dispatch = parts.indices.map(index => s"    Part$index.compile();").mkString("\n")
     s"""package ${config.packageName};
        |
        |public final class $className {
@@ -468,16 +487,12 @@ private[ast] object JavaInterfaceCodeGen {
        |  private static final class Value {}
        |
        |  public static void compile() {
-       |    int n = 4;
-       |    int[] ints = new int[n];
-       |    long[] longs = new long[n];
-       |    float[] floats = new float[n];
-       |    double[] doubles = new double[n];
-       |    Value[] values = new Value[n];
-       |$contextDeclaration
-       |${(calls ++ sugarSurface(config, decls)).mkString("\n\n")}
+       |$dispatch
        |  }
-       |}
+       |
+       |${parts.mkString("\n")}}
        |""".stripMargin
   }
+
+  private def indented(entry: String): String = entry.linesIterator.map("  " + _).mkString("\n")
 }
