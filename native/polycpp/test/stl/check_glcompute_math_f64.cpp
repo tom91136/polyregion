@@ -228,6 +228,13 @@ int main() {
   const auto refUnary = [](double x, std::size_t) {
     if (std::strcmp(STR(FN), "log1p") == 0) return polyregion::test::f64ref::log1p(x);
     if (std::strcmp(STR(FN), "expm1") == 0) return polyregion::test::f64ref::expm1(x);
+    if (std::strcmp(STR(FN), "sin") == 0) return polyregion::test::f64ref::sin(x);
+    if (std::strcmp(STR(FN), "cos") == 0) return polyregion::test::f64ref::cos(x);
+    if (std::strcmp(STR(FN), "tan") == 0) return polyregion::test::f64ref::tan(x);
+    if (std::strcmp(STR(FN), "atan") == 0) return polyregion::test::f64ref::atan(x);
+    if (std::strcmp(STR(FN), "sinh") == 0) return polyregion::test::f64ref::sinh(x);
+    if (std::strcmp(STR(FN), "cosh") == 0) return polyregion::test::f64ref::cosh(x);
+    if (std::strcmp(STR(FN), "tanh") == 0) return polyregion::test::f64ref::tanh(x);
     return REFA(x);
   };
   std::vector<double> in = cfg.specials;
