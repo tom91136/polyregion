@@ -145,6 +145,7 @@ polyregion_apply_common_options(polyc-benchmarks EXTRA_LINK ${POLYC_LINK_HERMES_
 polyregion_apply_common_options(polyc-driver)
 polyregion_apply_common_options(polyc-bin RPMALLOC EXTRA_LINK ${POLYC_LINK_HERMES_OPTS})
 polyregion_apply_common_options(polyc EXTRA_LINK ${POLYC_LINK_HERMES_OPTS})
+polyregion_strip_asan_on_darwin(polyc) # embedded in the dlopen'd polycpp plugin
 
 # JIT compiler DSO; reuse shared LLVM to avoid multiple LLVM instances.
 add_library(polyc-shared SHARED polyc_shared_stub.cpp)
