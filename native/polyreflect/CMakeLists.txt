@@ -7,6 +7,7 @@ target_sources(polyreflect-rt
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
         FILES
         reflect-rt/rt.hpp
+        reflect-rt/rt_alloc.hpp
         reflect-rt/rt_hashmap.hpp
         reflect-rt/rt_index.hpp
         reflect-rt/rt_protected.hpp

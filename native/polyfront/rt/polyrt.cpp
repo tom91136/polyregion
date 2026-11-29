@@ -58,11 +58,12 @@
 #include "skip_reasons.hpp"
 
 // XXX __RT_IMPL defines polyreflect-rt singletons in this TU so SMA's localReflect can resolve
-// captured pointers. On Windows the HashMap allocator routes through HeapAlloc (rt_protected.hpp)
+// captured pointers. On Windows the HashMap allocator routes through HeapAlloc (rt_alloc.hpp)
 // to avoid recursing back into polyrt_usm_* via InterposePass.
 // __RT_NO_GLOBAL_NEW: the global operator new override belongs in user executables, not this DSO.
 #define __RT_NO_GLOBAL_NEW
 #include "reflect-rt/rt.hpp"
+#include "reflect-rt/rt_alloc.hpp"
 
 using namespace polyregion::invoke;
 using namespace aspartame;

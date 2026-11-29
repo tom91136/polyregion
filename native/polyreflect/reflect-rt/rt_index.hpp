@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <new>
 
-#include "rt_protected.hpp"
+#include "rt_alloc.hpp"
 
 namespace polyregion::rt_reflect::details {
 

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <cinttypes>
-#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -9,15 +7,17 @@
 #ifdef __RT_IMPL
   #include <atomic>
   #include <chrono>
+  #include <cinttypes>
+  #include <cstdarg>
   #include <cstdio>
   #include <cstdlib>
   #include <mutex>
   #include <optional>
   #include <shared_mutex>
 
+  #include "rt_alloc.hpp"
   #include "rt_hashmap.hpp"
   #include "rt_index.hpp"
-  #include "rt_protected.hpp"
 
   #ifdef __has_feature
     #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
