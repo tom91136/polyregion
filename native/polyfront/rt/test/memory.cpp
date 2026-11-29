@@ -1517,6 +1517,41 @@ static bool residentCopy(const size_t bytes, const size_t pages, const size_t fu
   return polyregion::polyrt::guard::AtomicPublish ? bytes <= pages * polyregion::polyrt::guard::pageSize() : bytes >= fullBytes;
 }
 
+TEST_CASE("typed read-back restores read-only pointer members to their host addresses") {
+  struct Inner {
+    int32_t *nested;
+  };
+  struct Capture {
+    int32_t *written;
+    int32_t *kept;
+    Inner inner;
+  };
+  auto innerMeta = Struct_(Inner, StructMember_(Inner, nested, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, written, &int32Type), StructMember_(Capture, kept, &int32Type),
+                             StructMember_(Capture, inner, &*innerMeta));
+  captureMeta.storage[1].readOnly = 1;
+  captureMeta.storage[2].readOnly = 1;
+
+  Fixture fixture;
+  auto written = fixture.mallocLocal<int32_t>();
+  auto kept = fixture.mallocLocal<int32_t>();
+  auto nested = fixture.mallocLocal<int32_t>();
+  *written = 1, *kept = 2, *nested = 3;
+  Capture capture{written, kept, {nested}};
+
+  const auto remote = fixture.localToRemote(&capture, *captureMeta);
+  REQUIRE(remote->kept != kept);
+  *remote->written = 10, *remote->kept = 20, *remote->inner.nested = 30;
+  fixture.allocation.syncRemoteToLocalAfterLaunch(&capture);
+
+  CHECK(capture.written == written);
+  CHECK(capture.kept == kept);
+  CHECK(capture.inner.nested == nested);
+  CHECK(*written == 10);
+  CHECK(*kept == 2);
+  CHECK(*nested == 3);
+}
+
 TEST_CASE("typed read-back of a pointer-free array first mirrored without a layout queries a bounded number of records") {
   struct Capture {
     double *xs;
