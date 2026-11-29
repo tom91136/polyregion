@@ -40,6 +40,21 @@
 #pragma region do: {output}
 #pragma region requires: 7 20
 
+#pragma region case: threaded-package-throw-and-success
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=8 -o {output} {input}
+#pragma region do: {output}
+#pragma region requires: 7 1
+
+#pragma region case: cross-path-throw-and-package-success
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=9 -o {output} {input}
+#pragma region do: {output}
+#pragma region requires: 9 1
+
+#pragma region case: same-thread-stale-capture
+#pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_KIND=10 -o {output} {input}
+#pragma region do: {output}
+#pragma region requires: 9 1 7
+
 #ifndef CHECK_KIND
   #define CHECK_KIND 0
 #endif
@@ -47,7 +62,9 @@
 #include <cstdio>
 #include <exception>
 #include <execution>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "test_utils.h"
@@ -172,6 +189,88 @@ int main() {
   for (int x : xs)
     sum += x;
   std::printf("%d %d", first, sum);
+#elif CHECK_KIND == 8
+  int caught = 0;
+  int ok = 1;
+  std::vector<int> thrown(4, 0);
+  std::vector<int> succeeded(4, 0);
+  std::mutex launch;
+  std::thread thrower([&] {
+    try {
+      const std::lock_guard<std::mutex> guard(launch);
+      std::for_each(std::execution::par_unseq, thrown.begin(), thrown.end(), [](int &x) {
+        x = 1;
+        throw 7;
+      });
+    } catch (int e) {
+      caught = e;
+    }
+  });
+  std::thread runner([&] {
+    for (int k = 0; k < 100; ++k) {
+      const int bias = k & 3;
+      const std::lock_guard<std::mutex> guard(launch);
+      std::for_each(std::execution::par_unseq, succeeded.begin(), succeeded.end(), [=](int &x) { x = bias; });
+      for (int x : succeeded)
+        if (x != bias) ok = 0;
+    }
+  });
+  thrower.join();
+  runner.join();
+  std::printf("%d %d", caught, ok);
+#elif CHECK_KIND == 9
+  int builtIn = 0;
+  int ok = 1;
+  std::vector<int> succeeded(4, 0);
+  std::mutex launch;
+  std::thread thrower([&] {
+    try {
+      const std::lock_guard<std::mutex> guard(launch);
+      __polyregion_offload_f1__([=]() -> int {
+        throw 9;
+        return 0;
+      });
+    } catch (int e) {
+      builtIn = e;
+    }
+  });
+  std::thread runner([&] {
+    for (int k = 0; k < 100; ++k) {
+      const int bias = k & 3;
+      const std::lock_guard<std::mutex> guard(launch);
+      std::for_each(std::execution::par_unseq, succeeded.begin(), succeeded.end(), [=](int &x) { x = bias; });
+      for (int x : succeeded)
+        if (x != bias) ok = 0;
+    }
+  });
+  thrower.join();
+  runner.join();
+  std::printf("%d %d", builtIn, ok);
+#elif CHECK_KIND == 10
+  int builtIn = 0;
+  try {
+    __polyregion_offload_f1__([=]() -> int {
+      throw 9;
+      return 0;
+    });
+  } catch (int e) {
+    builtIn = e;
+  }
+  int success = 1;
+  std::vector<int> values(4, 0);
+  std::for_each(std::execution::par_unseq, values.begin(), values.end(), [](int &x) { x = 5; });
+  for (int x : values)
+    if (x != 5) success = 0;
+  int caught = 0;
+  try {
+    std::for_each(std::execution::par_unseq, values.begin(), values.end(), [](int &x) {
+      x = 1;
+      throw 7;
+    });
+  } catch (int e) {
+    caught = e;
+  }
+  std::printf("%d %d %d", builtIn, success, caught);
 #else
   #error "CHECK_KIND undefined"
 #endif
