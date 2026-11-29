@@ -353,14 +353,14 @@ class SynchronisedMemAllocation {
   }
 
   // orig = host bytes snapshotted before the read-back clobber, to restore a slot left foreign
-  void readSubObject(char *p, const size_t memberOffsetInBytes, const char *orig, const size_t origLen) {
+  void readSubObject(char *p, const size_t memberOffsetInBytes, const char *orig, const size_t origLen, const bool readOnly = false) {
     if (debug)
       std::fprintf(stderr, "[SMA] readSubObject(p=%p, memberOffsetInBytes=%zu)\n", static_cast<const void *>(p), memberOffsetInBytes);
     if (char *memberRemotePtr = readPtrValue(p + memberOffsetInBytes); !memberRemotePtr) {
       std::memset(p + memberOffsetInBytes, 0, sizeof(uintptr_t));
     } else if (const auto query = queryRemote(memberRemotePtr, /*allowPastEnd*/ true)) {
       auto [alloc, offset] = *query;
-      syncRemoteToLocal(reinterpret_cast<void *>(alloc->ptr), alloc->sizeInBytes);
+      if (!readOnly) syncRemoteToLocal(reinterpret_cast<void *>(alloc->ptr), alloc->sizeInBytes);
       // remote ptr can be interior (std::list last-node prev -> embedded sentinel); add offset, don't snap to base
       const uintptr_t hostPtr = alloc->ptr + offset;
       std::memcpy(p + memberOffsetInBytes, &hostPtr, sizeof(uintptr_t));
@@ -374,14 +374,17 @@ class SynchronisedMemAllocation {
     }
   }
 
-  void readStruct(char *p, const size_t offsetInBytes, const runtime::TypeLayout *tl, const char *orig, const size_t origLen) {
+  void readStruct(char *p, const size_t offsetInBytes, const runtime::TypeLayout *tl, const char *orig, const size_t origLen,
+                  const bool readOnly = false) {
     if (debug)
       std::fprintf(stderr, "[SMA] readStruct(p=%p, offsetInBytes=%zu, t=@%s)\n", static_cast<const void *>(p), offsetInBytes, tl->name);
     for (size_t m = 0; m < tl->memberCount; ++m) {
       const auto member = tl->members[m];
-      if (member.sizeInBytes == 0 || member.readOnly != 0 || !tl->armLive(member, p + offsetInBytes)) continue;
-      if (member.ptrIndirection > 0) readSubObject(p, offsetInBytes + member.offsetInBytes, orig, origLen);
-      else if (member.type && member.type->memberCount > 0) readStruct(p, offsetInBytes + member.offsetInBytes, member.type, orig, origLen);
+      if (member.sizeInBytes == 0 || !tl->armLive(member, p + offsetInBytes)) continue;
+      const bool memberReadOnly = readOnly || member.readOnly != 0;
+      if (member.ptrIndirection > 0) readSubObject(p, offsetInBytes + member.offsetInBytes, orig, origLen, memberReadOnly);
+      else if (member.type && member.type->memberCount > 0)
+        readStruct(p, offsetInBytes + member.offsetInBytes, member.type, orig, origLen, memberReadOnly);
     }
   }
 
