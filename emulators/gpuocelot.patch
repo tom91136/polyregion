@@ -453,10 +453,48 @@ index 925572c9..99662dc9 100644
  ////////////////////////////////////////////////////////////////////////////////////////////////////
  
  }
+diff --git a/ocelot/include/ocelot/cuda/CudaDriverFrontend.h b/ocelot/include/ocelot/cuda/CudaDriverFrontend.h
+index 468bd537..91b823f6 100644
+--- a/ocelot/include/ocelot/cuda/CudaDriverFrontend.h
++++ b/ocelot/include/ocelot/cuda/CudaDriverFrontend.h
+@@ -16,6 +16,7 @@
+ #include <list>
+ #include <vector>
+ #include <map>
++#include <mutex>
+ #include <set>
+ 
+ // Boost libs
+@@ -544,8 +545,8 @@ namespace cuda {
+ 		//
+ 		unsigned int _flags;
+ 
+-		//! locking object for _contexts queue [each contex has its own mutex]
+-		boost::mutex _mutex;
++		//! serialises every driver entry point: all contexts share one device
++		std::mutex _mutex;
+ 
+ 		//! \brief contexts
+ 		ContextQueueThreadMap _contexts;
 diff --git a/ocelot/src/cuda/CudaDriverFrontend.cpp b/ocelot/src/cuda/CudaDriverFrontend.cpp
 index c52ac0e3..8825a20b 100644
 --- a/ocelot/src/cuda/CudaDriverFrontend.cpp
 +++ b/ocelot/src/cuda/CudaDriverFrontend.cpp
+@@ -149,12 +149,12 @@ cuda::CudaDriverFrontend::Context * cuda::CudaDriverFrontend::_getContext() {
+ 
+ //! \brief locks context thread map
+ void cuda::CudaDriverFrontend::_lock() {
+-//	_mutex.lock();
++	_mutex.lock();
+ }
+ 
+ //! \brief unlocks context thread map
+ void cuda::CudaDriverFrontend::_unlock() {
+-//	_mutex.unlock();
++	_mutex.unlock();
+ }
+ 
+ cuda::CudaDriverFrontend::ContextQueue & cuda::CudaDriverFrontend::_getThreadContextQueue() {
 @@ -478,11 +478,17 @@ CUresult cuda::CudaDriverFrontend::cuDeviceGetAttribute(int *pi, CUdevice_attrib
  		case CU_DEVICE_ATTRIBUTE_ECC_ENABLED:
  			*pi = 0;
@@ -477,6 +515,15 @@ index c52ac0e3..8825a20b 100644
  			break;
  	}
  	
+@@ -582,8 +582,6 @@ CUresult cuda::CudaDriverFrontend::cuCtxPushCurrent( CUcontext ctx ) {
+ CUresult cuda::CudaDriverFrontend::cuCtxPopCurrent( CUcontext *pctx ) {
+ 	CUresult result = CUDA_ERROR_INVALID_CONTEXT;
+ 	
+-	std::cout << "   - tid: " << boost::this_thread::get_id() << std::endl;
+-	
+ 	_lock();
+ 	ContextQueue &queue = _getThreadContextQueue();
+ 	if (queue.size()) {
 @@ -745,7 +751,13 @@ CUresult cuda::CudaDriverFrontend::cuModuleUnload(CUmodule hmod) {
  CUresult cuda::CudaDriverFrontend::cuModuleUnload(CUmodule hmod) {
 -	CUresult result = CUDA_ERROR_NOT_FOUND;
