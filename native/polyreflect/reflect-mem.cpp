@@ -32,6 +32,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
@@ -416,7 +417,7 @@ struct CoalescedTarget {
 };
 
 void callMap(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Value *origin, llvm::Value *sizeInBytes, llvm::Value *unitInBytes,
-             MemAccess::Kind kind) {
+             MemAccess::Kind kind, llvm::ArrayRef<llvm::OperandBundleDef> bundles) {
   auto *intPtrTy = B.getIntPtrTy(M.getDataLayout());
   auto *const mapFnTy = llvm::FunctionType::get(B.getVoidTy(), llvm::ArrayRef<llvm::Type *>{B.getPtrTy(), intPtrTy, intPtrTy}, false);
   const auto fn = M.getOrInsertFunction(
@@ -430,7 +431,7 @@ void callMap(llvm::IRBuilder<> &B, llvm::Module &M, llvm::Value *origin, llvm::V
       }(),
       mapFnTy);
   // XXX size/unit resolve as i64; narrow to IntPtrTy or aarch32 sig-mismatches at call site
-  B.CreateCall(fn, {origin, B.CreateZExtOrTrunc(sizeInBytes, intPtrTy), B.CreateZExtOrTrunc(unitInBytes, intPtrTy)});
+  B.CreateCall(fn, {origin, B.CreateZExtOrTrunc(sizeInBytes, intPtrTy), B.CreateZExtOrTrunc(unitInBytes, intPtrTy)}, bundles);
 }
 
 void insertMapCalls(llvm::Module &M, //
@@ -554,6 +555,17 @@ void insertMapCalls(llvm::Module &M, //
     }
   }
 
+  llvm::DenseMap<llvm::Function *, llvm::DenseMap<llvm::BasicBlock *, llvm::ColorVector>> funcletColours;
+  const auto funcletBundle = [&](llvm::Instruction *I) -> llvm::SmallVector<llvm::OperandBundleDef, 1> {
+    auto *F = I->getFunction();
+    if (!F->hasPersonalityFn() || !llvm::isScopedEHPersonality(llvm::classifyEHPersonality(F->getPersonalityFn()))) return {};
+    auto [it, fresh] = funcletColours.try_emplace(F);
+    if (fresh) it->second = llvm::colorEHFunclets(*F);
+    if (const auto colour = it->second.lookup(I->getParent()); colour.size() == 1)
+      if (const auto pad = colour.front()->getFirstNonPHIIt(); pad->isEHPad()) return {llvm::OperandBundleDef("funclet", &*pad)};
+    return {};
+  };
+
   for (auto &[BB, ts] : targets) {
     auto &DT = FAM.getResult<llvm::DominatorTreeAnalysis>(*BB->getParent());
     std::vector<Target> independent;
@@ -579,7 +591,8 @@ void insertMapCalls(llvm::Module &M, //
                      << static_cast<char>(ct.access) << "] `" << show(*ct.origin) << "`\n";
       B.SetInsertPoint(ct.insertPoint);
       callMap(B, M, //
-              B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), ct.origin, range.offset), B.getInt64(range.size), B.getInt64(1), ct.access);
+              B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), ct.origin, range.offset), B.getInt64(range.size), B.getInt64(1), ct.access,
+              funcletBundle(ct.insertPoint));
       show.invalidate();
     }
     for (const auto &t : independent) {
@@ -587,7 +600,7 @@ void insertMapCalls(llvm::Module &M, //
       if (verbose)
         llvm::errs() << "[ReflectMemPass] Insert independent: [" << static_cast<char>(t.access) << "] `" << show(*t.origin) << "`\n";
       B.SetInsertPoint(t.insertPoint);
-      callMap(B, M, t.origin, t.sizeInBytes, t.unitInBytes, t.access);
+      callMap(B, M, t.origin, t.sizeInBytes, t.unitInBytes, t.access, funcletBundle(t.insertPoint));
       show.invalidate();
     }
   }
