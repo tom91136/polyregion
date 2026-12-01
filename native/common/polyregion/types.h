@@ -382,6 +382,8 @@ struct AggregateMember {
   const TypeLayout *type;
   size_t readOnly;
   ResolvePtrSize resolvePtrSizeInBytes;
+
+  POLYREGION_RT_PROTECT size_t elementCount() const;
 };
 
 struct TypeLayout {
@@ -504,6 +506,11 @@ struct TypeLayout {
     fprintf(fd, "};\n");
   }
 };
+
+POLYREGION_RT_PROTECT inline size_t AggregateMember::elementCount() const {
+  if (!type || type->memberCount == 0 || type->sizeInBytes == 0) return 0;
+  return sizeInBytes / type->sizeInBytes;
+}
 
 struct KernelObject {
   PlatformKind kind;

@@ -259,16 +259,17 @@ bool polyast::isSelfOpaque(const StructLayout &sl) {
   return sl.members ^ forall([](const auto &m) { return isSelfOpaque(m.name.tpe); });
 }
 
+namespace {
+bool isOpaqueType(const polyast::Type::Any &tpe, const std::unordered_map<polyast::Type::Struct, polyast::StructLayout> &table) {
+  if (const auto a = tpe.get<polyast::Type::Arr>()) return isOpaqueType(a->comp, table);
+  if (const auto s = tpe.get<polyast::Type::Struct>())
+    return table ^ get_maybe(*s) | map([&](const auto &x) { return polyast::isOpaque(x, table); }) | get_or_else(false);
+  return true;
+}
+} // namespace
+
 bool polyast::isOpaque(const StructLayout &sl, const std::unordered_map<Type::Struct, StructLayout> &table) {
-  return isSelfOpaque(sl)
-         && sl.members ^ forall([&](const auto &m) {
-              return m.name.tpe.template get<Type::Struct>() //
-                     ^ fold(
-                         [&](const auto &s) {
-                           return table ^ get_maybe(s) | map([&](const auto &x) { return isOpaque(x, table); }) | get_or_else(false);
-                         },
-                         [] { return true; });
-            });
+  return isSelfOpaque(sl) && sl.members ^ forall([&](const auto &m) { return isOpaqueType(m.name.tpe, table); });
 }
 
 // ====================

@@ -246,9 +246,9 @@ class SynchronisedMemAllocation {
           for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
             writeSubObject(hostData, memberOffsetInBytes + e, member.ptrIndirection, devicePtr, *member.type, member.resolvePtrSizeInBytes,
                            pointeeMinBytes, memberReadOnly, [&](const size_t effectiveSize) { return effectiveSize / componentSize; });
-        } else if (member.type && member.type->memberCount > 0) {
+        } else if (const size_t count = member.elementCount(); count > 0) {
           // member.type is null for synthetic empty-base placeholders (`#base_<Empty>`); skip, don't deref
-          writeStruct(hostData, memberOffsetInBytes, devicePtr, 1, *member.type, false, memberReadOnly);
+          writeStruct(hostData, memberOffsetInBytes, devicePtr, count, *member.type, false, memberReadOnly);
         }
       }
     }
@@ -388,8 +388,9 @@ class SynchronisedMemAllocation {
       if (member.ptrIndirection > 0)
         for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
           readSubObject(p, offsetInBytes + member.offsetInBytes + e, orig, origLen, memberReadOnly);
-      else if (member.type && member.type->memberCount > 0)
-        readStruct(p, offsetInBytes + member.offsetInBytes, member.type, orig, origLen, memberReadOnly);
+      else if (const size_t count = member.elementCount(); count > 0)
+        for (size_t e = 0; e < count; ++e)
+          readStruct(p, offsetInBytes + member.offsetInBytes + (e * member.type->sizeInBytes), member.type, orig, origLen, memberReadOnly);
     }
   }
 
@@ -402,7 +403,9 @@ class SynchronisedMemAllocation {
       if (member.ptrIndirection > 0) {
         for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
           if (auto *const ptr = readPtrValue(base + offsetInBytes + member.offsetInBytes + e)) out.push_back(const_cast<char *>(ptr));
-      } else if (member.type && member.type->memberCount > 0) collectHostPtrs(base, offsetInBytes + member.offsetInBytes, member.type, out);
+      } else if (const size_t count = member.elementCount(); count > 0)
+        for (size_t e = 0; e < count; ++e)
+          collectHostPtrs(base, offsetInBytes + member.offsetInBytes + (e * member.type->sizeInBytes), member.type, out);
     }
   }
 
@@ -1454,7 +1457,8 @@ public:
           for (size_t e = 0; e < member.sizeInBytes && hOff + e + sizeof(uintptr_t) <= hostBytes; e += sizeof(uintptr_t))
             genArenaPatch(hostBase, hOff + e, aOff + e, sizeof(uintptr_t), member.ptrIndirection, comp, minB, *member.type,
                           member.resolvePtrSizeInBytes, memberRO);
-        } else if (member.type && member.type->memberCount > 0) genArenaWalk(hostBase, aOff, hOff, 1, *member.type, memberRO, hostBytes);
+        } else if (const size_t count = member.elementCount(); count > 0)
+          genArenaWalk(hostBase, aOff, hOff, count, *member.type, memberRO, hostBytes);
       }
   }
 
@@ -1762,7 +1766,8 @@ public:
         if (member.ptrIndirection > 0)
           for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
             genArenaReadbackPtr(buf, hostBase + hOff + e, aOff + e, sizeof(uintptr_t));
-        else if (member.type && member.type->memberCount > 0) genArenaReadbackWalk(buf, hostBase, aOff, hOff, 1, *member.type);
+        else if (const size_t count = member.elementCount(); count > 0)
+          genArenaReadbackWalk(buf, hostBase, aOff, hOff, count, *member.type);
         else std::memcpy(hostBase + hOff, buf.at(aOff), member.sizeInBytes);
       }
   }

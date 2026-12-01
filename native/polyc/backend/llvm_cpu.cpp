@@ -150,13 +150,18 @@ public:
           const auto [indirections, componentSize] = countIndirectionsAndComponentSize(member.name.tpe, table);
           llvm::Constant *type = llvm::ConstantPointerNull::get(ptrTy);
           size_t indirection = 0;
-          if (!bytes && indirections > 0 && member.name.tpe.template is<Type::Ptr>()) {
+          if (!bytes && indirections > 0) {
             indirection = indirections;
             type = component(*extractComponent(member.name.tpe));
             selfOpaque = allOpaque = false;
           } else if (const auto structure = member.name.tpe.template get<Type::Struct>(); structure && !bytes) {
             type = of(*structure, below);
             allOpaque = allOpaque && pointerFree[type];
+          } else if (const auto array = member.name.tpe.template get<Type::Arr>(); array && !bytes) {
+            if (const auto inner = extractComponent(array->comp); inner && inner->template is<Type::Struct>()) {
+              type = of(*inner->template get<Type::Struct>(), below);
+              allOpaque = allOpaque && pointerFree[type];
+            }
           } else if (const auto primitiveBytes = primitiveSize(member.name.tpe); primitiveBytes && !bytes)
             type = primitive(to_string(member.name.tpe), *primitiveBytes);
           const auto &ros = info->def.readOnlyMembers;
