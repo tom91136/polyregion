@@ -423,7 +423,7 @@ public:
     bool hostReadOnly = false;
     // the mirror patched a translated device pointer into this alloc; a raw copy-back would clobber it
     bool hasDevicePtrs = false;
-    bool writeWatched = false;
+    std::optional<int64_t> writeEpoch{};
     size_t typedBegin = 0;
     RangedAllocation remote;
     // NOLINTNEXTLINE(readability-redundant-member-init)
@@ -720,24 +720,21 @@ private:
       return false;
     return reinterpret_cast<const guard::WriteWatchHeader *>(header)->magic == guard::WriteWatchMagic;
   }
-  static size_t writeWatchBytes(const size_t bytes) {
+  static std::optional<int64_t> writeEpochOf(const char *local, const size_t bytes) {
+    if (!writeWatchBlock(local)) return std::nullopt;
     const size_t page = guard::pageSize();
-    return bytes == 0 ? 0 : ((bytes - 1) / page + 1) * page;
-  }
-  static bool writeWatchClean(const char *local, const size_t bytes) {
-    PVOID addresses[1]{};
-    ULONG_PTR count = 1;
+    const size_t span = bytes == 0 ? 0 : ((bytes - 1) / page + 1) * page;
+    auto *epoch = &reinterpret_cast<guard::WriteWatchHeader *>(const_cast<char *>(local) - page)->epoch;
+    thread_local std::vector<PVOID> addresses;
+    addresses.resize(std::max<size_t>(span / page, 1));
+    ULONG_PTR count = addresses.size();
     ULONG granularity = 0;
-    return ::GetWriteWatch(WRITE_WATCH_FLAG_RESET, const_cast<char *>(local), writeWatchBytes(bytes), addresses, &count, &granularity) == 0
-           && count == 0;
-  }
-  static void resetWriteWatch(const char *local, const size_t bytes) {
-    ::ResetWriteWatch(const_cast<char *>(local), writeWatchBytes(bytes));
+    if (::GetWriteWatch(WRITE_WATCH_FLAG_RESET, const_cast<char *>(local), span, addresses.data(), &count, &granularity) != 0 || count != 0)
+      ::InterlockedIncrement64(epoch);
+    return ::InterlockedCompareExchange64(epoch, 0, 0);
   }
 #else
-  static bool writeWatchBlock(const char *) { return false; }
-  static bool writeWatchClean(const char *, const size_t) { return false; }
-  static void resetWriteWatch(const char *, const size_t) {}
+  static std::optional<int64_t> writeEpochOf(const char *, const size_t) { return std::nullopt; }
 #endif
 
   // where a pointer-free block would copy back after a launch: leave the device copy authoritative instead
@@ -747,7 +744,7 @@ private:
     if (!g && guardable(alloc)) g = guardFor(local, alloc.remote.sizeInBytes, alloc.remote.ptr, 0, /*arena*/ false);
     if (!g) {
       remoteRead(const_cast<char *>(local), alloc.remote.ptr, 0, alloc.remote.sizeInBytes);
-      if (alloc.writeWatched) resetWriteWatch(local, alloc.remote.sizeInBytes);
+      if (alloc.writeEpoch) alloc.writeEpoch = writeEpochOf(local, alloc.remote.sizeInBytes);
       if (shadowable(alloc)) alloc.deviceBytes.assign(local, local + alloc.remote.sizeInBytes);
       return;
     }
@@ -762,7 +759,11 @@ private:
       if (g->state == Guard::State::Open) writeBody(*g);
       return;
     }
-    if (alloc.writeWatched && writeWatchClean(local, alloc.remote.sizeInBytes)) return;
+    if (alloc.writeEpoch) {
+      const auto epoch = writeEpochOf(local, alloc.remote.sizeInBytes);
+      if (epoch == alloc.writeEpoch) return;
+      alloc.writeEpoch = epoch;
+    }
     if (alloc.deviceBytes.size() == alloc.remote.sizeInBytes && shadowable(alloc)
         && std::memcmp(local, alloc.deviceBytes.data(), alloc.deviceBytes.size()) == 0) {
       if (!alloc.hostReadOnly) alloc.deviceBytes.clear();
@@ -1061,10 +1062,9 @@ public:
     beginSync();
     const uintptr_t remote = createDeviceAllocation(static_cast<const char *>(local), sizeInBytes, nullptr, hostReadOnly);
     localSyncVisited.insert(remote);
+    const auto epoch = writeEpochOf(static_cast<const char *>(local), sizeInBytes);
     remoteWrite(local, remote, 0, sizeInBytes);
-    auto &alloc = localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(local));
-    alloc.writeWatched = writeWatchBlock(static_cast<const char *>(local));
-    if (alloc.writeWatched) resetWriteWatch(static_cast<const char *>(local), sizeInBytes);
+    localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(local)).writeEpoch = epoch;
     return remote;
   }
 
@@ -1123,10 +1123,9 @@ public:
     const char *base = static_cast<const char *>(local) - off;
     const uintptr_t baseRemote = createDeviceAllocation(base, sz, scalarPointee ? &plainLayout : nullptr, meta.hostReadOnly || readOnly);
     localSyncVisited.insert(baseRemote);
+    const auto epoch = writeEpochOf(base, sz);
     remoteWrite(base, baseRemote, 0, sz);
-    auto &alloc = localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(base));
-    alloc.writeWatched = writeWatchBlock(base);
-    if (alloc.writeWatched) resetWriteWatch(base, sz);
+    localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(base)).writeEpoch = epoch;
     if (superseded) supersede(*superseded, baseRemote, true);
     return std::pair{baseRemote, off};
   }
@@ -1278,10 +1277,11 @@ public:
     uint64_t off;
     size_t count, indirection, slot, size, hostBytes;
     const runtime::TypeLayout *l;
-    bool readOnly;         // a const input the device cannot have written; never copy it back (would corrupt it)
-    bool resident = false; // kept at a stable offset across launches, page-guarded; others are re-laid every launch
+    bool readOnly; // a const input the device cannot have written; never copy it back (would corrupt it)
+    bool resident = false;
     size_t typedBegin = 0;
     size_t span = 0;
+    std::optional<int64_t> writeEpoch{}, uploadEpoch{};
   };
   std::vector<GenArenaRec> genArenaRecs{};
 
@@ -1322,6 +1322,8 @@ public:
         if (!r.resident && r.off != 0) genArenaOffsetOf.erase(reinterpret_cast<uintptr_t>(r.host));
       genArenaRecs.erase(std::remove_if(genArenaRecs.begin(), genArenaRecs.end(), [](const auto &r) { return r.off == 0 || !r.resident; }),
                          genArenaRecs.end());
+      for (auto &r : genArenaRecs)
+        r.uploadEpoch.reset();
       std::sort(genArenaRecs.begin(), genArenaRecs.end(), [](const auto &a, const auto &b) { return a.off < b.off; });
       uint64_t end = genArenaCaptureCap;
       for (const auto &r : genArenaRecs) {
@@ -1484,7 +1486,9 @@ public:
     // off the arena base, so an under-aligned offset faults (CUDA misaligned-address / SPIR-V UB)
     const size_t align = indirection > 1 ? slot : std::max<size_t>(1, l.alignmentInBytes);
     const size_t span = allocSize + genArenaObjectSlack;
-    const bool resident = genArenaPersist && indirection == 1 && pointerFree(&l) && arenaGuardable(hostData, allocSize);
+    const bool persistable = genArenaPersist && indirection == 1 && pointerFree(&l);
+    const auto epoch = persistable ? writeEpochOf(hostData, hostAllocSizeInBytes) : std::nullopt;
+    const bool resident = persistable && (epoch || arenaGuardable(hostData, allocSize));
     uint64_t off = 0;
     if (const auto reused = resident ? genArenaFreeTake(span, align) : std::nullopt) {
       off = *reused;
@@ -1496,8 +1500,21 @@ public:
       genArenaStaging.resize(off + span);
     }
     mutateTables([&] { genArenaOffsetOf[reinterpret_cast<uintptr_t>(hostData)] = off; });
-    genArenaRecs.push_back(
-        {hostData, off, count, indirection, slot, allocSize, hostAllocSizeInBytes, &l, readOnly, resident, typedBegin, span});
+    GenArenaRec rec{};
+    rec.host = hostData;
+    rec.off = off;
+    rec.count = count;
+    rec.indirection = indirection;
+    rec.slot = slot;
+    rec.size = allocSize;
+    rec.hostBytes = hostAllocSizeInBytes;
+    rec.l = &l;
+    rec.readOnly = readOnly;
+    rec.resident = resident;
+    rec.typedBegin = typedBegin;
+    rec.span = span;
+    rec.uploadEpoch = epoch;
+    genArenaRecs.push_back(rec);
     copyInArena(genArenaStaging.data() + off, hostData, count, indirection, slot, allocSize, hostAllocSizeInBytes);
     if (genArenaPersist) {
       genArenaUploads.emplace_back(off, span);
@@ -1593,6 +1610,11 @@ public:
     }
     for (const auto &[host, off, sz] : genArenaHostUploads)
       remoteWrite(host, genArenaDevBase, genArenaWindow + off, sz);
+    for (auto &r : genArenaRecs)
+      if (r.uploadEpoch) {
+        if (r.readOnly) r.writeEpoch = r.uploadEpoch;
+        r.uploadEpoch.reset();
+      }
     genArenaDevValid = genArenaStaging.size();
     return genArenaDevBase;
   }
@@ -1617,11 +1639,13 @@ public:
   }
 
   // re-send what the host may have changed in a resident leaf since the last launch
-  void refreshArenaLeaf(const GenArenaRec &r) {
+  void refreshArenaLeaf(GenArenaRec &r) {
     const std::scoped_lock lock(guardMutex);
     const Guard *g = guardAt(reinterpret_cast<uintptr_t>(r.host));
     if (!g) {
-      genArenaHostUploads.emplace_back(r.host, r.off, r.hostBytes);
+      r.uploadEpoch = writeEpochOf(r.host, r.hostBytes);
+      if (const auto held = std::exchange(r.writeEpoch, std::nullopt); !held || held != r.uploadEpoch)
+        genArenaHostUploads.emplace_back(r.host, r.off, r.hostBytes);
       return;
     }
     const size_t head = g->bodyBegin - g->local, tailOffset = g->bodyEnd - g->local;
@@ -1757,8 +1781,8 @@ public:
     if (!genArenaActive || genArenaRecs.empty()) return;
     if (genArenaPersist) {
       // resident leaves stay on-device and fault home on the next host access; the rest copy back now
-      std::vector<const GenArenaRec *> eager;
-      for (const auto &r : genArenaRecs) {
+      std::vector<GenArenaRec *> eager;
+      for (auto &r : genArenaRecs) {
         if (r.resident) {
           if (std::find(genArenaTouched.begin(), genArenaTouched.end(), r.off) == genArenaTouched.end()) continue;
           const std::scoped_lock lock(guardMutex);
@@ -1781,11 +1805,13 @@ public:
         }
         std::vector<char> buf(hi - lo);
         remoteRead(buf.data(), genArenaDevBase, genArenaWindow + lo, buf.size());
-        for (const auto *r : recs)
+        for (auto *r : recs) {
           genArenaScatterRec(ArenaView{buf.data(), lo}, *r);
+          if (r->resident) r->writeEpoch = writeEpochOf(r->host, r->hostBytes);
+        }
       };
-      std::vector<const GenArenaRec *> root, transient;
-      for (const auto *r : eager)
+      std::vector<GenArenaRec *> root, transient;
+      for (auto *r : eager)
         (r->off == 0 ? root : transient).push_back(r);
       readSpan(root);
       readSpan(transient);

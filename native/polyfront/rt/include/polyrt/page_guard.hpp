@@ -48,6 +48,7 @@ inline constexpr uint64_t WriteWatchMagic = 0x5057524954544348ull;
 struct WriteWatchHeader {
   uint64_t magic;
   size_t bytes;
+  int64_t epoch;
 };
 
 inline size_t pageSize() {

@@ -85,7 +85,7 @@ inline void *writeWatchAlloc(const size_t bytes) {
   const size_t span = (bytes + writeWatchPage() - 1) / writeWatchPage() * writeWatchPage();
   auto *base = ::VirtualAlloc(nullptr, span + 2 * writeWatchPage(), MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
   if (!base) return nullptr;
-  const polyregion::polyrt::guard::WriteWatchHeader header{polyregion::polyrt::guard::WriteWatchMagic, bytes};
+  const polyregion::polyrt::guard::WriteWatchHeader header{polyregion::polyrt::guard::WriteWatchMagic, bytes, 0};
   std::memcpy(base, &header, sizeof(header));
   ::ResetWriteWatch(base, span + 2 * writeWatchPage());
   return static_cast<char *>(base) + writeWatchPage();
