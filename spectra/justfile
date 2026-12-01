@@ -35,7 +35,7 @@ dist:
 
 # Regenerate the language APIs, the interface package and the generated test matrix from the JVM SDK built from this tree.
 codegen: _jvm-sdk
-    POLYREGION_MAVEN="{{ root }}/../native/out/maven" {{ sbt }} -batch -J-Dsbt.server.autostart=false genSpectra
+    {{ sbt }} -batch -J-Dsbt.server.autostart=false "-Dpolyregion.maven={{ root }}/../native/out/maven" genSpectra
 
 _jvm-sdk:
     cd "{{ root }}/.." && just build-jvm-sdk

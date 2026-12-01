@@ -19,11 +19,11 @@ lazy val commonSettings = Seq(
 )
 
 lazy val polyregionMaven: File = {
-  val repo = sys.env.get("POLYREGION_MAVEN").map(path => file(path)).getOrElse {
+  val repo = sys.props.get("polyregion.maven").map(path => file(path)).getOrElse {
     val dist = sys.props
       .get("polyregion.dist")
       .orElse(sys.env.get("POLYREGION_DIST"))
-      .getOrElse(sys.error("Set POLYREGION_MAVEN or POLYREGION_DIST (or -Dpolyregion.dist) to a Polyregion JVM SDK"))
+      .getOrElse(sys.error("Set -Dpolyregion.maven or -Dpolyregion.dist (or POLYREGION_DIST) to a Polyregion JVM SDK"))
     file(dist) / "share" / "polyregion" / "maven"
   }
   if (!repo.isDirectory) sys.error(s"Polyregion JVM SDK not found at $repo")

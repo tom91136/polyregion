@@ -468,19 +468,18 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
     if(SPECTRA_JAVA_HOME)
       set(_spectra_java_env "JAVA_HOME=${SPECTRA_JAVA_HOME}" "PATH=${SPECTRA_JAVA_HOME}/bin:$ENV{PATH}")
     endif()
-    file(GLOB_RECURSE _spectra_codegen_inputs CONFIGURE_DEPENDS
-         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/scala/*.scala" "${Polyregion_MAVEN_REPOSITORY}/*.jar")
-    add_custom_command(
-      OUTPUT "${_spectra_interface}" "${_spectra_core_interface}"
-      COMMAND ${CMAKE_COMMAND} -E env ${_spectra_java_env} "POLYREGION_DIST=${Polyregion_ROOT}"
-              bash "${CMAKE_CURRENT_SOURCE_DIR}/sbtx" -no-colors -batch -J-Dsbt.server.autostart=false
-              genSpectraInterface
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      DEPENDS ${_spectra_codegen_inputs}
-              "${CMAKE_CURRENT_SOURCE_DIR}/build.sbt"
-              "${CMAKE_CURRENT_SOURCE_DIR}/project/build.properties"
-              "${CMAKE_CURRENT_SOURCE_DIR}/project/plugins.sbt"
-      COMMENT "Generating the Spectra and polyregion.core interface packages"
+    add_custom_target(
+      spectra-interface
+      COMMAND ${CMAKE_COMMAND}
+              -DSDK=${Polyregion_MAVEN_REPOSITORY}
+              -DSPECTRA_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+              -DDIGEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/spectra-interface.digest
+              "-DOUTPUTS=${_spectra_interface};${_spectra_core_interface}"
+              -DSBTX=${CMAKE_CURRENT_SOURCE_DIR}/sbtx
+              "-DENV=${_spectra_java_env}"
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_spectra_interface.cmake
+      BYPRODUCTS "${_spectra_interface}" "${_spectra_core_interface}"
+      COMMENT "Checking the Spectra interface package"
       VERBATIM
     )
 
