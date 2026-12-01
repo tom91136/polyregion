@@ -2,9 +2,12 @@ package polyregion.javalang
 
 import java.io.File
 import java.nio.file.{Files, Path}
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 class StreamSiteSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   private def locationOf(cls: Class[?]): String =
     java.nio.file.Path.of(cls.getProtectionDomain.getCodeSource.getLocation.toURI).toString

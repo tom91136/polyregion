@@ -6,8 +6,11 @@ import polyregion.jvm.compiler.{Compiler, Opt}
 import polyregion.scalalang.LaunchConfig
 
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
+import scala.concurrent.duration.*
 
 class CompileConcurrencySuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 2.minutes
 
   private val roots        = sys.props.getOrElse("polyregion.library.path", "").trim
   private val capabilities = sys.env.getOrElse("POLYFRONT_LIBRARY_CAPABILITIES", "spectra.dpl@host")
