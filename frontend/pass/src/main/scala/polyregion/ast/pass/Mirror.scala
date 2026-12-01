@@ -93,15 +93,14 @@ final class MirrorWalk(program: p.Program) {
   // (which gets the field pointer + its byte-ptr cast) in a Cond on non-null
   def ptrFieldGuard(
       hostRoot: p.Named,
-      hostSteps: List[p.PathStep],
-      mn: String,
+      steps: List[p.PathStep],
       tag: String,
       comp: p.Type,
       space: p.Type.Space
   )(inner: (p.Named, p.Named) => List[p.Stmt]): List[p.Stmt] = {
     val ptrTpe = p.Type.Ptr(comp, space)
     val (fp, fpDecl) =
-      vlet(s"fp_$tag", ptrTpe, p.Expr.Alias(p.Term.Select(hostRoot, hostSteps :+ p.PathStep.Field(mn), ptrTpe)))
+      vlet(s"fp_$tag", ptrTpe, p.Expr.Alias(p.Term.Select(hostRoot, steps, ptrTpe)))
     val (fpi, fpiDecl) = u64v(s"fpi_$tag", p.Expr.Cast(sel(fp), U64))
     val (nn, nnDecl) = vlet(s"nn_$tag", p.Type.Bool1, p.Expr.IntrOp(p.Intr.LogicNeq(sel(fpi), p.Term.IntU64Const(0L))))
     val (fp8, fp8Decl) = vlet(s"fp8_$tag", BytePtr, p.Expr.Cast(sel(fp), BytePtr))
@@ -118,12 +117,6 @@ final class MirrorWalk(program: p.Program) {
   def ptrDepth(t: p.Type): Int = t match {
     case p.Type.Ptr(comp, _) => 1 + ptrDepth(comp)
     case _                   => 0
-  }
-
-  private def holdsPointers(t: p.Type): Boolean = t match {
-    case p.Type.Ptr(_, _) => true
-    case s: p.Type.Struct => hasPointers(s.name, Set.empty)
-    case _                => false
   }
 
   // a tagged union's pointer arms are only walked while its discriminant, read from the host bytes, selects them
@@ -179,7 +172,8 @@ final class MirrorWalk(program: p.Program) {
       val (live, liveDecl) = vlet(s"${tagName}_live", p.Type.Bool1, p.Expr.IntrOp(test))
       base._1 ::: bytesDecl :: wordDecls ::: List(maskedDecl, liveDecl) ::: sdef.members.flatMap { m =>
         val stmts = f(m)
-        if (stmts.isEmpty || !holdsPointers(m.tpe)) stmts else List(p.Stmt.Cond(sel(live), stmts, Nil))
+        if (stmts.isEmpty || !typeHasPointers(program, m.tpe, Set.empty)) stmts
+        else List(p.Stmt.Cond(sel(live), stmts, Nil))
       }
   }
 
@@ -199,107 +193,22 @@ final class MirrorWalk(program: p.Program) {
     val memberIsRO = readOnly || sdef.readOnlyMembers.contains(mn)
     m.tpe match {
       case p.Type.Ptr(comp, space) =>
-        ptrFieldGuard(hostRoot, hostSteps, mn, tag, comp, space) { (fp, fp8) =>
-          val ptrTpe = p.Type.Ptr(comp, space)
-          val (offset, patchTo) = target match {
-            case MirrorTarget.Remote(remote, offAcc) =>
-              val (ofn, ofDecl)  = u64v(s"of_$tag", p.Expr.OffsetOf(structTpe, mn))
-              val (off, offDecl) = u64v(s"off_$tag", add(offAcc, sel(ofn)))
-              List(ofDecl, offDecl) -> ((dev: p.Named) =>
-                List(
-                  vlet(
-                    s"p_$tag",
-                    p.Type.Unit0,
-                    call(RuntimeAbi.SmaPatch, List(remote, sel(off), sel(dev)), p.Type.Unit0)
-                  )._2
-                )
-              )
-          }
-          val body = comp match {
-            // straight-line code can't unroll a runtime-length chain; mirror the whole graph at runtime
-            case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
-              val nd    = structDefOf(s.name).get
-              val reset = vlet(s"#grreset_$tag", p.Type.Unit0, call(RuntimeAbi.SmaPoolReset, Nil, p.Type.Unit0))._2
-              val ptrDecls = selfPtrMembers(nd).flatMap { sp =>
-                val (o, od) = u64v(s"#gro_${tag}_${sp.symbol}", p.Expr.OffsetOf(comp, sp.symbol))
-                List(
-                  od,
-                  vlet(
-                    s"#grp_${tag}_${sp.symbol}",
-                    p.Type.Unit0,
-                    call(RuntimeAbi.SmaPoolPtr, List(sel(o)), p.Type.Unit0)
-                  )._2
-                )
-              }
-              val (dev, devDecl) = u64v(s"dev_$tag", call(RuntimeAbi.SmaMirrorGraph, List(sel(fp8)), U64))
-              reset :: ptrDecls ::: devDecl :: patchTo(dev)
-            case _ =>
-              val depth = ptrDepth(comp)
-              val ensureCall =
-                if (depth > 0)
-                  call(
-                    if (memberIsRO) RuntimeAbi.SmaEnsureDeepRO else RuntimeAbi.SmaEnsureDeep,
-                    List(sel(fp8), p.Term.IntU64Const(depth.toLong)),
-                    U64
-                  )
-                // floor a scalar pointee at its AST size; O3 stack-slot reuse leaves polyreflect's
-                // record stale-small, truncating the mirror
-                else
-                  scalarBytes(comp) match {
-                    case Some(sz) =>
-                      call(
-                        if (memberIsRO) RuntimeAbi.SmaEnsureMinRO else RuntimeAbi.SmaEnsureMin,
-                        List(sel(fp8), p.Term.IntU64Const(sz)),
-                        U64
-                      )
-                    case None =>
-                      call(if (memberIsRO) RuntimeAbi.SmaEnsureRO else RuntimeAbi.SmaEnsure, List(sel(fp8)), U64)
-                  }
-              val (dev, devDecl) = u64v(s"dev_$tag", ensureCall)
-              val sub = comp match {
-                case s: p.Type.Struct if !seen(s.name) && pointeeBearing(comp) =>
-                  structDefOf(s.name).toList.flatMap { d =>
-                    // a Ptr(struct-with-pointers) may address an array; mirror each element's pointer
-                    // fields. count = pointee bytes / sizeof(elem), floored at 1 for a single object
-                    val elemSize       = sizeAlignOf(program, comp)._1.toLong
-                    val (psz, pszDecl) = u64v(s"#psz_$tag", call(RuntimeAbi.SmaPointeeSize, List(sel(fp8)), U64))
-                    val (clamp, clampDecl) =
-                      u64v(s"#pcl_$tag", p.Expr.IntrOp(p.Intr.Max(sel(psz), p.Term.IntU64Const(elemSize), U64)))
-                    val (cnt, cntDecl) =
-                      u64v(s"#cnt_$tag", p.Expr.IntrOp(p.Intr.Div(sel(clamp), p.Term.IntU64Const(elemSize), U64)))
-                    val k = p.Named(s"#k_$tag", U64)
-                    val (eh, ehDecl) = vlet(
-                      s"#eh_$tag",
-                      ptrTpe,
-                      p.Expr.RefTo(p.Term.Select(fp, Nil, ptrTpe), Some(sel(k)), comp, space, p.Region.Opaque)
-                    )
-                    val (offK, offKDecl) =
-                      u64v(s"#offk_$tag", p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(elemSize), U64)))
-                    val loopBody =
-                      ehDecl :: offKDecl ::
-                        mirror(
-                          MirrorTarget.Remote(sel(dev), sel(offK)),
-                          eh,
-                          Nil,
-                          d,
-                          comp,
-                          tag,
-                          seen + s.name,
-                          memberIsRO
-                        )
-                    List(
-                      pszDecl,
-                      clampDecl,
-                      cntDecl,
-                      p.Stmt.ForRange(k, p.Term.IntU64Const(0L), sel(cnt), p.Term.IntU64Const(1L), loopBody)
-                    )
-                  }
-                case _ => Nil
-              }
-              devDecl :: patchTo(dev) ::: sub
-          }
-          offset ::: body
+        val (offset, nested) = target match {
+          case MirrorTarget.Remote(remote, offAcc) =>
+            val (ofn, ofDecl)  = u64v(s"of_$tag", p.Expr.OffsetOf(structTpe, mn))
+            val (off, offDecl) = u64v(s"off_$tag", add(offAcc, sel(ofn)))
+            List(ofDecl, offDecl) -> MirrorTarget.Remote(remote, sel(off))
         }
+        offset ::: mirrorPointer(
+          nested,
+          hostRoot,
+          hostSteps :+ p.PathStep.Field(mn),
+          comp,
+          space,
+          tag,
+          seen,
+          memberIsRO
+        )
       case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
         val (offset, nested) = target match {
           case MirrorTarget.Remote(remote, offAcc) =>
@@ -319,8 +228,176 @@ final class MirrorWalk(program: p.Program) {
             memberIsRO
           )
         )
+      case arr: p.Type.Arr if typeHasPointers(program, arr, Set.empty) =>
+        val (offset, nested) = target match {
+          case MirrorTarget.Remote(remote, offAcc) =>
+            val (ofn, ofDecl)  = u64v(s"of_$tag", p.Expr.OffsetOf(structTpe, mn))
+            val (off, offDecl) = u64v(s"off_$tag", add(offAcc, sel(ofn)))
+            List(ofDecl, offDecl) -> MirrorTarget.Remote(remote, sel(off))
+        }
+        val (hostArray, hostDecl) =
+          vlet(
+            s"ah_$tag",
+            p.Type.Ptr(arr, p.Type.Space.Global),
+            p.Expr.RefTo(
+              p.Term.Select(hostRoot, hostSteps :+ p.PathStep.Field(mn), arr),
+              None,
+              arr,
+              p.Type.Space.Global,
+              p.Region.Opaque
+            )
+          )
+        offset ::: hostDecl :: mirrorArray(nested, hostArray, arr, tag, seen, memberIsRO)
       case _ => Nil
     }
+  }
+
+  private def patchTo(target: MirrorTarget, tag: String): p.Named => List[p.Stmt] = target match {
+    case MirrorTarget.Remote(remote, off) =>
+      (dev: p.Named) =>
+        List(vlet(s"p_$tag", p.Type.Unit0, call(RuntimeAbi.SmaPatch, List(remote, off, sel(dev)), p.Type.Unit0))._2)
+  }
+
+  private def mirrorPointer(
+      target: MirrorTarget,
+      hostRoot: p.Named,
+      steps: List[p.PathStep],
+      comp: p.Type,
+      space: p.Type.Space,
+      tag: String,
+      seen: Set[p.Sym],
+      readOnly: Boolean
+  ): List[p.Stmt] =
+    ptrFieldGuard(hostRoot, steps, tag, comp, space) { (fp, fp8) =>
+      val ptrTpe = p.Type.Ptr(comp, space)
+      val patch  = patchTo(target, tag)
+      comp match {
+        // straight-line code can't unroll a runtime-length chain; mirror the whole graph at runtime
+        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
+          val nd    = structDefOf(s.name).get
+          val reset = vlet(s"#grreset_$tag", p.Type.Unit0, call(RuntimeAbi.SmaPoolReset, Nil, p.Type.Unit0))._2
+          val ptrDecls = selfPtrMembers(nd).flatMap { sp =>
+            val (o, od) = u64v(s"#gro_${tag}_${sp.symbol}", p.Expr.OffsetOf(comp, sp.symbol))
+            List(
+              od,
+              vlet(
+                s"#grp_${tag}_${sp.symbol}",
+                p.Type.Unit0,
+                call(RuntimeAbi.SmaPoolPtr, List(sel(o)), p.Type.Unit0)
+              )._2
+            )
+          }
+          val (dev, devDecl) = u64v(s"dev_$tag", call(RuntimeAbi.SmaMirrorGraph, List(sel(fp8)), U64))
+          reset :: ptrDecls ::: devDecl :: patch(dev)
+        case _ =>
+          val depth = ptrDepth(comp)
+          val ensureCall =
+            if (depth > 0)
+              call(
+                if (readOnly) RuntimeAbi.SmaEnsureDeepRO else RuntimeAbi.SmaEnsureDeep,
+                List(sel(fp8), p.Term.IntU64Const(depth.toLong)),
+                U64
+              )
+            // floor a scalar pointee at its AST size; O3 stack-slot reuse leaves polyreflect's
+            // record stale-small, truncating the mirror
+            else
+              scalarBytes(comp) match {
+                case Some(sz) =>
+                  call(
+                    if (readOnly) RuntimeAbi.SmaEnsureMinRO else RuntimeAbi.SmaEnsureMin,
+                    List(sel(fp8), p.Term.IntU64Const(sz)),
+                    U64
+                  )
+                case None =>
+                  call(if (readOnly) RuntimeAbi.SmaEnsureRO else RuntimeAbi.SmaEnsure, List(sel(fp8)), U64)
+              }
+          val (dev, devDecl) = u64v(s"dev_$tag", ensureCall)
+          val sub = comp match {
+            case s: p.Type.Struct if !seen(s.name) && pointeeBearing(comp) =>
+              structDefOf(s.name).toList.flatMap { d =>
+                // a Ptr(struct-with-pointers) may address an array; mirror each element's pointer
+                // fields. count = pointee bytes / sizeof(elem), floored at 1 for a single object
+                val elemSize       = sizeAlignOf(program, comp)._1.toLong
+                val (psz, pszDecl) = u64v(s"#psz_$tag", call(RuntimeAbi.SmaPointeeSize, List(sel(fp8)), U64))
+                val (clamp, clampDecl) =
+                  u64v(s"#pcl_$tag", p.Expr.IntrOp(p.Intr.Max(sel(psz), p.Term.IntU64Const(elemSize), U64)))
+                val (cnt, cntDecl) =
+                  u64v(s"#cnt_$tag", p.Expr.IntrOp(p.Intr.Div(sel(clamp), p.Term.IntU64Const(elemSize), U64)))
+                val k = p.Named(s"#k_$tag", U64)
+                val (eh, ehDecl) = vlet(
+                  s"#eh_$tag",
+                  ptrTpe,
+                  p.Expr.RefTo(p.Term.Select(fp, Nil, ptrTpe), Some(sel(k)), comp, space, p.Region.Opaque)
+                )
+                val (offK, offKDecl) =
+                  u64v(s"#offk_$tag", p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(elemSize), U64)))
+                val loopBody =
+                  ehDecl :: offKDecl ::
+                    mirror(
+                      MirrorTarget.Remote(sel(dev), sel(offK)),
+                      eh,
+                      Nil,
+                      d,
+                      comp,
+                      tag,
+                      seen + s.name,
+                      readOnly
+                    )
+                List(
+                  pszDecl,
+                  clampDecl,
+                  cntDecl,
+                  p.Stmt.ForRange(k, p.Term.IntU64Const(0L), sel(cnt), p.Term.IntU64Const(1L), loopBody)
+                )
+              }
+            case _ => Nil
+          }
+          devDecl :: patch(dev) ::: sub
+      }
+    }
+
+  private def mirrorArray(
+      target: MirrorTarget,
+      hostArray: p.Named,
+      arr: p.Type.Arr,
+      prefix: String,
+      seen: Set[p.Sym],
+      readOnly: Boolean
+  ): List[p.Stmt] = arr match {
+    case p.Type.Arr(comp, len, _) =>
+      val elemSize = sizeAlignOf(program, comp)._1.toLong
+      if (elemSize == 0 || len == 0) Nil
+      else {
+        val k = p.Named(s"#k_$prefix", U64)
+        val (element, elementDecl) = vlet(
+          s"#e_$prefix",
+          p.Type.Ptr(comp, p.Type.Space.Global),
+          p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
+        )
+        val (step, stepDecl) =
+          u64v(s"#o_$prefix", p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(elemSize), U64)))
+        val (offset, offsetDecl) = target match {
+          case MirrorTarget.Remote(remote, offAcc) =>
+            val (off, offDecl) = u64v(s"#ofa_$prefix", add(offAcc, sel(step)))
+            MirrorTarget.Remote(remote, sel(off)) -> offDecl
+        }
+        val sub = comp match {
+          case p.Type.Ptr(c, sp) => mirrorPointer(offset, element, Nil, c, sp, prefix, seen, readOnly)
+          case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
+            structDefOf(s.name).toList
+              .flatMap(d => mirror(offset, element, Nil, d, comp, prefix, seen + s.name, readOnly))
+          case inner: p.Type.Arr => mirrorArray(offset, element, inner, s"${prefix}_n", seen, readOnly)
+          case _                 => Nil
+        }
+        val loop = p.Stmt.ForRange(
+          k,
+          p.Term.IntU64Const(0L),
+          p.Term.IntU64Const(len.toLong),
+          p.Term.IntU64Const(1L),
+          elementDecl :: stepDecl :: offsetDecl :: sub
+        )
+        List(loop)
+      }
   }
 
   @SuppressWarnings(Array("bonsai:complexity"))
@@ -340,31 +417,89 @@ final class MirrorWalk(program: p.Program) {
       else
         m.tpe match {
           case p.Type.Ptr(comp, space) =>
-            ptrFieldGuard(hostRoot, hostSteps, mn, tag, comp, space) { (fp, fp8) =>
-              val depth = ptrDepth(comp)
-              comp match {
-                case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
-                  List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadGraph, List(sel(fp8)), p.Type.Unit0))._2)
-                case _ if depth > 0 =>
-                  List(
-                    vlet(
-                      s"r_$tag",
-                      p.Type.Unit0,
-                      call(RuntimeAbi.SmaReadDeep, List(sel(fp8), p.Term.IntU64Const(depth.toLong)), p.Type.Unit0)
-                    )._2
-                  )
-                case s: p.Type.Struct if !seen(s.name) && pointeeBearing(comp) =>
-                  structDefOf(s.name).toList.flatMap(d => readback(fp, Nil, d, tag, seen + s.name))
-                case _ =>
-                  List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadAlloc, List(sel(fp8)), p.Type.Unit0))._2)
-              }
-            }
+            readbackPointer(hostRoot, hostSteps :+ p.PathStep.Field(mn), comp, space, tag, seen)
           case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
             structDefOf(s.name).toList
               .flatMap(d => readback(hostRoot, hostSteps :+ p.PathStep.Field(mn), d, tag, seen + s.name))
+          case arr: p.Type.Arr if typeHasPointers(program, arr, Set.empty) =>
+            val (hostArray, hostDecl) =
+              vlet(
+                s"ah_$tag",
+                p.Type.Ptr(arr, p.Type.Space.Global),
+                p.Expr.RefTo(
+                  p.Term.Select(hostRoot, hostSteps :+ p.PathStep.Field(mn), arr),
+                  None,
+                  arr,
+                  p.Type.Space.Global,
+                  p.Region.Opaque
+                )
+              )
+            hostDecl :: readbackArray(hostArray, arr, tag, seen)
           case _ => Nil
         }
     }
+
+  private def readbackPointer(
+      hostRoot: p.Named,
+      steps: List[p.PathStep],
+      comp: p.Type,
+      space: p.Type.Space,
+      tag: String,
+      seen: Set[p.Sym]
+  ): List[p.Stmt] =
+    ptrFieldGuard(hostRoot, steps, tag, comp, space) { (fp, fp8) =>
+      val depth = ptrDepth(comp)
+      comp match {
+        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
+          List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadGraph, List(sel(fp8)), p.Type.Unit0))._2)
+        case _ if depth > 0 =>
+          List(
+            vlet(
+              s"r_$tag",
+              p.Type.Unit0,
+              call(RuntimeAbi.SmaReadDeep, List(sel(fp8), p.Term.IntU64Const(depth.toLong)), p.Type.Unit0)
+            )._2
+          )
+        case s: p.Type.Struct if !seen(s.name) && pointeeBearing(comp) =>
+          structDefOf(s.name).toList.flatMap(d => readback(fp, Nil, d, tag, seen + s.name))
+        case _ =>
+          List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadAlloc, List(sel(fp8)), p.Type.Unit0))._2)
+      }
+    }
+
+  private def readbackArray(
+      hostArray: p.Named,
+      arr: p.Type.Arr,
+      prefix: String,
+      seen: Set[p.Sym]
+  ): List[p.Stmt] = arr match {
+    case p.Type.Arr(comp, len, _) =>
+      if (len == 0) Nil
+      else {
+        val k = p.Named(s"#k_$prefix", U64)
+        val (element, elementDecl) = vlet(
+          s"#e_$prefix",
+          p.Type.Ptr(comp, p.Type.Space.Global),
+          p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
+        )
+        val sub = comp match {
+          case p.Type.Ptr(c, sp) => readbackPointer(element, Nil, c, sp, prefix, seen)
+          case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
+            structDefOf(s.name).toList.flatMap(d => readback(element, Nil, d, prefix, seen + s.name))
+          case inner: p.Type.Arr => readbackArray(element, inner, s"${prefix}_n", seen)
+          case _                 => Nil
+        }
+        List(
+          p.Stmt.ForRange(
+            k,
+            p.Term.IntU64Const(0L),
+            p.Term.IntU64Const(len.toLong),
+            p.Term.IntU64Const(1L),
+            elementDecl :: sub
+          )
+        )
+      }
+  }
 
 }
 
@@ -441,13 +576,14 @@ def isPoolableNode(sdef: p.StructDef): Boolean =
     }
   }
 
+def typeHasPointers(program: p.Program, t: p.Type, seen: Set[p.Sym]): Boolean = t match {
+  case p.Type.Ptr(_, _)       => true
+  case p.Type.Arr(comp, _, _) => typeHasPointers(program, comp, seen)
+  case s: p.Type.Struct       => structHasPointers(program, s.name, seen)
+  case _                      => false
+}
+
 def structHasPointers(program: p.Program, sym: p.Sym, seen: Set[p.Sym]): Boolean =
   !seen(sym) && program.defs
     .find(_.name == sym)
-    .exists(_.members.exists { m =>
-      m.tpe match {
-        case p.Type.Ptr(_, _) => true
-        case s: p.Type.Struct => structHasPointers(program, s.name, seen + sym)
-        case _                => false
-      }
-    })
+    .exists(_.members.exists(m => typeHasPointers(program, m.tpe, seen + sym)))
