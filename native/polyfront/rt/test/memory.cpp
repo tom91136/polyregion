@@ -39,6 +39,9 @@
 
 #include "jit_policy.hpp"
 #include "reflect-rt/rt_reflect.hpp"
+#ifdef _WIN32
+  #include "reflect-rt/rt_alloc.hpp"
+#endif
 #include "skip_reasons.hpp"
 
 using namespace polyregion::invoke;
@@ -2915,6 +2918,95 @@ TEST_CASE("a forgotten resident arena leaf releases its staging range") {
   SECTION("a large transient leaf precedes a dead leaf below a live resident leaf") { underTransient(8192, false); }
   SECTION("a small transient leaf precedes resident leaves that hand over every round") { underTransient(16, true); }
   SECTION("a large transient leaf precedes resident leaves that hand over every round") { underTransient(8192, true); }
+}
+
+TEST_CASE("every mirror of a write-watched host block sees a write to it") {
+#ifndef _WIN32
+  SKIP("no write-watch on this platform");
+#else
+  Fixture first, second;
+  const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t);
+  const size_t bytes = count * sizeof(int32_t);
+  auto *xs = static_cast<int32_t *>(__interposed_malloc(bytes));
+  CHECK(details::isWriteWatchBlock(xs));
+  std::fill(xs, xs + count, 1);
+  for (Fixture *f : {&first, &second}) {
+    f->localAllocations.emplace(reinterpret_cast<uintptr_t>(xs), bytes);
+    f->heapAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  }
+  struct Rec {
+    int32_t *xs;
+    uint64_t n;
+  } rec{xs, count};
+  auto recLayout = Struct_(Rec, StructMember_(Rec, xs, &int32Type), StructMember_(Rec, n, &int64Type));
+
+  const auto finishArena = [&](Fixture &f) {
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(&rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
+    auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+    return reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Rec, xs)));
+  };
+  const auto arena = [&](Fixture &f, const auto &kernel) {
+    kernel(finishArena(f));
+    f.allocation.genArenaReadback();
+  };
+  const auto plain = [&](Fixture &f, const auto &kernel) {
+    f.allocation.mirrorAlloc(&rec, sizeof(rec), false);
+    kernel(reinterpret_cast<int32_t *>(f.allocation.mirrorEnsure(xs)));
+    f.allocation.unmirrorVisitClear();
+    f.allocation.unmirrorReadAlloc(xs);
+    f.allocation.disassociate(&rec, false);
+  };
+  const auto sees = [&](const int32_t expected) { return [&, expected](int32_t *d) { CHECK(d[count / 2] == expected); }; };
+
+  SECTION("an arena does not upload an unwritten block again") {
+    arena(first, sees(1));
+    const size_t before = first.remoteWriteBytes;
+    arena(first, sees(1));
+    CHECK(first.remoteWriteBytes - before < bytes);
+  }
+  SECTION("a host write that another arena picks up first") {
+    arena(first, sees(1));
+    arena(second, sees(1));
+    xs[count / 2] = 2;
+    arena(second, sees(2));
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a host write that a plain mirror of the same context picks up first") {
+    arena(first, sees(1));
+    xs[count / 2] = 2;
+    plain(first, sees(2));
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a host write that the plain mirror of another context picks up first") {
+    plain(first, sees(1));
+    plain(second, sees(1));
+    xs[count / 2] = 2;
+    plain(second, sees(2));
+    plain(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a kernel write read back through another arena") {
+    arena(first, sees(1));
+    arena(second, [&](int32_t *d) { d[count / 2] = 2; });
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a launch that fails after its kernel wrote the device copy") {
+    arena(first, sees(1));
+    finishArena(first)[count / 2] = 2;
+    arena(first, sees(1));
+    CHECK(xs[count / 2] == 1);
+  }
+
+  for (Fixture *f : {&first, &second}) {
+    f->allocation.forget(xs, bytes, false);
+    f->localAllocations.erase(reinterpret_cast<uintptr_t>(xs));
+  }
+  __interposed_free(xs);
+#endif
 }
 
 TEST_CASE("gen-arena-mirror") {
