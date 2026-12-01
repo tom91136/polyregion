@@ -19,12 +19,14 @@ lazy val commonSettings = Seq(
 )
 
 lazy val polyregionMaven: File = {
-  val dist = sys.props
-    .get("polyregion.dist")
-    .orElse(sys.env.get("POLYREGION_DIST"))
-    .getOrElse(sys.error("Set POLYREGION_DIST (or -Dpolyregion.dist) to a Polyregion dist"))
-  val repo = file(dist) / "share" / "polyregion" / "maven"
-  if (!repo.isDirectory) sys.error(s"Polyregion dist has no JVM SDK at $repo")
+  val repo = sys.env.get("POLYREGION_MAVEN").map(path => file(path)).getOrElse {
+    val dist = sys.props
+      .get("polyregion.dist")
+      .orElse(sys.env.get("POLYREGION_DIST"))
+      .getOrElse(sys.error("Set POLYREGION_MAVEN or POLYREGION_DIST (or -Dpolyregion.dist) to a Polyregion JVM SDK"))
+    file(dist) / "share" / "polyregion" / "maven"
+  }
+  if (!repo.isDirectory) sys.error(s"Polyregion JVM SDK not found at $repo")
   repo
 }
 
@@ -37,13 +39,18 @@ lazy val polyregionVersion: String =
     case other                => sys.error(s"Expected one bindgen version in $polyregionMaven, found $other")
   }
 
+lazy val polyregionSdkDigest: String = {
+  val files = (polyregionMaven ** "*").get().filter(_.isFile).sortBy(_.getPath)
+  Hash.toHex(Hash(files.map(f => s"${f.getPath} ${Hash.toHex(Hash(f))}").mkString("\n"))).take(16)
+}
+
 lazy val sdkSettings = Seq(
   polyregionSdk := polyregionMaven.getAbsolutePath,
   csrResolvers := {
     val sdk = MavenCache("polyregion-sdk", file(polyregionSdk.value))
     sdk +: csrResolvers.value.filterNot(_.name == "local")
   },
-  updateCacheName := s"${updateCacheName.value}_${Hash.toHex(Hash(polyregionSdk.value)).take(8)}"
+  updateCacheName := s"${updateCacheName.value}_${Hash.toHex(Hash(polyregionSdk.value)).take(8)}_$polyregionSdkDigest"
 )
 
 lazy val api = Project("spectraApi", file("test/scala"))

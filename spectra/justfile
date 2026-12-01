@@ -33,9 +33,12 @@ dist:
     [ -d "$dist/share/polyregion/maven" ] || { echo "Polyregion dist has no JVM SDK: $dist" >&2; exit 1; }
     cd "$dist" && pwd
 
-# Regenerate the language APIs, the interface package and the generated test matrix.
-codegen:
-    POLYREGION_DIST="$(just dist)" {{ sbt }} -batch -J-Dsbt.server.autostart=false genSpectra
+# Regenerate the language APIs, the interface package and the generated test matrix from the JVM SDK built from this tree.
+codegen: _jvm-sdk
+    POLYREGION_MAVEN="{{ root }}/../native/out/maven" {{ sbt }} -batch -J-Dsbt.server.autostart=false genSpectra
+
+_jvm-sdk:
+    cd "{{ root }}/.." && just build-jvm-sdk
 
 # Apply scalafmt and clang-format.
 format: (_format "format" "scalafmtAll" "scalafmtSbt")
