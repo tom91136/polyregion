@@ -290,6 +290,21 @@ index 925572c9..99662dc9 100644
  
  //////////////////////////////////////////////////////////////////////////////////////////////////
  //
+@@ -50,11 +54,11 @@
+ #endif
+ 
+ #if REPORT_BASE
+-#define RETURN(x) CUresult result = x; \
++#define RETURN(x) try { CUresult result = x; \
+ 	if (result != CUDA_SUCCESS) { std::cout << "  error: " << (int)result << std::endl; } \
+-	return result;
++	return result; } catch (...) { cuda::CudaDriverFrontend::unlockIfHeld(); throw; }
+ #else
+-#define RETURN(x) return x 
++#define RETURN(x) try { return x; } catch (...) { cuda::CudaDriverFrontend::unlockIfHeld(); throw; }
+ #endif
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////////////////
 @@ -68,6 +72,47 @@
  // shared object or to invoke Ocelot's Driver API frontend
  typedef cuda::CudaDriverInterface CudaApi;
@@ -365,7 +380,7 @@ index 925572c9..99662dc9 100644
  }
  
  CUresult Function(cuModuleLoadFatBinary)(CUmodule *module, 
-@@ -911,6 +958,87 @@ CUresult Function(cuGLSetBufferObjectMapFlags)(GLuint buffer, unsigned int flags
+@@ -911,6 +958,92 @@ CUresult Function(cuGLSetBufferObjectMapFlags)(GLuint buffer, unsigned int flags
  	RETURN ( CudaApi::get()->cuGLSetBufferObjectMapFlags(buffer, flags) );
  }
  
@@ -378,25 +393,30 @@ index 925572c9..99662dc9 100644
 +	trace();
 +	static std::mutex launchMutex;
 +	std::lock_guard<std::mutex> lock(launchMutex);
-+	ir::PTXKernel *kernel = reinterpret_cast<ir::PTXKernel *>(f);
-+	if (!kernel) return CUDA_ERROR_INVALID_HANDLE;
-+	CudaApi *api = CudaApi::get();
-+	CUresult r;
-+	if ((r = api->cuFuncSetBlockShape(f, (int)blockDimX, (int)blockDimY, (int)blockDimZ)) != CUDA_SUCCESS) return r;
-+	if (sharedMemBytes && (r = api->cuFuncSetSharedSize(f, sharedMemBytes)) != CUDA_SUCCESS) return r;
-+	unsigned int offset = 0, i = 0;
-+	for (ir::Kernel::ParameterVector::const_iterator p = kernel->arguments.begin();
-+		p != kernel->arguments.end(); ++p, ++i) {
-+		unsigned int align = p->getAlignment();
-+		unsigned int size = p->getSize();
-+		if (align > 1) offset = (offset + align - 1) & ~(align - 1);
-+		void *src = (kernelParams ? kernelParams[i] : 0);
-+		if (src && (r = api->cuParamSetv(f, (int)offset, src, size)) != CUDA_SUCCESS) return r;
-+		offset += size;
++	try {
++		ir::PTXKernel *kernel = reinterpret_cast<ir::PTXKernel *>(f);
++		if (!kernel) return CUDA_ERROR_INVALID_HANDLE;
++		CudaApi *api = CudaApi::get();
++		CUresult r;
++		if ((r = api->cuFuncSetBlockShape(f, (int)blockDimX, (int)blockDimY, (int)blockDimZ)) != CUDA_SUCCESS) return r;
++		if (sharedMemBytes && (r = api->cuFuncSetSharedSize(f, sharedMemBytes)) != CUDA_SUCCESS) return r;
++		unsigned int offset = 0, i = 0;
++		for (ir::Kernel::ParameterVector::const_iterator p = kernel->arguments.begin();
++			p != kernel->arguments.end(); ++p, ++i) {
++			unsigned int align = p->getAlignment();
++			unsigned int size = p->getSize();
++			if (align > 1) offset = (offset + align - 1) & ~(align - 1);
++			void *src = (kernelParams ? kernelParams[i] : 0);
++			if (src && (r = api->cuParamSetv(f, (int)offset, src, size)) != CUDA_SUCCESS) return r;
++			offset += size;
++		}
++		if ((r = api->cuParamSetSize(f, offset)) != CUDA_SUCCESS) return r;
++		// Legacy launch grid is 2-D; fold z into the height
++		return api->cuLaunchGrid(f, (int)gridDimX, (int)(gridDimY * (gridDimZ ? gridDimZ : 1)));
++	} catch (...) {
++		cuda::CudaDriverFrontend::unlockIfHeld();
++		throw;
 +	}
-+	if ((r = api->cuParamSetSize(f, offset)) != CUDA_SUCCESS) return r;
-+	// Legacy launch grid is 2-D; fold z into the height
-+	return api->cuLaunchGrid(f, (int)gridDimX, (int)(gridDimY * (gridDimZ ? gridDimZ : 1)));
 +}
 +
 +CUresult Function(cuMemAllocManaged)(CUdeviceptr *dptr, size_t bytesize, unsigned int flags) {
@@ -465,7 +485,13 @@ index 468bd537..91b823f6 100644
  #include <set>
  
  // Boost libs
-@@ -544,8 +545,8 @@ namespace cuda {
+@@ -541,11 +542,14 @@ namespace cuda {
+ 
+ 	public:
+ 		
++		//! \brief releases the driver lock if it is held by the calling thread
++		static void unlockIfHeld();
++
  		//
  		unsigned int _flags;
  
@@ -480,18 +506,35 @@ diff --git a/ocelot/src/cuda/CudaDriverFrontend.cpp b/ocelot/src/cuda/CudaDriver
 index c52ac0e3..8825a20b 100644
 --- a/ocelot/src/cuda/CudaDriverFrontend.cpp
 +++ b/ocelot/src/cuda/CudaDriverFrontend.cpp
-@@ -149,12 +149,12 @@ cuda::CudaDriverFrontend::Context * cuda::CudaDriverFrontend::_getContext() {
+@@ -61,6 +61,10 @@ typedef api::OcelotConfiguration config;
+ 
+ cuda::CudaDriverFrontend *cuda::CudaDriverFrontend::_instance = 0;
+ 
++namespace {
++	thread_local cuda::CudaDriverFrontend *driverLockOwner = nullptr;
++}
++
+ cuda::CudaDriverInterface * cuda::CudaDriverInterface::get() {
+ 	if (!cuda::CudaDriverFrontend::_instance) {
+ 		cuda::CudaDriverFrontend::_instance = new CudaDriverFrontend;
+@@ -149,12 +153,18 @@ cuda::CudaDriverFrontend::Context * cuda::CudaDriverFrontend::_getContext() {
  
  //! \brief locks context thread map
  void cuda::CudaDriverFrontend::_lock() {
 -//	_mutex.lock();
 +	_mutex.lock();
++	driverLockOwner = this;
  }
  
  //! \brief unlocks context thread map
  void cuda::CudaDriverFrontend::_unlock() {
 -//	_mutex.unlock();
++	driverLockOwner = nullptr;
 +	_mutex.unlock();
++}
++
++void cuda::CudaDriverFrontend::unlockIfHeld() {
++	if (driverLockOwner) driverLockOwner->_unlock();
  }
  
  cuda::CudaDriverFrontend::ContextQueue & cuda::CudaDriverFrontend::_getThreadContextQueue() {
