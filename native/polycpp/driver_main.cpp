@@ -259,6 +259,7 @@ int main(int argc, const char *argv[]) {
                        break;
                      }
                      case StdParOptions::LinkKind::Dynamic: {
+                       append(linuxSystemLinkFlags());
                        append(Driver::dynamicOriginLinkFlags(polycppLibPath, "polystl"));
                        append(Driver::dynamicOriginLinkFlags(polycppLibPath, "polyreflect-rt"));
                        append(appleDistLibcxxRpath(execParentPath));

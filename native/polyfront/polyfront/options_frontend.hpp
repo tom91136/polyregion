@@ -357,6 +357,15 @@ struct StdParOptions {
   }
 };
 
+// older glibc keeps pthread, dl and rt outside libc
+inline std::vector<std::string> linuxSystemLinkFlags() {
+  std::vector<std::string> out;
+#ifdef __linux__
+  out ^= concat(std::vector<std::string>{"-pthread", "-ldl", "-lrt"});
+#endif
+  return out;
+}
+
 // A merged archive cannot carry CMake's non-archive link dependencies, so its client link provides them.
 inline std::vector<std::string> staticArchiveLinkFlags([[maybe_unused]] const std::string &llvmLibPath,
                                                        [[maybe_unused]] bool needsCxxRuntime) {
@@ -377,10 +386,7 @@ inline std::vector<std::string> staticArchiveLinkFlags([[maybe_unused]] const st
 #elif !defined(_WIN32)
   if (needsCxxRuntime) out ^= concat(std::vector<std::string>{"-lstdc++", "-lm"});
 #endif
-#ifdef __linux__
-  // Older glibc/sysroots keep pthread, dl and rt separate.
-  out ^= concat(std::vector<std::string>{"-pthread", "-ldl", "-lrt"});
-#endif
+  out ^= concat(linuxSystemLinkFlags());
 #if defined(POLYREGION_ASAN_BUILD) && !defined(_WIN32)
   // The static archives are built from the sanitizer-instrumented native objects;
   // their client link must therefore provide the same ASan/UBSan shared runtimes.
