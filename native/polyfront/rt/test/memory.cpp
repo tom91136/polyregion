@@ -24,6 +24,7 @@
 
 #include "fmt/args.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #ifdef POLYRT_TESTS_POLYDCO
   #include "polydco/polydco.h"
@@ -1456,12 +1457,67 @@ TEST_CASE("read-only mirror blocks are uploaded once") {
     return fixture.remoteWrites - before;
   };
   CHECK(launch() == 1);
-  CHECK(launch() == 1);
+  CHECK(launch() == 0);
   CHECK(launch() == 0);
   CHECK(launch() == 0);
   xs[7] = 4;
   CHECK(launch() == 1);
   CHECK(launch() == 0);
+}
+
+TEST_CASE("an upload outside the refresh path drops the read-only block snapshot") {
+  const bool invalidated = GENERATE(false, true);
+  CAPTURE(invalidated);
+  Fixture fixture;
+  auto *xs = fixture.mallocLocal<int32_t>(8);
+  std::fill(xs, xs + 8, 1);
+  const auto ensure = [&] {
+    fixture.allocation.unmirrorVisitClear();
+    return reinterpret_cast<int32_t *>(fixture.allocation.mirrorEnsure(xs, 0, true, false, true));
+  };
+  auto *remote = ensure();
+  xs[0] = 2;
+  if (invalidated) {
+    fixture.allocation.invalidateLocal(xs);
+    CHECK(fixture.allocation.syncLocalToRemote(xs));
+  } else {
+    fixture.allocation.unmirrorVisitClear();
+    (void)fixture.allocation.syncLocalToRemote(xs, int32Type);
+  }
+  CHECK(remote[0] == 2);
+  xs[0] = 1;
+  CHECK(ensure() == remote);
+  CHECK(remote[0] == 1);
+}
+
+TEST_CASE("a mirrored block reached read-only first is copied back through a writable path") {
+  struct Capture {
+    int32_t **in;
+    int32_t **out;
+  };
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, in, &int32Type), StructMember_(Capture, out, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  auto *rows = f.mallocLocal<int32_t *>(1);
+  auto *capture = f.mallocLocal<Capture>(1);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  capture->in = capture->out = rows;
+  const auto launch = [&] {
+    auto *device = reinterpret_cast<Capture *>(f.allocation.syncLocalToRemote(capture, *captureMeta));
+    (readOnly == 0 ? device->out : device->in)[0][0] = 42;
+    f.allocation.syncRemoteToLocalAfterLaunch(capture);
+    f.allocation.disassociate(capture);
+  };
+  rows[0][0] = 1;
+  launch();
+  CHECK(rows[0][0] == 42);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  rows[0][0] = 1;
+  launch();
+  CHECK(rows[0][0] == 42);
 }
 
 TEST_CASE("stats count the host transfers of the shared runtime") {
@@ -3159,6 +3215,112 @@ TEST_CASE("a straddling arena pointee reads back only the host bytes") {
   std::memcpy(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, wide)), &value, sizeof(value));
   f.allocation.genArenaReadback();
   CHECK(*reinterpret_cast<const int32_t *>(block + 4) == 42);
+}
+
+TEST_CASE("an arena leaf reached read-only first is copied back when another member writes it") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(persist, readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = capture->b = xs;
+  for (const int32_t value : {42, 43}) {
+    xs[0] = 1;
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+    auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+    const auto slot = readOnly == 0 ? offsetof(Capture, b) : offsetof(Capture, a);
+    *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + slot)) = value;
+    f.allocation.genArenaReadback();
+    CHECK(xs[0] == value);
+  }
+}
+
+TEST_CASE("an arena pointee below a read-only first path is copied back through a writable one") {
+  struct Capture {
+    int32_t **in;
+    int32_t **out;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(persist, readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, in, &int32Type), StructMember_(Capture, out, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *rows = f.mallocLocal<int32_t *>(1);
+  auto *capture = f.mallocLocal<Capture>(1);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  rows[0][0] = 1;
+  capture->in = capture->out = rows;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  const auto slot = readOnly == 0 ? offsetof(Capture, out) : offsetof(Capture, in);
+  const auto rowsAt = *reinterpret_cast<const uintptr_t *>(base + slot);
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + rowsAt)) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(rows[0][0] == 42);
+}
+
+TEST_CASE("an arena leaf in host read-only memory is never copied back") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  f.readOnlyAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  xs[0] = 1;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = capture->b = xs;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, b))) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(xs[0] == 1);
+}
+
+TEST_CASE("an arena leaf in host read-only memory reached sized first is never copied back") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t beyond = GENERATE(size_t{0}, size_t{4});
+  CAPTURE(persist, beyond);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+  captureMeta.storage[0].resolvePtrSizeInBytes = [](const void *) { return sizeof(int32_t); };
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  f.readOnlyAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  xs[0] = 1;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = xs;
+  capture->b = xs + beyond;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, a))) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(xs[0] == 1);
 }
 
 TEST_CASE("a capture that references package memory is rejected when the device has no heap") {

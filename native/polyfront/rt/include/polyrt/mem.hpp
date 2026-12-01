@@ -80,6 +80,7 @@ class SynchronisedMemAllocation {
   }
   // Cached allocations are refreshed once per H2D traversal; aliases and cycles reuse that refresh.
   std::unordered_set<uintptr_t> localSyncVisited;
+  std::unordered_set<uintptr_t> localSyncReadOnly;
   // set while syncing back after a launch, so guardable pointees settle on the device instead of copying back
   bool afterLaunch = false;
 
@@ -310,16 +311,19 @@ class SynchronisedMemAllocation {
       } else {
         const bool visited = !localSyncVisited.insert(alloc->remote.ptr).second;
         const auto &effLayout = alloc->layout ? *alloc->layout : l;
+        const bool upgraded =
+            !hostReadOnly && localSyncReadOnly.erase(alloc->remote.ptr) != 0 && (ptrIndirections > 1 || !pointerFree(&effLayout));
         if (!hostReadOnly) alloc->hostReadOnly = false;
         const bool ro = hostReadOnly || alloc->hostReadOnly;
         const char *baseLocalPtr = hostData - offsetInBytes;
-        if (visited && !alloc->localModified) {
+        if (visited && !alloc->localModified && !upgraded) {
           if (debug)
             std::fprintf(stderr, "[SMA]   hit (0x%" PRIxPTR " = %4zu + %4zu)\n", alloc->remote.ptr, alloc->remote.sizeInBytes,
                          offsetInBytes);
           const uintptr_t remotePtr = alloc->remote.ptr;
           if (const size_t begin = alloc->typedBegin; begin < previousBegin) {
             const size_t extra = (previousBegin - begin) / unit;
+            alloc->deviceBytes.clear();
             if (ptrIndirections > 1) writeIndirect(baseLocalPtr + begin, remotePtr + begin, ptrIndirections, extra, effLayout, ro);
             else writeStruct(baseLocalPtr, begin, remotePtr, extra, effLayout, true, ro);
           }
@@ -334,6 +338,8 @@ class SynchronisedMemAllocation {
         }
         const size_t begin = std::min(alloc->typedBegin, cachedSize);
         const uintptr_t remotePtr = alloc->remote.ptr;
+        if (ro) localSyncReadOnly.insert(remotePtr);
+        alloc->deviceBytes.clear();
         writeAllocation(baseLocalPtr, remotePtr, cachedSize, begin, ptrIndirections,
                         (cachedSize - begin) / typedUnit(ptrIndirections, &effLayout), effLayout, ro);
         return successor(remotePtr + offsetInBytes, 1);
@@ -342,7 +348,9 @@ class SynchronisedMemAllocation {
     const size_t allocSize = std::max(typedBegin + (unit * count), hostAllocSizeInBytes);
     const auto devicePtr = createDeviceAllocation(hostData, allocSize, ptrIndirections > 1 ? nullptr : &l, hostReadOnly, typedBegin);
     localSyncVisited.insert(devicePtr);
+    if (hostReadOnly) localSyncReadOnly.insert(devicePtr);
     writeAllocation(hostData, devicePtr, allocSize, typedBegin, ptrIndirections, count, l, hostReadOnly);
+    if (ptrIndirections == 1) sealReadOnlyShadow(hostData, localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(hostData)));
     if (superseded) supersede(*superseded, devicePtr, false);
     return successor(devicePtr, 1);
   }
@@ -443,6 +451,7 @@ public:
 
   void beginSync() {
     localSyncVisited.clear();
+    localSyncReadOnly.clear();
     handedOut.clear();
     for (const auto &entry : supersededBy)
       remoteRelease(entry.first);
@@ -709,6 +718,10 @@ private:
     return !alloc.hasDevicePtrs && pointerFree(alloc.layout) && alloc.remote.sizeInBytes <= guard::MinGuardPages * guard::pageSize();
   }
 
+  static void sealReadOnlyShadow(const char *local, RemoteAllocation &alloc) {
+    if (alloc.hostReadOnly && shadowable(alloc)) alloc.deviceBytes.assign(local, local + alloc.remote.sizeInBytes);
+  }
+
 #ifdef _WIN32
   static bool writeWatchBlock(const char *local) {
     const auto address = reinterpret_cast<uintptr_t>(local);
@@ -857,6 +870,7 @@ public:
       if (!alloc->localModified) return alloc->remote.ptr + offsetInBytes;
       const char *baseLocalPtr = static_cast<const char *>(p) - offsetInBytes;
       alloc->localModified = false;
+      alloc->deviceBytes.clear();
       if (alloc->layout) {
         const size_t begin = std::min(alloc->typedBegin, alloc->remote.sizeInBytes);
         writeAllocation(baseLocalPtr, alloc->remote.ptr, alloc->remote.sizeInBytes, begin, 1,
@@ -1125,7 +1139,9 @@ public:
     localSyncVisited.insert(baseRemote);
     const auto epoch = writeEpochOf(base, sz);
     remoteWrite(base, baseRemote, 0, sz);
-    localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(base)).writeEpoch = epoch;
+    auto &alloc = localToRemoteAlloc.at(reinterpret_cast<uintptr_t>(base));
+    alloc.writeEpoch = epoch;
+    sealReadOnlyShadow(base, alloc);
     if (superseded) supersede(*superseded, baseRemote, true);
     return std::pair{baseRemote, off};
   }
@@ -1356,8 +1372,9 @@ public:
         if (const auto &r = genArenaRecs[i]; target >= r.host && target < r.host + r.hostBytes) {
           const size_t within = target - r.host;
           childOff = r.off + within;
-          genArenaExtend(i, tl, indirection, within, readOnly);
-          if (genArenaPersist && genArenaRecs[i].off != 0) touchArenaLeaf(genArenaRecs[i], readOnly);
+          const bool ro = readOnly || (r.readOnly && localReflect(target).hostReadOnly);
+          genArenaExtend(i, tl, indirection, within, ro);
+          genArenaReach(i, ro);
           break;
         }
       if (childOff != arenaNull) {
@@ -1366,7 +1383,9 @@ public:
       }
       const char *base = target;
       size_t sz = 0, typedBegin = 0, innerOffset = 0;
-      bool sized = false, ro = readOnly;
+      bool sized = false;
+      const PtrQuery meta = localReflect(target);
+      const bool ro = readOnly || meta.hostReadOnly;
       if (resolve) {
         if (const size_t resolvedSize = resolve(hostBase + hostOff); resolvedSize != 0) {
           sz = std::max(resolvedSize, pointeeMinBytes);
@@ -1374,12 +1393,11 @@ public:
         }
       }
       if (!sized) {
-        if (const PtrQuery meta = localReflect(target); meta.sizeInBytes != 0) {
+        if (meta.sizeInBytes != 0) {
           base = target - meta.offsetInBytes;
           sz = pointeeExtent(meta, pointeeMinBytes);
           typedBegin = typedStart(meta.offsetInBytes, meta.sizeInBytes, typedUnit(indirection, &tl));
           innerOffset = meta.offsetInBytes;
-          ro = ro || meta.hostReadOnly;
           sized = true;
         }
       }
@@ -1440,6 +1458,22 @@ public:
       }
   }
 
+  void genArenaReach(const size_t index, const bool readOnly) {
+    GenArenaRec &r = genArenaRecs[index];
+    if (genArenaPersist && r.off != 0) touchArenaLeaf(r, readOnly);
+    if (readOnly || !r.readOnly) return;
+    r.readOnly = false;
+    genArenaWalkRec(r);
+  }
+
+  void genArenaWalkRec(const GenArenaRec r) {
+    if (r.indirection > 1)
+      for (size_t i = r.typedBegin / sizeof(uintptr_t); i < r.count; ++i)
+        genArenaPatch(r.host, i * sizeof(uintptr_t), r.off + (i * r.slot), r.slot, r.indirection - 1,
+                      r.indirection - 1 == 1 ? r.l->sizeInBytes : sizeof(uintptr_t), 0, *r.l, nullptr, r.readOnly);
+    else genArenaWalk(r.host, r.off + r.typedBegin, r.typedBegin, r.count, *r.l, r.readOnly, r.hostBytes);
+  }
+
   // append `count` elements of `hostData` to the arena and patch their pointers; dedup by host ptr.
   // indirection>1: the elements are themselves pointers (an array of pointers)
   uint64_t genArenaMirror(const char *hostData, const size_t count, const size_t indirection, const runtime::TypeLayout &l,
@@ -1447,7 +1481,6 @@ public:
     if (!hostData) return arenaNull;
     const size_t unit = indirection > 1 ? slot : l.sizeInBytes;
     const size_t allocSize = std::max(indirection > 1 ? unit * count : typedBegin + (unit * count), hostAllocSizeInBytes);
-    const size_t firstSlot = indirection > 1 ? typedBegin / sizeof(uintptr_t) : 0;
 
     if (genArenaPersist) {
       if (!genArenaSeenRoot) { // the capture root: re-laid at offset 0 each launch, never persisted/deduped
@@ -1465,22 +1498,17 @@ public:
         std::memset(genArenaStaging.data() + allocSize, 0, genArenaCaptureCap - allocSize); // zero slack for over-reads
         genArenaRecs.push_back({hostData, 0, count, indirection, slot, allocSize, hostAllocSizeInBytes, &l, readOnly});
         genArenaUploads.emplace_back(0, genArenaCaptureCap);
-        if (indirection > 1)
-          for (size_t i = 0; i < count; ++i)
-            genArenaPatch(hostData, i * sizeof(uintptr_t), i * slot, slot, indirection - 1,
-                          indirection - 1 == 1 ? l.sizeInBytes : sizeof(uintptr_t), 0, l, nullptr, readOnly);
-        else genArenaWalk(hostData, 0, 0, count, l, readOnly, hostAllocSizeInBytes);
+        genArenaWalkRec(genArenaRecs.back());
         return 0;
       }
-      // seen before: a resident leaf from an earlier launch, or this launch's own copy of a transient one
-      if (const auto it = genArenaOffsetOf.find(reinterpret_cast<uintptr_t>(hostData)); it != genArenaOffsetOf.end()) {
-        for (auto &r : genArenaRecs)
-          if (r.off == it->second) touchArenaLeaf(r, readOnly);
-        return it->second;
-      }
-      // new leaf: fall through to bump-allocate above the capture region, then schedule its upload + touch
-    } else if (const auto it = genArenaOffsetOf.find(reinterpret_cast<uintptr_t>(hostData)); it != genArenaOffsetOf.end())
-      return it->second;
+    }
+    if (const auto it = genArenaOffsetOf.find(reinterpret_cast<uintptr_t>(hostData)); it != genArenaOffsetOf.end()) {
+      const uint64_t seen = it->second;
+      const bool hostReadOnly = localReflect(hostData).hostReadOnly;
+      for (size_t i = 0; i < genArenaRecs.size(); ++i)
+        if (genArenaRecs[i].off == seen) genArenaReach(i, readOnly || (genArenaRecs[i].readOnly && hostReadOnly));
+      return seen;
+    }
 
     // pad to the object's alignment: the device reads each pointer/scalar field via a typed access-chain
     // off the arena base, so an under-aligned offset faults (CUDA misaligned-address / SPIR-V UB)
@@ -1520,11 +1548,7 @@ public:
       genArenaUploads.emplace_back(off, span);
       genArenaTouched.push_back(off);
     }
-    if (indirection > 1)
-      for (size_t i = firstSlot; i < count; ++i)
-        genArenaPatch(hostData, i * sizeof(uintptr_t), off + (i * slot), slot, indirection - 1,
-                      indirection - 1 == 1 ? l.sizeInBytes : sizeof(uintptr_t), 0, l, nullptr, readOnly);
-    else genArenaWalk(hostData, off + typedBegin, typedBegin, count, l, readOnly, hostAllocSizeInBytes);
+    genArenaWalkRec(genArenaRecs.back());
     return off;
   }
 
