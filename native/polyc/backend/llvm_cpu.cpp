@@ -109,17 +109,24 @@ public:
   bool readOnlyArg(const Term::Any &term) const {
     const auto select = term.template get<Term::Select>();
     if (!select) return false;
-    std::optional<Type::Struct> root;
-    if (const auto structure = select->root.tpe.template get<Type::Struct>()) root = *structure;
-    else if (const auto pointer = select->root.tpe.template get<Type::Ptr>()) root = pointer->comp.template get<Type::Struct>();
-    if (!root) return false;
-    const auto info = cg.structTypes ^ get_maybe(fqcn(root->name));
-    if (!info) return false;
+    auto current = select->root.tpe;
     for (const auto &step : select->steps) {
       const auto field = step.template get<PathStep::Field>();
       if (!field) continue;
+      while (true) {
+        if (const auto pointer = current.template get<Type::Ptr>()) current = pointer->comp;
+        else if (const auto array = current.template get<Type::Arr>()) current = array->comp;
+        else break;
+      }
+      const auto structure = current.template get<Type::Struct>();
+      if (!structure) return false;
+      const auto info = cg.structTypes ^ get_maybe(fqcn(structure->name));
+      if (!info) return false;
       const auto &ros = info->def.readOnlyMembers;
-      return std::find(ros.begin(), ros.end(), field->name) != ros.end();
+      if (std::find(ros.begin(), ros.end(), field->name) != ros.end()) return true;
+      const auto member = info->layout.members ^ find([&](const auto &m) { return m.name.symbol == field->name; });
+      if (!member) return false;
+      current = member->name.tpe;
     }
     return false;
   }

@@ -4265,6 +4265,53 @@ TEST_CASE("host lowering emits remote launches through the context ABI", "[backe
   CHECK(mirrorKindStores("3") == 4);
 }
 
+TEST_CASE("host lowering marks a remote argument read-only when any link of its path is", "[backend]") {
+  polyregion::compiler::initialise();
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  using namespace polyregion::polyast::dsl;
+
+  const auto context = Named("context", Type::Ptr(Type::IntU8(), TypeSpace::Global()));
+  const auto pointerType = Type::Ptr(Type::IntS32(), TypeSpace::Global()).widen();
+  const Sym envName({"Env"}), closureName({"Closure"});
+  const Type::Struct envType(envName, {}), closureType(closureName, {});
+  const auto env = StructDef(envName, {}, {Named("xs", pointerType), Named("out", pointerType)}, {}, false).withReadOnlyMembers({"xs"});
+  const auto closureDef =
+      StructDef(closureName, {}, {Named("owned", envType), Named("borrowed", Type::Ptr(envType, TypeSpace::Global()))}, {}, false)
+          .withReadOnlyMembers({"owned"});
+  const Named closure("closure", closureType);
+  const auto member = [&](const std::string &link, const std::string &leaf) {
+    std::vector<PathStep::Any> steps{PathStep::Field(link)};
+    if (link == "borrowed") steps.emplace_back(PathStep::Deref());
+    steps.emplace_back(PathStep::Field(leaf));
+    return Term::Select(closure, steps, pointerType).widen();
+  };
+  const auto kernel =
+      mkFn("remote.kernel", {Arg(Named("a", pointerType), {}), Arg(Named("b", pointerType), {}), Arg(Named("c", pointerType), {})},
+           Type::Unit0(), {ret()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const auto one = Term::IntU32Const(1).widen();
+  const auto launch =
+      Spec::RemoteLaunch(selectNamed(context).widen(), Term::Poison(Type::FnRef(kernel.decl.name)).widen(), {}, one, one, one, one, one,
+                         one, Term::IntU32Const(0).widen(), {member("owned", "out"), member("borrowed", "xs"), member("borrowed", "out")});
+  const Function driver(
+      FunctionDecl(Sym({"driver"}), {}, {}, {Arg(context, {}), Arg(closure, {})}, {}, {}, Type::Unit0(), FunctionAffinity::Host()),
+      {Var(Named("launched", Type::Unit0()), Expr::SpecOp(launch).widen(), false).widen(), ret()}, FunctionVisibility::Exported(),
+      FunctionFpMode::Relaxed(), CallConvention::RegularCall());
+  const Program program(driver, {kernel}, {env, closureDef}, PassPhase::Initial(), {});
+  polyregion::compiler::Options options{Target::Object_LLVM_HOST, "native"};
+  options.pipelineSpec = "FullOpt(level=0)";
+
+  const auto compiled = polyregion::compiler::compile(program, options, OptLevel::O0);
+  INFO(repr(compiled));
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  const auto mirrorKindStores = [&](const char *kind) {
+    return ir ^ split('\n') ^ count([&](const auto &line) { return line ^ contains_slice(fmt::format("store i8 {}, ptr", kind)); });
+  };
+  CHECK(mirrorKindStores("4") == 2);
+  CHECK(mirrorKindStores("3") == 1);
+}
+
 TEST_CASE("host lowering transports stateless callable kernel slots as one byte", "[backend]") {
   polyregion::compiler::initialise();
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
