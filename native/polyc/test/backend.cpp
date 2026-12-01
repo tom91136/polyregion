@@ -4312,6 +4312,45 @@ TEST_CASE("host lowering marks a remote argument read-only when any link of its 
   CHECK(mirrorKindStores("3") == 1);
 }
 
+TEST_CASE("host capture layout describes nested arrays of pointer-bearing structs", "[backend]") {
+  polyregion::compiler::initialise();
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  using namespace polyregion::polyast::dsl;
+
+  const auto contextType = Type::Ptr(Type::IntU8(), TypeSpace::Global()).widen();
+  const Named context("context", contextType);
+  const Sym slotName({"Slot"});
+  const Type::Struct slotType(slotName, {});
+  const StructDef slot(slotName, {}, {Named("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()))}, {}, false);
+  const Sym gridName({"Grid"});
+  const Type::Struct gridType(gridName, {});
+  const StructDef grid(gridName, {}, {Named("grid", Type::Arr(Type::Arr(slotType, 2, TypeSpace::Private()), 2, TypeSpace::Private()))}, {},
+                       false);
+  const Named closure("closure", gridType);
+  const auto kernel = mkFn("remote.grid.kernel", {Arg(closure, {})}, Type::Unit0(), {ret()}, FunctionVisibility::Exported(),
+                           FunctionFpMode::Relaxed(), true);
+  const auto one = Term::IntU32Const(1).widen();
+  const auto zero = Term::IntU32Const(0).widen();
+  const auto launch = Spec::RemoteLaunch(selectNamed(context).widen(), Term::Poison(Type::FnRef(kernel.decl.name)).widen(), {}, one, one,
+                                         one, one, one, one, zero, {selectNamed(closure).widen()});
+  const Named launched("launched", Type::Unit0());
+  const Function driver(
+      FunctionDecl(Sym({"driver"}), {}, {}, {Arg(context, {}), Arg(closure, {})}, {}, {}, Type::Unit0(), FunctionAffinity::Host()),
+      {Var(launched, Expr::SpecOp(launch).widen(), false).widen(), ret()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+      CallConvention::RegularCall());
+  const Program program(driver, {kernel}, {slot, grid}, PassPhase::Initial(), {});
+  polyregion::compiler::Options options{Target::Object_LLVM_HOST, "native"};
+  options.pipelineSpec = "FullOpt(level=0)";
+
+  const auto compiled = polyregion::compiler::compile(program, options, OptLevel::O0);
+  INFO(repr(compiled));
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  CHECK_FALSE(ir ^ contains_slice("i64 32, i64 0, i64 8, ptr null"));
+  CHECK(ir ^ contains_slice("i64 32, i64 0, i64 8, ptr @capture_layout"));
+}
+
 TEST_CASE("host lowering transports stateless callable kernel slots as one byte", "[backend]") {
   polyregion::compiler::initialise();
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));

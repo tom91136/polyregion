@@ -129,4 +129,175 @@ class MirrorSuite extends munit.FunSuite {
       assertEquals(guarded(tagged.body), 1)
     }
   }
+
+  test("walks every element of an inline array of pointer-bearing structs") {
+    val g    = p.Type.Space.Global
+    val i32p = p.Type.Ptr(p.Type.IntS32, g)
+    val slot = p.StructDef(sym("Slot"), Nil, List(named("data", i32p)), Nil)
+    val cap =
+      p.StructDef(sym("Capture"), Nil, List(named("slot", p.Type.Arr(p.Type.Struct(sym("Slot"), Nil), 3, g))), Nil)
+    val thisN = named(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(sym("Capture"), Nil), g))
+    val in    = program(entry(args = List(p.Arg(thisN))), defs = List(cap, slot))
+    val out   = Mirror()(in, PassTest.NoopLog)
+
+    def calls(f: p.Function): List[(String, List[p.Term])] = {
+      def go(ss: List[p.Stmt]): List[(String, List[p.Term])] = ss.flatMap {
+        case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, args, _)), _) => List(n -> args)
+        case p.Stmt.Cond(_, t, e)                                   => go(t) ++ go(e)
+        case p.Stmt.ForRange(_, _, _, _, body)                      => go(body)
+        case _                                                      => Nil
+      }
+      go(f.body)
+    }
+    def ranges(ss: List[p.Stmt]): List[p.Stmt.ForRange] = ss.flatMap {
+      case f: p.Stmt.ForRange   => f :: ranges(f.body)
+      case p.Stmt.Cond(_, t, e) => ranges(t) ++ ranges(e)
+      case _                    => Nil
+    }
+    val prelude  = out.functions.find(_.name.fqn.last == Mirror.PreludeName).get
+    val postlude = out.functions.find(_.name.fqn.last == Mirror.PostludeName).get
+    val m        = calls(prelude)
+    val u        = calls(postlude)
+
+    assertEquals(m.count(_._1.startsWith(RuntimeAbi.SmaEnsure)), 1)
+    assertEquals(m.count(_._1 == RuntimeAbi.SmaPatch), 1)
+    assertEquals(u.count(_._1 == RuntimeAbi.SmaReadAlloc), 1)
+
+    val loops = ranges(prelude.body)
+    assertEquals(loops.size, 1)
+    val loop = loops.head
+    assertEquals(loop.ubExcl, p.Term.IntU64Const(3L))
+    assertEquals(loop.step, p.Term.IntU64Const(1L))
+
+    def allStmts(ss: List[p.Stmt]): List[p.Stmt] = ss.flatMap {
+      case s @ p.Stmt.Cond(_, t, e)              => s :: (allStmts(t) ++ allStmts(e))
+      case s @ p.Stmt.ForRange(_, _, _, _, body) => s :: allStmts(body)
+      case s                                     => List(s)
+    }
+    def termNames(term: p.Term): Set[p.Named] = term match {
+      case p.Term.Select(n, _, _) => Set(n)
+      case _                      => Set.empty
+    }
+    def exprNames(expr: p.Expr): Set[p.Named] = expr match {
+      case p.Expr.IntrOp(p.Intr.Add(a, b, _)) => termNames(a) ++ termNames(b)
+      case p.Expr.IntrOp(p.Intr.Mul(a, b, _)) => termNames(a) ++ termNames(b)
+      case p.Expr.Alias(t)                    => termNames(t)
+      case p.Expr.Cast(t, _)                  => termNames(t)
+      case p.Expr.RefTo(lhs, idx, _, _, _)    => termNames(lhs) ++ idx.toSet.flatMap(termNames)
+      case _                                  => Set.empty
+    }
+    val defs = allStmts(prelude.body).collect { case p.Stmt.Var(n, Some(e), _) => n -> e }.toMap
+    def closure(names: Set[p.Named]): Set[p.Named] = {
+      var seen     = names
+      var frontier = names
+      while (frontier.nonEmpty) {
+        val next = frontier.flatMap(n => defs.get(n).toList.flatMap(exprNames)) -- seen
+        seen ++= next
+        frontier = next
+      }
+      seen
+    }
+
+    val patchOffset = m.collectFirst { case (RuntimeAbi.SmaPatch, args) => args(1) }.get
+    val stride = allStmts(prelude.body).collectFirst {
+      case p.Stmt.Var(n, Some(p.Expr.IntrOp(p.Intr.Mul(a, p.Term.IntU64Const(v), _))), _)
+          if termNames(a).contains(loop.induction) =>
+        n -> v
+    }.get
+    assertEquals(stride._2, 8L)
+    val offsetNames = closure(termNames(patchOffset))
+    assert(offsetNames.contains(stride._1))
+    assert(offsetNames.contains(loop.induction))
+
+    val elementIndexed = allStmts(prelude.body).collect {
+      case p.Stmt.Var(_, Some(p.Expr.RefTo(_, Some(idx), _, _, _)), _) => termNames(idx).contains(loop.induction)
+    }
+    assertEquals(elementIndexed, List(true))
+  }
+
+  test("walks every element of an inline array of pointers") {
+    val g     = p.Type.Space.Global
+    val i32p  = p.Type.Ptr(p.Type.IntS32, g)
+    val cap   = p.StructDef(sym("Capture"), Nil, List(named("slot", p.Type.Arr(i32p, 3, g))), Nil)
+    val thisN = named(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(sym("Capture"), Nil), g))
+    val in    = program(entry(args = List(p.Arg(thisN))), defs = List(cap))
+    val out   = Mirror()(in, PassTest.NoopLog)
+
+    def calls(f: p.Function): List[String] = {
+      def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
+        case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
+        case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
+        case p.Stmt.ForRange(_, _, ub, _, body) =>
+          go(body) ::: (ub match {
+            case p.Term.IntU64Const(v) => List(s"ub=$v")
+            case _                     => Nil
+          })
+        case _ => Nil
+      }
+      go(f.body)
+    }
+    val m = calls(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get)
+    val u = calls(out.functions.find(_.name.fqn.last == Mirror.PostludeName).get)
+
+    assertEquals(m.count(_.startsWith(RuntimeAbi.SmaEnsure)), 1)
+    assertEquals(m.count(_ == RuntimeAbi.SmaPatch), 1)
+    assertEquals(u.count(_ == RuntimeAbi.SmaReadAlloc), 1)
+    assertEquals(m.filter(_.startsWith("ub=")), List("ub=3"))
+  }
+
+  test("emits no read-back for a read-only inline array member") {
+    val g = p.Type.Space.Global
+    val cap =
+      p.StructDef(
+        sym("Capture"),
+        Nil,
+        List(named("slot", p.Type.Arr(p.Type.Ptr(p.Type.IntS32, g), 3, g))),
+        Nil,
+        readOnlyMembers = List("slot")
+      )
+    val thisN = named(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(sym("Capture"), Nil), g))
+    val in    = program(entry(args = List(p.Arg(thisN))), defs = List(cap))
+    val out   = Mirror()(in, PassTest.NoopLog)
+
+    def calls(f: p.Function): List[String] = {
+      def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
+        case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
+        case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
+        case p.Stmt.ForRange(_, _, _, _, body)                   => go(body)
+        case _                                                   => Nil
+      }
+      go(f.body)
+    }
+    val m = calls(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get)
+    val u = calls(out.functions.find(_.name.fqn.last == Mirror.PostludeName).get)
+
+    assertEquals(m.filter(_.startsWith(RuntimeAbi.SmaEnsure)), List(RuntimeAbi.SmaEnsureMinRO))
+    assertEquals(m.count(_ == RuntimeAbi.SmaPatch), 1)
+    assertEquals(u.count(_.startsWith("polyrt_sma_read")), 0)
+  }
+
+  test("emits one loop instead of straight-line calls for a large inline pointer array") {
+    val g = p.Type.Space.Global
+    val cap =
+      p.StructDef(sym("Capture"), Nil, List(named("slot", p.Type.Arr(p.Type.Ptr(p.Type.IntS32, g), 65536, g))), Nil)
+    val thisN = named(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(sym("Capture"), Nil), g))
+    val in    = program(entry(args = List(p.Arg(thisN))), defs = List(cap))
+    val out   = Mirror()(in, PassTest.NoopLog)
+
+    def calls(f: p.Function): List[String] = {
+      def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
+        case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
+        case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
+        case p.Stmt.ForRange(_, _, _, _, body)                   => go(body)
+        case _                                                   => Nil
+      }
+      go(f.body)
+    }
+    val m = calls(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get)
+    val u = calls(out.functions.find(_.name.fqn.last == Mirror.PostludeName).get)
+
+    assertEquals(m.count(_.startsWith(RuntimeAbi.SmaEnsure)), 1)
+    assertEquals(m.count(_ == RuntimeAbi.SmaPatch), 1)
+    assertEquals(u.count(_ == RuntimeAbi.SmaReadAlloc), 1)
+  }
 }

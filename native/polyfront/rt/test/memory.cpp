@@ -16,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
@@ -653,6 +654,83 @@ TEST_CASE("a by-value aggregate is refused only for the host pointers it holds")
                                                 arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
     CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
     CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a host pointer in a later element of a struct array is refused") {
+    const polyregion::runtime::AggregateMember data{.name = "data",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = nullptr,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout slot{.name = "slot",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &data};
+    const polyregion::runtime::AggregateMember slots{.name = "slots",
+                                                     .offsetInBytes = 0,
+                                                     .sizeInBytes = 3 * sizeof(uintptr_t),
+                                                     .ptrIndirection = 0,
+                                                     .componentSize = sizeof(uintptr_t),
+                                                     .type = &slot,
+                                                     .readOnly = 0,
+                                                     .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout holder{.name = "holder",
+                                                 .sizeInBytes = slots.sizeInBytes,
+                                                 .alignmentInBytes = alignof(uintptr_t),
+                                                 .attrs = polyregion::runtime::LayoutAttrs::None,
+                                                 .memberCount = 1,
+                                                 .members = &slots};
+    std::array<uintptr_t, 3> holders{0, reinterpret_cast<uintptr_t>(local.data()), 0};
+    const std::array<void *, 1> arrayArguments{holders.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{sizeof(holders)};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&holder};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a zero-length struct array at the end does not read past the capture") {
+    const polyregion::runtime::AggregateMember data{.name = "data",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = nullptr,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout slot{.name = "slot",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &data};
+    const polyregion::runtime::AggregateMember empty{.name = "empty",
+                                                     .offsetInBytes = 0,
+                                                     .sizeInBytes = 0,
+                                                     .ptrIndirection = 0,
+                                                     .componentSize = sizeof(uintptr_t),
+                                                     .type = &slot,
+                                                     .readOnly = 0,
+                                                     .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout holder{.name = "holder",
+                                                 .sizeInBytes = 0,
+                                                 .alignmentInBytes = alignof(uintptr_t),
+                                                 .attrs = polyregion::runtime::LayoutAttrs::None,
+                                                 .memberCount = 1,
+                                                 .members = &empty};
+    std::array<uintptr_t, 1> past{reinterpret_cast<uintptr_t>(local.data())};
+    const std::array<void *, 1> arrayArguments{past.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{0};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&holder};
+    CHECK(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                          arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
   }
 
   SECTION("a device pointer passes through") {
@@ -1627,6 +1705,40 @@ TEST_CASE("typed read-back restores read-only pointer members to their host addr
   CHECK(*written == 10);
   CHECK(*kept == 2);
   CHECK(*nested == 3);
+}
+
+TEST_CASE("typed read-back leaves a read-only struct array member's pointees untouched") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+  captureMeta.storage[0].readOnly = 1;
+
+  Fixture fixture;
+  auto *first = fixture.mallocLocal<int32_t>(), *second = fixture.mallocLocal<int32_t>(), *third = fixture.mallocLocal<int32_t>();
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = fixture.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  const auto remote = fixture.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(fixture.remoteLive(remote->slot[0].data));
+  REQUIRE(fixture.remoteLive(remote->slot[1].data));
+  REQUIRE(fixture.remoteLive(remote->slot[2].data));
+  *remote->slot[0].data = 10, *remote->slot[1].data = 20, *remote->slot[2].data = 30;
+  fixture.allocation.syncRemoteToLocalAfterLaunch(capture);
+
+  CHECK(capture->slot[0].data == first);
+  CHECK(capture->slot[1].data == second);
+  CHECK(capture->slot[2].data == third);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 1);
+  CHECK(*second == 2);
+  CHECK(*third == 3);
 }
 
 TEST_CASE("typed read-back of a pointer-free array first mirrored without a layout queries a bounded number of records") {
@@ -3165,6 +3277,104 @@ TEST_CASE("an arena pointer array patches and reads back each element") {
   CHECK(capture->tail == 42);
   CHECK(*first == 10);
   CHECK(*last == 30);
+}
+
+TEST_CASE("a mirrored struct array translates each element's pointers") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  auto *first = f.mallocLocal<int32_t>(1), *second = f.mallocLocal<int32_t>(1), *third = f.mallocLocal<int32_t>(1);
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  auto *remote = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(f.remoteLive(remote->slot[0].data));
+  REQUIRE(f.remoteLive(remote->slot[1].data));
+  REQUIRE(f.remoteLive(remote->slot[2].data));
+  CHECK(*remote->slot[0].data == 1);
+  CHECK(*remote->slot[1].data == 2);
+  CHECK(*remote->slot[2].data == 3);
+
+  *remote->slot[0].data = 10;
+  *remote->slot[2].data = 30;
+  remote->slot[1].data = nullptr;
+  std::swap(remote->slot[0].data, remote->slot[2].data);
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == nullptr);
+  CHECK(capture->slot[2].data == first);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*third == 30);
+
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third;
+  auto *again = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(f.remoteLive(again->slot[0].data));
+  REQUIRE(f.remoteLive(again->slot[1].data));
+  REQUIRE(f.remoteLive(again->slot[2].data));
+  std::swap(again->slot[0].data, again->slot[2].data);
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == second);
+  CHECK(capture->slot[2].data == first);
+}
+
+TEST_CASE("an arena struct array patches and reads back each element") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = false;
+  auto *first = f.mallocLocal<int32_t>(1), *second = f.mallocLocal<int32_t>(1), *third = f.mallocLocal<int32_t>(1);
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  const uint64_t window = f.allocation.genArenaWindow;
+  const uint64_t span = window + f.allocation.genArenaStaging.size();
+  auto *slots = reinterpret_cast<Slot *>(base);
+  const auto offsets = std::array{reinterpret_cast<uintptr_t>(slots[0].data), reinterpret_cast<uintptr_t>(slots[1].data),
+                                  reinterpret_cast<uintptr_t>(slots[2].data)};
+  for (const auto offset : offsets) {
+    REQUIRE(offset >= window);
+    REQUIRE(offset < span);
+  }
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[0]) == 1);
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[1]) == 2);
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[2]) == 3);
+  CHECK(reinterpret_cast<const Capture *>(base)->tail == 42);
+
+  *reinterpret_cast<int32_t *>(base + offsets[0]) = 10;
+  *reinterpret_cast<int32_t *>(base + offsets[2]) = 30;
+  slots[0].data = reinterpret_cast<int32_t *>(offsets[2]);
+  slots[1].data = nullptr;
+  slots[2].data = reinterpret_cast<int32_t *>(offsets[0]);
+  f.allocation.genArenaReadback();
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == nullptr);
+  CHECK(capture->slot[2].data == first);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*third == 30);
 }
 
 TEST_CASE("an arena pointee starting inside its allocation copies only the host bytes") {
