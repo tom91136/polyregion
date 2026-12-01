@@ -1,8 +1,9 @@
 package polyregion.javalang
 
 import net.bytebuddy.jar.asm.{Opcodes, Type as AsmType}
-import polyregion.ast.PolyAST as p
+import polyregion.ast.{Interpreter, PolyAST as p}
 
+import java.lang.reflect.InvocationTargetException
 import java.util.jar.JarFile
 import scala.util.{Random, Using}
 
@@ -41,13 +42,11 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
       static: Boolean
   ): Either[String, (java.lang.reflect.Method, Option[Object])] =
     try {
-      val cls = Class.forName(owner, false, getClass.getClassLoader)
+      val cls = Class.forName(owner, false, MeteredClassLoader)
       cls.getDeclaredMethods.find(m => m.getName == name && AsmType.getMethodDescriptor(m) == desc) match {
         case None              => Left("no reflective method")
         case Some(m) if static => Right(m -> None)
-        case Some(m) =>
-          try Right(m -> Some(cls.getField("MODULE$").get(cls)))
-          catch { case _: Throwable => Left(NoReceiver) }
+        case Some(m)           => Differential.receiverOf(cls).map(r => m -> Some(r))
       }
     } catch { case t: Throwable => Left(s"class not loadable: $t") }
 
@@ -85,8 +84,6 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
   )
 
   private def knownRefusal(message: String): Boolean = KnownRefusals.exists((prefix, _) => message.contains(prefix))
-
-  private val NoReceiver = "an instance method of a class with no singleton receiver"
 
   private case class Discovery(
       eligible: Int,
@@ -188,17 +185,22 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
     case Disagreed(report: String)
   }
 
+  private val StepBudget = Steps.Budget
+
   private def compare(c: Candidate, args: List[Any]): Verdict = {
     val expected =
-      try Census.bounded(2000L)(Differential.invoke(c.method, c.receiver, args).result).toRight(())
-      catch { case e: Throwable => Left(e) }
+      try Right(Steps.within(StepBudget)(Differential.invoke(c.method, c.receiver, args).result))
+      catch {
+        case e: InvocationTargetException  => Left(e)
+        case e: Interpreter.StepsExhausted => Left(e)
+      }
     expected match {
       // the JVM throws, or never returns, where PolyRegion leaves the result undefined, so the input says nothing
       case Left(_) => Verdict.Skipped
       case Right(e) =>
         val where = s"$c(${args.map(Differential.render(_)).mkString(", ")})"
         val actual =
-          try Right(Differential.interpret(c.fn, args, c.callees).result)
+          try Right(Differential.interpret(c.fn, args, c.callees, 4 * StepBudget).result)
           catch { case t: Throwable => Left(t) }
         actual match {
           case Left(t) => Verdict.Disagreed(s"$where: jvm=${Differential.render(e)} interpreter threw $t")
@@ -226,16 +228,14 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
     test(s"executable methods discovered in $name agree with the JVM") {
       val corpus                                                      = Census.Corpus(name, Census.locate(marker))
       val Discovery(eligibleCount, candidates, refused, unexecutable) = discover(corpus)
-      val results   = candidates.map(c => c -> Census.bounded(30_000L)(exercise(c)))
-      val outcomes  = results.collect { case (_, Some(o)) => o }
-      val abandoned = results.collect { case (c, None) => c.toString }.reverse
-      val checked   = outcomes.map(_.checked).sum
-      val skipped   = outcomes.map(_.skipped).sum
-      val bad       = outcomes.flatMap(_.disagreed)
+      val outcomes                                                    = candidates.map(exercise(_))
+      val checked                                                     = outcomes.map(_.checked).sum
+      val skipped                                                     = outcomes.map(_.skipped).sum
+      val bad                                                         = outcomes.flatMap(_.disagreed)
       println(
         s"differential: $name, $eligibleCount eligible, ${candidates.size} executable methods discovered, " +
           s"${refused.size} refused, ${unexecutable.size} not executable, " +
-          s"$checked inputs compared, $skipped skipped as undefined, ${abandoned.size} abandoned, ${bad.size} disagreed"
+          s"$checked inputs compared, $skipped skipped as undefined, ${bad.size} disagreed"
       )
       refused
         .groupMapReduce((_, why) => KnownRefusals.find((prefix, _) => why.contains(prefix)).fold("unknown")(_._1))(_ =>
@@ -251,14 +251,13 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
         unknown.isEmpty,
         s"${unknown.size} lowering failures outside the known refusals:\n" + unknown.take(20).mkString("\n")
       )
-      val unexpected = unexecutable.filterNot((_, why) => why == NoReceiver)
+      val unexpected = unexecutable.filterNot((_, why) => why == Differential.NoReceiver)
       assert(
         unexpected.isEmpty,
         s"${unexpected.size} lowered methods the JVM cannot run:\n" + unexpected.take(20).mkString("\n")
       )
       assertEquals(candidates.size + refused.size + unexecutable.size, eligibleCount)
       assert(bad.isEmpty, bad.take(20).mkString("\n"))
-      assert(abandoned.isEmpty, s"did not terminate: ${abandoned.mkString(", ")}")
       assert(candidates.nonEmpty, s"no method of $name lowered")
       assert(checked > 0, s"no input of $name was compared")
     }

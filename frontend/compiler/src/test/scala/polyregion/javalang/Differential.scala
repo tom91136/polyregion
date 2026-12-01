@@ -9,12 +9,18 @@ object Differential {
 
   case class Invocation(result: Any, args: List[Any])
 
+  val NoReceiver = "an instance method of a class with no singleton receiver"
+
+  def receiverOf(cls: Class[?]): Either[String, Object] =
+    try Right(Steps.within(Steps.Budget)(cls.getField("MODULE$").get(cls)))
+    catch { case _: NoSuchFieldException => Left(NoReceiver) }
+
   def staticsOf(loaded: JavaInMemory.Loaded, name: String): Subject =
     Subject(loaded.bytesOf(name), loaded.loadClass(name), None)
 
   def moduleOf(loaded: JavaInMemory.Loaded, name: String): Subject = {
     val cls = loaded.loadClass(s"$name$$")
-    Subject(loaded.bytesOf(s"$name$$"), cls, Some(cls.getField("MODULE$").get(cls)))
+    Subject(loaded.bytesOf(s"$name$$"), cls, Some(receiverOf(cls).fold(sys.error, identity)))
   }
 
   def invoke(m: Method, receiver: Option[Object], args: List[Any]): Invocation = {
@@ -30,8 +36,13 @@ object Differential {
     Invocation(m.invoke(receiver.orNull, fresh*), fresh)
   }
 
-  def interpret(fn: p.Function, args: List[Any], callees: List[p.Function] = Nil): Invocation = {
-    val vm = Interpreter.Vm(p.Program(Some(fn), callees, Nil))
+  def interpret(
+      fn: p.Function,
+      args: List[Any],
+      callees: List[p.Function] = Nil,
+      steps: Long = Long.MaxValue
+  ): Invocation = {
+    val vm = Interpreter.Vm(p.Program(Some(fn), callees, Nil), steps = steps)
     def buffer(len: Int, comp: p.Type, write: (Long, Int) => Unit): Long = {
       val addr = vm.allocOf(comp, len.toLong)
       (0 until len).foreach(i => write(addr + i * vm.sizeOf(comp), i))

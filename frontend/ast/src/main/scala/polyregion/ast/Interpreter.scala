@@ -17,6 +17,8 @@ object Interpreter {
 
   final case class AssertionRaised(code: Long, message: String) extends RuntimeException(message)
 
+  final class StepsExhausted extends Error("step budget exhausted")
+
   private final class Ret(val v: V) extends scala.util.control.ControlThrowable
   private object Brk                extends scala.util.control.ControlThrowable
   private object Cnt                extends scala.util.control.ControlThrowable
@@ -34,9 +36,23 @@ object Interpreter {
     val noForeign: Foreign = (n, _, _) => sys.error(s"ForeignCall $n not supported (phase 1)")
   }
 
-  final class Vm(val program: p.Program, val globalId: Long = 0, val globalSize: Long = 1) {
+  final class Vm(
+      val program: p.Program,
+      val globalId: Long = 0,
+      val globalSize: Long = 1,
+      steps: Long = Long.MaxValue
+  ) {
 
     var foreign: Foreign = Vm.noForeign
+
+    private var stepsLeft = steps
+    private val budgeted  = steps != Long.MaxValue
+
+    private def countStep(): Unit =
+      if (budgeted) {
+        if (stepsLeft == 0) throw StepsExhausted()
+        stepsLeft -= 1
+      }
 
     private val defs        = program.defs.map(d => d.name -> d).toMap
     private val baseByField = program.defs.map(d => s"${p.Conventions.BaseFieldPrefix}_${d.name.fqcn}" -> d).toMap
@@ -188,6 +204,7 @@ object Interpreter {
     private final class Frame { val slots = mutable.Map.empty[String, Long] }
 
     def call(name: p.Sym, args: List[(p.Type, V)]): V = {
+      countStep()
       val f      = fns.getOrElse(name, sys.error(s"no function $name"))
       val fr     = new Frame
       val params = f.decl.flatParams
@@ -225,9 +242,11 @@ object Interpreter {
         store(b + evalT(idx, fr).asI * sizeOf(c), evalT(value, fr), c)
       case p.Stmt.While(cond, body) =>
         try
-          while (evalT(cond, fr).asI != 0)
+          while (evalT(cond, fr).asI != 0) {
+            countStep()
             try body.foreach(exec(_, fr))
             catch { case Cnt => () }
+          }
         catch { case Brk => () }
       case p.Stmt.ForRange(ind, lb, ub, step, body) =>
         val slot = allocOf(ind.tpe)
@@ -237,6 +256,7 @@ object Interpreter {
         val st = evalT(step, fr).asI
         try
           while (i < u) {
+            countStep()
             store(slot, V.I(i), ind.tpe);
             try body.foreach(exec(_, fr))
             catch { case Cnt => () }; i += st

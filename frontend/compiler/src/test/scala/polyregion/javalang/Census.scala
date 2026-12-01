@@ -128,24 +128,6 @@ object Census {
 
   def entriesOf(jar: File): List[String] = classEntries(jar)
 
-  def bounded[A](millis: Long)(f: => A): Option[A] = {
-    val box  = AtomicReference[Either[Throwable, A]]()
-    val done = CountDownLatch(1)
-    val body: Runnable = () =>
-      try box.set(Right(f))
-      catch { case e: Throwable => box.set(Left(e)) }
-      finally done.countDown()
-    val worker = Thread(body, "census-bounded")
-    worker.setDaemon(true)
-    worker.start()
-    if (!done.await(millis, TimeUnit.MILLISECONDS)) None
-    else
-      box.get match {
-        case Right(a) => Some(a)
-        case Left(e)  => throw e
-      }
-  }
-
   private case class Heartbeat(target: Option[Target], stamp: Long)
 
   private class Progress {
