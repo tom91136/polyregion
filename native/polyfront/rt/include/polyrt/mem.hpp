@@ -54,6 +54,13 @@ struct PtrQuery {
   bool heap = false;
 };
 
+inline void writeSlot(char *dst, const uint64_t value, const size_t width) { std::memcpy(dst, &value, width); }
+inline uint64_t readSlot(const char *src, const size_t width) {
+  uint64_t v = 0;
+  std::memcpy(&v, src, width);
+  return v;
+}
+
 template <typename LocalReflect,  //
           typename RemoteAlloc,   //
           typename RemoteRead,    //
@@ -89,12 +96,6 @@ class SynchronisedMemAllocation {
     return v;
   }
   static char *readPtrValue(const char *base) { return readAt<char *>(base); }
-  static void writeSlot(char *dst, const uint64_t value, const size_t width) { std::memcpy(dst, &value, width); }
-  static uint64_t readSlot(const char *src, const size_t width) {
-    uint64_t v = 0;
-    std::memcpy(&v, src, width);
-    return v;
-  }
   static void copyInArena(char *dst, const char *hostData, const size_t count, const size_t indirection, const size_t slot,
                           const size_t bytes, const size_t hostBytes) {
     if (indirection > 1)
