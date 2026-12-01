@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000018 Mon Sep 17 00:00:00 2001
+From: polyregion <noreply@polyregion>
+Date: Tue, 01 Dec 2026 00:00:00 +0000
+Subject: [PATCH] [SPIRV] restore mutated aggregate parameter types
+
+removeAggregateTypesFromSignature rewrites aggregate parameters to i32 and
+keeps the original type only in spv.cloned_funcs. A shader phi over such a
+parameter is demoted to a stack slot of the aggregate type, and RegToMem stores
+the parameter with its i32 placeholder type, so type deduction for the store
+emits an i32 spv_ptrcast into the aggregate slot. SPIRVLegalizePointerCast then
+aborts with "Failed to store to aggregate: Could not find compatible memory
+layout": the slot has no i32 member, and drilling to the first member would
+store half of the value. Use the parameter's original type when the pointer
+already has that type; every other pointer keeps the previous placeholder
+deduction, so stores through untyped or differently typed pointers are
+unchanged.
+
+---
+ llvm/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp  |   5 +++++
+ llvm/test/CodeGen/SPIRV/phi-aggregate-store.ll |  30 ++++++++++++++++++++++++++++++
+ 2 files changed, 35 insertions(+), 0 deletions(-)
+
+diff --git a/llvm/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp b/llvm/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp
+--- a/llvm/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVEmitIntrinsics.cpp
+@@ -2261,6 +2261,11 @@
+       OpTy = restoreMutatedType(GR, OpI, OpTy);
+       if (auto It = AggrConstTypes.find(OpI); It != AggrConstTypes.end())
+         OpTy = It->second;
++    } else if (auto *Arg = dyn_cast<Argument>(Op)) {
++      Type *OrigTy = SPIRV::getOriginalFunctionType(*Arg->getParent())
++                         ->getParamType(Arg->getArgNo());
++      if (OrigTy == GR->findDeducedElementType(Pointer))
++        OpTy = OrigTy;
+     }
+     if (OpTy == Op->getType())
+       OpTy = deduceElementTypeByValueDeep(OpTy, Op, false);
+diff --git a/llvm/test/CodeGen/SPIRV/phi-aggregate-store.ll b/llvm/test/CodeGen/SPIRV/phi-aggregate-store.ll
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/phi-aggregate-store.ll
+@@ -0,0 +1,30 @@
++; RUN: llc -O0 -mtriple=spirv-unknown-vulkan-compute %s -o - | FileCheck %s
++; RUN: %if spirv-tools %{ llc -O0 -mtriple=spirv-unknown-vulkan-compute %s -o - -filetype=obj | spirv-val %}
++
++; CHECK: %[[#float:]] = OpTypeFloat 32
++; CHECK: %[[#agg:]] = OpTypeStruct %[[#float]] %[[#float]]
++; CHECK: %[[#aggptr:]] = OpTypePointer Function %[[#agg]]
++; CHECK: OpFunction
++; CHECK: %{{[0-9]+}} = OpFunctionParameter
++; CHECK: %[[#x:]] = OpFunctionParameter %[[#agg]]
++; CHECK: %[[#y:]] = OpFunctionParameter %[[#agg]]
++; CHECK: %[[#slot:]] = OpVariable %[[#aggptr]] Function
++; CHECK-NOT: OpBitcast
++; CHECK: OpStore %[[#slot]] %[[#y]]
++; CHECK-NOT: OpBitcast
++; CHECK: OpStore %[[#slot]] %[[#x]]
++; CHECK-NOT: OpBitcast
++; CHECK: OpFunctionEnd
++
++define spir_func float @phi_agg(i1 %c, {float, float} %x, {float, float} %y) {
++entry:
++  br i1 %c, label %t, label %f
++t:
++  br label %m
++f:
++  br label %m
++m:
++  %p = phi {float, float} [ %x, %t ], [ %y, %f ]
++  %e = extractvalue {float, float} %p, 0
++  ret float %e
++}
