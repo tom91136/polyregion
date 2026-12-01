@@ -78,10 +78,12 @@ object WriteSetAnalysis {
       (f.receiver.toList ++ f.args ++ f.termCaptures ++ f.moduleCaptures).flatMap { a =>
         a.named.tpe match {
           case p.Type.Ptr(p.Type.Struct(s, _), _)
-              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg =>
+              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg
+                || a.named.symbol == p.Conventions.EnvCapture =>
             List(s)
           case s: p.Type.Struct
-              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg =>
+              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg
+                || a.named.symbol == p.Conventions.EnvCapture =>
             List(s.name)
           case _ => Nil
         }
@@ -371,7 +373,7 @@ object WriteSetAnalysis {
       frames.filterNot(f => called(f.name)).foreach { frame =>
         val escapes = frame.summary.writes.map(frame.params(_)).exists { n =>
           isPointer(n.tpe) && n.symbol != p.Conventions.ThisReceiver &&
-          n.symbol != p.Conventions.CaptureArg
+          n.symbol != p.Conventions.CaptureArg && n.symbol != p.Conventions.EnvCapture
         }
         if (escapes) Walk(frame, settled = true).unknownWrite()
       }

@@ -59,6 +59,14 @@ public class RuntimeHostArrayTest {
           "      }",
           "    };",
           "  }",
+          "  public static OffloadRunnable inc(int[] in, int[] out, int n) {",
+          "    return () -> {",
+          "      for (int i = 0; i < n; i++) {",
+          "        int v = in[i];",
+          "        out[i] = v + 1;",
+          "      }",
+          "    };",
+          "  }",
           "  public static OffloadRunnable paired(IntHostArray xs, int[] out, int n) {",
           "    return () -> { for (int i = 0; i < n; i++) out[i] = xs.getInt(i) * 2; };",
           "  }",
@@ -467,6 +475,16 @@ public class RuntimeHostArrayTest {
           sumAfter.deviceToHost - sumBefore.deviceToHost);
     } finally {
       xs.close();
+    }
+  }
+
+  @Test
+  public void anArrayCapturedAsInputAndOutputKeepsItsWrites() throws Exception {
+    int[] xs = new int[8];
+    OffloadRunnable inc = runnable("inc", new Class<?>[] {int[].class, int[].class, int.class}, xs, xs, 8);
+    for (int round = 1; round <= 2; round++) {
+      Runtime.offload(inc);
+      for (int i = 0; i < 8; i++) assertEquals(round, xs[i]);
     }
   }
 

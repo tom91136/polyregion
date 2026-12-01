@@ -2,6 +2,7 @@ package polyregion.javalang
 
 import cats.syntax.all.*
 import polyregion.ast.generated.PolyPackageWireSchema
+import polyregion.ast.pass.{PluginEntry, WriteSetAnalysis}
 import polyregion.ast.Traversal.*
 import polyregion.ast.{CodeGen, MsgPack, PolyAST as p, given, *}
 import polyregion.intrinsic.IntrinsicTable
@@ -170,23 +171,11 @@ object LaunchCore {
       paramArgs = split.params.map(q => (q.arg, q.index))
       receiver  = entry.decl.receiver.map(r => (r.named, 'a', "0")).toList
       fields    = receiver ++ envFields ++ results.map(arg => (arg.named, 'r', "0"))
-      environment <-
-        if (fields.isEmpty) None.success
-        else {
-          val definition = p.StructDef(p.Sym(s"${entryName}_env$index"), Nil, fields.map(f => stored(f._1)), Nil)
-          layoutOf(definition, program.defs, config).map { layout =>
-            val offsets = layout.members.map(m => m.name -> m.offsetInBytes.toInt).toMap
-            Some(
-              Environment(
-                definition,
-                layout.sizeInBytes.toInt,
-                fields.map((named, kind, i) => Field(offsets(named.symbol), kind, i))
-              )
-            )
-          }
-        }
-      self = environment.map(e =>
-        p.Named("#env", p.Type.Ptr(p.Type.Struct(e.definition.name, Nil), p.Type.Space.Global))
+      definition = Option.when(fields.nonEmpty)(
+        p.StructDef(p.Sym(s"${entryName}_env$index"), Nil, fields.map(f => stored(f._1)), Nil)
+      )
+      self = definition.map(d =>
+        p.Named(p.Conventions.EnvCapture, p.Type.Ptr(p.Type.Struct(d.name, Nil), p.Type.Space.Global))
       )
       loads = self.toList.flatMap { s =>
         fields.map { (named, _, _) =>
@@ -208,8 +197,7 @@ object LaunchCore {
           )
         }
       }
-    } yield Callable(
-      entry.copy(
+      callable = entry.copy(
         decl = entry.decl.copy(
           name = p.Sym(symbol),
           receiver = self.map(p.Arg(_)),
@@ -223,7 +211,28 @@ object LaunchCore {
         body = loads ::: entry.body,
         visibility = p.Function.Visibility.Internal,
         convention = p.CallConvention.RegularCall
-      ),
+      )
+      environment <- definition match {
+        case None => Option.empty[Environment].success
+        case Some(d) =>
+          val analysed = WriteSetAnalysis()(
+            p.Program(Some(callable), program.functions, (d :: program.defs).distinctBy(_.name)),
+            PluginEntry.defaultLog
+          )
+          val env = analysed.defs.find(_.name == d.name).getOrElse(d)
+          layoutOf(env, program.defs, config).map { layout =>
+            val offsets = layout.members.map(m => m.name -> m.offsetInBytes.toInt).toMap
+            Some(
+              Environment(
+                env,
+                layout.sizeInBytes.toInt,
+                fields.map((named, kind, i) => Field(offsets(named.symbol), kind, i))
+              )
+            )
+          }
+      }
+    } yield Callable(
+      callable,
       program.functions,
       environment,
       program.defs,
