@@ -1370,9 +1370,11 @@ static bool holdsHostPointer(polyregion::polyrt::ExecutionContext &execution, co
   return layout && view(layout->members, layout->members + layout->memberCount) | exists([&](const auto &member) {
                      if (!layout->armLive(member, self)) return false;
                      if (member.ptrIndirection == 0) return holdsHostPointer(execution, self + member.offsetInBytes, member.type);
-                     uintptr_t pointer = 0;
-                     std::memcpy(&pointer, self + member.offsetInBytes, sizeof(pointer));
-                     return pointer != 0 && !remoteAllocation(execution, pointer);
+                     return iota(size_t{0}, member.sizeInBytes / sizeof(uintptr_t)) | exists([&](const size_t element) {
+                              uintptr_t pointer = 0;
+                              std::memcpy(&pointer, self + member.offsetInBytes + (element * sizeof(pointer)), sizeof(pointer));
+                              return pointer != 0 && !remoteAllocation(execution, pointer);
+                            });
                    });
 }
 

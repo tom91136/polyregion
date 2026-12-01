@@ -54,13 +54,6 @@ struct PtrQuery {
   bool heap = false;
 };
 
-inline void writeSlot(char *dst, const uint64_t value, const size_t width) { std::memcpy(dst, &value, width); }
-inline uint64_t readSlot(const char *src, const size_t width) {
-  uint64_t v = 0;
-  std::memcpy(&v, src, width);
-  return v;
-}
-
 template <typename LocalReflect,  //
           typename RemoteAlloc,   //
           typename RemoteRead,    //
@@ -100,7 +93,7 @@ class SynchronisedMemAllocation {
                           const size_t bytes, const size_t hostBytes) {
     if (indirection > 1)
       for (size_t i = 0; i < count; ++i)
-        writeSlot(dst + (i * slot), readAt<uintptr_t>(hostData + (i * sizeof(uintptr_t))), slot);
+        runtime::writeSlot(dst + (i * slot), readAt<uintptr_t>(hostData + (i * sizeof(uintptr_t))), slot);
     else {
       std::memcpy(dst, hostData, hostBytes);
       std::memset(dst + hostBytes, 0, bytes - hostBytes);
@@ -247,10 +240,11 @@ class SynchronisedMemAllocation {
         if (member.sizeInBytes == 0 || !tl.armLive(member, hostData + offsetInBytes + (idx * tl.sizeInBytes))) continue;
         const bool memberReadOnly = readOnly || member.readOnly != 0;
         if (member.ptrIndirection > 0) {
-          const size_t componentSize = member.ptrIndirection == 1 ? member.componentSize : member.sizeInBytes;
+          const size_t componentSize = member.ptrIndirection == 1 ? member.componentSize : sizeof(uintptr_t);
           const size_t pointeeMinBytes = member.ptrIndirection == 1 ? member.componentSize : 0;
-          writeSubObject(hostData, memberOffsetInBytes, member.ptrIndirection, devicePtr, *member.type, member.resolvePtrSizeInBytes,
-                         pointeeMinBytes, memberReadOnly, [&](const size_t effectiveSize) { return effectiveSize / componentSize; });
+          for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
+            writeSubObject(hostData, memberOffsetInBytes + e, member.ptrIndirection, devicePtr, *member.type, member.resolvePtrSizeInBytes,
+                           pointeeMinBytes, memberReadOnly, [&](const size_t effectiveSize) { return effectiveSize / componentSize; });
         } else if (member.type && member.type->memberCount > 0) {
           // member.type is null for synthetic empty-base placeholders (`#base_<Empty>`); skip, don't deref
           writeStruct(hostData, memberOffsetInBytes, devicePtr, 1, *member.type, false, memberReadOnly);
@@ -383,7 +377,9 @@ class SynchronisedMemAllocation {
       const auto member = tl->members[m];
       if (member.sizeInBytes == 0 || !tl->armLive(member, p + offsetInBytes)) continue;
       const bool memberReadOnly = readOnly || member.readOnly != 0;
-      if (member.ptrIndirection > 0) readSubObject(p, offsetInBytes + member.offsetInBytes, orig, origLen, memberReadOnly);
+      if (member.ptrIndirection > 0)
+        for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
+          readSubObject(p, offsetInBytes + member.offsetInBytes + e, orig, origLen, memberReadOnly);
       else if (member.type && member.type->memberCount > 0)
         readStruct(p, offsetInBytes + member.offsetInBytes, member.type, orig, origLen, memberReadOnly);
     }
@@ -396,7 +392,8 @@ class SynchronisedMemAllocation {
       const auto member = tl->members[m];
       if (member.sizeInBytes == 0 || member.readOnly != 0 || !tl->armLive(member, base + offsetInBytes)) continue;
       if (member.ptrIndirection > 0) {
-        if (auto *const ptr = readPtrValue(base + offsetInBytes + member.offsetInBytes)) out.push_back(const_cast<char *>(ptr));
+        for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
+          if (auto *const ptr = readPtrValue(base + offsetInBytes + member.offsetInBytes + e)) out.push_back(const_cast<char *>(ptr));
       } else if (member.type && member.type->memberCount > 0) collectHostPtrs(base, offsetInBytes + member.offsetInBytes, member.type, out);
     }
   }
@@ -1340,7 +1337,7 @@ public:
       if (genArenaPlacement.isPackage && genArenaPlacement.isPackage(address)) {
         if (!genArenaPlacement.heap())
           throw std::logic_error("a capture references package memory but the device format has no heap to address it in");
-        writeSlot(genArenaStaging.data() + arenaPtrOff, address - genArenaPlacement.handle(), slot);
+        runtime::writeSlot(genArenaStaging.data() + arenaPtrOff, address - genArenaPlacement.handle(), slot);
         return;
       }
       // interior pointer into an already-mirrored object (e.g. an SSO string's `_M_p` -> its own
@@ -1390,7 +1387,7 @@ public:
   }
 
   void writeWindowSlot(const uint64_t arenaPtrOff, const uint64_t childOff, const size_t slot) {
-    writeSlot(genArenaStaging.data() + arenaPtrOff, childOff, slot);
+    runtime::writeSlot(genArenaStaging.data() + arenaPtrOff, childOff, slot);
     if (childOff != arenaNull) genArenaSlots.emplace(arenaPtrOff, slot);
   }
 
@@ -1424,11 +1421,11 @@ public:
         const uint64_t aOff = arenaOff + (idx * l.sizeInBytes) + member.offsetInBytes;
         const bool memberRO = readOnly || member.readOnly != 0;
         if (member.ptrIndirection > 0) {
-          if (hOff + member.sizeInBytes > hostBytes) continue;
           const size_t comp = member.ptrIndirection == 1 ? member.componentSize : sizeof(uintptr_t);
           const size_t minB = member.ptrIndirection == 1 ? member.componentSize : 0;
-          genArenaPatch(hostBase, hOff, aOff, member.sizeInBytes, member.ptrIndirection, comp, minB, *member.type,
-                        member.resolvePtrSizeInBytes, memberRO);
+          for (size_t e = 0; e < member.sizeInBytes && hOff + e + sizeof(uintptr_t) <= hostBytes; e += sizeof(uintptr_t))
+            genArenaPatch(hostBase, hOff + e, aOff + e, sizeof(uintptr_t), member.ptrIndirection, comp, minB, *member.type,
+                          member.resolvePtrSizeInBytes, memberRO);
         } else if (member.type && member.type->memberCount > 0) genArenaWalk(hostBase, aOff, hOff, 1, *member.type, memberRO, hostBytes);
       }
   }
@@ -1558,7 +1555,7 @@ public:
     if (!genArenaActive || need > genArenaDevCapacity) genArenaPlaceWindow(std::max(need, headroom));
     if (genArenaWindow)
       for (const auto &[off, width] : genArenaSlots)
-        writeSlot(genArenaStaging.data() + off, readSlot(genArenaStaging.data() + off, width) + genArenaWindow, width);
+        runtime::writeSlot(genArenaStaging.data() + off, runtime::readSlot(genArenaStaging.data() + off, width) + genArenaWindow, width);
     genArenaSlots.clear();
     if (genArenaPersist && genArenaDevValid) {
       // resident leaves are already on-device (just restored if we grew); only the capture + dirty/new leaves
@@ -1672,7 +1669,7 @@ public:
   };
 
   void genArenaReadbackPtr(const ArenaView &buf, char *hostSlot, const uint64_t aOff, const size_t slot) {
-    const uint64_t devOff = readSlot(buf.at(aOff), slot), origOff = readSlot(genArenaStaging.data() + aOff, slot);
+    const uint64_t devOff = runtime::readSlot(buf.at(aOff), slot), origOff = runtime::readSlot(genArenaStaging.data() + aOff, slot);
     if (devOff != origOff)
       if (const auto host = genArenaHostOf(devOff)) std::memcpy(hostSlot, &*host, sizeof(const char *));
   }
@@ -1687,7 +1684,9 @@ public:
         if (member.sizeInBytes == 0 || !l.armLive(member, buf.at(arenaOff + (idx * l.sizeInBytes)))) continue;
         const size_t hOff = hostOff + (idx * l.sizeInBytes) + member.offsetInBytes;
         const uint64_t aOff = arenaOff + (idx * l.sizeInBytes) + member.offsetInBytes;
-        if (member.ptrIndirection > 0) genArenaReadbackPtr(buf, hostBase + hOff, aOff, member.sizeInBytes);
+        if (member.ptrIndirection > 0)
+          for (size_t e = 0; e < member.sizeInBytes; e += sizeof(uintptr_t))
+            genArenaReadbackPtr(buf, hostBase + hOff + e, aOff + e, sizeof(uintptr_t));
         else if (member.type && member.type->memberCount > 0) genArenaReadbackWalk(buf, hostBase, aOff, hOff, 1, *member.type);
         else std::memcpy(hostBase + hOff, buf.at(aOff), member.sizeInBytes);
       }

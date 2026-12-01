@@ -238,6 +238,54 @@ POLYREGION_RT_PROTECT static constexpr size_t byteOfType(Type t) {
   }
 }
 
+POLYREGION_RT_PROTECT inline void writeSlot(char *dst, const uint64_t value, const size_t width) {
+  switch (width) {
+    case 1: {
+      const auto v = static_cast<uint8_t>(value);
+      std::memcpy(dst, &v, sizeof v);
+      return;
+    }
+    case 2: {
+      const auto v = static_cast<uint16_t>(value);
+      std::memcpy(dst, &v, sizeof v);
+      return;
+    }
+    case 4: {
+      const auto v = static_cast<uint32_t>(value);
+      std::memcpy(dst, &v, sizeof v);
+      return;
+    }
+    case 8: std::memcpy(dst, &value, sizeof value); return;
+    default: std::fprintf(stderr, "Unsupported slot width: %zu\n", width); std::abort();
+  }
+}
+
+POLYREGION_RT_PROTECT inline uint64_t readSlot(const char *src, const size_t width) {
+  switch (width) {
+    case 1: {
+      uint8_t v{};
+      std::memcpy(&v, src, sizeof v);
+      return v;
+    }
+    case 2: {
+      uint16_t v{};
+      std::memcpy(&v, src, sizeof v);
+      return v;
+    }
+    case 4: {
+      uint32_t v{};
+      std::memcpy(&v, src, sizeof v);
+      return v;
+    }
+    case 8: {
+      uint64_t v{};
+      std::memcpy(&v, src, sizeof v);
+      return v;
+    }
+    default: std::fprintf(stderr, "Unsupported slot width: %zu\n", width); std::abort();
+  }
+}
+
 POLYREGION_RT_PROTECT static std::pair<std::vector<size_t>, size_t> std140ScalarLayout(const std::vector<size_t> &memberSizes) {
   std::vector<size_t> offsets(memberSizes.size());
   size_t off = 0, maxAlign = 1;
@@ -359,9 +407,7 @@ struct TypeLayout {
 
   POLYREGION_RT_PROTECT bool armLive(const AggregateMember &arm, const char *self) const {
     if (tagWidthInBytes == 0) return true;
-    size_t word = 0;
-    std::memcpy(&word, self + tagOffsetInBytes, tagWidthInBytes);
-    const size_t tag = word & tagMask;
+    const size_t tag = readSlot(self + tagOffsetInBytes, tagWidthInBytes) & tagMask;
     const bool pointersLive = tagTest == TagTest::Eq   ? tag == tagValue
                               : tagTest == TagTest::Ne ? tag != tagValue
                               : tagTest == TagTest::Lt ? tag < tagValue

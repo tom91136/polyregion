@@ -635,6 +635,22 @@ TEST_CASE("a by-value aggregate is refused only for the host pointers it holds")
     CHECK(queue.invokedTypes.empty());
   }
 
+  SECTION("a host pointer in a later element of a pointer array is refused") {
+    auto elements = member;
+    elements.sizeInBytes = 2 * sizeof(uintptr_t);
+    auto arrayLayout = layout;
+    arrayLayout.sizeInBytes = elements.sizeInBytes;
+    arrayLayout.members = &elements;
+    std::array<uintptr_t, 2> holders{0, reinterpret_cast<uintptr_t>(local.data())};
+    const std::array<void *, 1> arrayArguments{holders.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{sizeof(holders)};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&arrayLayout};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
   SECTION("a device pointer passes through") {
     auto remote = remoteAlloc(&context, local.size());
     holder = remote;
@@ -1034,12 +1050,14 @@ TEST_CASE("adaptive JIT caps variants and observations") {
 }
 
 template <typename T> constexpr size_t indirections() {
-  if constexpr (std::is_pointer_v<T>) return 1 + indirections<std::remove_pointer_t<T>>();
+  if constexpr (std::is_array_v<T>) return indirections<std::remove_extent_t<T>>();
+  else if constexpr (std::is_pointer_v<T>) return 1 + indirections<std::remove_pointer_t<T>>();
   else return 0;
 }
 
 template <typename T> constexpr size_t componentSize() {
-  if constexpr (std::is_pointer_v<T>) return componentSize<std::remove_pointer_t<T>>();
+  if constexpr (std::is_array_v<T>) return componentSize<std::remove_extent_t<T>>();
+  else if constexpr (std::is_pointer_v<T>) return componentSize<std::remove_pointer_t<T>>();
   else return sizeof(T);
 }
 
@@ -2814,6 +2832,75 @@ TEST_CASE("gen-arena-mirror") {
   CHECK(*reinterpret_cast<const uintptr_t *>(f.allocation.genArenaStaging.data() + offsetof(Rec, p)) == 0);
 }
 
+TEST_CASE("a mirrored pointer array translates each element both ways") {
+  struct Capture {
+    int32_t *blocks[3];
+    int64_t tail;
+  };
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, blocks, &int32Type), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  auto *first = f.mallocLocal<int32_t>(1), *last = f.mallocLocal<int32_t>(1);
+  *first = 1, *last = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  *capture = {{first, nullptr, last}, 42};
+
+  auto *remote = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  CHECK(remote->blocks[1] == nullptr);
+  CHECK(f.remoteLive(remote->blocks[0]));
+  REQUIRE(f.remoteLive(remote->blocks[2]));
+  CHECK(*remote->blocks[2] == 3);
+
+  *remote->blocks[0] = 10;
+  *remote->blocks[2] = 30;
+  remote->blocks[1] = remote->blocks[0];
+  remote->blocks[0] = nullptr;
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->blocks[0] == nullptr);
+  CHECK(capture->blocks[1] == first);
+  CHECK(capture->blocks[2] == last);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*last == 30);
+}
+
+TEST_CASE("an arena pointer array patches and reads back each element") {
+  struct Capture {
+    int32_t *blocks[3];
+    int64_t tail;
+  };
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, blocks, &int32Type), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = false;
+  auto *first = f.mallocLocal<int32_t>(1), *last = f.mallocLocal<int32_t>(1);
+  *first = 1, *last = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  *capture = {{first, nullptr, last}, 42};
+
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  uintptr_t slots[3];
+  std::memcpy(slots, base, sizeof(slots));
+  CHECK(slots[1] == 0);
+  CHECK(*reinterpret_cast<const int32_t *>(base + slots[0]) == 1);
+  CHECK(*reinterpret_cast<const int32_t *>(base + slots[2]) == 3);
+  CHECK(reinterpret_cast<const Capture *>(base)->tail == 42);
+
+  *reinterpret_cast<int32_t *>(base + slots[0]) = 10;
+  *reinterpret_cast<int32_t *>(base + slots[2]) = 30;
+  const uintptr_t swapped[3]{slots[2], slots[0], 0};
+  std::memcpy(base, swapped, sizeof(swapped));
+  f.allocation.genArenaReadback();
+  CHECK(capture->blocks[0] == last);
+  CHECK(capture->blocks[1] == first);
+  CHECK(capture->blocks[2] == nullptr);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*last == 30);
+}
+
 TEST_CASE("an arena pointee starting inside its allocation copies only the host bytes") {
   struct Wide {
     int64_t value;
@@ -3188,6 +3275,24 @@ TEST_CASE("arena binds a one-past-end remote pointer that lives in the device he
   REQUIRE(a.launch(&span, *spanLayout));
   CHECK(a.slot(offsetof(Span, begin)) == begin - a.heap());
   CHECK(a.slot(offsetof(Span, end)) - a.slot(offsetof(Span, begin)) == 100 * sizeof(int32_t));
+}
+
+TEST_CASE("a heap arena rebases each element of a pointer array by the window") {
+  struct Blocks {
+    int32_t *blocks[3];
+  };
+  auto blocksLayout = Struct_(Blocks, StructMember_(Blocks, blocks, &int32Type));
+  HeapArena a;
+  remoteAlloc(&a.f.context, 100 * sizeof(int32_t));
+  Blocks capture{};
+  for (int32_t i = 0; i < 3; ++i) {
+    capture.blocks[i] = a.fixture.mallocLocal<int32_t>(16);
+    std::iota(capture.blocks[i], capture.blocks[i] + 16, i * 100);
+  }
+  REQUIRE(a.launch(&capture, *blocksLayout));
+  REQUIRE(a.window() != 0);
+  for (size_t i = 0; i < 3; ++i)
+    CHECK(std::memcmp(a.at(a.slot(i * sizeof(int32_t *))), capture.blocks[i], 16 * sizeof(int32_t)) == 0);
 }
 
 TEST_CASE("arena launches with two bound heap blocks copy no device bytes and wait once") {
@@ -3822,4 +3927,24 @@ TEST_CASE("layout decode sizes struct array elements and keeps the read-only fla
   CHECK(member.componentSize == (*fixed)->layout.sizeInBytes);
   CHECK(member.readOnly == 1);
   CHECK((*fixed)->layout.members[0].readOnly == 1);
+}
+
+TEST_CASE("a union tag narrower than a word selects its arm") {
+  TypeLayout layout{
+      .name = "tagged", .sizeInBytes = 16, .alignmentInBytes = 8, .attrs = LayoutAttrs::None, .memberCount = 0, .members = nullptr};
+  layout.tagWidthInBytes = 1;
+  layout.tagMask = 1;
+  layout.tagValue = 1;
+  const AggregateMember pointers{.name = "p", .offsetInBytes = 8, .sizeInBytes = 8, .ptrIndirection = 1};
+  const char self[16]{1};
+  CHECK(layout.armLive(pointers, self));
+}
+
+TEST_CASE("slot round-trip keeps the value at every width") {
+  for (const size_t width : {1, 2, 4, 8}) {
+    const uint64_t value = 0x1122334455667788ull >> (64 - 8 * width);
+    char slot[8]{};
+    polyregion::runtime::writeSlot(slot, value, width);
+    REQUIRE(polyregion::runtime::readSlot(slot, width) == value);
+  }
 }
