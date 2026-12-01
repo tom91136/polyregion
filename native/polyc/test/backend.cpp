@@ -2386,13 +2386,51 @@ TEST_CASE("MSL lowers a mutable flag loop through a constant condition", "[backe
 
   const auto metal = source(Target::Source_C_Metal1_0);
   CHECK(metal ^ contains_slice("while(true) {"));
-  CHECK(metal ^ contains_slice("if (!(flag)) break;"));
+  CHECK(metal ^ contains_slice("if (!(polyregion_opaque(flag))) break;"));
   CHECK(metal ^ contains_slice("continue;"));
   CHECK_FALSE(metal ^ contains_slice("while(flag)"));
 
   const auto opencl = source(Target::Source_C_OpenCL1_1);
   CHECK(opencl ^ contains_slice("while(flag)"));
   CHECK_FALSE(opencl ^ contains_slice("while(true) {"));
+}
+
+TEST_CASE("MSL routes variable loop bounds through the opaque helper", "[backend][metal]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto named = [](const std::string &name, const int col) {
+    return Named(name, Type::IntS64(), Origin(SourcePosition("loop.cpp", 1, col), name, Sym({name})));
+  };
+  const Named n = named("n", 1), acc = named("acc", 2), i = named("i", 3), j = named("j", 4);
+  const auto sum = [&](const Named &ind) {
+    return Mut(selectNamed(acc), Expr::IntrOp(Add(selectNamed(acc), selectNamed(ind), Type::IntS64())).widen()).widen();
+  };
+  const Function entry =
+      mkFn("kernel", {Arg(n, {})}, Type::Unit0(),
+           {Var(acc, Expr::Alias(Term::IntS64Const(0).widen()).widen(), true).widen(),
+            ForRange(i, Term::IntS64Const(0).widen(), selectNamed(n).widen(), Term::IntS64Const(1).widen(), {sum(i)}).widen(),
+            ForRange(j, Term::IntS64Const(0).widen(), Term::IntS64Const(4).widen(), Term::IntS64Const(1).widen(), {sum(j)}).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {}, PassPhase::Initial(), {});
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+  const auto source = [&](const Target target) {
+    polyregion::compiler::Options opts{target, ""};
+    opts.pipelineSpec = "Mirror";
+    const auto c = polyregion::compiler::compile(program, opts, OptLevel::O0);
+    INFO(repr(c));
+    REQUIRE(c.binary);
+    return std::string(c.binary->begin(), c.binary->end());
+  };
+
+  const auto metal = source(Target::Source_C_Metal1_0);
+  CHECK(metal ^ contains_slice("static inline T polyregion_opaque(T x) { volatile T v = x; return v; }"));
+  CHECK(metal ^ contains_slice("i < polyregion_opaque(n);"));
+  CHECK(metal ^ contains_slice("j < 4l;"));
+  CHECK_FALSE(metal ^ contains_slice("polyregion_opaque(4l)"));
+
+  const auto opencl = source(Target::Source_C_OpenCL1_1);
+  CHECK_FALSE(opencl ^ contains_slice("polyregion_opaque"));
 }
 
 TEST_CASE("MSL rejects unsupported atomic types", "[backend][metal][atomic]") {

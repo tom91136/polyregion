@@ -395,6 +395,10 @@ std::string backend::CSource::reinterpretScalar(const std::string &value, const 
   }
 }
 
+std::string backend::CSource::mkMslOpaque(const Term::Any &term) {
+  return term.template is<Term::Select>() ? fmt::format("polyregion_opaque({})", mkTerm(term)) : mkTerm(term);
+}
+
 std::string backend::CSource::mkTerm(const Term::Any &term) {
   return term.match_total([](const Term::Float16Const &x) { return cFloatLiteral(x.value, ""); },  //
                           [](const Term::Float32Const &x) { return cFloatLiteral(x.value, "f"); }, //
@@ -994,15 +998,17 @@ std::string backend::CSource::mkStmt(const Stmt::Any &stmt) {
       [&](const Stmt::While &x) {
         const auto body = x.body ^ mk_string("\n", [&](const auto &s) { return mkStmt(s); });
         if (dialect == Dialect::MSL1_0)
-          return fmt::format("while(true) {{\n{}\n{}\n}}", fmt::format("if (!({})) break;", mkTerm(x.cond)) ^ indent(2), body ^ indent(2));
+          return fmt::format("while(true) {{\n{}\n{}\n}}", fmt::format("if (!({})) break;", mkMslOpaque(x.cond)) ^ indent(2),
+                             body ^ indent(2));
         return fmt::format("while({}) {{\n{}\n}}", mkTerm(x.cond), body ^ indent(2));
       },
       [&](const Stmt::ForRange &x) {
         const auto body = x.body ^ mk_string("\n", [&](const auto &s) { return mkStmt(s); });
         const auto induction = localName(x.induction.symbol);
+        const auto ub = dialect == Dialect::MSL1_0 ? mkMslOpaque(x.ubExcl) : mkTerm(x.ubExcl);
         return fmt::format("for({} {} = {}; {} < {}; {} += {}) {{\n{}\n}}",     //
                            mkTpe(x.induction.tpe), induction, mkTerm(x.lbIncl), //
-                           induction, mkTerm(x.ubExcl), induction, mkTerm(x.step), body ^ indent(2));
+                           induction, ub, induction, mkTerm(x.step), body ^ indent(2));
       },
       [&](const Stmt::Break &) { return "break;"s; },   //
       [&](const Stmt::Cont &) { return "continue;"s; }, //
@@ -1235,6 +1241,8 @@ CompileResult backend::CSource::compileProgram(const Program &program_, const co
                                      std::string("typedef struct {\n") + POLYREGION_HOST_TABLE(POLYREGION_C_HOST_TABLE_FIELD)
                                          + "} _polyregion_host_table;\nPOLYC_EXPORT _polyregion_host_table " + program_meta::HostTableSymbol
                                          + ";"}
+      : dialect == Dialect::MSL1_0
+          ? std::vector<std::string>{"template <typename T> static inline T polyregion_opaque(T x) { volatile T v = x; return v; }"}
           : std::vector<std::string>{};
 #undef POLYREGION_C_HOST_TABLE_FIELD
   // forward-declare every struct so pointer members (including cyclic ones) resolve
