@@ -2799,6 +2799,124 @@ TEST_CASE("resident arena leaves keep kernel output on the device until the host
   CHECK(xs[count / 2] == 9);
 }
 
+TEST_CASE("a forgotten resident arena leaf releases its staging range") {
+  if (!polyregion::polyrt::guard::AtomicPublish) SKIP("no whole-page publish on this platform");
+  struct Rec {
+    int32_t *temp;
+    int32_t *gone;
+    int32_t *kept;
+  };
+  auto recLayout =
+      Struct_(Rec, StructMember_(Rec, temp, &int32Type), StructMember_(Rec, gone, &int32Type), StructMember_(Rec, kept, &int32Type));
+  const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t);
+  constexpr size_t Rounds = 8;
+
+  const auto launch = [&](Fixture &f, Rec *rec) {
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
+    return reinterpret_cast<const char *>(f.allocation.genArenaFinish());
+  };
+  const auto slotOf = [](const char *base, const size_t member) { return *reinterpret_cast<const uint64_t *>(base + member); };
+  const auto drop = [&](Fixture &f, int32_t *p) {
+    f.allocation.forget(p, count * sizeof(int32_t), false);
+    f.localAllocations.erase(reinterpret_cast<uintptr_t>(p));
+    f.heapAllocations.erase(reinterpret_cast<uintptr_t>(p));
+    std::free(p);
+  };
+  const auto staysBounded = [](Fixture &f, const size_t bound) {
+    CHECK(f.allocation.genArenaStaging.size() == bound);
+    CHECK(f.allocation.genArenaStaging.capacity() <= 2 * bound);
+    CHECK(f.allocation.genArenaDevCapacity <= 2 * bound);
+  };
+
+  SECTION("the dead leaf is the topmost leaf") {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    rec->temp = nullptr;
+    rec->kept = nullptr;
+    size_t bound = 0;
+    for (size_t round = 0; round < Rounds; ++round) {
+      auto *gone = f.mallocLocalHeap<int32_t>(count);
+      std::fill(gone, gone + count, static_cast<int32_t>(round + 1));
+      rec->gone = gone;
+      const char *base = launch(f, rec);
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, gone)))[0] == static_cast<int32_t>(round + 1));
+      f.allocation.genArenaReadback();
+      if (round == 0) bound = f.allocation.genArenaStaging.size();
+      else staysBounded(f, bound);
+      drop(f, gone);
+    }
+  }
+
+  SECTION("the dead leaf sits below a live resident leaf") {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    auto *kept = f.mallocLocalHeap<int32_t>(count);
+    std::fill(kept, kept + count, 7);
+    rec->temp = nullptr;
+    rec->kept = kept;
+    size_t bound = 0;
+    for (size_t round = 0; round < Rounds; ++round) {
+      auto *gone = f.mallocLocalHeap<int32_t>(count);
+      std::fill(gone, gone + count, static_cast<int32_t>(round + 1));
+      rec->gone = gone;
+      const char *base = launch(f, rec);
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, gone)))[0] == static_cast<int32_t>(round + 1));
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, kept)))[0] == 7);
+      f.allocation.genArenaReadback();
+      if (round == 0) bound = f.allocation.genArenaStaging.size();
+      else staysBounded(f, bound);
+      drop(f, gone);
+    }
+  }
+
+  const auto underTransient = [&](const size_t tempCount, const bool handOver) {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    auto *temp = f.mallocLocal<int32_t>(tempCount);
+    std::fill(temp, temp + tempCount, 5);
+    rec->temp = temp;
+    const auto leaf = [&](const int32_t value) {
+      auto *p = f.mallocLocalHeap<int32_t>(count);
+      std::fill(p, p + count, value);
+      return p;
+    };
+    auto *live = leaf(0);
+    int32_t liveValue = 0;
+    size_t limit = 0;
+    for (int32_t round = 0; round < static_cast<int32_t>(Rounds); ++round) {
+      auto *next = leaf(round + 1);
+      rec->gone = handOver ? live : next;
+      rec->kept = handOver ? next : live;
+      const char *base = launch(f, rec);
+      const uint64_t tempAt = slotOf(base, offsetof(Rec, temp));
+      const uint64_t liveAt = slotOf(base, handOver ? offsetof(Rec, gone) : offsetof(Rec, kept));
+      const uint64_t nextAt = slotOf(base, handOver ? offsetof(Rec, kept) : offsetof(Rec, gone));
+      CHECK(reinterpret_cast<const int32_t *>(base + tempAt)[tempCount - 1] == 5);
+      CHECK(reinterpret_cast<const int32_t *>(base + liveAt)[count - 1] == liveValue);
+      CHECK(reinterpret_cast<const int32_t *>(base + nextAt)[count - 1] == round + 1);
+      if (round != 0) CHECK(tempAt >= liveAt + count * sizeof(int32_t));
+      f.allocation.genArenaReadback();
+      if (round == 0) limit = f.allocation.genArenaStaging.size() + tempCount * sizeof(int32_t);
+      else {
+        CHECK(f.allocation.genArenaStaging.size() <= limit);
+        CHECK(f.allocation.genArenaStaging.capacity() <= 2 * limit);
+        CHECK(f.allocation.genArenaDevCapacity <= 2 * limit);
+      }
+      if (handOver) {
+        drop(f, live);
+        live = next;
+        liveValue = round + 1;
+      } else drop(f, next);
+    }
+  };
+
+  SECTION("a small transient leaf precedes a dead leaf below a live resident leaf") { underTransient(16, false); }
+  SECTION("a large transient leaf precedes a dead leaf below a live resident leaf") { underTransient(8192, false); }
+  SECTION("a small transient leaf precedes resident leaves that hand over every round") { underTransient(16, true); }
+  SECTION("a large transient leaf precedes resident leaves that hand over every round") { underTransient(8192, true); }
+}
+
 TEST_CASE("gen-arena-mirror") {
   Fixture f;
   f.allocation.genArenaPersist = false;

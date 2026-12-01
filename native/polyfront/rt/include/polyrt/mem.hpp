@@ -1258,6 +1258,7 @@ public:
   // package pointers are heap offsets already
   static constexpr uint64_t arenaNull = 0;
   std::vector<char> genArenaStaging;
+  std::vector<std::pair<uint64_t, size_t>> genArenaFree;
   std::map<uintptr_t, uint64_t> genArenaOffsetOf;
   uintptr_t genArenaDevBase = 0;
   uint64_t genArenaWindow = 0;
@@ -1280,6 +1281,7 @@ public:
     bool readOnly;         // a const input the device cannot have written; never copy it back (would corrupt it)
     bool resident = false; // kept at a stable offset across launches, page-guarded; others are re-laid every launch
     size_t typedBegin = 0;
+    size_t span = 0;
   };
   std::vector<GenArenaRec> genArenaRecs{};
 
@@ -1291,7 +1293,6 @@ public:
   bool genArenaPersist = residencyEnabled();
   bool genArenaSeenRoot = false;                            // first mirror call of the launch is the capture root
   size_t genArenaCaptureCap = 0;                            // reserved capture-region size; leaves bump-allocate above it
-  size_t genArenaResidentEnd = 0;                           // staging is truncated back to here between launches
   std::vector<std::pair<uint64_t, size_t>> genArenaUploads; // staging regions to H2D this launch (capture + new leaves)
   // host regions of resident leaves to H2D this launch, applied after any arena growth
   std::vector<std::tuple<const char *, uint64_t, size_t>> genArenaHostUploads;
@@ -1313,6 +1314,7 @@ public:
     genArenaUploads.clear();
     genArenaHostUploads.clear();
     genArenaTouched.clear();
+    genArenaFree.clear();
     genArenaSeenRoot = false;
     if (genArenaPersist && genArenaCaptureCap) {
       // keep resident leaves; the root and transient leaves are re-laid next launch
@@ -1320,7 +1322,13 @@ public:
         if (!r.resident && r.off != 0) genArenaOffsetOf.erase(reinterpret_cast<uintptr_t>(r.host));
       genArenaRecs.erase(std::remove_if(genArenaRecs.begin(), genArenaRecs.end(), [](const auto &r) { return r.off == 0 || !r.resident; }),
                          genArenaRecs.end());
-      genArenaStaging.resize(std::max(genArenaCaptureCap, genArenaResidentEnd));
+      std::sort(genArenaRecs.begin(), genArenaRecs.end(), [](const auto &a, const auto &b) { return a.off < b.off; });
+      uint64_t end = genArenaCaptureCap;
+      for (const auto &r : genArenaRecs) {
+        if (r.off > end) genArenaFree.emplace_back(end, r.off - end);
+        end = r.off + r.span;
+      }
+      genArenaStaging.resize(end);
       return;
     }
     genArenaStaging.clear();
@@ -1448,7 +1456,7 @@ public:
           genArenaStaging.assign(genArenaCaptureCap, 0);
           mutateTables([&] { genArenaOffsetOf.clear(); });
           genArenaRecs.clear();
-          genArenaResidentEnd = 0;
+          genArenaFree.clear();
           genArenaDevValid = 0; // layout changed: the resident device image is stale, force a full re-upload
         } else if (genArenaStaging.size() < genArenaCaptureCap) genArenaStaging.assign(genArenaCaptureCap, 0);
         copyInArena(genArenaStaging.data(), hostData, count, indirection, slot, allocSize, hostAllocSizeInBytes);
@@ -1475,19 +1483,24 @@ public:
     // pad to the object's alignment: the device reads each pointer/scalar field via a typed access-chain
     // off the arena base, so an under-aligned offset faults (CUDA misaligned-address / SPIR-V UB)
     const size_t align = indirection > 1 ? slot : std::max<size_t>(1, l.alignmentInBytes);
-    if (const size_t pad = (align - (genArenaStaging.size() % align)) % align; pad) genArenaStaging.resize(genArenaStaging.size() + pad);
-    const uint64_t off = genArenaStaging.size();
-    mutateTables([&] { genArenaOffsetOf[reinterpret_cast<uintptr_t>(hostData)] = off; });
+    const size_t span = allocSize + genArenaObjectSlack;
     const bool resident = genArenaPersist && indirection == 1 && pointerFree(&l) && arenaGuardable(hostData, allocSize);
-    genArenaRecs.push_back({hostData, off, count, indirection, slot, allocSize, hostAllocSizeInBytes, &l, readOnly, resident, typedBegin});
-    const size_t at = genArenaStaging.size();
-    genArenaStaging.resize(at + allocSize);
-    copyInArena(genArenaStaging.data() + at, hostData, count, indirection, slot, allocSize, hostAllocSizeInBytes);
-    // pad before any child object is appended, so this object's over-read lands in its own zeroed slack
-    if (genArenaObjectSlack) genArenaStaging.resize(genArenaStaging.size() + genArenaObjectSlack);
-    if (resident) genArenaResidentEnd = genArenaStaging.size();
+    uint64_t off = 0;
+    if (const auto reused = resident ? genArenaFreeTake(span, align) : std::nullopt) {
+      off = *reused;
+      std::memset(genArenaStaging.data() + off, 0, span);
+    } else {
+      if (const size_t pad = (align - (genArenaStaging.size() % align)) % align; pad) genArenaStaging.resize(genArenaStaging.size() + pad);
+      off = genArenaStaging.size();
+      // pad before any child object is appended, so this object's over-read lands in its own zeroed slack
+      genArenaStaging.resize(off + span);
+    }
+    mutateTables([&] { genArenaOffsetOf[reinterpret_cast<uintptr_t>(hostData)] = off; });
+    genArenaRecs.push_back(
+        {hostData, off, count, indirection, slot, allocSize, hostAllocSizeInBytes, &l, readOnly, resident, typedBegin, span});
+    copyInArena(genArenaStaging.data() + off, hostData, count, indirection, slot, allocSize, hostAllocSizeInBytes);
     if (genArenaPersist) {
-      genArenaUploads.emplace_back(off, allocSize + genArenaObjectSlack);
+      genArenaUploads.emplace_back(off, span);
       genArenaTouched.push_back(off);
     }
     if (indirection > 1)
@@ -1630,6 +1643,20 @@ public:
       if (it->second.state == Guard::State::Stale) publishBody(it->second, guard::Access::ReadWrite);
       it = dropGuard(it);
     }
+  }
+
+  std::optional<uint64_t> genArenaFreeTake(const size_t size, const size_t align) {
+    for (size_t i = 0; i < genArenaFree.size(); ++i) {
+      const auto [start, available] = genArenaFree[i];
+      const uint64_t off = (start + align - 1) / align * align;
+      if (off + size > start + available) continue;
+      genArenaFree.erase(genArenaFree.begin() + i);
+      if (const uint64_t suffix = start + available - (off + size); suffix)
+        genArenaFree.insert(genArenaFree.begin() + i, {off + size, suffix});
+      if (const uint64_t prefix = off - start; prefix) genArenaFree.insert(genArenaFree.begin() + i, {start, prefix});
+      return off;
+    }
+    return std::nullopt;
   }
 
   // a resident leaf's host block was freed: forget it so a later block at the same address starts afresh
