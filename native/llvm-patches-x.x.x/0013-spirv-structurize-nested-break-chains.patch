@@ -4,16 +4,31 @@ Date: Mon, 26 Oct 2026 00:00:00 +0000
 Subject: [PATCH] [SPIRV] Support structurizing nested break chains (666f22b6aa5b, #222459)
 
 partialOrderVisit aborts with "No valid candidate in the queue" after critical
-edges are split, so walk the construct with the preorder visit() instead.
+edges are split, so walk the construct with the preorder visit() instead. The
+preorder also decides where the structurizer places the construct blocks, so
+update the two tests that pin the order and add the test for the feature.
 
 ---
- llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp | 4 ++--
- 1 file changed, 2 insertions(+), 2 deletions(-)
+ llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp                           |   7 ++++---
+ llvm/test/CodeGen/SPIRV/structurizer/branch-no-switch.ll              | 165 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++...
+ llvm/test/CodeGen/SPIRV/structurizer/cf.for.short-circuited-cond.ll   |  16 ++++------------
+ llvm/test/CodeGen/SPIRV/structurizer/cf.while.short-circuited-cond.ll |  11 +++--------
+ 4 files changed, 176 insertions(+), 23 deletions(-)
 
 diff --git a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp b/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
 --- a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
 +++ b/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp
-@@ -324,7 +324,7 @@
+@@ -185,7 +185,8 @@
+ }
+ 
+ // Do a preorder traversal of the CFG starting from the BB |Start|.
+-// point. Calls |op| on each basic block encountered during the traversal.
++// Calls |op| on each basic block encountered during the traversal. Returning
++// false prunes that block's successors without stopping other pending paths.
+ static void visit(BasicBlock &Start, std::function<bool(BasicBlock *)> op) {
+   std::stack<BasicBlock *> ToVisit;
+   SmallPtrSet<BasicBlock *, 8> Seen;
+@@ -325,7 +326,7 @@
                                                       BasicBlock *Merge) {
        assert(DT.dominates(Header, Merge));
        std::vector<BasicBlock *> Output;
@@ -22,7 +37,7 @@ diff --git a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp b/llvm/lib/Target/SPIRV
          if (BB == Merge)
            return false;
          if (DT.dominates(Merge, BB) || !DT.dominates(Header, BB))
-@@ -350,7 +350,7 @@
+@@ -351,7 +352,7 @@
        }
  
        std::vector<BasicBlock *> Output;
@@ -31,3 +46,244 @@ diff --git a/llvm/lib/Target/SPIRV/SPIRVStructurizer.cpp b/llvm/lib/Target/SPIRV
          if (OutsideBlocks.count(BB) != 0)
            return false;
          if (DT.dominates(Node->Merge, BB) || !DT.dominates(Node->Header, BB))
+diff --git a/llvm/test/CodeGen/SPIRV/structurizer/branch-no-switch.ll b/llvm/test/CodeGen/SPIRV/structurizer/branch-no-switch.ll
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/structurizer/branch-no-switch.ll
+@@ -0,0 +1,165 @@
++; RUN: llc -O0 -mtriple=spirv-unknown-vulkan-compute %s -o - | FileCheck %s --implicit-check-not=OpSwitch
++; RUN: %if spirv-tools %{ llc -O0 -mtriple=spirv-unknown-vulkan-compute %s -o - -filetype=obj | spirv-val %}
++
++; These CFGs model the conditional branch chains which are roughly equivalent
++; to switch statements but without using switch instructions. In particular, the
++; break-only chain used to make an outer selection merge branch into a nested
++; selection's merge block.
++
++; CHECK-DAG: OpName %[[FALLTHROUGH:[0-9]+]] "fallthrough"
++; CHECK-DAG: OpName %[[BREAKS:[0-9]+]] "breaks"
++; CHECK-DAG: OpName %[[MIXED:[0-9]+]] "mixed"
++
++; CHECK: %[[FALLTHROUGH]] = OpFunction
++; CHECK-COUNT-3: OpSelectionMerge
++; CHECK: OpFunctionEnd
++define i32 @fallthrough(i32 %value) {
++entry:
++  br label %sw.dispatch
++
++sw.dispatch:
++  %case0 = icmp eq i32 %value, 0
++  br i1 %case0, label %sw.bb0, label %sw.next0
++
++sw.bb0:
++  br label %sw.next0
++
++sw.next0:
++  %fellthrough0 = phi i1 [ true, %sw.bb0 ], [ false, %sw.dispatch ]
++  %case1 = icmp eq i32 %value, 1
++  %take1 = or i1 %fellthrough0, %case1
++  br i1 %take1, label %sw.bb1, label %sw.next1
++
++sw.bb1:
++  br label %sw.next1
++
++sw.next1:
++  %fellthrough1 = phi i1 [ true, %sw.bb1 ], [ false, %sw.next0 ]
++  %not.case0 = icmp ne i32 %value, 0
++  %not.case1 = icmp ne i32 %value, 1
++  %take.default = and i1 %not.case0, %not.case1
++  %take2 = or i1 %fellthrough1, %take.default
++  br i1 %take2, label %sw.default, label %sw.epilog
++
++sw.default:
++  br label %sw.epilog
++
++sw.epilog:
++  %result = phi i32 [ 7, %sw.default ], [ 0, %sw.next1 ]
++  ret i32 %result
++}
++
++; CHECK: %[[BREAKS]] = OpFunction
++; CHECK-NOT: OpSelectionMerge
++; CHECK: OpSelectionMerge %[[BREAK_EPILOG:[0-9]+]] None
++; CHECK-NEXT: OpBranchConditional %{{[0-9]+}} %[[BREAK_BB0:[0-9]+]] %[[BREAK_NEXT0:[0-9]+]]
++; CHECK: %[[BREAK_NEXT0]] = OpLabel
++; CHECK-NOT: OpSelectionMerge
++; CHECK: OpSelectionMerge %[[BREAK_NEXT0_EXIT:[0-9]+]] None
++; CHECK-NEXT: OpBranchConditional %{{[0-9]+}} %[[BREAK_NEXT0_EXIT]] %[[BREAK_NEXT1:[0-9]+]]
++; CHECK: %[[BREAK_NEXT1]] = OpLabel
++; CHECK-NOT: OpSelectionMerge
++; CHECK: OpSelectionMerge %[[BREAK_NEXT1_EXIT:[0-9]+]] None
++; CHECK-NEXT: OpBranchConditional %{{[0-9]+}} %[[BREAK_NEXT1_EXIT]] %[[BREAK_CLEANUP:[0-9]+]]
++; CHECK: %[[BREAK_CLEANUP]] = OpLabel
++; CHECK: OpBranch %[[BREAK_NEXT1_EXIT]]
++; CHECK: %[[BREAK_NEXT1_EXIT]] = OpLabel
++; CHECK: OpBranchConditional %{{[0-9]+}} %[[BREAK_DEFAULT:[0-9]+]] %[[BREAK_NEXT0_EXIT]]
++; CHECK: %[[BREAK_DEFAULT]] = OpLabel
++; CHECK: OpBranch %[[BREAK_NEXT0_EXIT]]
++; CHECK: %[[BREAK_NEXT0_EXIT]] = OpLabel
++; CHECK: OpBranchConditional %{{[0-9]+}} %[[BREAK_BB1:[0-9]+]] %[[BREAK_EPILOG]]
++; CHECK: %[[BREAK_BB1]] = OpLabel
++; CHECK: OpBranch %[[BREAK_EPILOG]]
++; CHECK: %[[BREAK_BB0]] = OpLabel
++; CHECK: OpBranch %[[BREAK_EPILOG]]
++; CHECK: %[[BREAK_EPILOG]] = OpLabel
++; CHECK-NOT: OpSelectionMerge
++; CHECK: OpFunctionEnd
++define i32 @breaks(i32 %value) {
++entry:
++  br label %sw.dispatch
++
++sw.dispatch:
++  %case0 = icmp eq i32 %value, 0
++  br i1 %case0, label %sw.bb0, label %sw.next0
++
++sw.bb0:
++  br label %sw.epilog
++
++sw.next0:
++  %case1 = icmp eq i32 %value, 1
++  br i1 %case1, label %sw.bb1, label %sw.next1
++
++sw.bb1:
++  br label %sw.epilog
++
++sw.next1:
++  %not.case0 = icmp ne i32 %value, 0
++  %not.case1 = icmp ne i32 %value, 1
++  %take.default = and i1 %not.case0, %not.case1
++  br i1 %take.default, label %sw.default, label %sw.cleanup
++
++sw.default:
++  br label %sw.epilog
++
++sw.cleanup:
++  br label %sw.epilog
++
++sw.epilog:
++  %result = phi i32 [ 1, %sw.bb0 ], [ 2, %sw.bb1 ],
++                    [ 4, %sw.default ], [ 0, %sw.cleanup ]
++  ret i32 %result
++}
++
++; CHECK: %[[MIXED]] = OpFunction
++; CHECK-COUNT-4: OpSelectionMerge
++; CHECK: OpFunctionEnd
++define i32 @mixed(i32 %value) {
++entry:
++  br label %sw.dispatch
++
++sw.dispatch:
++  %case0 = icmp eq i32 %value, 0
++  br i1 %case0, label %sw.bb0, label %sw.next0
++
++sw.bb0:
++  br label %sw.next0
++
++sw.next0:
++  %fellthrough0 = phi i1 [ true, %sw.bb0 ], [ false, %sw.dispatch ]
++  %case1 = icmp eq i32 %value, 1
++  %take1 = or i1 %fellthrough0, %case1
++  br i1 %take1, label %sw.bb1, label %sw.next1
++
++sw.bb1:
++  br label %sw.epilog
++
++sw.next1:
++  %case2 = icmp eq i32 %value, 2
++  br i1 %case2, label %sw.bb2, label %sw.next2
++
++sw.bb2:
++  br label %sw.next2
++
++sw.next2:
++  %fellthrough2 = phi i1 [ true, %sw.bb2 ], [ false, %sw.next1 ]
++  %not.case0 = icmp ne i32 %value, 0
++  %not.case1 = icmp ne i32 %value, 1
++  %not.case2 = icmp ne i32 %value, 2
++  %not.case01 = and i1 %not.case0, %not.case1
++  %take.default = and i1 %not.case01, %not.case2
++  %take3 = or i1 %fellthrough2, %take.default
++  br i1 %take3, label %sw.default, label %sw.cleanup
++
++sw.default:
++  br label %sw.epilog
++
++sw.cleanup:
++  br label %sw.epilog
++
++sw.epilog:
++  %result = phi i32 [ 3, %sw.bb1 ], [ 12, %sw.default ],
++                    [ 0, %sw.cleanup ]
++  ret i32 %result
++}
+diff --git a/llvm/test/CodeGen/SPIRV/structurizer/cf.for.short-circuited-cond.ll b/llvm/test/CodeGen/SPIRV/structurizer/cf.for.short-circuited-cond.ll
+--- a/llvm/test/CodeGen/SPIRV/structurizer/cf.for.short-circuited-cond.ll
++++ b/llvm/test/CodeGen/SPIRV/structurizer/cf.for.short-circuited-cond.ll
+@@ -86,7 +86,9 @@
+ 
+             ; CHECK:        %[[#bb113]] = OpLabel
+             ; CHECK:                      OpSelectionMerge %[[#bb116:]] None
+-            ; CHECK:                      OpBranchConditional %[[#]] %[[#bb117:]] %[[#bb116]]
++            ; CHECK:                      OpBranchConditional %[[#]] %[[#bb117:]] %[[#unreachable:]]
++              ; CHECK:   %[[#unreachable]] = OpLabel
++              ; CHECK-NEXT:                OpUnreachable
+               ; CHECK:        %[[#bb117]] = OpLabel
+               ; CHECK:                      OpSelectionMerge %[[#bb118:]] None
+               ; CHECK:                      OpBranchConditional %[[#]] %[[#bb119:]] %[[#bb120:]]
+@@ -107,16 +109,8 @@
+                   ; CHECK:        %[[#bb129]] = OpLabel
+                   ; CHECK:                      OpBranch %[[#bb116]]
+                   ; CHECK:        %[[#bb116]] = OpLabel
+-                  ; CHECK:                      OpBranchConditional %[[#]] %[[#bb112]] %[[#bb133:]]
+-                    ; CHECK:        %[[#bb133]] = OpLabel
+-                    ; CHECK:                      OpBranch %[[#bb112]]
++                  ; CHECK:                      OpBranch %[[#bb112]]
+                     ; CHECK:        %[[#bb112]] = OpLabel
+-                    ; CHECK:                      OpSelectionMerge %[[#bb136:]] None
+-                    ; CHECK:                      OpBranchConditional %[[#]] %[[#bb136]] %[[#bb137:]]
+-                    ; CHECK:        %[[#bb137]] = OpLabel
+-                    ; CHECK-NEXT:                 OpUnreachable
+-
+-                    ; CHECK:        %[[#bb136]] = OpLabel
+                     ; CHECK:                      OpBranchConditional %[[#]] %[[#bb138:]] %[[#bb109]]
+                       ; CHECK:        %[[#bb109]] = OpLabel
+                       ; CHECK:                      OpBranch %[[#bb139:]]
+@@ -423,5 +417,3 @@
+ !0 = !{i32 1, !"wchar_size", i32 4}
+ !1 = !{i32 4, !"dx.disable_optimizations", i32 1}
+ !2 = !{i32 7, !"frame-pointer", i32 2}
+-
+-
+diff --git a/llvm/test/CodeGen/SPIRV/structurizer/cf.while.short-circuited-cond.ll b/llvm/test/CodeGen/SPIRV/structurizer/cf.while.short-circuited-cond.ll
+--- a/llvm/test/CodeGen/SPIRV/structurizer/cf.while.short-circuited-cond.ll
++++ b/llvm/test/CodeGen/SPIRV/structurizer/cf.while.short-circuited-cond.ll
+@@ -62,7 +62,9 @@
+ ; CHECK:                  OpBranch %[[#bb106]]
+ ; CHECK:    %[[#bb107]] = OpLabel
+ ; CHECK:                  OpSelectionMerge %[[#bb109:]] None
+-; CHECK:                  OpBranchConditional %[[#]] %[[#bb110:]] %[[#bb109]]
++; CHECK:                  OpBranchConditional %[[#]] %[[#bb110:]] %[[#unreachable:]]
++; CHECK:   %[[#unreachable]] = OpLabel
++; CHECK-NEXT:              OpUnreachable
+ ; CHECK:    %[[#bb110]] = OpLabel
+ ; CHECK:                  OpSelectionMerge %[[#bb111:]] None
+ ; CHECK:                  OpBranchConditional %[[#]] %[[#bb112:]] %[[#bb113:]]
+@@ -82,14 +84,8 @@
+ ; CHECK:    %[[#bb117]] = OpLabel
+ ; CHECK:                  OpBranch %[[#bb109]]
+ ; CHECK:    %[[#bb109]] = OpLabel
+-; CHECK:                  OpBranchConditional %[[#]] %[[#bb106]] %[[#bb118:]]
+-; CHECK:    %[[#bb118]] = OpLabel
+ ; CHECK:                  OpBranch %[[#bb106]]
+ ; CHECK:    %[[#bb106]] = OpLabel
+-; CHECK:                  OpSelectionMerge %[[#bb119:]] None
+-; CHECK:                  OpBranchConditional %[[#]] %[[#bb119]] %[[#bb120:]]
+-; CHECK:    %[[#bb120]] = OpLabel
+-; CHECK:    %[[#bb119]] = OpLabel
+ ; CHECK:                  OpBranchConditional %[[#]] %[[#bb104]] %[[#bb103]]
+ ; CHECK:    %[[#bb103]] = OpLabel
+ ; CHECK:                  OpBranch %[[#bb121:]]
+@@ -303,4 +299,3 @@
+ !1 = !{i32 4, !"dx.disable_optimizations", i32 1}
+ !2 = !{i32 7, !"frame-pointer", i32 2}
+ 
+-
