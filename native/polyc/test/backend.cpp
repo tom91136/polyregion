@@ -4855,6 +4855,208 @@ TEST_CASE("metal source does not emit zero-size empty marker members", "[backend
   CHECK(source ^ contains_slice("uint8_t tail;"));
 }
 
+TEST_CASE("metal source drops zero-length array members and keeps the host layout", "[backend][metal]") {
+  polyregion::compiler::initialise();
+
+  const auto slotSym = Sym({"Slot"});
+  const auto slotsSym = Sym({"Slots"});
+  const auto tailSym = Sym({"Tail"});
+  const auto middleSym = Sym({"Middle"});
+  const auto gridSym = Sym({"Grid"});
+  const auto choiceSym = Sym({"Choice"});
+  const auto holderSym = Sym({"Holder"});
+  const auto allZeroSym = Sym({"AllZero"});
+  const auto shiftedSym = Sym({"Shifted"});
+  const auto slot = Type::Struct(slotSym, {}).widen();
+  const StructDef slotDef(slotSym, {}, {Named("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()))}, {}, false);
+  const StructDef slotsDef(slotsSym, {},
+                           {
+                               Named("tail", Type::IntS32()),
+                               Named("slot", Type::Arr(slot, 2, TypeSpace::Private())),
+                               Named("empty", Type::Arr(slot, 0, TypeSpace::Private())),
+                           },
+                           {}, false);
+  const StructDef tailDef(tailSym, {},
+                          {
+                              Named("tail", Type::IntS32()),
+                              Named("empty", Type::Arr(Type::IntS64(), 0, TypeSpace::Private())),
+                          },
+                          {}, false);
+  const StructDef middleDef(middleSym, {},
+                            {
+                                Named("head", Type::IntS32()),
+                                Named("empty", Type::Arr(Type::IntS64(), 0, TypeSpace::Private())),
+                                Named("next", Type::IntS32()),
+                            },
+                            {}, false);
+  const StructDef gridDef(gridSym, {},
+                          {
+                              Named("head", Type::IntS32()),
+                              Named("grid", Type::Arr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), 3, TypeSpace::Private())),
+                          },
+                          {}, false);
+  const StructDef choiceDef(choiceSym, {},
+                            {
+                                Named("tag", Type::IntS32()),
+                                Named("empty", Type::Arr(slot, 0, TypeSpace::Private())),
+                            },
+                            {}, true);
+  const StructDef holderDef(holderSym, {}, {Named("slots", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Global()))}, {}, false);
+  const StructDef allZeroDef(allZeroSym, {}, {Named("x", Type::Arr(Type::IntS64(), 0, TypeSpace::Private()))}, {}, false);
+  const StructDef shiftedDef(shiftedSym, {},
+                             {
+                                 Named("a", Type::IntS32()),
+                                 Named("x", Type::Struct(allZeroSym, {})),
+                                 Named("b", Type::IntS32()),
+                             },
+                             {}, false);
+  const Named local("local", Type::Arr(Type::IntS32(), 0, TypeSpace::Private()));
+  const Named slots("slots", Type::Struct(slotsSym, {}));
+  const Named emptyRef("emptyRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named emptySize("emptySize", Type::IntU64());
+  const Named holder("holder", Type::Struct(holderSym, {}));
+  const Named nestedRef("nestedRef", Type::Ptr(slot, TypeSpace::Global()));
+  const Named gridLocal("gridLocal", Type::Struct(gridSym, {}));
+  const Named gridElem("gridElem", Type::Ptr(Type::IntS64(), TypeSpace::Private()));
+  const Named tg("tg", Type::Arr(Type::Struct(slotsSym, {}), 2, TypeSpace::Local()));
+  const Named tgRef("tgRef", Type::Ptr(slot, TypeSpace::Local()));
+  const Named slotsPtrA("slotsPtrA", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Private()));
+  const Named derefRef("derefRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named slotsPtrB("slotsPtrB", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Private()));
+  const Named implicitRef("implicitRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named emptyStructSize("emptyStructSize", Type::IntU64());
+  const Named shiftedLocal("shiftedLocal", Type::Struct(shiftedSym, {}));
+  const Named shiftedPtr("shiftedPtr", Type::Ptr(Type::Struct(allZeroSym, {}), TypeSpace::Private()));
+  const Function entry = mkFn(
+      "kernel", {}, Type::Unit0(),
+      {
+          Var(local, Expr::Alias(Term::Poison(local.tpe).widen()).widen(), true).widen(),
+          Var(slots, Expr::Alias(Term::Poison(slots.tpe).widen()).widen(), true).widen(),
+          Var(emptyRef,
+              Expr::RefTo(Term::Select(slots, {PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {}, slot,
+                          TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(emptySize, Expr::SizeOf(Type::Arr(slot, 0, TypeSpace::Private())).widen(), true).widen(),
+          Var(holder, Expr::Alias(Term::Poison(holder.tpe).widen()).widen(), true).widen(),
+          Var(nestedRef,
+              Expr::RefTo(Term::Select(holder, {PathStep::Field("slots"), PathStep::Index(0), PathStep::Field("empty")},
+                                       Type::Arr(slot, 0, TypeSpace::Private()))
+                              .widen(),
+                          {}, slot, TypeSpace::Global(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(gridLocal, Expr::Alias(Term::Poison(gridLocal.tpe).widen()).widen(), true).widen(),
+          Var(gridElem,
+              Expr::RefTo(
+                  Term::Select(gridLocal, {PathStep::Field("grid"), PathStep::Index(1), PathStep::Index(0)}, Type::IntS64()).widen(), {},
+                  Type::IntS64(), TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(tg, std::optional<Expr::Any>{}, true).widen(),
+          Var(tgRef,
+              Expr::RefTo(
+                  Term::Select(tg, {PathStep::Index(0), PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {},
+                  slot, TypeSpace::Local(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(slotsPtrA,
+              Expr::RefTo(Term::Select(slots, {}, slots.tpe).widen(), {}, slots.tpe, TypeSpace::Private(), Region::Opaque()).widen(), false)
+              .widen(),
+          Var(derefRef,
+              Expr::RefTo(
+                  Term::Select(slotsPtrA, {PathStep::Deref(), PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(),
+                  {}, slot, TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(slotsPtrB,
+              Expr::RefTo(Term::Select(slots, {}, slots.tpe).widen(), {}, slots.tpe, TypeSpace::Private(), Region::Opaque()).widen(), false)
+              .widen(),
+          Var(implicitRef,
+              Expr::RefTo(Term::Select(slotsPtrB, {PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {}, slot,
+                          TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(emptyStructSize, Expr::SizeOf(Type::Struct(allZeroSym, {})).widen(), true).widen(),
+          Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+      },
+      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  polyregion::compiler::Options opts{Target::Source_C_Metal1_0, ""};
+  opts.pipelineSpec = "FullOpt(level=0)";
+  const auto c = polyregion::compiler::compile(
+      Program(entry, {}, {slotDef, slotsDef, tailDef, middleDef, gridDef, choiceDef, holderDef, allZeroDef, shiftedDef},
+              PassPhase::Initial(), {}),
+      opts, OptLevel::O0);
+  INFO(repr(c));
+  REQUIRE(c.binary != std::nullopt);
+  const std::string source(reinterpret_cast<const char *>(c.binary->data()), c.binary->size());
+  CHECK(source ^ contains_slice("struct Slots {\n  int32_t tail;\n  Slot slot[2];\n};"));
+  CHECK(source ^ contains_slice("struct Tail {\n  int32_t tail;\n} __attribute__((aligned(8)));"));
+  CHECK(source
+        ^ contains_slice(
+            "struct Middle {\n  int32_t head;\n  uint8_t _polyregion_layout_pad_0[4];\n  int32_t next;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("struct Grid {\n  int32_t head;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("union Choice {\n  int32_t tag;\n} __attribute__((aligned(8)));"));
+  CHECK_FALSE(source ^ contains_slice("empty[0]"));
+  CHECK_FALSE(source ^ contains_slice("grid[3][0]"));
+  CHECK(source ^ contains_slice("int32_t _v0[1];"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &(_v1) + 24))"));
+  CHECK(source ^ contains_slice("uint64_t _v3 = 0ul;"));
+  CHECK(source ^ contains_slice("(*(device Slot (*)[1]) ((device uint8_t*) &(_v4.slots[0]) + 24))"));
+  CHECK(source ^ contains_slice("(*(thread int64_t*) ((thread uint8_t*) &(_v6) + 8))"));
+  CHECK(source ^ contains_slice("(*(threadgroup Slot (*)[1]) ((threadgroup uint8_t*) &(_v8[0]) + 24))"));
+  CHECK(source ^ contains_slice("struct AllZero {\n\n} __attribute__((aligned(8)));"));
+  CHECK(source
+        ^ contains_slice(
+            "struct Shifted {\n  int32_t a;\n  uint8_t _polyregion_layout_pad_0[4];\n  int32_t b;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &((*_va)) + 24))"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &((*_vc)) + 24))"));
+  CHECK(source ^ contains_slice("uint64_t _ve = 0ul;"));
+
+  const Function badEntry =
+      mkFn("kernel", {}, Type::Unit0(),
+           {
+               Var(shiftedLocal, Expr::Alias(Term::Poison(shiftedLocal.tpe).widen()).widen(), true).widen(),
+               Var(shiftedPtr,
+                   Expr::RefTo(Term::Select(shiftedLocal, {PathStep::Field("x")}, Type::Struct(allZeroSym, {})).widen(), {},
+                               Type::Struct(allZeroSym, {}), TypeSpace::Private(), Region::Opaque())
+                       .widen(),
+                   false)
+                   .widen(),
+               Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+           },
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  REQUIRE_THROWS_WITH(
+      polyregion::compiler::compile(Program(badEntry, {}, {allZeroDef, shiftedDef}, PassPhase::Initial(), {}), opts, OptLevel::O0),
+      Catch::Matchers::ContainsSubstring("zero-size member x"));
+
+  const Named gridBad("gridBad", Type::Ptr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), TypeSpace::Private()));
+  const Function badIndexEntry =
+      mkFn("kernel", {}, Type::Unit0(),
+           {
+               Var(gridLocal, Expr::Alias(Term::Poison(gridLocal.tpe).widen()).widen(), true).widen(),
+               Var(gridBad,
+                   Expr::RefTo(Term::Select(gridLocal, {PathStep::Field("grid")},
+                                            Type::Arr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), 3, TypeSpace::Private()))
+                                   .widen(),
+                               Term::IntS32Const(1).widen(), Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), TypeSpace::Private(),
+                               Region::Opaque())
+                       .widen(),
+                   false)
+                   .widen(),
+               Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+           },
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  REQUIRE_THROWS_WITH(polyregion::compiler::compile(Program(badIndexEntry, {}, {gridDef}, PassPhase::Initial(), {}), opts, OptLevel::O0),
+                      Catch::Matchers::ContainsSubstring("zero-size member grid"));
+}
+
 TEST_CASE("metal source canonicalises empty true branches", "[backend]") {
   polyregion::compiler::initialise();
 

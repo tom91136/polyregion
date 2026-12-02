@@ -55,6 +55,24 @@ private:
   std::string mkTpe(const Type::Any &tpe);
   std::string mkArrayDecl(const Type::Any &element, const TypeSpace::Any &space, const std::string &name, const std::string &extent);
   std::string mkDecl(const Type::Any &tpe, const std::string &name);
+  struct TypeSizeAlign {
+    int64_t size;
+    int64_t align;
+  };
+  struct LayoutMember {
+    std::string name;
+    Type::Any tpe;
+    int64_t offset;
+  };
+  struct Layout {
+    int64_t size;
+    int64_t align;
+    std::vector<LayoutMember> members;
+  };
+  TypeSizeAlign sizeAlignOf(const Type::Any &tpe, size_t depth) const;
+  Layout layoutOf(const std::vector<std::pair<std::string, Type::Any>> &members, bool isUnion, size_t depth) const;
+  int64_t memberOffset(const Type::Any &owner, const std::string &fieldName) const;
+  std::string declaredExtent(int32_t extent) const;
   std::optional<std::string> mkArrayAliasDecl(const Type::Any &tpe, const Term::Any &source, const std::string &name);
   std::string reinterpretScalar(const std::string &value, const Type::Any &from, const Type::Any &to);
   std::string mkTerm(const Term::Any &term);

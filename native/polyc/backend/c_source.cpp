@@ -1,6 +1,7 @@
 
 #include "c_source.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -27,6 +28,8 @@ using namespace polyregion;
 
 namespace {
 constexpr auto TidParameter = "__tid";
+
+int64_t alignTo(const int64_t value, const int64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
 
 // XXX inf/nan have no numeric spelling; a finite integral-reading value gets a `.0` to stay floating-point
 std::string cFloatLiteral(double v, const std::string &suffix) {
@@ -247,7 +250,7 @@ std::string backend::CSource::mkTpe(const Type::Any &tpe) {
                                // a pointer to an array needs the `c(*)[n]` form; `c[n]*` is not valid C
                                if (auto arr = x.comp.template get<Type::Arr>(); arr) {
                                  const std::string pfx = dialect == Dialect::MSL1_0 ? std::string(mslPtrPrefix(x.space)) + " " : "";
-                                 return fmt::format("{}{} (*)[{}]", pfx, mkTpe(arr->comp), arr->length);
+                                 return fmt::format("{}{} (*)[{}]", pfx, mkTpe(arr->comp), declaredExtent(arr->length));
                                }
                                if (dialect == Dialect::MSL1_0) {
                                  // each level qualified at its own `*` (`device T * device *`), else the outer `*` is unqualified
@@ -255,8 +258,8 @@ std::string backend::CSource::mkTpe(const Type::Any &tpe) {
                                  return fmt::format("{} {}*", mslPtrPrefix(x.space), mkTpe(x.comp));
                                }
                                return fmt::format("{}*", mkTpe(x.comp));
-                             },                                                                                  //
-                             [&](const Type::Arr &x) { return fmt::format("{}[{}]", mkTpe(x.comp), x.length); }, //
+                             },                                                                                                  //
+                             [&](const Type::Arr &x) { return fmt::format("{}[{}]", mkTpe(x.comp), declaredExtent(x.length)); }, //
                              [&](const Type::Var &x) -> std::string { throw std::logic_error("Type::Var should be erased"); },
                              [&](const Type::Exec &x) -> std::string { throw std::logic_error("Type::Exec should be erased"); },
                              [&](const Type::FnRef &) { return "uint8_t"s; });
@@ -292,14 +295,14 @@ std::string backend::CSource::mkTpe(const Type::Any &tpe) {
                                if (x.comp.template is<Type::Nothing>()) return fmt::format("{}char*", prefix);
                                // a pointer to an array needs the `c(*)[n]` form; `c[n]*` is not valid C
                                if (auto arr = x.comp.template get<Type::Arr>(); arr)
-                                 return fmt::format("{}{} (*)[{}]", prefix, mkTpe(arr->comp), arr->length);
+                                 return fmt::format("{}{} (*)[{}]", prefix, mkTpe(arr->comp), declaredExtent(arr->length));
                                // each pointer level carries its own space at its own `*`: `global T * global *`
                                // not `global global T**` (the latter leaves the outer `*` private, breaking an arena cast)
                                if (x.comp.template is<Type::Ptr>()) return fmt::format("{} {}*", mkTpe(x.comp), prefix);
                                return fmt::format("{}{}*", prefix, mkTpe(x.comp));
                              }, //
                              // an array carries no own address-space qualifier; it lives in its container's space
-                             [&](const Type::Arr &x) { return fmt::format("{}[{}]", mkTpe(x.comp), x.length); }, //
+                             [&](const Type::Arr &x) { return fmt::format("{}[{}]", mkTpe(x.comp), declaredExtent(x.length)); }, //
                              [&](const Type::Var &x) -> std::string { throw std::logic_error("Type::Var should be erased"); },
                              [&](const Type::Exec &x) -> std::string { throw std::logic_error("Type::Exec should be erased"); },
                              [&](const Type::FnRef &) { return "uchar"s; });
@@ -314,12 +317,77 @@ std::string backend::CSource::mslPtrSpace(const Term::Any &ptr) {
       [](const TypeSpace::Local &) { return "threadgroup"s; }, [](const TypeSpace::Private &) { return "thread"s; });
 }
 
+std::string backend::CSource::declaredExtent(const int32_t extent) const {
+  return std::to_string(dialect == Dialect::MSL1_0 && extent == 0 ? 1 : extent);
+}
+
+backend::CSource::Layout backend::CSource::layoutOf(const std::vector<std::pair<std::string, Type::Any>> &members, const bool isUnion,
+                                                    const size_t depth) const {
+  Layout layout{.size = 0, .align = 1, .members = {}};
+  for (const auto &[name, tpe] : members) {
+    const auto sizeAlign = sizeAlignOf(tpe, depth + 1);
+    layout.align = std::max(layout.align, sizeAlign.align);
+    if (!isUnion) layout.size = alignTo(layout.size, sizeAlign.align);
+    layout.members.push_back({name, tpe, layout.size});
+    layout.size = isUnion ? std::max(layout.size, sizeAlign.size) : layout.size + sizeAlign.size;
+  }
+  layout.size = alignTo(layout.size, layout.align);
+  return layout;
+}
+
+backend::CSource::TypeSizeAlign backend::CSource::sizeAlignOf(const Type::Any &tpe, const size_t depth) const {
+  if (depth > 32) throw BackendException("recursive by-value struct layout");
+  return tpe.match_total([](const Type::Float16 &) { return TypeSizeAlign{2, 2}; }, //
+                         [](const Type::Float32 &) { return TypeSizeAlign{4, 4}; }, //
+                         [](const Type::Float64 &) { return TypeSizeAlign{8, 8}; }, //
+
+                         [](const Type::IntU8 &) { return TypeSizeAlign{1, 1}; },   //
+                         [](const Type::IntU16 &) { return TypeSizeAlign{2, 2}; },  //
+                         [](const Type::IntU32 &) { return TypeSizeAlign{4, 4}; },  //
+                         [](const Type::IntU64 &) { return TypeSizeAlign{8, 8}; },  //
+                         [](const Type::IntS8 &) { return TypeSizeAlign{1, 1}; },   //
+                         [](const Type::IntS16 &) { return TypeSizeAlign{2, 2}; },  //
+                         [](const Type::IntS32 &) { return TypeSizeAlign{4, 4}; },  //
+                         [](const Type::IntS64 &) { return TypeSizeAlign{8, 8}; },  //
+                         [](const Type::Bool1 &) { return TypeSizeAlign{1, 1}; },   //
+                         [](const Type::FnRef &) { return TypeSizeAlign{1, 1}; },   //
+                         [](const Type::Nothing &) { return TypeSizeAlign{0, 1}; }, //
+                         [](const Type::Unit0 &) { return TypeSizeAlign{0, 1}; },   //
+                         [](const Type::Ptr &) { return TypeSizeAlign{8, 8}; },     //
+
+                         [&](const Type::Arr &x) {
+                           const auto element = sizeAlignOf(x.comp, depth + 1);
+                           return TypeSizeAlign{x.length == 0 ? 0 : static_cast<int64_t>(x.length) * element.size, element.align};
+                         },
+                         [&](const Type::Struct &x) {
+                           const auto name = fqcn(x.name);
+                           const auto members = structDefsByName.find(name);
+                           if (members == structDefsByName.end()) throw BackendException("layout of undeclared struct " + repr(x.name));
+                           const auto layout = layoutOf(members->second, unionDefNames ^ contains(name), depth);
+                           return TypeSizeAlign{layout.size, layout.align};
+                         },
+                         [](const Type::Var &) -> TypeSizeAlign { throw std::logic_error("Type::Var should be erased"); },
+                         [](const Type::Exec &) -> TypeSizeAlign { throw std::logic_error("Type::Exec should be erased"); });
+}
+
+int64_t backend::CSource::memberOffset(const Type::Any &owner, const std::string &fieldName) const {
+  const auto structure = owner.template get<Type::Struct>();
+  if (!structure) throw BackendException("field offset of non-struct type " + repr(owner));
+  const auto name = fqcn(structure->name);
+  const auto members = structDefsByName.find(name);
+  if (members == structDefsByName.end()) throw BackendException("field offset of undeclared struct " + repr(structure->name));
+  const auto layout = layoutOf(members->second, unionDefNames ^ contains(name), 0);
+  const auto member = layout.members ^ find([&](const auto &m) { return m.name == fieldName; });
+  if (!member) throw BackendException("field " + fieldName + " not found on struct " + repr(structure->name));
+  return member->offset;
+}
+
 std::string backend::CSource::mkArrayDecl(const Type::Any &element, const TypeSpace::Any &space, const std::string &name,
                                           const std::string &extent) {
   std::string dims = fmt::format("[{}]", extent);
   Type::Any base = element;
   while (auto a = base.template get<Type::Arr>()) {
-    dims += fmt::format("[{}]", a->length);
+    dims += fmt::format("[{}]", declaredExtent(a->length));
     base = a->comp;
   }
   const auto *const q = [&] {
@@ -331,13 +399,13 @@ std::string backend::CSource::mkArrayDecl(const Type::Any &element, const TypeSp
 
 // a C declarator places array extents AFTER the identifier (`T n[N][M]`), unlike mkTpe
 std::string backend::CSource::mkDecl(const Type::Any &tpe, const std::string &name) {
-  if (const auto a = tpe.template get<Type::Arr>()) return mkArrayDecl(a->comp, a->space, name, std::to_string(a->length));
+  if (const auto a = tpe.template get<Type::Arr>()) return mkArrayDecl(a->comp, a->space, name, declaredExtent(a->length));
   if (auto p = tpe.template get<Type::Ptr>(); p && p->comp.template is<Type::Arr>()) {
     // pointer-to-array `T (*name)[d1][d2]` keeps all pointee extents so `&base[0][idx]` strides by sub-array
     std::string dims;
     Type::Any base = p->comp;
     while (auto a = base.template get<Type::Arr>()) {
-      dims += fmt::format("[{}]", a->length);
+      dims += fmt::format("[{}]", declaredExtent(a->length));
       base = a->comp;
     }
     const auto q = p->space.match_total([&](TypeSpace::Global) { return dialect == Dialect::MSL1_0 ? "device "s : "global "s; },    //
@@ -400,66 +468,123 @@ std::string backend::CSource::mkMslOpaque(const Term::Any &term) {
 }
 
 std::string backend::CSource::mkTerm(const Term::Any &term) {
-  return term.match_total([](const Term::Float16Const &x) { return cFloatLiteral(x.value, ""); },  //
-                          [](const Term::Float32Const &x) { return cFloatLiteral(x.value, "f"); }, //
-                          [](const Term::Float64Const &x) { return cFloatLiteral(x.value, ""); },  //
+  return term.match_total(
+      [](const Term::Float16Const &x) { return cFloatLiteral(x.value, ""); },  //
+      [](const Term::Float32Const &x) { return cFloatLiteral(x.value, "f"); }, //
+      [](const Term::Float64Const &x) { return cFloatLiteral(x.value, ""); },  //
 
-                          [](const Term::IntU8Const &x) { return fmt::format("{}", x.value); },                           //
-                          [](const Term::IntU16Const &x) { return fmt::format("{}", x.value); },                          //
-                          [](const Term::IntU32Const &x) { return fmt::format("{}u", static_cast<uint32_t>(x.value)); },  //
-                          [](const Term::IntU64Const &x) { return fmt::format("{}ul", static_cast<uint64_t>(x.value)); }, //
+      [](const Term::IntU8Const &x) { return fmt::format("{}", x.value); },                           //
+      [](const Term::IntU16Const &x) { return fmt::format("{}", x.value); },                          //
+      [](const Term::IntU32Const &x) { return fmt::format("{}u", static_cast<uint32_t>(x.value)); },  //
+      [](const Term::IntU64Const &x) { return fmt::format("{}ul", static_cast<uint64_t>(x.value)); }, //
 
-                          [](const Term::IntS8Const &x) { return fmt::format("{}", x.value); },    //
-                          [](const Term::IntS16Const &x) { return fmt::format("{}", x.value); },   //
-                          [](const Term::IntS32Const &x) { return cSignedLiteral(x.value, ""); },  //
-                          [](const Term::IntS64Const &x) { return cSignedLiteral(x.value, "l"); }, //
+      [](const Term::IntS8Const &x) { return fmt::format("{}", x.value); },    //
+      [](const Term::IntS16Const &x) { return fmt::format("{}", x.value); },   //
+      [](const Term::IntS32Const &x) { return cSignedLiteral(x.value, ""); },  //
+      [](const Term::IntS64Const &x) { return cSignedLiteral(x.value, "l"); }, //
 
-                          [](const Term::Unit0Const &) { return "/*void*/"s; },                   //
-                          [](const Term::Bool1Const &x) { return x.value ? "true"s : "false"s; }, //
-                          [](const Term::NullPtrConst &) { return "0"s; },                        //
-                          [&](const Term::Poison &x) {
-                            // `0` not `NULL`: comgr doesn't predefine NULL for AMD kernel sources (non-ptr poison still casts)
-                            if (x.tpe.is<Type::Ptr>()) return fmt::format("(0 /*{}*/)", repr(x.tpe));
-                            return fmt::format("(({})0 /*poison {}*/)", mkTpe(x.tpe), repr(x.tpe));
-                          },                                                                              //
-                          [&](const Term::Defer &x) { return fmt::format("(({}){{0}})", mkTpe(x.tpe)); }, //
-                          [&](const Term::StringConst &x) {
-                            // an inline OpenCL literal has no addressable storage so it must be referenced by name
-                            return stringConstNames ^ get_or_default(x.value, fmt::format("\"{}\"", escapeCString(x.value)));
-                          }, //
-                          [&](const Term::Select &x) {
-                            std::string acc = localName(x.root.symbol);
-                            // the AST omits the implicit deref of a Field through a pointer; insert `(*...)` here
-                            Type::Any current = x.root.tpe;
-                            for (const auto &step : x.steps) {
-                              step.match_total(
-                                  [&](const PathStep::Field &f) {
-                                    if (f.name == conventions::CellSlotField) return;
-                                    if (auto p = current.template get<Type::Ptr>()) {
-                                      acc = "(*" + acc + ")";
-                                      current = p->comp;
-                                    }
-                                    acc += ".";
-                                    acc += f.name;
-                                    current = resolveFieldType(current, f.name);
-                                  },
-                                  [&](const PathStep::Deref &) {
-                                    acc = "(*" + acc + ")";
-                                    if (auto p = current.template get<Type::Ptr>()) current = p->comp;
-                                  },
-                                  [&](const PathStep::Index &i) {
-                                    acc += "[" + std::to_string(i.idx) + "]";
-                                    if (auto p = current.template get<Type::Ptr>()) current = p->comp;
-                                    else if (auto a = current.template get<Type::Arr>()) current = a->comp;
-                                  },
-                                  [&](const PathStep::IndexDyn &i) {
-                                    acc += "[" + mkTerm(i.idx) + "]";
-                                    if (auto p = current.template get<Type::Ptr>()) current = p->comp;
-                                    else if (auto a = current.template get<Type::Arr>()) current = a->comp;
-                                  });
-                            }
-                            return acc;
-                          });
+      [](const Term::Unit0Const &) { return "/*void*/"s; },                   //
+      [](const Term::Bool1Const &x) { return x.value ? "true"s : "false"s; }, //
+      [](const Term::NullPtrConst &) { return "0"s; },                        //
+      [&](const Term::Poison &x) {
+        // `0` not `NULL`: comgr doesn't predefine NULL for AMD kernel sources (non-ptr poison still casts)
+        if (x.tpe.is<Type::Ptr>()) return fmt::format("(0 /*{}*/)", repr(x.tpe));
+        return fmt::format("(({})0 /*poison {}*/)", mkTpe(x.tpe), repr(x.tpe));
+      },                                                                              //
+      [&](const Term::Defer &x) { return fmt::format("(({}){{0}})", mkTpe(x.tpe)); }, //
+      [&](const Term::StringConst &x) {
+        // an inline OpenCL literal has no addressable storage so it must be referenced by name
+        return stringConstNames ^ get_or_default(x.value, fmt::format("\"{}\"", escapeCString(x.value)));
+      }, //
+      [&](const Term::Select &x) {
+        std::string acc = localName(x.root.symbol);
+        // the AST omits the implicit deref of a Field through a pointer; insert `(*...)` here
+        Type::Any current = x.root.tpe;
+        TypeSpace::Any space = TypeSpace::Private();
+        if (auto p = current.template get<Type::Ptr>()) space = p->space;
+        else if (auto a = current.template get<Type::Arr>()) space = a->space;
+        for (size_t stepIndex = 0; stepIndex < x.steps.size(); ++stepIndex) {
+          const auto &step = x.steps[stepIndex];
+          step.match_total(
+              [&](const PathStep::Field &f) {
+                if (f.name == conventions::CellSlotField) return;
+                if (auto p = current.template get<Type::Ptr>()) {
+                  acc = "(*" + acc + ")";
+                  space = p->space;
+                  current = p->comp;
+                }
+                const auto fieldTpe = resolveFieldType(current, f.name);
+                if (dialect == Dialect::MSL1_0 && sizeAlignOf(fieldTpe, 0).size == 0) {
+                  if (!fieldTpe.template is<Type::Arr>())
+                    throw BackendException(fmt::format("MSL cannot address zero-size member {} of {}", f.name, repr(current)));
+                  const auto prefix = space.match_total([](TypeSpace::Global) { return "device"s; },     //
+                                                        [](TypeSpace::Constant) { return "constant"s; }, //
+                                                        [](TypeSpace::Local) { return "threadgroup"s; }, //
+                                                        [](TypeSpace::Private) { return "thread"s; });
+                  auto offset = memberOffset(current, f.name);
+                  std::string offsetExpr = std::to_string(offset);
+                  Type::Any element = fieldTpe;
+                  while (auto array = element.template get<Type::Arr>()) {
+                    if (stepIndex + 1 >= x.steps.size()) break;
+                    const auto &next = x.steps[stepIndex + 1];
+                    const auto elementSize = sizeAlignOf(array->comp, 0).size;
+                    if (const auto idx = next.template get<PathStep::Index>(); idx) {
+                      const auto delta = static_cast<int64_t>(idx->idx) * elementSize;
+                      if (delta != 0) offsetExpr += " + " + std::to_string(delta);
+                    } else if (const auto idx = next.template get<PathStep::IndexDyn>(); idx) {
+                      if (elementSize != 0) offsetExpr += fmt::format(" + ({}) * {}", mkTerm(idx->idx), elementSize);
+                    } else break;
+                    element = array->comp;
+                    ++stepIndex;
+                  }
+                  if (element.template is<Type::Arr>()) {
+                    std::string dims;
+                    Type::Any base = element;
+                    while (auto a = base.template get<Type::Arr>()) {
+                      dims += fmt::format("[{}]", declaredExtent(a->length));
+                      base = a->comp;
+                    }
+                    acc = fmt::format("(*({} {} (*){}) (({} uint8_t*) &({}) + {}))", prefix, mkTpe(base), dims, prefix, acc, offsetExpr);
+                  } else {
+                    acc = fmt::format("(*({} {}*) (({} uint8_t*) &({}) + {}))", prefix, mkTpe(element), prefix, acc, offsetExpr);
+                  }
+                  current = element;
+                  return;
+                }
+                acc += ".";
+                acc += f.name;
+                current = fieldTpe;
+              },
+              [&](const PathStep::Deref &) {
+                acc = "(*" + acc + ")";
+                if (auto p = current.template get<Type::Ptr>()) {
+                  space = p->space;
+                  current = p->comp;
+                }
+              },
+              [&](const PathStep::Index &i) {
+                acc += "[" + std::to_string(i.idx) + "]";
+                if (auto p = current.template get<Type::Ptr>()) {
+                  space = p->space;
+                  current = p->comp;
+                } else if (auto a = current.template get<Type::Arr>()) {
+                  space = a->space;
+                  current = a->comp;
+                }
+              },
+              [&](const PathStep::IndexDyn &i) {
+                acc += "[" + mkTerm(i.idx) + "]";
+                if (auto p = current.template get<Type::Ptr>()) {
+                  space = p->space;
+                  current = p->comp;
+                } else if (auto a = current.template get<Type::Arr>()) {
+                  space = a->space;
+                  current = a->comp;
+                }
+              });
+        }
+        return acc;
+      });
 }
 
 std::string backend::CSource::workGroupCollective(const std::string &spec, const compiletime::GroupKind kind, const AtomicOp::Any &op,
@@ -864,6 +989,16 @@ std::string backend::CSource::mkExpr(const Expr::Any &expr) {
       }, //
       [&](const Expr::Index &x) { return fmt::format("{}[{}]", mkTerm(x.lhs), mkTerm(x.idx)); },
       [&](const Expr::RefTo &x) {
+        if (x.idx && dialect == Dialect::MSL1_0 && sizeAlignOf(x.comp, 0).size == 0) {
+          std::string member = repr(x.lhs);
+          if (const auto select = x.lhs.template get<Term::Select>(); select)
+            for (auto it = select->steps.rbegin(); it != select->steps.rend(); ++it)
+              if (const auto field = it->template get<PathStep::Field>(); field) {
+                member = field->name;
+                break;
+              }
+          throw BackendException(fmt::format("MSL cannot index zero-size member {} of type {}", member, mkTpe(x.comp)));
+        }
         // pointer-to-array: `&base[0][idx]` matches the mkDecl declarator; `&base[idx]` would stride by sub-array
         if (x.idx)
           if (auto pt = x.lhs.tpe().template get<Type::Ptr>(); pt && pt->comp.template is<Type::Arr>())
@@ -882,7 +1017,10 @@ std::string backend::CSource::mkExpr(const Expr::Any &expr) {
         return fmt::format("{}({})", callee, x.args ^ mk_string(", ", [&](const auto &arg) { return mkTerm(arg); }));
       },
       [&](const Expr::OffsetOf &x) { return fmt::format("__builtin_offsetof({}, {})", mkTpe(x.structTpe), x.field); },
-      [&](const Expr::SizeOf &x) { return fmt::format("sizeof({})", mkTpe(x.forTpe)); });
+      [&](const Expr::SizeOf &x) {
+        if (dialect == Dialect::MSL1_0 && sizeAlignOf(x.forTpe, 0).size == 0) return "0ul"s;
+        return fmt::format("sizeof({})", mkTpe(x.forTpe));
+      });
 }
 
 // C/OpenCL forbid whole-array assignment; copy element-wise (a nested loop per array level)
@@ -1219,6 +1357,37 @@ CompileResult backend::CSource::compileProgram(const Program &program_, const co
                   | map([&](const auto &def) { return fqcn(def.name); }) //
                   | to<Set>();
   auto renderStorageMember = [&](const Named &m) { return fmt::format("  {};", mkDecl(m.tpe, m.symbol)); };
+  const auto tagOf = [&](const Sym &name) { return dialect == Dialect::C11 ? fmt::format("polyregion_tag_{}", fqcn(name)) : fqcn(name); };
+  const auto renderStructDef = [&](const StructDef &def) {
+    std::vector<std::string> members;
+    std::string attribute;
+    if (dialect != Dialect::MSL1_0) {
+      members = def.members | map(renderStorageMember) | to_vector();
+    } else {
+      const auto layout = layoutOf(structDefsByName.find(fqcn(def.name))->second, def.isUnion, 0);
+      int64_t emitted = 0, emittedAlignment = 1;
+      size_t pads = 0;
+      for (const auto &member : layout.members) {
+        const auto sizeAlign = sizeAlignOf(member.tpe, 0);
+        const bool zeroSize = sizeAlign.size == 0;
+        if (def.isUnion) {
+          if (zeroSize) continue;
+          members.push_back(renderStorageMember(Named(member.name, member.tpe)));
+          emittedAlignment = std::max(emittedAlignment, sizeAlign.align);
+          continue;
+        }
+        if (zeroSize) continue;
+        if (member.offset > alignTo(emitted, sizeAlign.align))
+          members.push_back(fmt::format("  uint8_t _polyregion_layout_pad_{}[{}];", pads++, member.offset - emitted));
+        members.push_back(renderStorageMember(Named(member.name, member.tpe)));
+        emitted = member.offset + sizeAlign.size;
+        emittedAlignment = std::max(emittedAlignment, sizeAlign.align);
+      }
+      if (layout.align > emittedAlignment) attribute = fmt::format(" __attribute__((aligned({})))", layout.align);
+    }
+    return fmt::format("{} {} {}{};\n", def.isUnion ? "union" : "struct", tagOf(def.name),
+                       members | mk_string("{\n", "\n", "\n}", [](const std::string &line) { return line; }), attribute);
+  };
 
   // only by-value members create a definition-order dependency; pointer members resolve via the forward decl
   auto structsAndDeps = program.defs | map([&](const auto &def) {
@@ -1246,7 +1415,6 @@ CompileResult backend::CSource::compileProgram(const Program &program_, const co
           : std::vector<std::string>{};
 #undef POLYREGION_C_HOST_TABLE_FIELD
   // forward-declare every struct so pointer members (including cyclic ones) resolve
-  const auto tagOf = [&](const Sym &name) { return dialect == Dialect::C11 ? fmt::format("polyregion_tag_{}", fqcn(name)) : fqcn(name); };
   const auto typedefs = program.defs ^ map([&](const auto &def) {
                           return fmt::format("typedef {} {} {};", def.isUnion ? "union" : "struct", tagOf(def.name), fqcn(def.name));
                         });
@@ -1265,10 +1433,7 @@ CompileResult backend::CSource::compileProgram(const Program &program_, const co
       structBodies ^= concat(std::vector<std::string>{"// Some structs cannot be resolved due to recursive by-value dependencies"});
       break;
     }
-    structBodies ^= concat(noDeps ^ map([&](const auto &s) {
-                             return fmt::format("{} {} {};\n", s.isUnion ? "union" : "struct", tagOf(s.name),
-                                                s.members | mk_string("{\n", "\n", "\n}", renderStorageMember));
-                           }));
+    structBodies ^= concat(noDeps ^ map(renderStructDef));
     resolved ^= concat(noDeps ^ map([](const auto &s) { return s.name; }));
   }
 
