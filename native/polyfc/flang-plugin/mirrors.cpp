@@ -76,20 +76,24 @@ KernelBundleMirror::KernelBundleMirror(ModuleOp &M)
       moduleName(M), objectCount(M, 64), objects(M), structCount(M, 64), structs(M), interfaceLayoutIdx(M, 64), metadata(M), mirrorId(M),
       prelude(M), postlude(M), asserts(M, 8) {
   validateMirrorSize<runtime::KernelBundle>();
+  validateMirrorOffsets(runtime::KernelBundleOffsets);
 }
 const char *KernelBundleMirror::typeName() const { return polyregion::conventions::KernelBundleType; }
-std::array<Type, 11> KernelBundleMirror::types() const {
-  return {moduleName.widen(),         //
-          objectCount.widen(),        //
-          objects.widen(),            //
-          structCount.widen(),        //
-          structs.widen(),            //
-          interfaceLayoutIdx.widen(), //
-          metadata.widen(),           //
-          mirrorId.widen(),           //
-          prelude.widen(),            //
-          postlude.widen(),           //
-          asserts.widen()};
+std::array<Type, KernelBundleMirror::FieldCount> KernelBundleMirror::types() const {
+  std::array<Type, FieldCount> out{};
+  const auto put = [&](const auto &field) { out[field.index()] = field.widen(); };
+  put(moduleName);
+  put(objectCount);
+  put(objects);
+  put(structCount);
+  put(structs);
+  put(interfaceLayoutIdx);
+  put(metadata);
+  put(mirrorId);
+  put(prelude);
+  put(postlude);
+  put(asserts);
+  return out;
 }
 FReductionMirror::FReductionMirror(ModuleOp &M) : AggregateMirror(M), kind(M, 8), type(M, 8), dest(M) {
   validateMirrorSize<polydco::FReduction>();

@@ -12,6 +12,7 @@
 #include "llvm/Linker/Linker.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Plugins/PassPlugin.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 
@@ -21,6 +22,7 @@
 #include "polyregion/export.h"
 #include "polyregion/llvm_ir.hpp"
 #include "polyregion/mirror_names.h"
+#include "polyregion/types.h"
 
 #include "interpose.h"
 #include "reflect-mem.h"
@@ -62,6 +64,17 @@ public:
 }} // namespace polyregion::polyreflect
 
 namespace polyregion::polyreflect { namespace {
+bool isKernelBundleType(const llvm::StructType *st) {
+  if (!st->hasName()) return false;
+  auto name = st->getName();
+  name.consume_front("struct.");
+  if (const auto ns = name.rfind("::"); ns != llvm::StringRef::npos) name = name.substr(ns + 2);
+  if (const auto dot = name.rfind('.');
+      dot != llvm::StringRef::npos && name.substr(dot + 1).find_if([](char c) { return c < '0' || c > '9'; }) == llvm::StringRef::npos)
+    name = name.substr(0, dot);
+  return name == conventions::KernelBundleType;
+}
+
 // links the embedded `polyregion_mirror_bc` global and wires prelude/postlude into each KernelBundle; no-op if absent
 class LinkMirrorPass : public llvm::PassInfoMixin<LinkMirrorPass> {
   bool verbose;
@@ -140,9 +153,13 @@ public:
     // wire one KernelBundle struct; polycpp emits a bare ConstantStruct, polyfc a ConstantArray, both route here
     const auto wireStruct = [&](llvm::ConstantStruct *cs, llvm::StringRef gName) -> llvm::Constant * {
       auto *st = cs->getType();
-      if (!st->hasName() || !st->getName().contains(conventions::KernelBundleType) || st->getNumElements() < 3) return cs;
-      const unsigned n = st->getNumElements();
-      const auto id = bundleCString(cs, n - 3); // mirrorId sits just before prelude/postlude
+      using runtime::KernelBundleField;
+      constexpr auto idxOf = [](const KernelBundleField f) { return static_cast<unsigned>(f); };
+      if (!isKernelBundleType(st)) return cs;
+      if (st->getNumElements() != idxOf(KernelBundleField::Count))
+        llvm::report_fatal_error(llvm::Twine("[LinkMirror] ") + st->getName() + " has " + llvm::Twine(st->getNumElements())
+                                 + " fields, the runtime KernelBundle has " + llvm::Twine(idxOf(KernelBundleField::Count)));
+      const auto id = bundleCString(cs, idxOf(KernelBundleField::MirrorId));
       if (!id || id->empty()) {
         if (verbose) llvm::errs() << "[LinkMirror] bundle " << gName.str() << " (" << st->getName().str() << "): no mirrorId\n";
         return cs;
@@ -155,11 +172,14 @@ public:
                        << " prelude=" << (prelude ? "y" : "n") << " postlude=" << (postlude ? "y" : "n") << "\n";
         return cs;
       }
+      const auto preludeIdx = idxOf(KernelBundleField::Prelude), postludeIdx = idxOf(KernelBundleField::Postlude);
+      if (cs->getOperand(preludeIdx)->stripPointerCasts() == prelude && cs->getOperand(postludeIdx)->stripPointerCasts() == postlude)
+        return cs;
       llvm::SmallVector<llvm::Constant *, 16> ops;
-      for (unsigned i = 0; i < n; ++i)
+      for (unsigned i = 0; i < st->getNumElements(); ++i)
         ops.push_back(cs->getOperand(i));
-      ops[n - 2] = llvm::ConstantExpr::getBitCast(prelude, st->getElementType(n - 2));
-      ops[n - 1] = llvm::ConstantExpr::getBitCast(postlude, st->getElementType(n - 1));
+      ops[preludeIdx] = llvm::ConstantExpr::getBitCast(prelude, st->getElementType(preludeIdx));
+      ops[postludeIdx] = llvm::ConstantExpr::getBitCast(postlude, st->getElementType(postludeIdx));
       wiredAny = true;
       if (verbose) llvm::errs() << "[LinkMirror] wired prelude/postlude " << *id << " into " << gName.str() << "\n";
       return llvm::ConstantStruct::get(st, ops);
@@ -170,7 +190,7 @@ public:
         if (auto *wired = wireStruct(cs, G.getName()); wired != cs) G.setInitializer(wired);
       } else if (const auto *ca = llvm::dyn_cast<llvm::ConstantArray>(init)) {
         const auto *elemTy = llvm::dyn_cast<llvm::StructType>(ca->getType()->getElementType());
-        if (!elemTy || !elemTy->hasName() || !elemTy->getName().contains(conventions::KernelBundleType)) return;
+        if (!elemTy || !isKernelBundleType(elemTy)) return;
         llvm::SmallVector<llvm::Constant *, 4> elems;
         bool changed = false;
         for (unsigned i = 0; i < ca->getNumOperands(); ++i) {

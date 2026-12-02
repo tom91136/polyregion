@@ -1085,21 +1085,24 @@ void insertKernelImage(clang::DiagnosticsEngine &D, clang::Sema &S, clang::ASTCo
 
   const auto interfaceLayoutIdx = bundle.layouts | index_where([&](const auto &exported, const auto &) { return exported; });
 
-  auto *kernelBundleDecl = mkStaticVarDecl(
-      C, c.calleeDecl, "__kb", KernelBundleTy.withConst(),
-      {
-          /*moduleName         */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.moduleName)),
-          /*objectCount        */ mkIntLit(C, C.getSizeType(), bundle.objects.size()),
-          /*objects            */ mkArrayToPtrDecay(C, C.getPointerType(*KernelObjectTy), mkDeclRef(C, kernelObjectArrayDecl)),
-          /*structCount        */ mkIntLit(C, C.getSizeType(), bundle.layouts.size()),
-          /*structs            */ mkArrayToPtrDecay(C, C.getPointerType(*TypeLayoutTy), mkDeclRef(C, structTypeLayoutArrayDecl)),
-          /*interfaceLayoutIdx */ mkIntLit(C, C.getSizeType(), interfaceLayoutIdx),
-          /*metadata           */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.metadata)),
-          /*mirrorId           */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.mirrorId)),
-          /*prelude           */ mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, "prelude"))->getPointeeType()),
-          /*postlude          */ mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, "postlude"))->getPointeeType()),
-          /*asserts           */ new (C) clang::CXXBoolLiteralExpr(bundle.asserts, C.BoolTy, {}),
-      });
+  using runtime::KernelBundleField;
+  std::array<clang::Expr *, static_cast<size_t>(KernelBundleField::Count)> bundleInit{};
+  const auto initField = [&](const KernelBundleField field, clang::Expr *expr) { bundleInit[static_cast<size_t>(field)] = expr; };
+  const auto nullFnPtr = [&](const char *name) { return mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, name))->getPointeeType()); };
+  initField(KernelBundleField::ModuleName, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.moduleName)));
+  initField(KernelBundleField::ObjectCount, mkIntLit(C, C.getSizeType(), bundle.objects.size()));
+  initField(KernelBundleField::Objects, mkArrayToPtrDecay(C, C.getPointerType(*KernelObjectTy), mkDeclRef(C, kernelObjectArrayDecl)));
+  initField(KernelBundleField::StructCount, mkIntLit(C, C.getSizeType(), bundle.layouts.size()));
+  initField(KernelBundleField::Structs, mkArrayToPtrDecay(C, C.getPointerType(*TypeLayoutTy), mkDeclRef(C, structTypeLayoutArrayDecl)));
+  initField(KernelBundleField::InterfaceLayoutIdx, mkIntLit(C, C.getSizeType(), interfaceLayoutIdx));
+  initField(KernelBundleField::Metadata, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.metadata)));
+  initField(KernelBundleField::MirrorId, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.mirrorId)));
+  initField(KernelBundleField::Prelude, nullFnPtr("prelude"));
+  initField(KernelBundleField::Postlude, nullFnPtr("postlude"));
+  initField(KernelBundleField::Asserts, new (C) clang::CXXBoolLiteralExpr(bundle.asserts, C.BoolTy, {}));
+  if (std::find(bundleInit.begin(), bundleInit.end(), nullptr) != bundleInit.end()) raise("KernelBundle initialiser misses a field");
+
+  auto *kernelBundleDecl = mkStaticVarDecl(C, c.calleeDecl, "__kb", KernelBundleTy.withConst(), {bundleInit.begin(), bundleInit.end()});
 
   // embed the host mirroring BC
   Opt<clang::VarDecl *> hostBcDecl;

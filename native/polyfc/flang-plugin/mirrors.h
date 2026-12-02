@@ -69,21 +69,24 @@ struct KernelObjectMirror final : AggregateMirror<12> {
   std::array<Type, 12> types() const override;
 };
 
-struct KernelBundleMirror final : AggregateMirror<11> {
-  Field<LLVM::LLVMPointerType, 0> moduleName;
-  Field<IntegerType, 1> objectCount;
-  Field<LLVM::LLVMPointerType, 2> objects;
-  Field<IntegerType, 3> structCount;
-  Field<LLVM::LLVMPointerType, 4> structs;
-  Field<IntegerType, 5> interfaceLayoutIdx;
-  Field<LLVM::LLVMPointerType, 6> metadata;
-  Field<LLVM::LLVMPointerType, 7> mirrorId;
-  Field<LLVM::LLVMPointerType, 8> prelude;
-  Field<LLVM::LLVMPointerType, 9> postlude;
-  Field<IntegerType, 10> asserts;
+struct KernelBundleMirror final : AggregateMirror<static_cast<size_t>(runtime::KernelBundleField::Count)> {
+  using F = runtime::KernelBundleField;
+  static constexpr size_t FieldCount = static_cast<size_t>(F::Count);
+  template <typename T, F Id> using BundleField = Field<T, static_cast<size_t>(Id)>;
+  BundleField<LLVM::LLVMPointerType, F::ModuleName> moduleName;
+  BundleField<IntegerType, F::ObjectCount> objectCount;
+  BundleField<LLVM::LLVMPointerType, F::Objects> objects;
+  BundleField<IntegerType, F::StructCount> structCount;
+  BundleField<LLVM::LLVMPointerType, F::Structs> structs;
+  BundleField<IntegerType, F::InterfaceLayoutIdx> interfaceLayoutIdx;
+  BundleField<LLVM::LLVMPointerType, F::Metadata> metadata;
+  BundleField<LLVM::LLVMPointerType, F::MirrorId> mirrorId;
+  BundleField<LLVM::LLVMPointerType, F::Prelude> prelude;
+  BundleField<LLVM::LLVMPointerType, F::Postlude> postlude;
+  BundleField<IntegerType, F::Asserts> asserts;
   explicit KernelBundleMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 11> types() const override;
+  std::array<Type, FieldCount> types() const override;
 };
 
 struct FReductionMirror final : AggregateMirror<3> {

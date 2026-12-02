@@ -531,23 +531,36 @@ struct KernelObject {
 using PreludeFn = uintptr_t (*)(void *capture, size_t sizeInBytes);
 using PostludeFn = void (*)(void *capture, size_t sizeInBytes);
 
+#define POLYREGION_KERNEL_BUNDLE_FIELDS(X)                                                                                                 \
+  X(const char *, moduleName, ModuleName)                                                                                                  \
+  X(size_t, objectCount, ObjectCount)                                                                                                      \
+  X(const KernelObject *, objects, Objects)                                                                                                \
+  X(size_t, structCount, StructCount)                                                                                                      \
+  X(const TypeLayout *, structs, Structs)                                                                                                  \
+  X(size_t, interfaceLayoutIdx, InterfaceLayoutIdx)                                                                                        \
+  X(const char *, metadata, Metadata)                                                                                                      \
+  X(const char *, mirrorId, MirrorId)                                                                                                      \
+  X(PreludeFn, prelude, Prelude)                                                                                                           \
+  X(PostludeFn, postlude, Postlude)                                                                                                        \
+  X(bool, asserts, Asserts)
+
 struct KernelBundle {
-  const char *moduleName;
+#define POLYREGION_KERNEL_BUNDLE_MEMBER(TYPE, NAME, ENUM) TYPE NAME;
+  POLYREGION_KERNEL_BUNDLE_FIELDS(POLYREGION_KERNEL_BUNDLE_MEMBER)
+#undef POLYREGION_KERNEL_BUNDLE_MEMBER
+};
 
-  size_t objectCount;
-  const KernelObject *objects;
+enum class KernelBundleField : unsigned {
+#define POLYREGION_KERNEL_BUNDLE_ENUM(TYPE, NAME, ENUM) ENUM,
+  POLYREGION_KERNEL_BUNDLE_FIELDS(POLYREGION_KERNEL_BUNDLE_ENUM)
+#undef POLYREGION_KERNEL_BUNDLE_ENUM
+      Count
+};
 
-  size_t structCount;
-  const TypeLayout *structs;
-  size_t interfaceLayoutIdx;
-
-  const char *metadata;
-
-  const char *mirrorId;
-  PreludeFn prelude;
-  PostludeFn postlude;
-
-  bool asserts;
+inline constexpr std::array<size_t, static_cast<size_t>(KernelBundleField::Count)> KernelBundleOffsets{
+#define POLYREGION_KERNEL_BUNDLE_OFFSET(TYPE, NAME, ENUM) offsetof(KernelBundle, NAME),
+    POLYREGION_KERNEL_BUNDLE_FIELDS(POLYREGION_KERNEL_BUNDLE_OFFSET)
+#undef POLYREGION_KERNEL_BUNDLE_OFFSET
 };
 
 static_assert(std::is_standard_layout_v<TypeLayout>);

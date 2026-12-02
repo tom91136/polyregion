@@ -106,6 +106,20 @@ template <size_t N> struct AggregateMirror {
     }
   }
 
+  void validateMirrorOffsets(const std::array<size_t, N> &expected) const {
+    const mlir::DataLayout layout(M);
+    const auto fieldTypes = types();
+    size_t offset = 0;
+    for (size_t i = 0; i < N; ++i) {
+      const size_t align = layout.getTypeABIAlignment(fieldTypes[i]);
+      offset = (offset + align - 1) / align * align;
+      if (offset != expected[i])
+        raise("Mirror field " + std::to_string(i) + " of " + typeName() + " at offset " + std::to_string(offset) + ", expected "
+              + std::to_string(expected[i]));
+      offset += layout.getTypeSize(fieldTypes[i]);
+    }
+  }
+
   mutable std::optional<LLVM::LLVMStructType> cachedStructTy;
 
   LLVM::LLVMStructType structTy() const {
