@@ -527,6 +527,10 @@ void insertMapCalls(llvm::Module &M, //
           continue;
         }
         auto *const predecessor = loopPredecessor->getTerminator();
+        if (!predecessor->getType()->isVoidTy()) {
+          emplaceNonSCEV("SCEVValueTerminator");
+          continue;
+        }
         // LLVM 22 dropped the DataLayout parameter from SCEVExpander; the expander now pulls
         // it from `SE.getDataLayout()` directly.
         llvm::SCEVExpander Expander(SE, "scev");
