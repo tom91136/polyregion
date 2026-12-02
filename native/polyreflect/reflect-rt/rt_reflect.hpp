@@ -62,6 +62,7 @@ extern "C" enum class Type : uint8_t {
 
   // XXX RO static segment (PT_LOAD without W/X) registered at polystl init so SMA can resolve captured .rodata pointers.
   StaticRodata,
+  StaticData,
 };
 
 extern "C" struct PtrMeta {
@@ -92,6 +93,7 @@ constexpr const char *to_string(const Type t) {
     case Type::HeapCXXDelete: return "HeapCXXDelete";
     case Type::HeapSanitizer: return "HeapSanitizer";
     case Type::StaticRodata: return "StaticRodata";
+    case Type::StaticData: return "StaticData";
   }
   return "Undefined";
 }
@@ -194,6 +196,7 @@ inline constexpr auto TraceEnv = "POLYREFLECT_TRACE";
 class ReflectService {
 
   HashMap<uintptr_t, PtrRecord> data;
+  HashMap<uintptr_t, size_t> staticHolders;
   IntervalIndex<PtrRecord> index;
   std::shared_mutex mutex{};
   mutable std::atomic<size_t> probes{0};
@@ -214,7 +217,7 @@ class ReflectService {
   }
 
 public:
-  __RT_ODR ReflectService() : data([](auto x) { return x; }), start(steady_clock::now()) {
+  __RT_ODR ReflectService() : data([](auto x) { return x; }), staticHolders([](auto x) { return x; }), start(steady_clock::now()) {
     if (const char *path = std::getenv(TraceEnv)) {
       trace = std::fopen(path, "w");
       if (trace) safe_fprintf(trace, "[\n");
@@ -224,6 +227,13 @@ public:
 
   __RT_ODR void blockingRecord(const PtrInfo &info, const time_point<steady_clock> now = steady_clock::now()) {
     const std::unique_lock lock(mutex);
+    if (info.type == Type::StaticData) {
+      const auto *held = staticHolders.find(info.base);
+      const size_t holders = held ? *held : 0;
+      staticHolders.erase(info.base);
+      staticHolders.emplace(info.base, holders + 1);
+      if (holders > 0) return;
+    }
     // XXX upsert: foreign HeapFree paths can recycle addresses without notifying us.
     if (!data.emplace(info.base, PtrRecord{now, info})) {
       index.erase(info.base);
@@ -236,6 +246,16 @@ public:
   __RT_ODR std::optional<PtrInfo> blockingRelease(const uintptr_t ptr, const Type type,
                                                   const time_point<steady_clock> now = steady_clock::now()) {
     const std::unique_lock lock(mutex);
+    if (type == Type::StaticData) {
+      if (const auto *held = staticHolders.find(ptr)) {
+        const size_t holders = *held;
+        staticHolders.erase(ptr);
+        if (holders > 1) {
+          staticHolders.emplace(ptr, holders - 1);
+          if (const auto *rec = queryUnsafe(ptr, false)) return rec->info;
+        }
+      }
+    }
     if (const auto *rec = queryUnsafe(ptr, false)) {
       if (trace)
         safe_fprintf(trace,
@@ -249,7 +269,7 @@ public:
       data.erase(ptr);
       return info;
     }
-    if (!isHeap(type))
+    if (!isHeap(type) && type != Type::StaticData)
       safe_fprintf(stderr, "[PtrReflect] failed to release %p (type=%s)\n", reinterpret_cast<void *>(ptr), to_string(type));
     return std::nullopt;
   }
@@ -356,7 +376,7 @@ extern "C" __RT_ODR __RT_EXPORTED void _rt_reclaim(const void *ptr, const size_t
 }
 
 extern "C" __RT_ODR __RT_EXPORTED void _rt_record(const void *ptr, const size_t size, const Type type) {
-  if (!details::serviceInit.load()) return;
+  if (!details::serviceInit.load() && type != Type::StaticData) return;
   if (details::_rt_in_service()) return;
   const details::_rt_reentry_guard guard(details::Reentry::Service);
   details::_rt_get()->blockingRecord(details::PtrInfo{reinterpret_cast<uintptr_t>(ptr), size, type});
