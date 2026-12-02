@@ -34,6 +34,16 @@ int main(int argc, const char **argv) {
     if (const auto executable = llvm::sys::findProgramByName("polyc")) return *executable;
     return sameBinPolyc.str().str();
   }();
+#if defined(_WIN32)
+  constexpr auto sharedLibraryFlags = "-shared";
+  constexpr auto dynamicLoadFlags = "";
+#elif defined(__APPLE__)
+  constexpr auto sharedLibraryFlags = "-shared -fPIC";
+  constexpr auto dynamicLoadFlags = "";
+#else
+  constexpr auto sharedLibraryFlags = "-shared -fPIC";
+  constexpr auto dynamicLoadFlags = "-rdynamic -ldl";
+#endif
   return runMain(
       argc, argv,
       DriverConfig{
@@ -48,7 +58,11 @@ int main(int argc, const char **argv) {
           .defaultsLabelVar = "opt",
           .defaultsVariants = {{"O0", POLYTEST_APPLE_TARGET_FLAG "-fno-crash-diagnostics -O0 -g3 -Wall -Wextra -pedantic -std=c++17"},
                                {"O3", POLYTEST_APPLE_TARGET_FLAG "-fno-crash-diagnostics -O3 -g3 -Wall -Wextra -pedantic -std=c++17"}},
-          .extraVars = {{"package_fixture", packageFixture}, {"polypackage_emit", polyc}, {"mini_app_iters", "2"}},
+          .extraVars = {{"package_fixture", packageFixture},
+                        {"polypackage_emit", polyc},
+                        {"mini_app_iters", "2"},
+                        {"shared_library_flags", sharedLibraryFlags},
+                        {"dynamic_load_flags", dynamicLoadFlags}},
           .stdpar = {"polycpp_stdpar",
 #ifdef _WIN32
                      "-fstdpar -fstdpar-verbose=info -fstdpar-arch={polycpp_arch} -fstdpar-mem=reflect -fstdpar-rt=static -v"
