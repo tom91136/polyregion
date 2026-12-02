@@ -69,6 +69,7 @@ class MirrorSuite extends munit.FunSuite {
     assertEquals(m.count(_.startsWith(RuntimeAbi.SmaEnsure)), 2)
     assertEquals(m.count(_ == RuntimeAbi.SmaPatch), 2)
     assertEquals(u.count(_ == RuntimeAbi.SmaReadAlloc), 2)
+    assertEquals(u.count(_ == RuntimeAbi.SmaReadSlot), 2)
     assertEquals(u.count(_ == RuntimeAbi.SmaVisitClear), 1)
   }
 
@@ -95,6 +96,31 @@ class MirrorSuite extends munit.FunSuite {
     val m    = calls(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get)
     val deep = m.filter(_._1 == RuntimeAbi.SmaEnsureDeep).map(_._2).sorted
     assertEquals(deep, List(1L, 2L))
+  }
+
+  test("reads back a pointee struct's pointers only when the pointee has bytes") {
+    val g    = p.Type.Space.Global
+    val i32p = p.Type.Ptr(p.Type.IntS32, g)
+    val node = p.StructDef(sym("Node"), Nil, List(named("q", i32p)), Nil)
+    val capture =
+      p.StructDef(sym("Capture"), Nil, List(named("items", p.Type.Ptr(p.Type.Struct(sym("Node"), Nil), g))), Nil)
+    val in = program(
+      entry(args = List(arg(p.Conventions.ThisReceiver, p.Type.Ptr(p.Type.Struct(sym("Capture"), Nil), g)))),
+      defs = List(capture, node)
+    )
+    val out      = Mirror()(in, PassTest.NoopLog)
+    val unmirror = out.functions.find(_.name.fqn.last == Mirror.PostludeName).get
+
+    def calls(ss: List[p.Stmt], underCond: Boolean): List[(String, Boolean)] = ss.flatMap {
+      case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n -> underCond)
+      case p.Stmt.Cond(_, t, e)                                => calls(t, true) ++ calls(e, true)
+      case _                                                   => Nil
+    }
+    def guarded(name: String, c: List[(String, Boolean)]) = c.filter(_._1 == name).map(_._2)
+
+    val u = calls(unmirror.body, underCond = false)
+    assertEquals(u.count(_._1 == RuntimeAbi.SmaPointeeSize), 1)
+    assertEquals(guarded(RuntimeAbi.SmaReadAlloc, u), List(true))
   }
 
   test("walks a tagged union's pointer arm only while its discriminant selects it") {
@@ -242,7 +268,16 @@ class MirrorSuite extends munit.FunSuite {
     assertEquals(m.count(_.startsWith(RuntimeAbi.SmaEnsure)), 1)
     assertEquals(m.count(_ == RuntimeAbi.SmaPatch), 1)
     assertEquals(u.count(_ == RuntimeAbi.SmaReadAlloc), 1)
+    assertEquals(u.count(_ == RuntimeAbi.SmaReadSlot), 1)
     assertEquals(m.filter(_.startsWith("ub=")), List("ub=3"))
+
+    def derefLoads(ss: List[p.Stmt]): List[p.Stmt] = ss.flatMap {
+      case s @ p.Stmt.Var(_, Some(p.Expr.Alias(p.Term.Select(_, List(p.PathStep.Deref), _))), _) => List(s)
+      case p.Stmt.Cond(_, t, e)              => derefLoads(t) ++ derefLoads(e)
+      case p.Stmt.ForRange(_, _, _, _, body) => derefLoads(body)
+      case _                                 => Nil
+    }
+    assertEquals(derefLoads(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get.body).size, 1)
   }
 
   test("emits no read-back for a read-only inline array member") {

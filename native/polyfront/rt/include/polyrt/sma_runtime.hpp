@@ -305,6 +305,7 @@ template <typename SMA> POLYREGION_RT_PROTECT inline SMA &active() {
   POLYREGION_EXPORT extern "C" void polyrt_sma_read_deep(const void *local, const size_t depth) {                                          \
     (allocations).unmirrorReadDeep(local, depth);                                                                                          \
   }                                                                                                                                        \
+  POLYREGION_EXPORT extern "C" void polyrt_sma_read_slot(const void *slot) { (allocations).unmirrorReadSlot(slot); }                       \
   POLYREGION_EXPORT extern "C" void polyrt_sma_visit_clear(void) { (allocations).unmirrorVisitClear(); }                                   \
   static thread_local std::vector<size_t> poolPtrOffsets;                                                                                  \
   POLYREGION_EXPORT extern "C" void polyrt_sma_pool_reset(void) { poolPtrOffsets.clear(); }                                                \

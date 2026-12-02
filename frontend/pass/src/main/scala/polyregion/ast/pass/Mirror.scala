@@ -319,10 +319,12 @@ final class MirrorWalk(program: p.Program) {
                 // fields. count = pointee bytes / sizeof(elem), floored at 1 for a single object
                 val elemSize       = sizeAlignOf(program, comp)._1.toLong
                 val (psz, pszDecl) = u64v(s"#psz_$tag", call(RuntimeAbi.SmaPointeeSize, List(sel(fp8)), U64))
-                val (clamp, clampDecl) =
-                  u64v(s"#pcl_$tag", p.Expr.IntrOp(p.Intr.Max(sel(psz), p.Term.IntU64Const(elemSize), U64)))
+                val (whole, wholeDecl) =
+                  u64v(s"#pwh_$tag", p.Expr.IntrOp(p.Intr.Div(sel(psz), p.Term.IntU64Const(elemSize), U64)))
+                val (single, singleDecl) =
+                  u64v(s"#psg_$tag", p.Expr.IntrOp(p.Intr.Min(sel(psz), p.Term.IntU64Const(1L), U64)))
                 val (cnt, cntDecl) =
-                  u64v(s"#cnt_$tag", p.Expr.IntrOp(p.Intr.Div(sel(clamp), p.Term.IntU64Const(elemSize), U64)))
+                  u64v(s"#cnt_$tag", p.Expr.IntrOp(p.Intr.Max(sel(whole), sel(single), U64)))
                 val k = p.Named(s"#k_$tag", U64)
                 val (eh, ehDecl) = vlet(
                   s"#eh_$tag",
@@ -345,7 +347,8 @@ final class MirrorWalk(program: p.Program) {
                     )
                 List(
                   pszDecl,
-                  clampDecl,
+                  wholeDecl,
+                  singleDecl,
                   cntDecl,
                   p.Stmt.ForRange(k, p.Term.IntU64Const(0L), sel(cnt), p.Term.IntU64Const(1L), loopBody)
                 )
@@ -382,7 +385,8 @@ final class MirrorWalk(program: p.Program) {
             MirrorTarget.Remote(remote, sel(off)) -> offDecl
         }
         val sub = comp match {
-          case p.Type.Ptr(c, sp) => mirrorPointer(offset, element, Nil, c, sp, prefix, seen, readOnly)
+          case p.Type.Ptr(c, sp) =>
+            mirrorPointer(offset, element, List(p.PathStep.Deref), c, sp, prefix, seen, readOnly)
           case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
             structDefOf(s.name).toList
               .flatMap(d => mirror(offset, element, Nil, d, comp, prefix, seen + s.name, readOnly))
@@ -449,7 +453,7 @@ final class MirrorWalk(program: p.Program) {
   ): List[p.Stmt] =
     ptrFieldGuard(hostRoot, steps, tag, comp, space) { (fp, fp8) =>
       val depth = ptrDepth(comp)
-      comp match {
+      val pointee = comp match {
         case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
           List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadGraph, List(sel(fp8)), p.Type.Unit0))._2)
         case _ if depth > 0 =>
@@ -461,10 +465,26 @@ final class MirrorWalk(program: p.Program) {
             )._2
           )
         case s: p.Type.Struct if !seen(s.name) && pointeeBearing(comp) =>
-          structDefOf(s.name).toList.flatMap(d => readback(fp, Nil, d, tag, seen + s.name))
+          val (psz, pszDecl) = u64v(s"#rpsz_$tag", call(RuntimeAbi.SmaPointeeSize, List(sel(fp8)), U64))
+          val (inside, insideDecl) =
+            vlet(s"#rin_$tag", p.Type.Bool1, p.Expr.IntrOp(p.Intr.LogicNeq(sel(psz), p.Term.IntU64Const(0L))))
+          val walk = structDefOf(s.name).toList.flatMap(d => readback(fp, Nil, d, tag, seen + s.name))
+          List(pszDecl, insideDecl, p.Stmt.Cond(sel(inside), walk, Nil))
         case _ =>
           List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadAlloc, List(sel(fp8)), p.Type.Unit0))._2)
       }
+      val ptrTpe = p.Type.Ptr(comp, space)
+      val (slot, slotDecl) = vlet(
+        s"sl_$tag",
+        p.Type.Ptr(ptrTpe, p.Type.Space.Global),
+        p.Expr.RefTo(p.Term.Select(hostRoot, steps, ptrTpe), None, ptrTpe, p.Type.Space.Global, p.Region.Opaque)
+      )
+      val (slot8, slot8Decl) = vlet(s"sl8_$tag", BytePtr, p.Expr.Cast(sel(slot), BytePtr))
+      pointee ::: List(
+        slotDecl,
+        slot8Decl,
+        vlet(s"rs_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadSlot, List(sel(slot8)), p.Type.Unit0))._2
+      )
     }
 
   private def readbackArray(
@@ -483,7 +503,7 @@ final class MirrorWalk(program: p.Program) {
           p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
         )
         val sub = comp match {
-          case p.Type.Ptr(c, sp) => readbackPointer(element, Nil, c, sp, prefix, seen)
+          case p.Type.Ptr(c, sp) => readbackPointer(element, List(p.PathStep.Deref), c, sp, prefix, seen)
           case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
             structDefOf(s.name).toList.flatMap(d => readback(element, Nil, d, prefix, seen + s.name))
           case inner: p.Type.Arr => readbackArray(element, inner, s"${prefix}_n", seen)

@@ -19,6 +19,7 @@
   X(SmaPatch, polyrt_sma_patch)                                                                                                            \
   X(SmaReadAlloc, polyrt_sma_read_alloc)                                                                                                   \
   X(SmaReadDeep, polyrt_sma_read_deep)                                                                                                     \
+  X(SmaReadSlot, polyrt_sma_read_slot)                                                                                                     \
   X(SmaVisitClear, polyrt_sma_visit_clear)                                                                                                 \
   X(SmaMirrorGraph, polyrt_sma_mirror_graph)                                                                                               \
   X(SmaReadGraph, polyrt_sma_read_graph)                                                                                                   \

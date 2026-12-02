@@ -644,6 +644,19 @@ object Interpreter {
       val (b, sz) = vm.findAlloc(local)
       if (!visited(b)) { visited += b; table.get(b).foreach { case (d, _) => vm.copy(b, d, sz) } }
     }
+    private def readSlot(slot: Long): Unit = {
+      val (b, _) = vm.findAlloc(slot)
+      table.get(b).foreach { case (d, _) =>
+        val dev = vm.loadPtr(d + (slot - b))
+        val host =
+          if (dev == 0) 0L
+          else
+            table
+              .collectFirst { case (hb, (db, ds)) if dev >= db && dev < db + ds => hb + (dev - db) }
+              .getOrElse(vm.loadPtr(slot))
+        vm.storePtr(slot, host)
+      }
+    }
     // mirror of ensureDeep: read leaf data back, recursing through host pointers (never copy the device
     // pointer slots back - they hold device addresses)
     private def readDeep(local: Long, depth: Long): Unit =
@@ -708,6 +721,7 @@ object Interpreter {
         case RuntimeAbi.SmaPatch       => vm.storePtr(a(0) + a(1), a(2)); V.U
         case RuntimeAbi.SmaReadAlloc   => readAlloc(a(0)); V.U
         case RuntimeAbi.SmaReadDeep    => readDeep(a(0), a(1)); V.U
+        case RuntimeAbi.SmaReadSlot    => readSlot(a(0)); V.U
         case RuntimeAbi.SmaVisitClear  => visited.clear(); V.U
         case RuntimeAbi.SmaMirrorGraph => V.I(mirrorGraph(a(0)))
         case RuntimeAbi.SmaReadGraph   => readGraph(); V.U

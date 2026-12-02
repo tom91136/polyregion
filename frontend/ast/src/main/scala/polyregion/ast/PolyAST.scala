@@ -852,6 +852,7 @@ object PolyAST {
       inline val SmaPatch        = "polyrt_sma_patch"
       inline val SmaReadAlloc    = "polyrt_sma_read_alloc"
       inline val SmaReadDeep     = "polyrt_sma_read_deep"
+      inline val SmaReadSlot     = "polyrt_sma_read_slot"
       inline val SmaVisitClear   = "polyrt_sma_visit_clear"
       inline val SmaMirrorGraph  = "polyrt_sma_mirror_graph"
       inline val SmaReadGraph    = "polyrt_sma_read_graph"

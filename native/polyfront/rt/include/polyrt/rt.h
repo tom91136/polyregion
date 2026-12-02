@@ -294,6 +294,7 @@ POLYREGION_RT_PROTECT POLYREGION_EXPORT uintptr_t polyrt_sma_ensure_deep(const v
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_sma_patch(uintptr_t remote, size_t offsetInBytes, uintptr_t value);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_sma_read_alloc(const void *local);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_sma_read_deep(const void *local, size_t depth);
+POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_sma_read_slot(const void *slot);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_sma_visit_clear(void);
 
 POLYREGION_RT_PROTECT POLYREGION_EXPORT uintptr_t polyrt_sma_mirror_graph(const void *root);

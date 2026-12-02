@@ -473,8 +473,8 @@ public:
   }
 
   void markDevicePtrs(const uintptr_t remote) {
-    if (const auto rl = remoteToLocalPtr.find(remote); rl != remoteToLocalPtr.end())
-      if (const auto la = localToRemoteAlloc.find(rl->second.ptr); la != localToRemoteAlloc.end()) la->second.hasDevicePtrs = true;
+    if (const auto query = queryRemote(reinterpret_cast<const void *>(remote), true))
+      if (const auto la = localToRemoteAlloc.find(query->first->ptr); la != localToRemoteAlloc.end()) la->second.hasDevicePtrs = true;
   }
 
   void writePointer(uintptr_t parent, const size_t offsetInBytes, uintptr_t value) {
@@ -1121,7 +1121,7 @@ public:
     if (cacheHit) {
       if (sz <= query->first->remote.sizeInBytes) {
         auto *alloc = query->first;
-        if (!readOnly) alloc->hostReadOnly = false;
+        if (!readOnly && !meta.hostReadOnly) alloc->hostReadOnly = false;
         if (scalarPointee && !alloc->layout && !alloc->hasDevicePtrs) alloc->layout = &plainLayout;
         if (localSyncVisited.insert(alloc->remote.ptr).second || alloc->localModified) {
           const auto *base = static_cast<const char *>(local) - query->second;
@@ -1166,7 +1166,7 @@ public:
     const auto table = exclusive();
     if (!local) return 0;
     const PtrQuery meta = localReflect(local);
-    return meta.sizeInBytes > meta.offsetInBytes ? meta.sizeInBytes - meta.offsetInBytes : meta.sizeInBytes;
+    return meta.sizeInBytes > meta.offsetInBytes ? meta.sizeInBytes - meta.offsetInBytes : 0;
   }
 
   uintptr_t mirrorEnsureDeep(const void *local, const size_t depth, const bool readOnly = false) {
@@ -1212,6 +1212,27 @@ public:
     }
   }
 
+  void translateSlot(char *hostSlot, const uintptr_t devVal) {
+    const char *cur = readPtrValue(hostSlot);
+    if (devVal == 0) {
+      if (cur) std::memset(hostSlot, 0, sizeof(uintptr_t));
+    } else if (const auto q = queryRemote(reinterpret_cast<void *>(devVal), true)) {
+      if (const char *hostNew = reinterpret_cast<const char *>(q->first->ptr + q->second); hostNew != cur)
+        std::memcpy(hostSlot, &hostNew, sizeof(uintptr_t));
+    }
+  }
+
+  void unmirrorReadSlot(const void *slot) {
+    const auto table = exclusive();
+    const auto query = queryLocal(slot, true);
+    if (!query) return;
+    const auto [alloc, offset] = *query;
+    if (alloc->hostReadOnly || offset + sizeof(uintptr_t) > alloc->remote.sizeInBytes) return;
+    uintptr_t devVal = 0;
+    remoteRead(&devVal, alloc->remote.ptr, offset, sizeof(devVal));
+    translateSlot(const_cast<char *>(static_cast<const char *>(slot)), devVal);
+  }
+
   // dual of mirrorEnsureDeep: at each level translate a pointer slot the kernel changed back to its host
   // address (like readSubObject), then follow it to read deeper; a slot the kernel left alone is not rewritten
   void unmirrorReadDeep(const void *local, const size_t depth) {
@@ -1230,22 +1251,18 @@ public:
     char *base = const_cast<char *>(static_cast<const char *>(local)) - offset;
     std::vector<char> buf(allocSize);
     remoteRead(buf.data(), devBase, 0, allocSize);
+    const auto follow = [&](const char *elem) {
+      if (!elem) return;
+      if (depth > 1 && localReflect(elem).offsetInBytes != 0) return;
+      unmirrorReadDeep(elem, depth - 1);
+    };
     const auto step = [&](const size_t byteOff) {
       if (byteOff + sizeof(uintptr_t) > allocSize) return;
-      if (!ro) {
-        const uintptr_t devVal = readAt<uintptr_t>(buf.data() + byteOff);
-        const char *cur = readPtrValue(base + byteOff);
-        if (devVal == 0) {
-          if (cur) std::memset(base + byteOff, 0, sizeof(uintptr_t));
-        } else if (const auto q = queryRemote(reinterpret_cast<void *>(devVal), /*allowPastEnd*/ true)) {
-          if (const char *hostNew = reinterpret_cast<const char *>(q->first->ptr + q->second); hostNew != cur)
-            std::memcpy(base + byteOff, &hostNew, sizeof(uintptr_t));
-        }
-      }
-      if (const char *elem = readPtrValue(base + byteOff)) {
-        if (depth > 1 && localReflect(elem).offsetInBytes != 0) return; // interior leaf ok, a deeper level needs a base
-        unmirrorReadDeep(elem, depth - 1);
-      }
+      const char *original = readPtrValue(base + byteOff);
+      if (!ro) translateSlot(base + byteOff, readAt<uintptr_t>(buf.data() + byteOff));
+      const char *current = readPtrValue(base + byteOff);
+      follow(original);
+      if (current != original) follow(current);
     };
     if (offset == 0)
       for (size_t o = 0; o + sizeof(uintptr_t) <= allocSize; o += sizeof(uintptr_t))
