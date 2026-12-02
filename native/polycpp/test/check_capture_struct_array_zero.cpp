@@ -1,7 +1,7 @@
 #pragma region case: capture_struct_array_zero
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -o {output} {input}
 #pragma region do: {output}
-#pragma region requires: sum=12 tail=7 values=100,101 emptyOff=24
+#pragma region requires: sum=12 tail=7 values=100,101 emptyOffDelta=0
 
 #include <cstddef>
 #include <cstdio>
@@ -41,7 +41,7 @@ int main() {
     emptyOff = static_cast<int>(reinterpret_cast<const char *>(&value.empty[0]) - reinterpret_cast<const char *>(&value));
     return 0;
   });
-  printf(" emptyOff=%d", emptyOff);
+  printf(" emptyOffDelta=%d", emptyOff - static_cast<int>(offsetof(Slots, empty)));
 
   for (int i = 0; i < 2; ++i)
     delete[] storage[i];
