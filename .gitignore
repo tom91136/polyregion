@@ -196,6 +196,7 @@ typings/
 .metals
 .vscode
 .bloop
+metals.sbt
 
 *.bc
 *.ll
