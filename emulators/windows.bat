@@ -134,7 +134,7 @@ rem platforms=windows declares vk_icdEnumerateAdapterPhysicalDevices
 if not exist "%WORK%\mesa\.git" git clone -b %MESA_REF% --depth 1 https://gitlab.freedesktop.org/mesa/mesa "%WORK%\mesa" || exit /b 1
 git -C "%WORK%\mesa" checkout -q -- . || (echo MESA-RESET-FAIL & exit /b 1)
 git -C "%WORK%\mesa" apply "%DIR%mesa.patch" || (echo MESA-PATCH-FAIL & exit /b 1)
-findstr /c:"!defined(_WIN32)" "%WORK%\mesa\include\drm-uapi\drm.h" >nul || "%SED%" -i "s|#include <sys/ioccom.h>|#if !defined(_WIN32)\n#include <sys/ioccom.h>\n#endif|" "%WORK%\mesa\include\drm-uapi\drm.h"
+findstr /c:"!defined(_WIN32)" "%WORK%\mesa\include\drm-uapi\drm.h" >nul || "%SED%" -i "s|#include <sys/ioccom.h>|#if !defined(_WIN32)\n#include <sys/ioccom.h>\n#endif|" "%WORK:\=/%/mesa/include/drm-uapi/drm.h"
 rmdir /s /q "%WORK%\build-mesa" 2>nul
 rmdir /s /q "%WORK%\mesa-prefix" 2>nul
 "%PY%" -m mesonbuild.mesonmain setup "%WORK%\mesa" "%WORK%\build-mesa" --prefix="%WORK%\mesa-prefix" ^
@@ -197,7 +197,7 @@ if exist "%OCELOT%\ocelot\cu_exports.map" del /q "%OCELOT%\ocelot\cu_exports.map
 git -C "%OCELOT%" apply --unidiff-zero "%DIR%gpuocelot.patch" || (echo OCELOT-BASE-PATCH-FAIL & exit /b 1)
 git -C "%OCELOT%" apply "%DIR%gpuocelot.windows.patch" || (echo OCELOT-WIN-PATCH-FAIL & exit /b 1)
 rem res_embed GAS path: 4-align hex_size so arm64's scaled LDR reloc (PAGEOFFSET_12L) is valid for link.exe
-if "%ARM%"=="1" "%SED%" -i "/^\.byte 0$/a .balign 4" "%OCELOT%\ocelot\ThirdParty\res_embed\include\res_embed.gas.in" || (echo RES-EMBED-ALIGN-FAIL & exit /b 1)
+if "%ARM%"=="1" "%SED%" -i "/^\.byte 0$/a .balign 4" "%OCELOT:\=/%/ocelot/ThirdParty/res_embed/include/res_embed.gas.in" || (echo RES-EMBED-ALIGN-FAIL & exit /b 1)
 rmdir /s /q "%OCELOT%\ocelot\build" 2>nul
 rem FlexLexer.h ships with winflexbison; /EHsc is re-added because -DCMAKE_CXX_FLAGS clobbers the default
 cmake -S "%OCELOT%\ocelot" -B "%OCELOT%\ocelot\build" -G Ninja -DCMAKE_BUILD_TYPE=Release %MT_CMAKE% ^
