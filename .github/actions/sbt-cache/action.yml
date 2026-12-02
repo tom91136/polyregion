@@ -29,7 +29,7 @@ runs:
       name: Compute cache keys
       shell: bash
       run: |
-        echo "deps=sbt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/build.sbt', 'frontend/project/build.properties', 'frontend/project/plugins.sbt', 'spectra/build.sbt', 'spectra/project/build.properties', 'spectra/project/plugins.sbt') }}" >> "$GITHUB_OUTPUT"
+        echo "deps=sbt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/build.sbt', 'frontend/project/build.properties', 'frontend/project/plugins.sbt', 'spectra/build.sbt', 'spectra/project/build.properties', 'spectra/project/plugins.sbt', '.github/actions/sbt-cache/action.yml') }}" >> "$GITHUB_OUTPUT"
         echo "launcher=sbt-launchers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/project/build.properties', 'spectra/project/build.properties') }}" >> "$GITHUB_OUTPUT"
 
     - if: inputs.save != 'true'
@@ -69,6 +69,12 @@ runs:
           ~/AppData/Local/sbt
         key: ${{ steps.keys.outputs.deps }}
         lookup-only: true
+
+    - if: ${{ !env.ACT && inputs.save == 'true' && github.ref == 'refs/heads/main' && steps.have-deps.outputs.cache-hit != 'true' }}
+      name: Resolve all sbt dependencies
+      shell: bash
+      working-directory: frontend
+      run: bash ./sbtx -no-colors -batch update
 
     - if: ${{ !env.ACT && inputs.save == 'true' && github.ref == 'refs/heads/main' && steps.have-deps.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5
