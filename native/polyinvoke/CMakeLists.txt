@@ -147,18 +147,15 @@ foreach (TARGET polyinvoke polyinvoke-obj polyinvoke-static)
         target_compile_definitions(${TARGET} PUBLIC VULKAN_HPP_NO_SPACESHIP_OPERATOR)
     endif ()
     target_compile_options(${TARGET} PRIVATE ${COMPILE_OPTIONS})
-    if (APPLE)
-        target_compile_options(${TARGET} PRIVATE -frtti)
-    endif ()
     target_compile_options(${TARGET} PUBLIC ${RUNTIME_COMPILE_OPTIONS})
-    target_link_libraries(${TARGET} PUBLIC polycommon ${POLYINVOKE_LIBS} ${RUNTIME_LINK_LIBS})
+    target_link_libraries(${TARGET} PUBLIC polycommon polyregion-rtti ${POLYINVOKE_LIBS} ${RUNTIME_LINK_LIBS})
     target_link_options(${TARGET} PRIVATE ${LINK_OPTIONS})
 endforeach ()
 
 add_subdirectory(test/kernels)
 add_executable(polyinvoke-tests test/main.cpp test/test_utils.cpp test/fma.cpp test/args.cpp test/stream.cpp test/queue_lifetime.cpp
         test/foreign_thread.cpp test/module_cache.cpp test/mem_objects.cpp test/cl_queue.cpp test/hip_queue.cpp test/spirv.cpp test/groups.cpp
-        test/growable.cpp test/reloc_placement.cpp test/dl_module_path.cpp test/ffi_narrow_return.cpp)
+        test/growable.cpp test/reloc_placement.cpp test/dl_module_path.cpp test/ffi_narrow_return.cpp test/exceptions.cpp)
 polyregion_test_profile_dir(polyinvoke-tests)
 add_executable(polyinvoke-exec driver.cpp)
 

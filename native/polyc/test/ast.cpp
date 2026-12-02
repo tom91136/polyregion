@@ -172,3 +172,19 @@ TEST_CASE("Interface packages and GPU operations survive a msgpack round trip") 
   CHECK(decoded.program.functions.front().collect_all<Spec::GpuGroupInclusiveScan>().size() == 1);
   CHECK(decoded.program.functions.front().collect_all<Spec::GpuGroupExclusiveScan>().size() == 1);
 }
+
+TEST_CASE("A corrupted program is rejected with a std::exception") {
+  const auto entry = function("corrupt_rt", {Arg(Named("x", Type::IntS32(), Origin()))}, Type::Unit0())({ret(Term::Unit0Const())});
+  const auto bytes = hashed_program_to_msgpack(program({}, {entry}));
+  size_t rejected = 0;
+  for (size_t i = 0; i < bytes.size(); ++i) {
+    auto corrupted = bytes;
+    corrupted[i] = 0xff;
+    try {
+      (void)hashed_program_from_msgpack(corrupted);
+    } catch (const std::exception &) {
+      ++rejected;
+    }
+  }
+  CHECK(rejected > 0);
+}

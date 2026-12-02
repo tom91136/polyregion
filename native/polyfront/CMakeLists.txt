@@ -1,36 +1,49 @@
 add_subdirectory(rt)
 
-add_library(polyfront-options INTERFACE)
-target_link_libraries(polyfront-options INTERFACE Aspartame PolyAST polycommon LLVMSupport zstd::libzstd_static)
-if (POLYREGION_LLVM_DYLIB)
-    target_compile_definitions(polyfront-options INTERFACE POLYREGION_JIT_LLVM_DYLIB=1)
+set(POLYFRONT_VARIANTS "")
+if (APPLE)
+    set(POLYFRONT_VARIANTS -rtti)
 endif ()
-if (POLYREGION_ASAN)
-    # Static JIT archives inherit the instrumented native build. Let the frontend add the
-    # matching sanitizer runtimes when it links those archives into user executables.
-    target_compile_definitions(polyfront-options INTERFACE POLYREGION_ASAN_BUILD=1)
-endif ()
-target_sources(polyfront-options
-        PRIVATE
-        PUBLIC FILE_SET HEADERS
-        TYPE HEADERS
-        BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
-        FILES
-        polyfront/image_manifest.hpp
-        polyfront/options.hpp
-        polyfront/options_backend.hpp
-        polyfront/options_frontend.hpp
-)
 
-add_library(polyfront-polyc-client STATIC polyc_client.cpp)
-target_link_libraries(polyfront-polyc-client
-        PUBLIC PolyAST polycommon
-        PRIVATE fmt::fmt LLVMSupport)
-target_include_directories(polyfront-polyc-client SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
-target_include_directories(polyfront-polyc-client PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_definitions(polyfront-polyc-client PRIVATE POLYC_DEV_EXECUTABLE="$<TARGET_FILE:polyc-bin>")
-polyregion_apply_common_options(polyfront-polyc-client)
+foreach (SUFFIX "" ${POLYFRONT_VARIANTS})
+    add_library(polyfront-options${SUFFIX} INTERFACE)
+    target_link_libraries(polyfront-options${SUFFIX} INTERFACE Aspartame PolyAST${SUFFIX} polycommon LLVMSupport zstd::libzstd_static)
+    if (POLYREGION_LLVM_DYLIB)
+        target_compile_definitions(polyfront-options${SUFFIX} INTERFACE POLYREGION_JIT_LLVM_DYLIB=1)
+    endif ()
+    if (POLYREGION_ASAN)
+        # Static JIT archives inherit the instrumented native build. Let the frontend add the
+        # matching sanitizer runtimes when it links those archives into user executables.
+        target_compile_definitions(polyfront-options${SUFFIX} INTERFACE POLYREGION_ASAN_BUILD=1)
+    endif ()
+    target_sources(polyfront-options${SUFFIX}
+            PRIVATE
+            PUBLIC FILE_SET HEADERS
+            TYPE HEADERS
+            BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
+            FILES
+            polyfront/image_manifest.hpp
+            polyfront/options.hpp
+            polyfront/options_backend.hpp
+            polyfront/options_frontend.hpp
+    )
+
+    add_library(polyfront-polyc-client${SUFFIX} STATIC polyc_client.cpp)
+    target_link_libraries(polyfront-polyc-client${SUFFIX}
+            PUBLIC PolyAST${SUFFIX} polycommon
+            PRIVATE fmt::fmt LLVMSupport)
+    target_include_directories(polyfront-polyc-client${SUFFIX} SYSTEM PUBLIC ${LLVM_INCLUDE_DIRS})
+    target_include_directories(polyfront-polyc-client${SUFFIX} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(polyfront-polyc-client${SUFFIX} PRIVATE POLYC_DEV_EXECUTABLE="$<TARGET_FILE:polyc-bin>")
+    polyregion_apply_common_options(polyfront-polyc-client${SUFFIX})
+endforeach ()
 polyregion_strip_asan_on_darwin(polyfront-polyc-client) # embedded in the dlopen'd frontend plugins
+if (APPLE)
+    target_link_libraries(polyfront-polyc-client-rtti PUBLIC polyregion-rtti)
+else ()
+    add_library(polyfront-options-rtti ALIAS polyfront-options)
+    add_library(polyfront-polyc-client-rtti ALIAS polyfront-polyc-client)
+endif ()
 
 add_library(polypackage-stale-service MODULE rt/test/package_service_stale.cpp)
 target_include_directories(polypackage-stale-service PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../common/generated)
@@ -47,7 +60,7 @@ if (APPLE)
 endif ()
 
 add_executable(polypackage-service-probe rt/test/package_service_probe.cpp)
-target_link_libraries(polypackage-service-probe PRIVATE polyfront-polyc-client polycommon)
+target_link_libraries(polypackage-service-probe PRIVATE polyfront-polyc-client-rtti polycommon)
 polyregion_apply_common_options(polypackage-service-probe)
 
 add_test(

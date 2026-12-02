@@ -573,6 +573,11 @@ if (NOT POLYREGION_HAS_FLANG)
     set(POLYREGION_STAGED_LIBS_polyfc)
 endif ()
 
+add_library(polyregion-rtti INTERFACE)
+if (APPLE)
+    target_compile_options(polyregion-rtti INTERFACE -frtti)
+endif ()
+
 add_subdirectory(common)
 add_subdirectory(polyast)
 add_subdirectory(polyc)

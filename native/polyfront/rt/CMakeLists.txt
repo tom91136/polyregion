@@ -14,14 +14,13 @@ target_link_libraries(polyrt-obj PUBLIC polyinvoke-obj polyreflect-rt Aspartame:
 polyregion_apply_common_options(polyrt-obj)
 target_include_directories(polyrt-obj PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if (APPLE)
-    target_compile_options(polyrt-obj PRIVATE -frtti)
     target_link_options(polyrt-obj PRIVATE LINKER:-undefined,dynamic_lookup,-flat_namespace)
 endif ()
 
 
 add_executable(polyrt-tests test/memory.cpp test/device_heap.cpp test/page_guard.cpp test/package_service.cpp test/package_emit.cpp test/select.cpp test/context.cpp)
 target_include_directories(polyrt-tests PRIVATE .. ${CMAKE_SOURCE_DIR}/polyinvoke/test)
-target_link_libraries(polyrt-tests PRIVATE polyrt-obj polyinvoke-obj polyfront-options polyfront-polyc-client Catch2::Catch2WithMain
+target_link_libraries(polyrt-tests PRIVATE polyrt-obj polyinvoke-obj polyfront-options-rtti polyfront-polyc-client-rtti Catch2::Catch2WithMain
                                            Aspartame::Aspartame)
 polyregion_apply_common_options(polyrt-tests)
 if (APPLE)

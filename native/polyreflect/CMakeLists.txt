@@ -15,7 +15,7 @@ target_sources(polyreflect-rt
 )
 target_include_directories(polyreflect-rt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../polyfront/rt/include)
 polyregion_apply_common_options(polyreflect-rt)
-target_link_libraries(polyreflect-rt PUBLIC ${CMAKE_DL_LIBS})
+target_link_libraries(polyreflect-rt PUBLIC ${CMAKE_DL_LIBS} polyregion-rtti)
 
 add_llvm_pass_plugin(polyreflect-plugin
         plugin.cpp
@@ -38,7 +38,7 @@ polyregion_test_dist_record(NAME polyreflect-rt-tests COMMAND :bin:polyreflect-r
 
 add_executable(polyreflect-rt-service-tests test/service.cpp)
 target_include_directories(polyreflect-rt-service-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../polyfront/rt/include)
-target_link_libraries(polyreflect-rt-service-tests PRIVATE Catch2::Catch2WithMain ${CMAKE_DL_LIBS})
+target_link_libraries(polyreflect-rt-service-tests PRIVATE Catch2::Catch2WithMain ${CMAKE_DL_LIBS} polyregion-rtti)
 polyregion_apply_common_options(polyreflect-rt-service-tests)
 add_test(NAME polyreflect-rt-service-tests COMMAND polyreflect-rt-service-tests)
 polyregion_test_dist_record(NAME polyreflect-rt-service-tests COMMAND :bin:polyreflect-rt-service-tests)
