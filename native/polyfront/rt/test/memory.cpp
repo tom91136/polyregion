@@ -1971,6 +1971,7 @@ TEST_CASE("record wrappers reclaim guarded blocks before libc or the kernel touc
 
   const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t), bytes = count * sizeof(int32_t);
   auto xs = fixture.mallocLocalHeap<int32_t>(count);
+  polyregion::rt_reflect::_rt_record(xs, bytes, polyregion::rt_reflect::Type::HeapMalloc);
   std::fill(xs, xs + count, 1);
   struct Capture {
     int32_t *xs;
