@@ -1,5 +1,5 @@
 name: sbt cache
-description: Restore the sbt dependency and launcher caches, or save them on main.
+description: Restore the sbt dependency and launcher caches, or save them on main, and resolve through a Maven Central mirror.
 
 inputs:
   save:
@@ -10,6 +10,21 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Resolve through a Maven Central mirror
+      shell: bash
+      run: |
+        mirror=https://maven-central.storage-download.googleapis.com/maven2
+        reachable=true
+        for props in frontend/project/build.properties spectra/project/build.properties; do
+          version=$(sed -n 's/^sbt\.version=//p' "${GITHUB_WORKSPACE//\\//}/$props" | tr -d '\r')
+          curl --fail --silent --head --connect-timeout 5 --max-time 10 --output /dev/null "$mirror/org/scala-sbt/sbt-launch/$version/sbt-launch-$version.jar" || { reachable=false; break; }
+        done
+        if [ "$reachable" = true ]; then
+          echo "SBTX_OPTS=-sbt-launch-repo $mirror -Dsbt.override.build.repos=true -Dsbt.repository.config=${GITHUB_WORKSPACE//\\//}/.github/sbt-repositories" >> "$GITHUB_ENV"
+        else
+          echo "::notice::sbt resolves from Maven Central: the mirror did not serve the sbt launcher within 10 s"
+        fi
+
     - id: keys
       name: Compute cache keys
       shell: bash

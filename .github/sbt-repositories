@@ -1,0 +1,4 @@
+[repositories]
+  local
+  gcs-central: https://maven-central.storage-download.googleapis.com/maven2/
+  maven-central
