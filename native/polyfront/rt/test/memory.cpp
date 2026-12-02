@@ -2987,7 +2987,7 @@ TEST_CASE("a forgotten resident arena leaf releases its staging range") {
     f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
     return reinterpret_cast<const char *>(f.allocation.genArenaFinish());
   };
-  const auto slotOf = [](const char *base, const size_t member) { return *reinterpret_cast<const uint64_t *>(base + member); };
+  const auto slotOf = [](const char *base, const size_t member) { return readSlot(base + member, sizeof(uintptr_t)); };
   const auto drop = [&](Fixture &f, int32_t *p) {
     f.allocation.forget(p, count * sizeof(int32_t), false);
     f.localAllocations.erase(reinterpret_cast<uintptr_t>(p));

@@ -4385,8 +4385,14 @@ TEST_CASE("host capture layout describes nested arrays of pointer-bearing struct
   REQUIRE(compiled.binary);
   const auto &ir = llvmIrOf(compiled);
   INFO(ir);
-  CHECK_FALSE(ir ^ contains_slice("i64 32, i64 0, i64 8, ptr null"));
-  CHECK(ir ^ contains_slice("i64 32, i64 0, i64 8, ptr @capture_layout"));
+  constexpr size_t slotCount = 2 * 2;
+  const auto pointerBytes = sizeof(void *);
+  const auto sizeType = fmt::format("i{}", pointerBytes * 8);
+  const auto member = [&](const char *owner) {
+    return fmt::format("{} {}, {} 0, {} {}, ptr {}", sizeType, slotCount * pointerBytes, sizeType, sizeType, pointerBytes, owner);
+  };
+  CHECK_FALSE(ir ^ contains_slice(member("null")));
+  CHECK(ir ^ contains_slice(member("@capture_layout")));
 }
 
 TEST_CASE("host lowering transports stateless callable kernel slots as one byte", "[backend]") {
