@@ -8,7 +8,7 @@ vcpkg_from_github(
 
 set(BDWGC_CFLAGS_EXTRA "-I${CURRENT_INSTALLED_DIR}/include") # for libatomic_ops
 if(VCPKG_TARGET_IS_WINDOWS)
-    string(APPEND BDWGC_CFLAGS_EXTRA " -DMAX_HEAP_SECTS=16384 -DNO_MSGBOX_ON_ERROR")
+    string(APPEND BDWGC_CFLAGS_EXTRA " -DMAX_HEAP_SECTS=16384 -DNO_MSGBOX_ON_ERROR -DCONSOLE_LOG")
 endif()
 
 vcpkg_cmake_configure(
