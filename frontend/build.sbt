@@ -17,6 +17,8 @@ ThisBuild / javafmtFormatterCompatibleJavaVersion := 17
 
 Global / excludeLintKeys += assembly / artifact
 
+Global / localCacheDirectory := (file("target") / "sbt-cache").getAbsoluteFile
+
 lazy val nativeDir   = (file(".") / ".." / "native").getAbsoluteFile
 lazy val bindingsDir = (nativeDir / "bindings" / "jvm").getAbsoluteFile
 lazy val mavenDir    = (nativeDir / "out" / "maven").getAbsoluteFile

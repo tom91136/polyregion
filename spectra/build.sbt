@@ -1,5 +1,7 @@
 ThisBuild / scalaVersion := "3.8.4"
 
+Global / localCacheDirectory := (file("target") / "sbt-cache").getAbsoluteFile
+
 lazy val genSpectra          = taskKey[Unit]("Generate the Spectra interfaces and C++ API tests.")
 lazy val genSpectraInterface = taskKey[Unit]("Generate only the Spectra interface package.")
 
