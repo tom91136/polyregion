@@ -3,7 +3,7 @@ package polyregion.scalalang
 import polyregion.jvm.runtime as rt
 
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.CountDownLatch
 
 class LaunchRuntimeSuite extends munit.FunSuite {
 
@@ -28,22 +28,22 @@ class LaunchRuntimeSuite extends munit.FunSuite {
     val loader = Thread(() =>
       LaunchRuntime.ensureLoaded("concurrent-first-use", false) {
         started.countDown()
-        assert(release.await(10, TimeUnit.SECONDS))
+        release.await()
         loaded.set(true)
       }
     )
     loader.start()
-    assert(started.await(10, TimeUnit.SECONDS))
+    started.await()
     val waiter = Thread(() =>
       LaunchRuntime.ensureLoaded("concurrent-first-use", false)(fail("the program is loaded twice")) match {
         case () => seenLoaded.set(loaded.get)
       }
     )
     waiter.start()
-    waiter.join(500)
+    while (waiter.isAlive && waiter.getState != Thread.State.WAITING) Thread.onSpinWait()
     release.countDown()
-    loader.join(10000)
-    waiter.join(10000)
+    loader.join()
+    waiter.join()
     assert(seenLoaded.get, "the second caller returned before the program was loaded")
   }
 

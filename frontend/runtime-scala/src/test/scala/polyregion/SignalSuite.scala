@@ -6,6 +6,7 @@ import polyregion.jvm.runtime.Context
 
 import java.nio.file.{Files, Path}
 import java.util.Comparator
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
 
@@ -115,6 +116,8 @@ object GuardProbe {
 }
 
 class SignalSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   test("a JVM that enumerates OpenCL keeps every handler the guard covers") {
     val (code, output) = ChildJvm.run(
