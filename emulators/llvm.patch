@@ -1,0 +1,12 @@
+diff --git a/llvm/lib/Support/Unix/Signals.inc b/llvm/lib/Support/Unix/Signals.inc
+index 6cd38aabc..a4adf466a 100644
+--- a/llvm/lib/Support/Unix/Signals.inc
++++ b/llvm/lib/Support/Unix/Signals.inc
+@@ -293,6 +293,7 @@ static void CreateSigAltStack() {}
+ #endif
+ 
+ static void RegisterHandlers() { // Not signal-safe.
++  return;
+   // The mutex prevents other threads from registering handlers while we're
+   // doing it. We also have to protect the handlers and their count because
+   // a signal handler could fire while we're registering handlers.

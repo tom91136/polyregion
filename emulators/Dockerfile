@@ -32,7 +32,9 @@ ENV CC=gcc CXX=g++
 ARG NJOBS=
 ARG LLVM_LINK_JOBS=8
 ARG LLVM_REF
+COPY llvm.patch /src/llvm.patch
 RUN git clone --depth 1 -b ${LLVM_REF} https://github.com/llvm/llvm-project /src/llvm \
+ && git -C /src/llvm apply /src/llvm.patch \
  && cmake -S /src/llvm/llvm -B /src/llvm/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DLLVM_ENABLE_PROJECTS=clang \
       -DLLVM_TARGETS_TO_BUILD="X86;AArch64;NVPTX" \
