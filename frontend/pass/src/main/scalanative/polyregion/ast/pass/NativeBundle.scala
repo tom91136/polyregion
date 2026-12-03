@@ -8,6 +8,7 @@ import polyregion.ast.generated.PolyPackageWireSchema
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import scala.scalanative.libc.stdlib
+import scala.scalanative.runtime.{Intrinsics, RawPtr, RawSize, fromRawPtr}
 
 @extern private object BoehmGC {
   def GC_gcollect_and_unmap(): Unit                     = extern
@@ -18,41 +19,45 @@ import scala.scalanative.libc.stdlib
   def GC_unregister_my_thread(): CInt                   = extern
 }
 
+@extern private object LibC {
+  def free(p: RawPtr): Unit = extern
+}
+
 object NativeBundle {
 
   private val GCSuccess = 0
 
   private lazy val registrationAllowed: Unit = BoehmGC.GC_allow_register_threads()
 
-  private def unregistrationFailure(): Option[String] = {
-    val unregistered = BoehmGC.GC_unregister_my_thread()
-    Option.when(unregistered != GCSuccess)(s"GC_unregister_my_thread failed with $unregistered")
+  private val unregistrationFailed = IllegalStateException("PolyPass: GC_unregister_my_thread failed")
+
+  private def register(): Option[String] = {
+    val base = stackalloc[Ptr[Byte]](2)
+    base(0) = null
+    base(1) = null
+    val stack = BoehmGC.GC_get_stack_base(base)
+    if (stack != GCSuccess) Some(s"PolyPass: GC_get_stack_base failed with $stack")
+    else {
+      val registered = BoehmGC.GC_register_my_thread(base)
+      if (registered != GCSuccess) Some(s"PolyPass: GC_register_my_thread failed with $registered") else None
+    }
   }
 
-  private def attached[A](failed: String => A)(body: => A): A = {
+  private inline def attached[A](inline failed: String => A)(inline body: => A): A = {
     registrationAllowed
-    if (BoehmGC.GC_thread_is_registered() != 0) body
-    else {
-      val base = stackalloc[Ptr[Byte]](2)
-      base(0) = null
-      base(1) = null
-      val stack = BoehmGC.GC_get_stack_base(base)
-      if (stack != GCSuccess) failed(s"PolyPass: GC_get_stack_base failed with $stack")
-      else {
-        val registered = BoehmGC.GC_register_my_thread(base)
-        if (registered != GCSuccess) failed(s"PolyPass: GC_register_my_thread failed with $registered")
-        else {
-          val result =
-            try body
-            catch {
-              case thrown: Throwable =>
-                unregistrationFailure().foreach(message => thrown.addSuppressed(IllegalStateException(message)))
-                throw thrown
-            }
-          unregistrationFailure().foreach(message => throw IllegalStateException(message))
-          result
-        }
-      }
+    val owned = BoehmGC.GC_thread_is_registered() == 0
+    (if (owned) register() else None) match {
+      case Some(message) => failed(message)
+      case None =>
+        val result =
+          try body
+          catch {
+            case thrown: Throwable =>
+              if (owned) BoehmGC.GC_unregister_my_thread()
+              throw thrown
+          }
+        if (owned && BoehmGC.GC_unregister_my_thread() != GCSuccess) throw unregistrationFailed
+        result
     }
   }
 
@@ -96,17 +101,17 @@ object NativeBundle {
   def abiVersion(): CUnsignedInt = PolyPassAbi.Version.toUInt
 
   @exported(PolyPassAbi.PassCount.Name)
-  def passCount(): CSize = nameStrings.length.toCSize
+  def passCount(): RawSize = Intrinsics.castIntToRawSize(nameStrings.length)
 
   @exported(PolyPassAbi.PassName.Name)
-  def passName(i: CSize): CString = {
-    val idx = i.toInt
+  def passName(i: RawSize): CString = {
+    val idx = Intrinsics.castRawSizeToInt(i)
     if (idx < 0 || idx >= nameStrings.length) null else nameStrings(idx)
   }
 
   @exported(PolyPassAbi.PassDescr.Name)
-  def passDescr(i: CSize): CString = {
-    val idx = i.toInt
+  def passDescr(i: RawSize): CString = {
+    val idx = Intrinsics.castRawSizeToInt(i)
     if (idx < 0 || idx >= nameStrings.length) null
     else
       attached { message =>
@@ -123,16 +128,17 @@ object NativeBundle {
   def lastErrorPtr(): CString = errorCString
 
   @exported(PolyPassAbi.RunPasses.Name)
-  def runPasses(
-      steps: Ptr[CString],
-      inPtr: Ptr[Byte],
-      inLen: CSize,
-      outPtr: Ptr[Ptr[Byte]],
-      outLen: Ptr[CSize]
-  ): CInt = attached { message =>
-    setError(message); PolyPassAbi.Status.PipelineError
+  def runPasses(steps: RawPtr, inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt = attached {
+    message =>
+      setError(message); PolyPassAbi.Status.PipelineError
   }(
-    runPassesAttached(steps, inPtr, inLen, outPtr, outLen)
+    runPassesAttached(
+      fromRawPtr(steps),
+      fromRawPtr(inPtr),
+      Intrinsics.unsignedOf(inLen),
+      fromRawPtr(outPtr),
+      fromRawPtr(outLen)
+    )
   )
 
   private def runPassesAttached(
@@ -175,8 +181,7 @@ object NativeBundle {
     }
 
   @exported(PolyPassAbi.Free.Name)
-  def freeBuffer(p: Ptr[Byte]): Unit =
-    if (p != null) stdlib.free(p)
+  def freeBuffer(p: RawPtr): Unit = LibC.free(p)
 
   private def readBytes(inPtr: Ptr[Byte], inLen: CSize): Array[Byte] = {
     val bytes = new Array[Byte](inLen.toInt)
@@ -217,43 +222,45 @@ object NativeBundle {
       inLen: CSize,
       outPtr: Ptr[Ptr[Byte]],
       outLen: Ptr[CSize]
-  )(operation: A => Either[List[String], B]): CInt =
-    attached { message =>
-      setPackageError(message); PolyPackageAbi.Status.Invalid
-    } {
-      val status: CInt =
-        try
-          MsgPack.decode[MsgPack.Versioned[A]](readBytes(inPtr, inLen)) match {
-            case Left(error) =>
-              setPackageError(s"PolyPackage $label: cannot decode request: ${error.getMessage}")
-              PolyPackageAbi.Status.Invalid
-            case Right(envelope) if envelope.hash != PolyPackageWireSchema.Hash =>
-              setPackageError(
-                s"PolyPackage $label: package-service wire hash differs: expected ${PolyPackageWireSchema.Hash}, got ${envelope.hash}"
-              )
-              PolyPackageAbi.Status.AbiMismatch
-            case Right(envelope) =>
-              val request = envelope.t
-              operation(request) match {
-                case Left(errors) =>
-                  setPackageError(s"PolyPackage $label: ${errors.mkString("\n")}")
-                  PolyPackageAbi.Status.Invalid
-                case Right(result) =>
-                  writeBytes(MsgPack.encode(MsgPack.Versioned(PolyPackageWireSchema.Hash, result)), outPtr, outLen)
-              }
-          }
-        catch {
-          case error: Throwable =>
-            val sw = java.io.StringWriter()
-            error.printStackTrace(java.io.PrintWriter(sw))
-            setPackageError(
-              s"PolyPackage $label: ${error.getClass.getName}: ${Option(error.getMessage).getOrElse("<no message>")}\n${sw.toString}"
-            )
+  )(operation: A => Either[List[String], B]): CInt = {
+    val status: CInt =
+      try
+        MsgPack.decode[MsgPack.Versioned[A]](readBytes(inPtr, inLen)) match {
+          case Left(error) =>
+            setPackageError(s"PolyPackage $label: cannot decode request: ${error.getMessage}")
             PolyPackageAbi.Status.Invalid
+          case Right(envelope) if envelope.hash != PolyPackageWireSchema.Hash =>
+            setPackageError(
+              s"PolyPackage $label: package-service wire hash differs: expected ${PolyPackageWireSchema.Hash}, got ${envelope.hash}"
+            )
+            PolyPackageAbi.Status.AbiMismatch
+          case Right(envelope) =>
+            val request = envelope.t
+            operation(request) match {
+              case Left(errors) =>
+                setPackageError(s"PolyPackage $label: ${errors.mkString("\n")}")
+                PolyPackageAbi.Status.Invalid
+              case Right(result) =>
+                writeBytes(MsgPack.encode(MsgPack.Versioned(PolyPackageWireSchema.Hash, result)), outPtr, outLen)
+            }
         }
-      releaseHeap()
-      status
-    }
+      catch {
+        case error: Throwable =>
+          val sw = java.io.StringWriter()
+          error.printStackTrace(java.io.PrintWriter(sw))
+          setPackageError(
+            s"PolyPackage $label: ${error.getClass.getName}: ${Option(error.getMessage).getOrElse("<no message>")}\n${sw.toString}"
+          )
+          PolyPackageAbi.Status.Invalid
+      }
+    releaseHeap()
+    status
+  }
+
+  private def packageAttachFailed(message: String): CInt = {
+    setPackageError(message)
+    PolyPackageAbi.Status.Invalid
+  }
 
   private def releaseHeap(): Unit = BoehmGC.GC_gcollect_and_unmap()
 
@@ -261,42 +268,44 @@ object NativeBundle {
   def packageAbiVersion(): CUnsignedInt = PolyPackageAbi.Version.toUInt
 
   @exported(PolyPackageAbi.LinkPackage.Name)
-  def linkPackage(
-      inPtr: Ptr[Byte],
-      inLen: CSize,
-      outPtr: Ptr[Ptr[Byte]],
-      outLen: Ptr[CSize]
-  ): CInt =
-    packageOperation[p.Package.LinkRequest, p.Package]("link package", inPtr, inLen, outPtr, outLen)(
-      PackageLinker.link
+  def linkPackage(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
+    attached(packageAttachFailed)(
+      packageOperation[p.Package.LinkRequest, p.Package](
+        "link package",
+        fromRawPtr(inPtr),
+        Intrinsics.unsignedOf(inLen),
+        fromRawPtr(outPtr),
+        fromRawPtr(outLen)
+      )(PackageLinker.link)
     )
 
   @exported(PolyPackageAbi.LinkProgram.Name)
-  def linkProgram(
-      inPtr: Ptr[Byte],
-      inLen: CSize,
-      outPtr: Ptr[Ptr[Byte]],
-      outLen: Ptr[CSize]
-  ): CInt =
-    packageOperation[p.Program.LinkRequest, p.Program]("link program", inPtr, inLen, outPtr, outLen)(
-      ProgramLinker.link
+  def linkProgram(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
+    attached(packageAttachFailed)(
+      packageOperation[p.Program.LinkRequest, p.Program](
+        "link program",
+        fromRawPtr(inPtr),
+        Intrinsics.unsignedOf(inLen),
+        fromRawPtr(outPtr),
+        fromRawPtr(outLen)
+      )(ProgramLinker.link)
     )
 
   @exported(PolyPackageAbi.SelectImplementations.Name)
-  def selectImplementations(
-      inPtr: Ptr[Byte],
-      inLen: CSize,
-      outPtr: Ptr[Ptr[Byte]],
-      outLen: Ptr[CSize]
-  ): CInt =
-    packageOperation[p.Program.LinkRequest, p.Program]("select implementations", inPtr, inLen, outPtr, outLen)(
-      ProgramLinker.select
+  def selectImplementations(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
+    attached(packageAttachFailed)(
+      packageOperation[p.Program.LinkRequest, p.Program](
+        "select implementations",
+        fromRawPtr(inPtr),
+        Intrinsics.unsignedOf(inLen),
+        fromRawPtr(outPtr),
+        fromRawPtr(outLen)
+      )(ProgramLinker.select)
     )
 
   @exported(PolyPackageAbi.LastError.Name)
   def packageLastErrorPtr(): CString = packageErrorCString
 
   @exported(PolyPackageAbi.Free.Name)
-  def freePackageBuffer(p: Ptr[Byte]): Unit =
-    if (p != null) stdlib.free(p)
+  def freePackageBuffer(p: RawPtr): Unit = LibC.free(p)
 }
