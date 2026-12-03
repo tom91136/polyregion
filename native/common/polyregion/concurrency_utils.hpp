@@ -10,6 +10,8 @@
 #include <mutex>
 #include <vector>
 
+#include "polyregion/env_keys.h"
+
 namespace polyregion::concurrency_utils {
 
 namespace details {
@@ -17,9 +19,20 @@ namespace details {
   std::fprintf(stderr, "%s: timed out after %zums\n", name, millis);
   std::abort();
 }
+
+inline size_t scaledMillis(size_t millis) {
+  static const size_t scale = [] {
+    const char *value = std::getenv(env::PolytestTimeoutScale);
+    char *end = nullptr;
+    const auto parsed = value ? std::strtoull(value, &end, 10) : 0;
+    return value && *value != '\0' && *end == '\0' && parsed > 0 ? static_cast<size_t>(parsed) : size_t{1};
+  }();
+  return millis * scale;
+}
 } // namespace details
 
 template <typename F> static void waitAll(F f, size_t timeoutMillis = 10000) {
+  timeoutMillis = details::scaledMillis(timeoutMillis);
   std::atomic_size_t pending(1);
   std::condition_variable cv;
   std::mutex mutex;
@@ -41,6 +54,7 @@ template <typename... Fs> static void waitAll(size_t timeoutMillis = 10000, Fs &
 }
 
 template <typename F> static void waitAllN(F f, size_t timeoutMillis = 10000) {
+  timeoutMillis = details::scaledMillis(timeoutMillis);
   std::atomic_size_t pending{0};
   std::condition_variable cv;
   const auto now = std::chrono::system_clock::now();

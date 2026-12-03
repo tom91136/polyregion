@@ -22,7 +22,6 @@ namespace polyregion::polytest {
 using namespace aspartame;
 
 inline constexpr unsigned DefaultTimeoutSecs = 150;
-inline constexpr auto TimeoutScaleEnv = "POLYTEST_TIMEOUT_SCALE";
 
 // a run of a shared compile: `runId` names it (default: the entry id), `labels` replaces the entry labels
 struct CtestVariant {
@@ -66,7 +65,7 @@ inline void emitCtestFragment(const std::string &file, const std::string &prefix
   const auto timeouts = tasks ^ collect([](const auto &t) { return t.timeoutSecs; }) ^ append(DefaultTimeoutSecs) ^ distinct() ^ sort();
   const auto prologue = fmt::format("if(\"$ENV{{{0}}}\" MATCHES \"^[1-9][0-9]*$\")\n  set(polytest_timeout_scale "
                                     "\"$ENV{{{0}}}\")\nelse()\n  set(polytest_timeout_scale 1)\nendif()\n",
-                                    TimeoutScaleEnv)
+                                    env::PolytestTimeoutScale)
                         + (timeouts ^ mk_string("", [](unsigned secs) {
                              return fmt::format("math(EXPR polytest_timeout_{0} \"{0} * ${{polytest_timeout_scale}}\")\n", secs);
                            }));
