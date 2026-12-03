@@ -400,17 +400,27 @@ inline Checked<Archive> loadPackage(const std::string &packageName, const std::v
   return archive;
 }
 
-template <typename T, typename Key> std::vector<T> distinctByKey(std::vector<T> items, Key key) {
+template <typename T> struct Distinct {
+  polyast::Sym (*key)(const T &);
   std::unordered_map<polyast::Sym, std::vector<size_t>> buckets;
-  std::vector<T> out;
-  out.reserve(items.size());
-  for (auto &item : items) {
+  std::vector<T> items;
+
+  explicit Distinct(polyast::Sym (*key)(const T &)) : key(key) {}
+
+  void add(T item) {
     auto &bucket = buckets[key(item)];
-    if (std::any_of(bucket.begin(), bucket.end(), [&](const size_t at) { return out[at] == item; })) continue;
-    bucket.emplace_back(out.size());
-    out.emplace_back(std::move(item));
+    if (std::any_of(bucket.begin(), bucket.end(), [&](const size_t at) { return items[at] == item; })) return;
+    bucket.emplace_back(items.size());
+    items.emplace_back(std::move(item));
   }
-  return out;
+};
+
+template <typename T, typename Key> std::vector<T> distinctByKey(std::vector<T> items, Key key) {
+  Distinct<T> out(key);
+  out.items.reserve(items.size());
+  for (auto &item : items)
+    out.add(std::move(item));
+  return std::move(out.items);
 }
 
 inline std::vector<polyast::Function> distinctFunctions(std::vector<polyast::Function> functions) {
@@ -438,13 +448,13 @@ inline Checked<polyast::Package> hydratePackage(const Archive &archive, const po
   if (!archive.storage) return {{}, {"package `" + archive.path + "` has no backing storage"}};
   const auto data = archive.storage->getBuffer();
   const auto bytes = llvm::ArrayRef(reinterpret_cast<const uint8_t *>(data.data()), data.size());
-  std::vector<polyast::Function> functions;
-  std::vector<polyast::StructDef> definitions;
+  Distinct<polyast::Function> functions([](const polyast::Function &function) -> polyast::Sym { return function.decl.name; });
+  Distinct<polyast::StructDef> definitions([](const polyast::StructDef &definition) -> polyast::Sym { return definition.name; });
   std::unordered_set<std::string> hydrated;
   for (const auto &header : headers.program.functions) {
     const auto implementation = polyast::fqcn(header.decl.name);
     if (!header.implements || !(implementations ^ contains(implementation))) {
-      functions.emplace_back(header);
+      functions.add(header);
       continue;
     }
     if (!hydrated.emplace(implementation).second) continue;
@@ -457,12 +467,13 @@ inline Checked<polyast::Package> hydratePackage(const Archive &archive, const po
     auto decoded = detail::decodeValidatedImplementation(*entry, bytes);
     if (!decoded) return {{}, std::move(decoded.errors)};
     auto program = std::move(*decoded.value);
-    functions.insert(functions.end(), std::make_move_iterator(program.functions.begin()), std::make_move_iterator(program.functions.end()));
-    definitions.insert(definitions.end(), std::make_move_iterator(program.defs.begin()), std::make_move_iterator(program.defs.end()));
+    for (auto &function : program.functions)
+      functions.add(std::move(function));
+    for (auto &definition : program.defs)
+      definitions.add(std::move(definition));
   }
-  return {{polyast::Package(headers.interface,
-                            polyast::Program({}, distinctFunctions(std::move(functions)), distinctDefinitions(std::move(definitions)),
-                                             polyast::PassPhase::Initial(), {}))},
+  return {{polyast::Package(headers.interface, polyast::Program({}, std::move(functions.items), std::move(definitions.items),
+                                                                polyast::PassPhase::Initial(), {}))},
           {}};
 }
 
