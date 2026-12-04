@@ -174,7 +174,7 @@ public final class Twins {
             ok = false;
             break;
           }
-          args[skip + i] = p.get(src, at + (int) l.fields[i].offset);
+          args[skip + i] = p.get(src, at + l.fields[i].offset);
         }
         if (!ok) continue;
         c.setAccessible(true);

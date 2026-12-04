@@ -10,6 +10,8 @@ import polyregion.javalang.Runtime;
 public class ExceptionClassTest extends BaseSuite {
 
   static class Boom extends IllegalStateException {
+    private static final long serialVersionUID = 1L;
+
     Boom(String message) {
       super(message);
     }

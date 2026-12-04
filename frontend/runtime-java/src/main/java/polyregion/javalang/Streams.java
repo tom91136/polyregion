@@ -145,6 +145,8 @@ public final class Streams {
   }
 
   public static final class Stored implements Serializable {
+    private static final long serialVersionUID = 1L;
+
     public final Object[] callables;
 
     public Stored(Object[] callables) {

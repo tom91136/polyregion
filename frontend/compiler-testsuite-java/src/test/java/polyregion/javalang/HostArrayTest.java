@@ -114,7 +114,7 @@ public class HostArrayTest {
       for (int i = 0; i < LARGE; i++) keys.set(i, 1);
       int count = HostArrayOps.countIf(in, LARGE, x -> keys.getInt(0) > 0);
       assertEquals("the captured host block did not reach the kernel", LARGE, count);
-      assertEquals("the tail of the captured host block is stale", 1, (int) keys.getInt(LARGE - 1));
+      assertEquals("the tail of the captured host block is stale", 1, keys.getInt(LARGE - 1));
     } finally {
       keys.close();
     }

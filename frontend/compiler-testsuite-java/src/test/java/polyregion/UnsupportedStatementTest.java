@@ -4,7 +4,9 @@ import org.junit.Test;
 
 public class UnsupportedStatementTest extends BaseSuite {
 
-  static class Boom extends RuntimeException {}
+  static class Boom extends RuntimeException {
+    private static final long serialVersionUID = 1L;
+  }
 
   @Test
   public void tryCatch() {

@@ -156,6 +156,7 @@ public class ControlFlowTest {
   }
 
   @Test
+  @SuppressWarnings("fallthrough")
   public void switchFallsThrough() {
     int k = 1;
     assertEquals(
