@@ -126,6 +126,14 @@ jobs:
         if: ${{ !env.ACT && steps.restore-llvm.outputs.cache-hit != 'true' }}
         run: sudo bash ci/enable_swap.sh
 
+      - name: Drop compiler matchers for the vendored LLVM build
+        run: |
+          echo "::remove-matcher owner=clang::"
+          echo "::remove-matcher owner=cmake::"
+          echo "::remove-matcher owner=gcc::"
+          echo "::remove-matcher owner=msvc-line::"
+          echo "::remove-matcher owner=msvc-linecol::"
+
       - name: Build LLVM
         id: build-llvm
         if: steps.restore-llvm.outputs.cache-hit != 'true'
