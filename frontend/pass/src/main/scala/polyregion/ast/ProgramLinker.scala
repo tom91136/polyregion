@@ -833,7 +833,10 @@ private[polyregion] object ProgramLinker {
     def select(named: p.Named): p.Term.Select = p.Term.Select(named, Nil, named.tpe)
     def spec(op: p.Spec): p.Expr              = p.Expr.SpecOp(op)
     def intr(op: p.Intr): p.Expr              = p.Expr.IntrOp(op)
-    def immutable(named: p.Named, expr: p.Expr): Unit   = body += p.Stmt.Var(named, Some(expr))
+    def immutable(named: p.Named, expr: p.Expr): Unit = body += p.Stmt.Var(named, Some(expr))
+    def let(named: p.Named, expr: p.Expr): p.Stmt     = p.Stmt.Var(named, Some(expr), isMutable = false)
+    def effect(name: String, op: p.Spec): p.Stmt =
+      p.Stmt.Var(p.Named(name, p.Type.Unit0), Some(spec(op)), isMutable = true)
     def temporary(prefix: String, tpe: p.Type): p.Named = p.Named(s"$prefix${body.size}", tpe)
 
     val concreteResult = substitute(publicDecl.rtn, resolution.call.types)
@@ -925,13 +928,7 @@ private[polyregion] object ProgramLinker {
                   case None => term
                   case Some(width) =>
                     val named = p.Named(name, p.Type.IntU64)
-                    sink(
-                      p.Stmt.Var(
-                        named,
-                        Some(intr(p.Intr.Mul(term, p.Term.IntU64Const(width), p.Type.IntU64))),
-                        isMutable = false
-                      )
-                    )
+                    sink(let(named, intr(p.Intr.Mul(term, p.Term.IntU64Const(width), p.Type.IntU64))))
                     select(named)
                 }
                 val bound = extent(size)
@@ -941,73 +938,46 @@ private[polyregion] object ProgramLinker {
                     val returned = p.Named(s"returned$index", concreteResult)
                     val widened  = p.Named(s"returnedExtent$index", p.Type.IntU64)
                     val clamped  = p.Named(s"returnedBound$index", p.Type.IntU64)
-                    downloads += p.Stmt.Var(
-                      returned,
-                      Some(p.Expr.Index(select(result.get), p.Term.IntS32Const(0), concreteResult)),
-                      isMutable = false
-                    )
-                    downloads += p.Stmt.Var(
-                      widened,
-                      Some(p.Expr.Cast(select(returned), p.Type.IntU64)),
-                      isMutable = false
-                    )
-                    downloads += p.Stmt.Var(
-                      clamped,
-                      Some(intr(p.Intr.Min(select(widened), bound, p.Type.IntU64))),
-                      isMutable = false
-                    )
+                    downloads += let(returned, p.Expr.Index(select(result.get), p.Term.IntS32Const(0), concreteResult))
+                    downloads += let(widened, p.Expr.Cast(select(returned), p.Type.IntU64))
+                    downloads += let(clamped, intr(p.Intr.Min(select(widened), bound, p.Type.IntU64)))
                     val downloadCount = scaled(s"downloadBytes$index", select(clamped), downloads += _)
                     val remote        = p.Named(s"remote$index", remoteTpe)
                     val typed         = p.Named(s"p$index", pointer)
                     val acquire =
                       p.Stmt.Var(remote, Some(spec(p.Spec.RemoteTempAlloc(select(context), count))), isMutable = true)
                     val setup = List.newBuilder[p.Stmt]
-                    setup += p.Stmt.Var(typed, Some(p.Expr.Cast(select(remote), pointer)), isMutable = false)
+                    setup += let(typed, p.Expr.Cast(select(remote), pointer))
                     invokeArgs += select(typed)
                     if (boundary.access == p.Arg.Access.Read || boundary.access == p.Arg.Access.ReadWrite)
-                      setup += p.Stmt.Var(
-                        p.Named(s"upload$index", p.Type.Unit0),
-                        Some(
-                          spec(
-                            p.Spec.RemoteMemcpy(
-                              select(context),
-                              select(remote),
-                              select(sourceArgs(index)),
-                              count,
-                              p.Direction.LocalToRemote
-                            )
-                          )
-                        ),
-                        isMutable = true
+                      setup += effect(
+                        s"upload$index",
+                        p.Spec.RemoteMemcpy(
+                          select(context),
+                          select(remote),
+                          select(sourceArgs(index)),
+                          count,
+                          p.Direction.LocalToRemote
+                        )
                       )
                     if (boundary.access == p.Arg.Access.Write || boundary.access == p.Arg.Access.ReadWrite)
-                      downloads += p.Stmt.Var(
-                        p.Named(s"download$index", p.Type.Unit0),
-                        Some(
-                          spec(
-                            p.Spec.RemoteMemcpy(
-                              select(context),
-                              select(sourceArgs(index)),
-                              select(remote),
-                              downloadCount,
-                              p.Direction.RemoteToLocal
-                            )
-                          )
-                        ),
-                        isMutable = true
+                      downloads += effect(
+                        s"download$index",
+                        p.Spec.RemoteMemcpy(
+                          select(context),
+                          select(sourceArgs(index)),
+                          select(remote),
+                          downloadCount,
+                          p.Direction.RemoteToLocal
+                        )
                       )
-                    val cleanup = p.Stmt.Var(
-                      p.Named(s"free$index", p.Type.Unit0),
-                      Some(spec(p.Spec.RemoteFree(select(context), select(remote)))),
-                      isMutable = true
-                    )
+                    val cleanup = effect(s"free$index", p.Spec.RemoteFree(select(context), select(remote)))
                     allocations += ((acquire, setup.result(), cleanup))
                   case _ =>
                     invokeArgs += select(sourceArgs(index))
-                    body += p.Stmt.Var(
-                      p.Named(s"extent$index", p.Type.Unit0),
-                      Some(spec(p.Spec.RemoteExtent(select(context), select(sourceArgs(index)), count))),
-                      isMutable = true
+                    body += effect(
+                      s"extent$index",
+                      p.Spec.RemoteExtent(select(context), select(sourceArgs(index)), count)
                     )
                 }
             }

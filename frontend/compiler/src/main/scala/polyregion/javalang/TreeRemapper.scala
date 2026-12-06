@@ -1097,11 +1097,6 @@ object TreeRemapper {
     s"(${sym.getParameters.asScala.map(v => one(v.asType)).mkString})${one(sym.getReturnType)}"
   }
 
-  private def binaryOwnerName(deps: DepCollector, sym: JSymbol.MethodSymbol): String = sym.owner match {
-    case c: JSymbol.ClassSymbol => deps.elements.getBinaryName(c).toString
-    case other                  => other.toString
-  }
-
   private def intrinsicOf(deps: DepCollector, sym: JSymbol.MethodSymbol, args: List[p.Term]): Option[p.Expr] =
     Option
       .when(sym.isStatic)(Natives.resolve(calleeOf(deps, sym), args))
@@ -1114,7 +1109,7 @@ object TreeRemapper {
       }
 
   private def calleeOf(deps: DepCollector, sym: JSymbol.MethodSymbol): MethodRef =
-    MethodRef(binaryOwnerName(deps, sym), sym.name.toString, descriptorOf(deps, sym))
+    MethodRef(binaryOwnerName(sym), sym.name.toString, descriptorOf(deps, sym))
 
   private def isBytecodeCallee(deps: DepCollector, sym: JSymbol.MethodSymbol): Boolean =
     sym.isStatic && !sym.getModifiers.contains(Modifier.ABSTRACT) && deps.treeOf(sym).isEmpty

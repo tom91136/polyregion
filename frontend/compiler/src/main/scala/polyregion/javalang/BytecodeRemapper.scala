@@ -1134,7 +1134,4 @@ object BytecodeRemapper {
     case p.Type.IntS64 | p.Type.Float64 => 2
     case _                              => 1
   }
-
-  def lowerToProgram(classBytes: Array[Byte], name: String, desc: String): Result[p.Program] =
-    lower(classBytes, name, desc).map(f => p.Program(Some(f), Nil, Nil))
 }

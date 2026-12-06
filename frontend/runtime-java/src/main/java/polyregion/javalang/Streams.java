@@ -357,6 +357,12 @@ public final class Streams {
       }
     }
 
+    static Object pack(char type, List<Object> parts) {
+      Object packed = newArray(type, parts.size());
+      for (int i = 0; i < parts.size(); i++) Array.set(packed, i, parts.get(i));
+      return packed;
+    }
+
     static Object newArray(char type, int length) {
       switch (type) {
         case 'I':
@@ -463,16 +469,14 @@ public final class Streams {
 
     Object tailReduction() {
       List<Object> parts = new ArrayList<>();
-      long step = source == ARRAY ? n : arrayChunk;
+      long step = step(arrayChunk);
       for (long offset = 0; offset < n; offset += step) {
         Materialised m = materialise(base(offset), length(offset, step));
         if (m.length > 0) parts.add(tail(m.array, m.length));
       }
       if (parts.isEmpty()) return empty(out);
       if (parts.size() == 1) return present(out, parts.get(0));
-      Object partials = newArray(out, parts.size());
-      for (int i = 0; i < parts.size(); i++) Array.set(partials, i, parts.get(i));
-      return present(out, tail(partials, parts.size()));
+      return present(out, tail(pack(out, parts), parts.size()));
     }
 
     String site(String role) {
@@ -497,9 +501,9 @@ public final class Streams {
       long step = step(indexChunk);
       for (long offset = 0; offset < n; offset += step) {
         long length = length(offset, step);
-        int blocks = (int) ((length + Ops.BLOCK - 1) / Ops.BLOCK);
+        int blocks = Ops.blocks(length);
         double[] out = new double[4 * blocks];
-        Object[] all = java.util.Arrays.copyOf(flat(base(offset), length), captured.length + 3);
+        Object[] all = Arrays.copyOf(flat(base(offset), length), captured.length + 3);
         all[all.length - 1] = out;
         step(SUMS, new Object[] {(long) blocks, null}, all);
         for (int b = 0; b < blocks; b++) {
@@ -517,12 +521,12 @@ public final class Streams {
       Object best = null;
       long total = 0;
       long step = step(indexChunk);
-      int maxBlocks = (int) ((step + Ops.BLOCK - 1) / Ops.BLOCK);
+      int maxBlocks = Ops.blocks(step);
       Object values = newArray(out, 2 * maxBlocks);
       long[] counts = new long[2 * maxBlocks];
       for (long offset = 0; offset < n; offset += step) {
         long length = length(offset, step);
-        int blocks = (int) ((length + Ops.BLOCK - 1) / Ops.BLOCK);
+        int blocks = Ops.blocks(length);
         Object[] all = Arrays.copyOf(flat(base(offset), length), captured.length + 4);
         all[captured.length + 2] = values;
         all[captured.length + 3] = counts;
@@ -601,9 +605,7 @@ public final class Streams {
 
     Object merge(List<Object> parts, How how, char type, Object identity) {
       if (parts.size() > 1 && how == How.DEVICE) {
-        Object all = newArray(type, parts.size());
-        for (int i = 0; i < parts.size(); i++) Array.set(all, i, parts.get(i));
-        return launch(TAIL, base(0), null, all, parts.size(), identity, null);
+        return launch(TAIL, base(0), null, pack(type, parts), parts.size(), identity, null);
       }
       Object acc = parts.get(0);
       for (int i = 1; i < parts.size(); i++) acc = combine(how, type, acc, parts.get(i));
@@ -616,7 +618,7 @@ public final class Streams {
 
     List<Object> survivorPartials(Object neutral, long[] count) {
       List<Object> parts = new ArrayList<>();
-      long step = source == ARRAY ? n : arrayChunk;
+      long step = step(arrayChunk);
       for (long offset = 0; offset < n; offset += step) {
         Materialised m = materialise(base(offset), length(offset, step));
         if (m.length == 0) continue;

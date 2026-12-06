@@ -1,8 +1,7 @@
 package polyregion;
 
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
+import static polyregion.Helpers.refusal;
 import static polyregion.javalang.Runtime.offload;
 
 import polyregion.javalang.OffloadFunction;
@@ -18,16 +17,7 @@ public abstract class BaseSuite {
   }
 
   protected static <R> void assertRejected(String construct, OffloadFunction<R> f) {
-    try {
-      offload(f);
-    } catch (UnsupportedOperationException e) {
-      String message = String.valueOf(e.getMessage());
-      assertTrue(
-          "Rejected, but the diagnostic does not name `" + construct + "`: " + message,
-          message.contains(construct));
-      return;
-    }
-    fail("Expected offloading to be refused because of " + construct);
+    refusal(construct, f);
   }
 
   protected static <R> void assertTraps(String message, OffloadFunction<R> f) {

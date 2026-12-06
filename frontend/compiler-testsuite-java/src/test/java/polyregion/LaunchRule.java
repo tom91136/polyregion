@@ -1,6 +1,9 @@
 package polyregion;
 
-import java.util.function.Predicate;
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Retention;
+import java.lang.annotation.RetentionPolicy;
+import java.lang.annotation.Target;
 import org.junit.AssumptionViolatedException;
 import org.junit.rules.TestRule;
 import org.junit.runner.Description;
@@ -31,7 +34,11 @@ public final class LaunchRule {
         };
   }
 
-  public static TestRule requireLaunch(Predicate<String> exempt) {
+  @Retention(RetentionPolicy.RUNTIME)
+  @Target(ElementType.METHOD)
+  public @interface NoKernelExpected {}
+
+  public static TestRule requireLaunch() {
     return (base, description) ->
         skipOnGap()
             .apply(
@@ -40,7 +47,7 @@ public final class LaunchRule {
                   public void evaluate() throws Throwable {
                     long before = Context.current().stats().launches;
                     base.evaluate();
-                    if (!exempt.test(description.getMethodName())
+                    if (description.getAnnotation(NoKernelExpected.class) == null
                         && Context.current().stats().launches <= before)
                       throw new AssertionError(description.getMethodName() + " ran no kernel");
                   }

@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.compileWithoutProcessor;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -24,8 +25,6 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.jar.JarOutputStream;
 import java.util.stream.Stream;
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -75,21 +74,7 @@ public class RuntimeJarLambdaTest {
     Path classes = Files.createDirectories(dir.resolve("classes"));
     Path sourceFile = sourceDir.resolve("JarKernels.java");
     Files.write(sourceFile, source.getBytes("UTF-8"));
-    JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
-    assertNotNull("No system Java compiler", javac);
-    int status =
-        javac.run(
-            null,
-            null,
-            null,
-            "-proc:none",
-            "-nowarn",
-            "-cp",
-            System.getProperty("polyregion.hostClasspath"),
-            "-d",
-            classes.toString(),
-            sourceFile.toString());
-    assertEquals("javac failed", 0, status);
+    compileWithoutProcessor(sourceFile, classes);
     Path jar = dir.resolve("JarKernels.jar");
     try (JarOutputStream out = new JarOutputStream(Files.newOutputStream(jar));
         Stream<Path> paths = Files.walk(classes)) {

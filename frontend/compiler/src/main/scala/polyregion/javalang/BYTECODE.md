@@ -363,11 +363,11 @@ What follows from it:
 ## Not yet built
 
 Nothing new is needed downstream. `BytecodeRemapper.lower` produces a `PolyAST.Function`, and
-`lowerToProgram` wraps it in a `PolyAST.Program`. From there the existing runtime path applies
+wrapping it in a `PolyAST.Program` is one `map`. From there the existing runtime path applies
 unchanged:
 
 ```scala
-val program = BytecodeRemapper.lowerToProgram(classBytes, name, descriptor)
+val program = BytecodeRemapper.lower(classBytes, name, descriptor).map(f => PolyAST.Program(Some(f), Nil, Nil))
 val ast     = MsgPack.encode(CodeGen.polyASTVersioned(program))
 val binary  = ct.Compiler.create().compile(ast, false, ct.Options.of(target, arch), opt)
 ```

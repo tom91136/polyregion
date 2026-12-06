@@ -100,6 +100,11 @@ static std::pair<std::string, std::string> mslAtomicInt(const Type::Any &t) {
   return t.template is<Type::IntU32>() ? std::pair{"metal::atomic_uint"s, "uint32_t"s} : std::pair{"metal::atomic_int"s, "int32_t"s};
 }
 
+static std::string mslSpaceKeyword(const TypeSpace::Any &space) {
+  return space.match_total([](const TypeSpace::Global &) { return "device"s; }, [](const TypeSpace::Constant &) { return "constant"s; },
+                           [](const TypeSpace::Local &) { return "threadgroup"s; }, [](const TypeSpace::Private &) { return "thread"s; });
+}
+
 static std::optional<uint64_t> scalarBytes(const Type::Any &t) {
   if (t.template is<Type::Bool1>() || t.template is<Type::IntU8>() || t.template is<Type::IntS8>()) return 1;
   if (t.template is<Type::Float16>() || t.template is<Type::IntU16>() || t.template is<Type::IntS16>()) return 2;
@@ -213,13 +218,6 @@ Type::Any backend::CSource::resolveFieldType(const Type::Any &owner, const std::
 }
 
 std::string backend::CSource::mkTpe(const Type::Any &tpe) {
-  // metal requires an address space on every pointer, struct fields included
-  auto mslPtrPrefix = [&](const TypeSpace::Any &space) {
-    return space.match_total([&](TypeSpace::Global) { return "device"; },                                                      //
-                             [&](TypeSpace::Constant) { return "constant"; }, [&](TypeSpace::Local) { return "threadgroup"; }, //
-                             [&](TypeSpace::Private) { return "thread"; }                                                      //
-    );
-  };
   switch (dialect) {
     case Dialect::C11:
     case Dialect::MSL1_0:
@@ -244,18 +242,19 @@ std::string backend::CSource::mkTpe(const Type::Any &tpe) {
                              [&](const Type::Struct &x) { return fqcn(x.name); }, //
                              [&](const Type::Ptr &x) {
                                if (x.comp.template is<Type::Nothing>()) {
-                                 if (dialect == Dialect::MSL1_0) return fmt::format("{} char*", mslPtrPrefix(x.space));
+                                 if (dialect == Dialect::MSL1_0) return fmt::format("{} char*", mslSpaceKeyword(x.space));
                                  return "int8_t*"s;
                                }
                                // a pointer to an array needs the `c(*)[n]` form; `c[n]*` is not valid C
                                if (auto arr = x.comp.template get<Type::Arr>(); arr) {
-                                 const std::string pfx = dialect == Dialect::MSL1_0 ? std::string(mslPtrPrefix(x.space)) + " " : "";
+                                 const std::string pfx = dialect == Dialect::MSL1_0 ? mslSpaceKeyword(x.space) + " " : "";
                                  return fmt::format("{}{} (*)[{}]", pfx, mkTpe(arr->comp), declaredExtent(arr->length));
                                }
                                if (dialect == Dialect::MSL1_0) {
                                  // each level qualified at its own `*` (`device T * device *`), else the outer `*` is unqualified
-                                 if (x.comp.template is<Type::Ptr>()) return fmt::format("{} {} *", mkTpe(x.comp), mslPtrPrefix(x.space));
-                                 return fmt::format("{} {}*", mslPtrPrefix(x.space), mkTpe(x.comp));
+                                 if (x.comp.template is<Type::Ptr>())
+                                   return fmt::format("{} {} *", mkTpe(x.comp), mslSpaceKeyword(x.space));
+                                 return fmt::format("{} {}*", mslSpaceKeyword(x.space), mkTpe(x.comp));
                                }
                                return fmt::format("{}*", mkTpe(x.comp));
                              },                                                                                                  //
@@ -312,9 +311,7 @@ std::string backend::CSource::mkTpe(const Type::Any &tpe) {
 std::string backend::CSource::mslPtrSpace(const Term::Any &ptr) {
   const auto tpe = ptr.tpe().template get<Type::Ptr>();
   if (!tpe) throw BackendException("MSL memory operation requires a pointer operand");
-  return tpe->space.match_total(
-      [](const TypeSpace::Global &) { return "device"s; }, [](const TypeSpace::Constant &) { return "constant"s; },
-      [](const TypeSpace::Local &) { return "threadgroup"s; }, [](const TypeSpace::Private &) { return "thread"s; });
+  return mslSpaceKeyword(tpe->space);
 }
 
 std::string backend::CSource::declaredExtent(const int32_t extent) const {
@@ -517,10 +514,7 @@ std::string backend::CSource::mkTerm(const Term::Any &term) {
                 if (dialect == Dialect::MSL1_0 && sizeAlignOf(fieldTpe, 0).size == 0) {
                   if (!fieldTpe.template is<Type::Arr>())
                     throw BackendException(fmt::format("MSL cannot address zero-size member {} of {}", f.name, repr(current)));
-                  const auto prefix = space.match_total([](TypeSpace::Global) { return "device"s; },     //
-                                                        [](TypeSpace::Constant) { return "constant"s; }, //
-                                                        [](TypeSpace::Local) { return "threadgroup"s; }, //
-                                                        [](TypeSpace::Private) { return "thread"s; });
+                  const auto prefix = mslSpaceKeyword(space);
                   auto offset = memberOffset(current, f.name);
                   std::string offsetExpr = std::to_string(offset);
                   Type::Any element = fieldTpe;

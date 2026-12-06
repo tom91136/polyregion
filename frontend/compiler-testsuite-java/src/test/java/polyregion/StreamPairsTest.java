@@ -2,6 +2,7 @@ package polyregion;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static polyregion.Helpers.ulpBound;
 
 import java.util.Arrays;
 import java.util.Random;
@@ -18,12 +19,6 @@ public class StreamPairsTest {
 
   @Rule public final TestRule kernels = LaunchRule.skipOnGap();
 
-  private static double bound(double[] terms) {
-    double magnitude = 0;
-    for (double term : terms) magnitude += Math.abs(term);
-    return terms.length * Math.ulp(magnitude);
-  }
-
   @Test
   public void sumOfSquaresOfTheEvens() {
     int[] xs = new Random(1).ints(N, -100, 100).toArray();
@@ -38,7 +33,7 @@ public class StreamPairsTest {
     double step = 1.0 / N;
     double[] terms = IntStream.range(0, N).mapToDouble(i -> 4.0 / (1.0 + (i + 0.5) * step * (i + 0.5) * step)).toArray();
     double expected = Arrays.stream(terms).sum() * step;
-    double tolerance = bound(terms) * step;
+    double tolerance = ulpBound(terms) * step;
     double jdk =
         IntStream.range(0, N)
                 .parallel()

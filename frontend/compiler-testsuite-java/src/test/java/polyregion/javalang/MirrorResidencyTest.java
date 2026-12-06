@@ -23,8 +23,7 @@ public class MirrorResidencyTest {
   private static final int ITERATIONS = 16;
 
   @Rule
-  public final TestRule kernels =
-      LaunchRule.requireLaunch(method -> method.equals("aCreatedContextWaitsBeforeItsMirrorsAreFreed"));
+  public final TestRule kernels = LaunchRule.requireLaunch();
 
   @Test
   public void temporaryCapturesLeaveNoDeviceMirrors() {
@@ -74,6 +73,7 @@ public class MirrorResidencyTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void aCreatedContextWaitsBeforeItsMirrorsAreFreed() {
     assumeTrue(
         "created CUDA contexts only", System.getProperty("polyregion.platform", "").equalsIgnoreCase("cuda"));

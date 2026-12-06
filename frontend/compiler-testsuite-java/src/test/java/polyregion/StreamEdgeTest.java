@@ -6,6 +6,10 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
+import static polyregion.Helpers.assertEveryHit;
+import static polyregion.Helpers.backend;
+import static polyregion.Helpers.launchesDuring;
+import static polyregion.Helpers.ulpBound;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,21 +33,7 @@ public class StreamEdgeTest {
 
   private static final long SPAN = Long.getLong("polyregion.stream.span", 4_294_967_306L);
 
-  @Rule
-  public final TestRule kernels =
-      LaunchRule.requireLaunch(
-          method -> method.startsWith("fallsBack") || method.startsWith("refuses"));
-
-  private static long launches(Runnable body) {
-    Context context = Context.current();
-    long before = context.stats().launches;
-    body.run();
-    return context.stats().launches - before;
-  }
-
-  private static void assertEveryHit(int[] hits) {
-    for (int i = 0; i < hits.length; i++) assertEquals("element " + i, 1, hits[i]);
-  }
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   private static <T> T record(List<String> log, String what, T value) {
     log.add(what);
@@ -62,17 +52,12 @@ public class StreamEdgeTest {
     return xs;
   }
 
-  private static double bound(double[] terms) {
-    double magnitude = 0;
-    for (double term : terms) magnitude += Math.abs(term);
-    return terms.length * Math.ulp(magnitude);
-  }
-
   @Test
+  @LaunchRule.NoKernelExpected
   public void fallsBackOnForEachOrdered() {
     int[] last = {-1};
     long launched =
-        launches(() -> IntStream.range(0, N).parallel().forEachOrdered(i -> last[0] = i));
+        launchesDuring(() -> IntStream.range(0, N).parallel().forEachOrdered(i -> last[0] = i));
     assertEquals(N - 1, last[0]);
     assertEquals("forEachOrdered stays on the JDK", 0, launched);
   }
@@ -81,7 +66,7 @@ public class StreamEdgeTest {
   public void reducesRangesBeyondIntLimitsOnCuda() {
     assumeTrue(
         "2^32-element ranges exceed the host time budget",
-        System.getProperty("polyregion.platform", "").split("[@!]", 2)[0].equalsIgnoreCase("cuda"));
+        backend().equalsIgnoreCase("cuda"));
     long cycles = SPAN / 3;
     long rest = SPAN % 3;
     assertEquals(cycles * 3 + rest * (rest - 1) / 2, LongStream.range(0, SPAN).parallel().map(x -> x % 3).sum());
@@ -109,6 +94,7 @@ public class StreamEdgeTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void refusesArraysBeyondTheJdkLimit() {
     assertThrows(IllegalArgumentException.class, () -> LongStream.range(0, SPAN).parallel().toArray());
     assertThrows(IllegalArgumentException.class, () -> LongStream.range(0, SPAN).parallel().map(x -> x + 1).toArray());
@@ -140,6 +126,7 @@ public class StreamEdgeTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void refusesSpansBeyondALong() {
     assertThrows(
         ArithmeticException.class,
@@ -154,15 +141,15 @@ public class StreamEdgeTest {
     double[] tenths = new double[10];
     Arrays.fill(tenths, 0.1);
     assertEquals(
-        DoubleStream.of(tenths).sum(), DoubleStream.of(tenths).parallel().sum(), bound(tenths));
+        DoubleStream.of(tenths).sum(), DoubleStream.of(tenths).parallel().sum(), ulpBound(tenths));
     assertEquals(
         DoubleStream.of(tenths).average().getAsDouble(),
         DoubleStream.of(tenths).parallel().average().getAsDouble(),
-        bound(tenths) / tenths.length);
+        ulpBound(tenths) / tenths.length);
     double[] mixed = new double[N];
     Random random = new Random(41);
     for (int i = 0; i < N; i++) mixed[i] = (random.nextInt(2000) - 1000) / 7.0;
-    assertEquals(Arrays.stream(mixed).sum(), Arrays.stream(mixed).parallel().sum(), bound(mixed));
+    assertEquals(Arrays.stream(mixed).sum(), Arrays.stream(mixed).parallel().sum(), ulpBound(mixed));
   }
 
   @Test

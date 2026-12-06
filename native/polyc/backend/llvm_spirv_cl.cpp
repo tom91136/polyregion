@@ -792,24 +792,16 @@ using VulkanUnary = llvm::Value *(VulkanF32Math::*)(llvm::Value *) const;
 using VulkanBinary = llvm::Value *(VulkanF32Math::*)(llvm::Value *, llvm::Value *) const;
 
 struct VulkanMathRoute {
-  bool libm64 = false;
+  const char *libm64Symbol = nullptr;
   llvm::Intrinsic::ID intrinsic = llvm::Intrinsic::not_intrinsic;
   VulkanUnary unary = nullptr;
   VulkanBinary binary = nullptr;
 };
 
-static const char *spirvLibmFn(std::string_view name, unsigned arity) {
-#define POLYREGION_LIBM_FN(N, A, K, F)                                                                                                     \
-  if (name == #N && arity == A) return "__polyregion_" #N "_f64";
-#include "spirv_libm.def"
-#undef POLYREGION_LIBM_FN
-  return nullptr;
-}
-
 static const auto &vulkanMathRoutes() {
   static const std::map<std::pair<std::string_view, unsigned>, VulkanMathRoute> routes = [] {
     std::map<std::pair<std::string_view, unsigned>, VulkanMathRoute> r;
-#define POLYREGION_LIBM_FN(N, A, K, F) r[{#N, A}].libm64 = true;
+#define POLYREGION_LIBM_FN(N, A, K, F) r[{#N, A}].libm64Symbol = "__polyregion_" #N "_f64";
 #include "spirv_libm.def"
 #undef POLYREGION_LIBM_FN
     const auto add = [&](const char *name, unsigned arity, llvm::Intrinsic::ID id) { r[{name, arity}].intrinsic = id; };
@@ -857,7 +849,7 @@ ValPtr SPIRVVulkanTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::Math
   };
   const auto vkUnary = [&](const char *name, const AnyType &rtn, const AnyTerm &arg) -> ValPtr {
     const auto *route = routeOf(name, 1);
-    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64) return cg.extFn1(spirvLibmFn(name, 1), rtn, arg);
+    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64Symbol) return cg.extFn1(route->libm64Symbol, rtn, arg);
     if (route && route->intrinsic != llvm::Intrinsic::not_intrinsic) return cg.intr1(route->intrinsic, rtn, arg);
     if (route && route->unary) {
       requireF32(name, rtn);
@@ -867,7 +859,7 @@ ValPtr SPIRVVulkanTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::Math
   };
   const auto vkBinary = [&](const char *name, const AnyType &rtn, const AnyTerm &lhs, const AnyTerm &rhs) -> ValPtr {
     const auto *route = routeOf(name, 2);
-    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64) return cg.extFn2(spirvLibmFn(name, 2), rtn, lhs, rhs);
+    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64Symbol) return cg.extFn2(route->libm64Symbol, rtn, lhs, rhs);
     if (route && route->intrinsic != llvm::Intrinsic::not_intrinsic) return cg.intr2(route->intrinsic, rtn, lhs, rhs);
     if (route && route->binary) {
       requireF32(name, rtn);

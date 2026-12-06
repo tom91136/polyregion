@@ -32,6 +32,10 @@ public final class Ops {
 
   public static final int BLOCK = 1024;
 
+  static int blocks(long length) {
+    return (int) ((length + BLOCK - 1) / BLOCK);
+  }
+
   public static long blockFrom(long block) {
     return block * BLOCK;
   }

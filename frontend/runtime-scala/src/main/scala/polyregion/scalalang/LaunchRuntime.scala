@@ -5,6 +5,7 @@ import polyregion.jvm.compiler.Target
 import polyregion.jvm.runtime as rt
 import polyregion.jvm.twin.{Marshal, Twins}
 
+import java.math.BigInteger
 import java.nio.{ByteBuffer, ByteOrder}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -177,15 +178,37 @@ object LaunchRuntime {
   def site(entry: String, groups: Array[Group], layouts: String): Site =
     sites.computeIfAbsent(entry, _ => Site(entry, groups, layouts))
 
+  def scratch(dim: rt.Dim3, fnValues: ByteBuffer, offsets: Array[Int], strides: Array[Long]): Array[ByteBuffer] = {
+    if (dim.x == 0 || dim.y == 0 || dim.z == 0)
+      throw IllegalArgumentException("arena scratch needs a non-empty launch range")
+    val items = BigInteger
+      .valueOf(dim.x)
+      .multiply(BigInteger.valueOf(dim.y))
+      .multiply(BigInteger.valueOf(dim.z))
+    val scratchBytes = items.multiply(BigInteger.valueOf(strides.sum))
+    if (scratchBytes.bitLength > 31)
+      throw IllegalArgumentException(s"arena scratch needs $scratchBytes bytes for $items items")
+    val buffers = strides.map { stride =>
+      ByteBuffer.allocateDirect(items.multiply(BigInteger.valueOf(stride)).intValue).order(ByteOrder.nativeOrder)
+    }
+    offsets.zip(buffers).foreach { (offset, buffer) =>
+      rt.Context.recordHost(buffer)
+      fnValues.putLong(offset, rt.Context.addressOf(buffer))
+    }
+    buffers
+  }
+
+  def releaseScratch(ctx: rt.Context, buffers: Array[ByteBuffer]): Unit = {
+    rt.Context.reachable(buffers)
+    buffers.foreach(ctx.releaseHost(_))
+  }
+
   def invoke(ctx: rt.Context, site: Site, marshal: Marshal, args: Array[Arg]): Unit = {
     val group = site.select(ctx)
     group.load()
-    val reflected = scala.collection.mutable.LinkedHashMap.empty[Long, rt.ReflectedArray]
-    args.flatMap(_.reflected).foreach(array => reflected.getOrElseUpdate(array.address(), array))
-    reflected.values.foreach { array =>
-      array.requireContext(ctx)
-      ctx.prepareHost(array.address(), array.bytes())
-    }
+    val reflected = rt.ReflectedSet(ctx)
+    args.flatMap(_.reflected).foreach(reflected.add(_))
+    reflected.prepare()
     try {
       val types = Array.fill[Byte](args.length)(rt.Type.PTR.value)
       val data  = ByteBuffer.allocate(8 * args.length).order(ByteOrder.nativeOrder)
@@ -193,7 +216,7 @@ object LaunchRuntime {
       afterPack()
       group.call(ctx, site.entry, types, data.array)
       marshal.settle()
-      reflected.values.foreach(array => ctx.readHost(array.address()))
-    } finally reflected.values.foreach(array => rt.HostArray.reachable(array))
+      reflected.read()
+    } finally reflected.fence()
   }
 }

@@ -2,9 +2,9 @@ package polyregion.javalang;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.compileWithoutProcessor;
 
 import java.io.IOException;
 import java.lang.invoke.SerializedLambda;
@@ -15,8 +15,6 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -66,21 +64,7 @@ public class RuntimeLoweringTest {
     Files.createDirectories(source.getParent());
     Files.write(source, SOURCE.getBytes("UTF-8"));
     Path classes = Files.createDirectory(work.resolve("classes"));
-    JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
-    assertNotNull("No system Java compiler", javac);
-    int status =
-        javac.run(
-            null,
-            null,
-            null,
-            "-proc:none",
-            "-nowarn",
-            "-cp",
-            System.getProperty("polyregion.hostClasspath"),
-            "-d",
-            classes.toString(),
-            source.toString());
-    assertEquals("javac failed", 0, status);
+    compileWithoutProcessor(source, classes);
     loader =
         new URLClassLoader(
             new URL[] {classes.toUri().toURL()}, RuntimeLoweringTest.class.getClassLoader());

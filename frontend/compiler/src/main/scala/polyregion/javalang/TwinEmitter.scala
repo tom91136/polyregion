@@ -52,6 +52,8 @@ object TwinEmitter {
   private val ObjectD    = desc(classOf[Object])
   private val LayoutD    = desc(classOf[Layout])
   private val TwinsD     = desc(classOf[Twins])
+  private val TwinsI     = internal(classOf[Twins].getName)
+  private val MarshalI   = internal(classOf[Marshal].getName)
   private val PutArray   = s"($MarshalD$ObjectD${BufDesc}II)V"
   private val PutStruct  = s"($MarshalD$ObjectD$ObjectD${BufDesc}II)V"
   private val ReadStruct = s"($MarshalD$ObjectD${BufDesc}II)V"
@@ -138,6 +140,15 @@ object TwinEmitter {
         mv.visitInsn(Opcodes.IALOAD)
         mv.visitInsn(Opcodes.IADD)
       }
+      def readPrim(mv: MethodVisitor, descriptor: String, bufLocal: Int, base: Int, i: Int): Unit = {
+        mv.visitVarInsn(Opcodes.ALOAD, bufLocal)
+        offset(mv, base, i)
+        if (descriptor == "Z") mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
+        else {
+          val a = Prims(descriptor.head)
+          mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)${a.getDesc}", false)
+        }
+      }
       def helper(
           mv: MethodVisitor,
           name: String,
@@ -161,7 +172,7 @@ object TwinEmitter {
         mv.visitLdcInsn(layout.name)
         mv.visitMethodInsn(
           Opcodes.INVOKEVIRTUAL,
-          internal(classOf[Twins].getName),
+          TwinsI,
           "layout",
           s"(Ljava/lang/String;)$LayoutD",
           false
@@ -182,11 +193,7 @@ object TwinEmitter {
               offset(mv, 4, i)
               loadValue(mv, h)
               val a = Prims(h.descriptor.head)
-              val putDesc = h.descriptor.head match {
-                case 'Z' => "B"
-                case c   => c.toString
-              }
-              mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.put, s"(I$putDesc)$BufDesc", false)
+              mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.put, s"(I${a.getDesc})$BufDesc", false)
               mv.visitInsn(Opcodes.POP)
             case Kind.ARRAY  => helper(mv, "putArray", PutArray, i, root = false, value = Some(h))
             case Kind.STRUCT => helper(mv, "putStruct", PutStruct, i, root = true, value = Some(h))
@@ -207,18 +214,7 @@ object TwinEmitter {
           val h = host(f.name)
           f.kind match {
             case Kind.PRIM if !f.readOnly =>
-              storeValue(mv, h) { mv =>
-                if (h.descriptor == "Z") {
-                  mv.visitVarInsn(Opcodes.ALOAD, 3)
-                  offset(mv, 4, i)
-                  mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
-                } else {
-                  val a = Prims(h.descriptor.head)
-                  mv.visitVarInsn(Opcodes.ALOAD, 3)
-                  offset(mv, 4, i)
-                  mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)${a.getDesc}", false)
-                }
-              }
+              storeValue(mv, h)(readPrim(_, h.descriptor, 3, 4, i))
             case Kind.STRUCT => helper(mv, "readStruct", ReadStruct, i, root = true, value = None)
             case _           =>
           }
@@ -236,25 +232,14 @@ object TwinEmitter {
         Body(20) { mv =>
           mv.visitTypeInsn(Opcodes.NEW, hostInternal)
           mv.visitInsn(Opcodes.DUP)
-          params.zip(layout.fields).foreach { (param, f) =>
+          params.zip(layout.fields).zipWithIndex.foreach { case ((param, f), i) =>
             f.kind match {
-              case Kind.PRIM =>
-                val a       = Prims(f.descriptor.head)
-                val getDesc = a.getDesc
-                if (f.descriptor == "Z") {
-                  mv.visitVarInsn(Opcodes.ALOAD, 2)
-                  offset(mv, 3, layout.fields.indexOf(f))
-                  mv.visitMethodInsn(Opcodes.INVOKESTATIC, Twin, "getBool", s"(${BufDesc}I)Z", false)
-                } else {
-                  mv.visitVarInsn(Opcodes.ALOAD, 2)
-                  offset(mv, 3, layout.fields.indexOf(f))
-                  mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, Buf, a.get, s"(I)$getDesc", false)
-                }
+              case Kind.PRIM => readPrim(mv, f.descriptor, 2, 3, i)
               case Kind.STRUCT =>
                 mv.visitVarInsn(Opcodes.ALOAD, 1)
                 mv.visitMethodInsn(
                   Opcodes.INVOKEVIRTUAL,
-                  internal(classOf[Marshal].getName),
+                  MarshalI,
                   "twins",
                   s"()$TwinsD",
                   false
@@ -262,10 +247,10 @@ object TwinEmitter {
                 mv.visitVarInsn(Opcodes.ALOAD, 1)
                 mv.visitLdcInsn(f.element)
                 mv.visitVarInsn(Opcodes.ALOAD, 2)
-                offset(mv, 3, layout.fields.indexOf(f))
+                offset(mv, 3, i)
                 mv.visitMethodInsn(
                   Opcodes.INVOKEVIRTUAL,
-                  internal(classOf[Twins].getName),
+                  TwinsI,
                   "construct",
                   ConstructD,
                   false
@@ -289,9 +274,8 @@ object TwinEmitter {
         .intercept(Implementation.Simple(write))
         .method(ElementMatchers.named("read"))
         .intercept(Implementation.Simple(read))
-      val withConstruct = ctor.foldLeft(base)((builder, _) =>
-        builder.method(ElementMatchers.named("construct")).intercept(Implementation.Simple(construct.get))
-      )
+      val withConstruct =
+        construct.fold(base)(c => base.method(ElementMatchers.named("construct")).intercept(Implementation.Simple(c)))
       val bytes = withConstruct.make().getBytes
       Emitted(fqcn, bytes)
     }

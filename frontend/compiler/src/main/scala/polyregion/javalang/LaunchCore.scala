@@ -37,6 +37,8 @@ object LaunchCore {
 
   def normalise(s: String): String = s.map(c => if (c.isLetterOrDigit || c == '_') c else '_')
 
+  def entryNameOf(fqcn: String): String = normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
+
   class Inexpressible(message: String) extends Exception(message)
 
   def inexpressible(message: String): Result[Nothing] = Left(Inexpressible(message))
@@ -89,9 +91,8 @@ object LaunchCore {
       definition: p.StructDef,
       others: List[p.StructDef],
       config: LaunchConfig
-  ): Result[ct.Layout] = {
-    val compiler = ct.Compiler.create()
-    try
+  ): Result[ct.Layout] =
+    Offloader.withCompiler { compiler =>
       for {
         encoded <- Either.catchNonFatal(MsgPack.encode(CodeGen.structDefsVersioned(others :+ definition)))
         layouts <- (LaunchConfig.Default.targets ::: config.targets).distinct.traverse { target =>
@@ -114,8 +115,7 @@ object LaunchCore {
           else
             s"the layout of `${definition.name.repr}` differs between the targets ${layouts.map(_._1).mkString(", ")}".fail
       } yield agreed
-    finally compiler.close()
-  }
+    }
 
   private def stored(named: p.Named): p.Named = named.tpe match {
     case p.Type.Ptr(referent @ p.Type.Struct(_, _), p.Type.Space.Private) =>
@@ -166,19 +166,16 @@ object LaunchCore {
       results: List[p.Arg]
   ): Result[Callable] =
     for {
-      _ <- ().success
-      envFields = split.envFields.map(e => (e.named, e.kind, e.source))
-      paramArgs = split.params.map(q => (q.arg, q.index))
-      receiver  = entry.decl.receiver.map(r => (r.named, 'a', "0")).toList
-      fields    = receiver ++ envFields ++ results.map(arg => (arg.named, 'r', "0"))
+      receiver = entry.decl.receiver.map(r => EnvField(r.named, 'a', "0")).toList
+      fields   = receiver ++ split.envFields ++ results.map(arg => EnvField(arg.named, 'r', "0"))
       definition = Option.when(fields.nonEmpty)(
-        p.StructDef(p.Sym(s"${entryName}_env$index"), Nil, fields.map(f => stored(f._1)), Nil)
+        p.StructDef(p.Sym(s"${entryName}_env$index"), Nil, fields.map(f => stored(f.named)), Nil)
       )
       self = definition.map(d =>
         p.Named(p.Conventions.EnvCapture, p.Type.Ptr(p.Type.Struct(d.name, Nil), p.Type.Space.Global))
       )
       loads = self.toList.flatMap { s =>
-        fields.map { (named, _, _) =>
+        fields.map { case EnvField(named, _, _) =>
           val steps = List(p.PathStep.Deref, p.PathStep.Field(named.symbol))
           val field = p.Term.Select(s, steps, stored(named).tpe)
           p.Stmt.Var(
@@ -203,7 +200,7 @@ object LaunchCore {
           receiver = self.map(p.Arg(_)),
           args = mode match {
             case Mode.Region => List(p.Arg(p.Named("#i", p.Type.IntS64)))
-            case _           => paramArgs.sortBy(_._2).map(_._1)
+            case _           => split.params.sortBy(_.index).map(_.arg)
           },
           termCaptures = Nil,
           affinity = p.Function.Affinity.Host
@@ -226,7 +223,7 @@ object LaunchCore {
               Environment(
                 env,
                 layout.sizeInBytes.toInt,
-                fields.map((named, kind, i) => Field(offsets(named.symbol), kind, i))
+                fields.map(f => Field(offsets(f.named.symbol), f.kind, f.source))
               )
             )
           }
@@ -265,9 +262,8 @@ object LaunchCore {
       entryName: String,
       request: Array[Byte],
       config: LaunchConfig
-  ): Result[List[(String, p.Compile.Bundle)]] = {
-    val compiler = ct.Compiler.create()
-    try
+  ): Result[List[(String, p.Compile.Bundle)]] =
+    Offloader.withCompiler { compiler =>
       for {
         raw <- Either.catchNonFatal(
           compiler.compileInterface(
@@ -289,8 +285,7 @@ object LaunchCore {
             s"`${identity.declaration}` cannot be linked for the configured targets: ${bundles.flatMap(_.unfit).distinct.mkString("; ")}".fail
           else ().success
       } yield usable.zipWithIndex.map((bundle, group) => (s"$entryName@g$group", bundle))
-    finally compiler.close()
-  }
+    }
 
   def encodeGroups(groups: List[(String, p.Compile.Bundle)]): Array[Byte] = {
     val bytes = ByteArrayOutputStream()
@@ -354,6 +349,22 @@ object LaunchCore {
       regionResult: Char
   )
 
+  def regionAssembly(config: LaunchConfig, fqcn: String, callable: Callable): Result[Assembly] =
+    Identity.parse(CoreIdentity).map { core =>
+      Assembly(
+        config,
+        fqcn,
+        core,
+        p.Type.Unit0,
+        'V',
+        List(p.Type.IntS64, callableType(callable)),
+        List(p.Program.TypeSize(p.Type.IntS64, 8)),
+        List("LJ1", specOf(callable.environment)),
+        List(callable),
+        callable.result
+      )
+    }
+
   def assemble(a: Assembly, parent: Class[?]): Result[Offloader.Executable] =
     assembleParts(a).flatMap(assembled =>
       Offloader
@@ -362,7 +373,7 @@ object LaunchCore {
     )
 
   def assembleParts(a: Assembly): Result[Assembled] = {
-    val entryName    = normalise(a.fqcn.substring(a.fqcn.lastIndexOf('.') + 1))
+    val entryName    = entryNameOf(a.fqcn)
     val environments = a.callables.flatMap(_.environment)
     val typeSizes = environments.map(e => p.Program.TypeSize(p.Type.Struct(e.definition.name, Nil), e.size)) ++
       a.argumentSizes ++ PrimOfType.get(a.rtn).map(prim => p.Program.TypeSize(prim.tpe, prim.size))

@@ -271,9 +271,8 @@ test-scala *args='':
     if [ -z "${POLYREGION_NATIVE_LIB_DIR:-}" ] && [ -n "$BUILD" ]; then
         export POLYREGION_NATIVE_LIB_DIR="$PWD/$BUILD/bindings/jvm"
     fi
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$package_service}"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$p}"; fi
     cd frontend && {{ sbt }} 'pass/testFull' 'codegen/testFull' 'compiler/testFull' 'runtime-scala/testFull' 'ewgen/testFull' 'compiler-testsuite-scala/testFull' 'compiler-testsuite-cuda-host/testFull' {{ args }}
 
 # Print the JVM suite rows of a test profile, one per line: id and target spec, tab separated. A row is a profile target whose backend a package capability of the dist serves and polyc compiles to an object (the launch layouts need one).
@@ -349,9 +348,8 @@ test-java *args='':
     if [ -z "${POLYREGION_NATIVE_LIB_DIR:-}" ] && [ -n "$BUILD" ]; then
         export POLYREGION_NATIVE_LIB_DIR="$PWD/$BUILD/bindings/jvm"
     fi
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$package_service}"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$p}"; fi
     cd frontend && {{ sbt }} 'compiler-testsuite-java/test' 'compiler-testsuite-java21/test' {{ args }}
 
 # Run the native ctest suite; device targets skip without a GPU/emulator. Extra ctest flags via *args.
@@ -361,9 +359,8 @@ test-native *args='': build-pass-native
     {{ msvc_reenter }}
     {{ core_guard }}
     BUILD=$(just _native-build)
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="$package_service"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="$p"; fi
     rm -f "$BUILD/Testing/Temporary/CTestCostData.txt"
     cmake --build "$BUILD" --target polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
         polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests polytest-bin
@@ -419,9 +416,8 @@ test-native-with-emulators *args='': _pass-bundle
     #!/usr/bin/env bash
     set -euo pipefail
     cd {{ justfile_directory() }}
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="$package_service"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="$p"; fi
     [ -f emulators/out/env.sh ] || { echo "no emulators/out -- run 'just build-emulators' first"; exit 1; }
     bash emulators/check_inputs.sh emulators/out
     source emulators/out/env.sh
@@ -841,6 +837,12 @@ clean-all: clean-llvm clean-dist clean-sysroot clean-vcpkg clean-build
 ci: check-codegen check-format check-ci test-bindgen
 
 # === Internal ===
+
+_polypass-path:
+    #!/usr/bin/env bash
+    for p in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
+        if [ -s "$p" ]; then echo "$p"; break; fi
+    done
 
 # Locate the newest configured build dir (native/out/build-* or native/cmake-build-*); honours $POLYREGION_NATIVE_BUILD.
 _native-build:

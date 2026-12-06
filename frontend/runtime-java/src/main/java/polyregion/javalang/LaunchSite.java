@@ -17,15 +17,24 @@ public abstract class LaunchSite {
     String raw = identity + "|" + String.join(",", parts);
     StringBuilder name = new StringBuilder("Launch$");
     for (char c : identity.toCharArray()) name.append(Character.isLetterOrDigit(c) ? c : '_');
-    byte[] digest;
+    byte[] digest = messageDigest("SHA-1").digest(raw.getBytes(StandardCharsets.UTF_8));
+    name.append('$').append(hex(digest, 8));
+    return PACKAGE + "." + name;
+  }
+
+  static MessageDigest messageDigest(String algorithm) {
     try {
-      digest = MessageDigest.getInstance("SHA-1").digest(raw.getBytes(StandardCharsets.UTF_8));
+      return MessageDigest.getInstance(algorithm);
     } catch (NoSuchAlgorithmException e) {
       throw new AssertionError(e);
     }
-    name.append('$');
-    for (int i = 0; i < 8; i++) name.append(String.format("%02x", digest[i]));
-    return PACKAGE + "." + name;
+  }
+
+  static String hex(byte[] bytes, int limit) {
+    char[] digits = "0123456789abcdef".toCharArray();
+    StringBuilder out = new StringBuilder();
+    for (int i = 0; i < limit; i++) out.append(digits[(bytes[i] >> 4) & 0xf]).append(digits[bytes[i] & 0xf]);
+    return out.toString();
   }
 
   public static String codeOf(Object arg) {

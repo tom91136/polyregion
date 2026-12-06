@@ -1,8 +1,10 @@
 package polyregion.javalang;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.collectUntil;
 
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,8 +26,7 @@ public class HostArrayTest {
   private static final int LARGE = 1 << 18;
 
   @Rule
-  public final TestRule kernels =
-      LaunchRule.requireLaunch(name -> name.equals("accessAfterCloseFails"));
+  public final TestRule kernels = LaunchRule.requireLaunch();
 
   private final Context context = Context.current();
 
@@ -166,11 +167,7 @@ public class HostArrayTest {
     long blocks = context.stats().hostBlocks;
     allocateAndDrop();
     assertEquals("allocation did not register a block", blocks + 1, context.stats().hostBlocks);
-    long deadline = System.nanoTime() + 10_000_000_000L;
-    while (context.stats().hostBlocks > blocks && System.nanoTime() < deadline) {
-      System.gc();
-      Thread.sleep(20);
-    }
+    collectUntil(() -> context.stats().hostBlocks <= blocks, 10_000_000_000L);
     assertEquals("the cleaner did not free the array", blocks, context.stats().hostBlocks);
   }
 
@@ -183,6 +180,7 @@ public class HostArrayTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void accessAfterCloseFails() {
     HostArray<Integer> xs = HostArray.ofInt(context, SMALL);
     xs.close();
@@ -204,17 +202,7 @@ public class HostArrayTest {
     Launch.afterPack = () -> held.set(null);
     HostArrayOps.copy(held.get(), LARGE, out);
     assertArrayEquals(expected(LARGE, 9), out);
-    long deadline = System.nanoTime() + 10_000_000_000L;
-    while (context.stats().hostBlocks > blocks && System.nanoTime() < deadline) {
-      System.gc();
-      Thread.sleep(20);
-    }
+    collectUntil(() -> context.stats().hostBlocks <= blocks, 10_000_000_000L);
     assertEquals("the storage was not freed after the launch", blocks, context.stats().hostBlocks);
-  }
-
-  private static void assertArrayEquals(int[] expected, int[] actual) {
-    assertEquals(expected.length, actual.length);
-    for (int i = 0; i < expected.length; i++)
-      if (expected[i] != actual[i]) fail("index " + i + ": expected " + expected[i] + " got " + actual[i]);
   }
 }

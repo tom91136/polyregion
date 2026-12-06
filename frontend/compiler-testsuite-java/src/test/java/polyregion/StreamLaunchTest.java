@@ -3,12 +3,16 @@ package polyregion;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static polyregion.Helpers.launchesDuring;
+import static polyregion.Helpers.randomDoubles;
+import static polyregion.Helpers.randomInts;
+import static polyregion.Helpers.randomLongs;
+import static polyregion.Helpers.ulpBound;
 
 import java.util.Arrays;
 import java.util.OptionalDouble;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
-import java.util.Random;
 import java.util.stream.DoubleStream;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -27,40 +31,7 @@ public class StreamLaunchTest {
     public static int factor = 4;
   }
 
-  @Rule
-  public final TestRule kernels =
-      LaunchRule.requireLaunch(
-          method ->
-              method.startsWith("leaves")
-                  || method.startsWith("fallsBack")
-                  || method.startsWith("emptySources"));
-
-  private static double bound(double[] terms) {
-    double magnitude = 0;
-    for (double term : terms) magnitude += Math.abs(term);
-    return terms.length * Math.ulp(magnitude);
-  }
-
-  private static int[] ints(long seed) {
-    Random random = new Random(seed);
-    int[] xs = new int[N];
-    for (int i = 0; i < N; i++) xs[i] = random.nextInt(2000) - 1000;
-    return xs;
-  }
-
-  private static long[] longs(long seed) {
-    Random random = new Random(seed);
-    long[] xs = new long[N];
-    for (int i = 0; i < N; i++) xs[i] = random.nextInt(2000) - 1000;
-    return xs;
-  }
-
-  private static double[] doubles(long seed) {
-    Random random = new Random(seed);
-    double[] xs = new double[N];
-    for (int i = 0; i < N; i++) xs[i] = random.nextInt(2000) / 8.0 - 100.0;
-    return xs;
-  }
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   @Test
   public void sumsAMappedRange() {
@@ -77,7 +48,7 @@ public class StreamLaunchTest {
 
   @Test
   public void sumsAnArrayThroughMapAndFilter() {
-    int[] xs = ints(1);
+    int[] xs = randomInts(1, N);
     int bias = 5;
     int expected = Arrays.stream(xs).map(x -> x * 2 + bias).filter(x -> x % 3 == 0).sum();
     int actual = Arrays.stream(xs).parallel().map(x -> x * 2 + bias).filter(x -> x % 3 == 0).sum();
@@ -86,28 +57,28 @@ public class StreamLaunchTest {
 
   @Test
   public void sumsLongsAndDoubles() {
-    long[] ls = longs(2);
-    double[] ds = doubles(3);
+    long[] ls = randomLongs(2, N);
+    double[] ds = randomDoubles(3, N);
     assertEquals(Arrays.stream(ls).map(x -> x * x).sum(), Arrays.stream(ls).parallel().map(x -> x * x).sum());
     double[] halved = Arrays.stream(ds).map(x -> x * 0.5).toArray();
-    assertEquals(Arrays.stream(halved).sum(), Arrays.stream(ds).parallel().map(x -> x * 0.5).sum(), bound(halved));
+    assertEquals(Arrays.stream(halved).sum(), Arrays.stream(ds).parallel().map(x -> x * 0.5).sum(), ulpBound(halved));
   }
 
   @Test
   public void convertsBetweenElementTypes() {
-    int[] xs = ints(4);
+    int[] xs = randomInts(4, N);
     long wide = Arrays.stream(xs).mapToLong(x -> (long) x * 1000000L).sum();
     assertEquals(wide, Arrays.stream(xs).parallel().mapToLong(x -> (long) x * 1000000L).sum());
     double[] halves = Arrays.stream(xs).mapToDouble(x -> x / 2.0).toArray();
     assertEquals(
-        Arrays.stream(halves).sum(), Arrays.stream(xs).parallel().mapToDouble(x -> x / 2.0).sum(), bound(halves));
+        Arrays.stream(halves).sum(), Arrays.stream(xs).parallel().mapToDouble(x -> x / 2.0).sum(), ulpBound(halves));
     int narrowed = LongStream.range(0, N).mapToInt(i -> (int) (i % 17)).sum();
     assertEquals(narrowed, LongStream.range(0, N).parallel().mapToInt(i -> (int) (i % 17)).sum());
   }
 
   @Test
   public void countsWithAndWithoutAFilter() {
-    int[] xs = ints(5);
+    int[] xs = randomInts(5, N);
     assertEquals(N, Arrays.stream(xs).parallel().count());
     assertEquals(
         Arrays.stream(xs).filter(x -> x > 100).count(), Arrays.stream(xs).parallel().filter(x -> x > 100).count());
@@ -118,23 +89,23 @@ public class StreamLaunchTest {
 
   @Test
   public void findsTheExtremes() {
-    int[] xs = ints(6);
+    int[] xs = randomInts(6, N);
     assertEquals(Arrays.stream(xs).min(), Arrays.stream(xs).parallel().min());
     assertEquals(Arrays.stream(xs).max(), Arrays.stream(xs).parallel().max());
     assertEquals(
         Arrays.stream(xs).map(x -> -x).filter(x -> x > 3).min(),
         Arrays.stream(xs).parallel().map(x -> -x).filter(x -> x > 3).min());
-    double[] ds = doubles(7);
+    double[] ds = randomDoubles(7, N);
     assertEquals(Arrays.stream(ds).min(), Arrays.stream(ds).parallel().min());
     assertEquals(Arrays.stream(ds).max(), Arrays.stream(ds).parallel().max());
-    long[] ls = longs(8);
+    long[] ls = randomLongs(8, N);
     assertEquals(Arrays.stream(ls).min(), Arrays.stream(ls).parallel().min());
     assertEquals(Arrays.stream(ls).max(), Arrays.stream(ls).parallel().max());
   }
 
   @Test
   public void extremesOfEmptyChainsAreEmpty() {
-    int[] xs = ints(9);
+    int[] xs = randomInts(9, N);
     int[] none = new int[0];
     assertEquals(OptionalInt.empty(), Arrays.stream(none).parallel().min());
     assertEquals(OptionalInt.empty(), Arrays.stream(xs).parallel().filter(x -> x > 5000).max());
@@ -153,21 +124,21 @@ public class StreamLaunchTest {
 
   @Test
   public void averagesWithAndWithoutAFilter() {
-    int[] xs = ints(10);
+    int[] xs = randomInts(10, N);
     assertEquals(Arrays.stream(xs).average(), Arrays.stream(xs).parallel().average());
     assertEquals(
         Arrays.stream(xs).filter(x -> x > 0).average(), Arrays.stream(xs).parallel().filter(x -> x > 0).average());
     assertEquals(OptionalDouble.empty(), Arrays.stream(xs).parallel().filter(x -> x > 5000).average());
-    double[] ds = doubles(11);
+    double[] ds = randomDoubles(11, N);
     assertEquals(
         Arrays.stream(ds).average().getAsDouble(),
         Arrays.stream(ds).parallel().average().getAsDouble(),
-        bound(ds) / ds.length);
+        ulpBound(ds) / ds.length);
   }
 
   @Test
   public void matchesPredicates() {
-    int[] xs = ints(12);
+    int[] xs = randomInts(12, N);
     assertEquals(Arrays.stream(xs).anyMatch(x -> x == 17), Arrays.stream(xs).parallel().anyMatch(x -> x == 17));
     assertEquals(Arrays.stream(xs).anyMatch(x -> x > 5000), Arrays.stream(xs).parallel().anyMatch(x -> x > 5000));
     assertEquals(Arrays.stream(xs).allMatch(x -> x > -2000), Arrays.stream(xs).parallel().allMatch(x -> x > -2000));
@@ -180,7 +151,7 @@ public class StreamLaunchTest {
 
   @Test
   public void reducesWithAnIdentity() {
-    int[] xs = ints(13);
+    int[] xs = randomInts(13, N);
     assertEquals(Arrays.stream(xs).reduce(0, (a, b) -> a + b), Arrays.stream(xs).parallel().reduce(0, (a, b) -> a + b));
     assertEquals(
         Arrays.stream(xs).reduce(Integer.MIN_VALUE, Math::max),
@@ -192,7 +163,7 @@ public class StreamLaunchTest {
 
   @Test
   public void reducesWithoutAnIdentity() {
-    int[] xs = ints(14);
+    int[] xs = randomInts(14, N);
     assertEquals(Arrays.stream(xs).reduce(Integer::sum), Arrays.stream(xs).parallel().reduce(Integer::sum));
     assertEquals(
         Arrays.stream(xs).filter(x -> x > 0).reduce(Math::max),
@@ -203,7 +174,7 @@ public class StreamLaunchTest {
 
   @Test
   public void collectsToAnArray() {
-    int[] xs = ints(15);
+    int[] xs = randomInts(15, N);
     int k = 3;
     assertArrayEquals(
         Arrays.stream(xs).map(x -> x * k).toArray(), Arrays.stream(xs).parallel().map(x -> x * k).toArray());
@@ -221,14 +192,14 @@ public class StreamLaunchTest {
         LongStream.rangeClosed(1, 100).parallel().map(i -> i << 33).toArray());
     assertArrayEquals(new int[0], Arrays.stream(xs).parallel().filter(x -> x > 5000).toArray());
     assertArrayEquals(new int[0], IntStream.range(3, 3).parallel().toArray());
-    double[] ds = doubles(16);
+    double[] ds = randomDoubles(16, N);
     assertArrayEquals(
         Arrays.stream(ds).map(x -> x * 2).toArray(), Arrays.stream(ds).parallel().map(x -> x * 2).toArray(), 0.0);
   }
 
   @Test
   public void sortsThroughTheStream() {
-    int[] xs = ints(17);
+    int[] xs = randomInts(17, N);
     assertArrayEquals(Arrays.stream(xs).sorted().toArray(), Arrays.stream(xs).parallel().sorted().toArray());
     assertArrayEquals(
         Arrays.stream(xs).map(x -> -x).sorted().toArray(), Arrays.stream(xs).parallel().map(x -> -x).sorted().toArray());
@@ -236,7 +207,7 @@ public class StreamLaunchTest {
 
   @Test
   public void runsForEachOverARange() {
-    int[] in = ints(18);
+    int[] in = randomInts(18, N);
     int[] out = new int[N];
     int add = 11;
     IntStream.range(0, N).parallel().forEach(i -> out[i] = in[i] + add);
@@ -247,7 +218,7 @@ public class StreamLaunchTest {
 
   @Test
   public void runsForEachOverAnArray() {
-    int[] in = ints(19);
+    int[] in = randomInts(19, N);
     int[] out = new int[N];
     Arrays.stream(in).parallel().filter(x -> x > 0).forEach(x -> out[x] = x);
     int[] expected = new int[N];
@@ -277,12 +248,12 @@ public class StreamLaunchTest {
 
   @Test
   public void computesPrefixes() {
-    int[] a = ints(20);
+    int[] a = randomInts(20, N);
     int[] b = a.clone();
     Arrays.parallelPrefix(a, (x, y) -> x + y);
     for (int i = 1; i < b.length; i++) b[i] += b[i - 1];
     assertArrayEquals(b, a);
-    long[] la = longs(21);
+    long[] la = randomLongs(21, N);
     long[] lb = la.clone();
     Arrays.parallelPrefix(la, Long::sum);
     for (int i = 1; i < lb.length; i++) lb[i] += lb[i - 1];
@@ -291,17 +262,17 @@ public class StreamLaunchTest {
 
   @Test
   public void sortsInPlace() {
-    int[] a = ints(22);
+    int[] a = randomInts(22, N);
     int[] b = a.clone();
     Arrays.parallelSort(a);
     Arrays.sort(b);
     assertArrayEquals(b, a);
-    long[] la = longs(23);
+    long[] la = randomLongs(23, N);
     long[] lb = la.clone();
     Arrays.parallelSort(la);
     Arrays.sort(lb);
     assertArrayEquals(lb, la);
-    double[] da = doubles(24);
+    double[] da = randomDoubles(24, N);
     double[] db = da.clone();
     Arrays.parallelSort(da);
     Arrays.sort(db);
@@ -334,8 +305,9 @@ public class StreamLaunchTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void fallsBackWhenSortedIsNotTheLastStage() {
-    int[] xs = ints(29);
+    int[] xs = randomInts(29, N);
     assertArrayEquals(
         Arrays.stream(xs).sorted().map(x -> -x).toArray(),
         Arrays.stream(xs).parallel().sorted().map(x -> -x).toArray());
@@ -447,15 +419,17 @@ public class StreamLaunchTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void leavesSequentialStreamsToTheJdk() {
-    int[] xs = ints(25);
+    int[] xs = randomInts(25, N);
     assertEquals(Arrays.stream(xs).map(x -> x + 1).sum(), Arrays.stream(xs).map(x -> x + 1).sum());
     assertEquals(Arrays.stream(xs).parallel().sequential().sum(), Arrays.stream(xs).sum());
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void fallsBackToTheJdkOnUnsupportedChains() {
-    int[] xs = ints(26);
+    int[] xs = randomInts(26, N);
     int[] seen = new int[1];
     assertEquals(
         Arrays.stream(xs).map(x -> x + 1).sum(),
@@ -475,6 +449,7 @@ public class StreamLaunchTest {
   }
 
   @Test
+  @LaunchRule.NoKernelExpected
   public void emptySourcesLaunchNothing() {
     Context context = Context.current();
     long before = context.stats().launches;
@@ -485,19 +460,12 @@ public class StreamLaunchTest {
     assertEquals(before, context.stats().launches);
   }
 
-  private static long launches(Runnable body) {
-    Context context = Context.current();
-    long before = context.stats().launches;
-    body.run();
-    return context.stats().launches - before;
-  }
-
   @Test
   public void aGpuPlatformSeesTheChain() {
     boolean gpu = System.getProperty("polyregion.platform", "").equalsIgnoreCase("cuda");
     Context context = Context.current();
     Context.Stats before = context.stats();
-    int[] xs = ints(28);
+    int[] xs = randomInts(28, N);
     assertEquals(Arrays.stream(xs).map(x -> x * 3).sum(), Arrays.stream(xs).parallel().map(x -> x * 3).sum());
     Context.Stats after = context.stats();
     assertTrue("the chain ran no kernel", after.launches > before.launches);
@@ -506,34 +474,34 @@ public class StreamLaunchTest {
 
   @Test
   public void fusesStagesIntoOneLaunch() {
-    int[] xs = ints(27);
+    int[] xs = randomInts(27, N);
     int[] sink = new int[1];
-    long plain = launches(() -> sink[0] = Arrays.stream(xs).parallel().sum());
+    long plain = launchesDuring(() -> sink[0] = Arrays.stream(xs).parallel().sum());
     assertTrue("a reduction launches a kernel", plain > 0);
     long fused =
-        launches(
+        launchesDuring(
             () -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).map(x -> x * 2).filter(x -> x > 0).sum());
     assertEquals("map, map, filter and sum are one launch", plain, fused);
-    long range = launches(() -> sink[0] = IntStream.range(0, N).parallel().sum());
+    long range = launchesDuring(() -> sink[0] = IntStream.range(0, N).parallel().sum());
     long rangeFused =
-        launches(() -> sink[0] = IntStream.range(0, N).parallel().map(i -> i + 1).filter(i -> i > 3).sum());
+        launchesDuring(() -> sink[0] = IntStream.range(0, N).parallel().map(i -> i + 1).filter(i -> i > 3).sum());
     assertEquals("a range chain is one launch", range, rangeFused);
-    long transformed = launches(() -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).toArray().length);
+    long transformed = launchesDuring(() -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).toArray().length);
     long transformedTwice =
-        launches(() -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).map(x -> x * 3).toArray().length);
+        launchesDuring(() -> sink[0] = Arrays.stream(xs).parallel().map(x -> x + 1).map(x -> x * 3).toArray().length);
     assertEquals("two maps to an array are one launch", transformed, transformedTwice);
   }
 
   @Test
   public void readsAPrimitiveStaticInAStage() {
-    int[] xs = ints(28);
+    int[] xs = randomInts(28, N);
     int expected = Arrays.stream(xs).map(x -> x + sharedBias).sum();
     assertEquals(expected, Arrays.stream(xs).parallel().map(x -> x + sharedBias).sum());
   }
 
   @Test
   public void readsANestedClassStaticInAStage() {
-    int[] xs = ints(29);
+    int[] xs = randomInts(29, N);
     int expected = Arrays.stream(xs).map(x -> x * StaticHolder.factor).sum();
     assertEquals(expected, Arrays.stream(xs).parallel().map(x -> x * StaticHolder.factor).sum());
   }

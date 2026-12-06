@@ -3,8 +3,8 @@ package polyregion;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
-import static polyregion.javalang.Runtime.offload;
+import static polyregion.Helpers.backend;
+import static polyregion.Helpers.refusal;
 
 import java.util.Arrays;
 import java.util.Random;
@@ -296,7 +296,7 @@ public class SpectraLaunchTest {
   }
 
   private static boolean onGpu() {
-    String backend = System.getProperty("polyregion.platform", "").split("[@!]", 2)[0];
+    String backend = backend();
     return !backend.isEmpty() && !backend.equalsIgnoreCase("host");
   }
 
@@ -367,15 +367,8 @@ public class SpectraLaunchTest {
   }
 
   private static void assertRejectedInRegion(String call, OffloadFunction<Integer> region) {
-    try {
-      offload(region);
-    } catch (UnsupportedOperationException e) {
-      String message = String.valueOf(e.getMessage());
-      assertTrue("the diagnostic does not name `" + call + "`: " + message, message.contains(call));
-      assertTrue("the diagnostic does not name the region: " + message, message.contains("offload region"));
-      return;
-    }
-    fail("a launch site inside an offload region must be refused");
+    String message = refusal(call, region);
+    assertTrue("the diagnostic does not name the region: " + message, message.contains("offload region"));
   }
 
   @Test

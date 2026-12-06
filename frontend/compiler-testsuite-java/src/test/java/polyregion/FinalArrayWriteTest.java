@@ -9,7 +9,7 @@ import polyregion.javalang.Runtime;
 
 public class FinalArrayWriteTest {
 
-  @Rule public final TestRule kernels = LaunchRule.requireLaunch(name -> false);
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   static final class Holder {
     final int[] data = new int[4];

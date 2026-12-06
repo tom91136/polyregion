@@ -181,7 +181,9 @@ object NativeBundle {
     }
 
   @exported(PolyPassAbi.Free.Name)
-  def freeBuffer(p: RawPtr): Unit = LibC.free(p)
+  def freeBuffer(p: RawPtr): Unit = release(p)
+
+  private def release(p: RawPtr): Unit = LibC.free(p)
 
   private def readBytes(inPtr: Ptr[Byte], inLen: CSize): Array[Byte] = {
     val bytes = new Array[Byte](inLen.toInt)
@@ -217,6 +219,23 @@ object NativeBundle {
     }
 
   private def packageOperation[A: MsgPack.Codec, B: MsgPack.Codec](
+      label: String,
+      inPtr: RawPtr,
+      inLen: RawSize,
+      outPtr: RawPtr,
+      outLen: RawPtr
+  )(operation: A => Either[List[String], B]): CInt =
+    attached(packageAttachFailed(_))(
+      packageOperationAttached(
+        label,
+        fromRawPtr(inPtr),
+        Intrinsics.unsignedOf(inLen),
+        fromRawPtr(outPtr),
+        fromRawPtr(outLen)
+      )(operation)
+    )
+
+  private def packageOperationAttached[A: MsgPack.Codec, B: MsgPack.Codec](
       label: String,
       inPtr: Ptr[Byte],
       inLen: CSize,
@@ -269,43 +288,25 @@ object NativeBundle {
 
   @exported(PolyPackageAbi.LinkPackage.Name)
   def linkPackage(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
-    attached(packageAttachFailed)(
-      packageOperation[p.Package.LinkRequest, p.Package](
-        "link package",
-        fromRawPtr(inPtr),
-        Intrinsics.unsignedOf(inLen),
-        fromRawPtr(outPtr),
-        fromRawPtr(outLen)
-      )(PackageLinker.link)
+    packageOperation[p.Package.LinkRequest, p.Package]("link package", inPtr, inLen, outPtr, outLen)(
+      PackageLinker.link(_)
     )
 
   @exported(PolyPackageAbi.LinkProgram.Name)
   def linkProgram(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
-    attached(packageAttachFailed)(
-      packageOperation[p.Program.LinkRequest, p.Program](
-        "link program",
-        fromRawPtr(inPtr),
-        Intrinsics.unsignedOf(inLen),
-        fromRawPtr(outPtr),
-        fromRawPtr(outLen)
-      )(ProgramLinker.link)
+    packageOperation[p.Program.LinkRequest, p.Program]("link program", inPtr, inLen, outPtr, outLen)(
+      ProgramLinker.link(_)
     )
 
   @exported(PolyPackageAbi.SelectImplementations.Name)
   def selectImplementations(inPtr: RawPtr, inLen: RawSize, outPtr: RawPtr, outLen: RawPtr): CInt =
-    attached(packageAttachFailed)(
-      packageOperation[p.Program.LinkRequest, p.Program](
-        "select implementations",
-        fromRawPtr(inPtr),
-        Intrinsics.unsignedOf(inLen),
-        fromRawPtr(outPtr),
-        fromRawPtr(outLen)
-      )(ProgramLinker.select)
+    packageOperation[p.Program.LinkRequest, p.Program]("select implementations", inPtr, inLen, outPtr, outLen)(
+      ProgramLinker.select(_)
     )
 
   @exported(PolyPackageAbi.LastError.Name)
   def packageLastErrorPtr(): CString = packageErrorCString
 
   @exported(PolyPackageAbi.Free.Name)
-  def freePackageBuffer(p: RawPtr): Unit = LibC.free(p)
+  def freePackageBuffer(p: RawPtr): Unit = release(p)
 }

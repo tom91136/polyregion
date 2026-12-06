@@ -67,9 +67,10 @@ object RangeOps {
     }
 
     def foldLeft[B](z: B)(op: (B, Int) => B): B = {
-      var acc = z
-      var k   = 0L
-      while (k < n) {
+      var acc   = z
+      var k     = 0L
+      val count = n
+      while (k < count) {
         acc = op(acc, value(k))
         k += 1L
       }
@@ -80,7 +81,8 @@ object RangeOps {
       if (empty) intrinsics.raise[java.lang.UnsupportedOperationException]("empty.reduceLeft")
       var acc: B = start
       var k      = 1L
-      while (k < n) {
+      val count  = n
+      while (k < count) {
         acc = op(acc, value(k))
         k += 1L
       }
@@ -91,7 +93,8 @@ object RangeOps {
       if (empty) intrinsics.raise[java.lang.UnsupportedOperationException]("empty.reduceLeft")
       var acc: B = start
       var k      = 1L
-      while (k < n) {
+      val count  = n
+      while (k < count) {
         acc = op(acc, value(k))
         k += 1L
       }
@@ -139,10 +142,11 @@ object RangeOps {
     }
 
     def map[B](f: Int => B): SeqInfo[B] = {
-      val len = checkedLength()
-      val out = intrinsics.array[B](len)
-      var k   = 0L
-      while (k < n) {
+      val len   = checkedLength()
+      val out   = intrinsics.array[B](len)
+      var k     = 0L
+      val count = n
+      while (k < count) {
         out.update(k.toInt, f(value(k)))
         k += 1L
       }
@@ -150,11 +154,12 @@ object RangeOps {
     }
 
     def filter(p: Int => Boolean): SeqInfo[Int] = {
-      val len = checkedLength()
-      val out = intrinsics.array[Int](len)
-      var k   = 0L
-      var m   = 0
-      while (k < n) {
+      val len   = checkedLength()
+      val out   = intrinsics.array[Int](len)
+      var k     = 0L
+      var m     = 0
+      val count = n
+      while (k < count) {
         val x = value(k)
         if (p(x)) { out.update(m, x); m += 1 }
         k += 1L

@@ -18,7 +18,7 @@ public class StreamMemoryPathsTest {
   private static final String PATH = System.getProperty("polyregion.stream.path", "all");
   private static final long STEP = 1_000_003;
 
-  @Rule public final TestRule kernels = LaunchRule.requireLaunch(method -> false);
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   @Test
   public void materialisingPathsStayBounded() {

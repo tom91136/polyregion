@@ -11,7 +11,7 @@ import polyregion.jvm.runtime.Context;
 
 public class RegionNdLaunchTest {
 
-  @Rule public final TestRule kernels = LaunchRule.requireLaunch(name -> false);
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   @Test
   public void forEachWritesRankTwoInRowMajorOrder() {

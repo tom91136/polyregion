@@ -3,6 +3,7 @@ package polyregion.javalang;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.launchesDuring;
 
 import java.io.Serializable;
 import java.util.Arrays;
@@ -11,7 +12,6 @@ import java.util.OptionalInt;
 import java.util.function.DoublePredicate;
 import java.util.function.IntPredicate;
 import org.junit.Test;
-import polyregion.jvm.runtime.Context;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
 
 public class StoredStepTest {
@@ -40,16 +40,18 @@ public class StoredStepTest {
     return x -> x % box.v == 0;
   }
 
+  private static void assertLoweredAtRunTime(Runnable chain) {
+    long beforeLowerings = Launch.LOWERINGS.get();
+    long launched = launchesDuring(chain);
+    assertTrue("the chain ran no kernel", launched > 0);
+    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+  }
+
   @Test
   public void aStoredStreamStepIsLoweredAtRunTime() {
     Even even = x -> x % 2 == 0;
     int[] xs = {1, 2, 3, 4, 5, 6};
-    long beforeLaunches = Context.current().stats().launches;
-    long beforeLowerings = Launch.LOWERINGS.get();
-    int sum = Arrays.stream(xs).parallel().filter(even).sum();
-    assertEquals(12, sum);
-    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
-    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+    assertLoweredAtRunTime(() -> assertEquals(12, Arrays.stream(xs).parallel().filter(even).sum()));
   }
 
   @Test
@@ -65,34 +67,31 @@ public class StoredStepTest {
   public void aStoredDoubleSumIsLoweredAtRunTime() {
     EvenDouble even = x -> x % 2 == 0;
     double[] xs = {1, 2, 3, 4, 5, 6};
-    long beforeLaunches = Context.current().stats().launches;
-    long beforeLowerings = Launch.LOWERINGS.get();
-    assertEquals(12.0, Arrays.stream(xs).parallel().filter(even).sum(), 0.0);
-    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
-    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+    assertLoweredAtRunTime(
+        () -> {
+          assertEquals(12.0, Arrays.stream(xs).parallel().filter(even).sum(), 0.0);
+        });
   }
 
   @Test
   public void aStoredDoubleAverageIsLoweredAtRunTime() {
     EvenDouble even = x -> x % 2 == 0;
     double[] xs = {1, 2, 3, 4, 5, 6};
-    long beforeLaunches = Context.current().stats().launches;
-    long beforeLowerings = Launch.LOWERINGS.get();
-    assertEquals(OptionalDouble.of(4.0), Arrays.stream(xs).parallel().filter(even).average());
-    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
-    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+    assertLoweredAtRunTime(
+        () -> {
+          assertEquals(OptionalDouble.of(4.0), Arrays.stream(xs).parallel().filter(even).average());
+        });
   }
 
   @Test
   public void aStoredFilteredExtremaAreLoweredAtRunTime() {
     Even even = x -> x % 2 == 0;
     int[] xs = {1, 2, 3, 4, 5, 6};
-    long beforeLaunches = Context.current().stats().launches;
-    long beforeLowerings = Launch.LOWERINGS.get();
-    assertEquals(OptionalInt.of(2), Arrays.stream(xs).parallel().filter(even).min());
-    assertEquals(OptionalInt.of(6), Arrays.stream(xs).parallel().filter(even).max());
-    assertTrue("the chain ran no kernel", Context.current().stats().launches > beforeLaunches);
-    assertTrue("the stored step was not lowered at run time", Launch.LOWERINGS.get() > beforeLowerings);
+    assertLoweredAtRunTime(
+        () -> {
+          assertEquals(OptionalInt.of(2), Arrays.stream(xs).parallel().filter(even).min());
+          assertEquals(OptionalInt.of(6), Arrays.stream(xs).parallel().filter(even).max());
+        });
   }
 
   @Test

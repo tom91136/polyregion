@@ -4,15 +4,13 @@ import cats.syntax.all.*
 import polyregion.ast.pass.*
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.javalang.BytecodeRemapper.symbolOf
-import polyregion.javalang.LaunchCore.{EnvField, Identity, Mode, PrimOfType, Split, Twinned, returnTypeError}
+import polyregion.javalang.LaunchCore.{EnvField, Mode, PrimOfType, Split, Twinned, returnTypeError}
 import polyregion.jvm.runtime.PolyregionRuntimeException
 import polyregion.scalalang.LaunchConfig
 
 import java.lang.invoke.{MethodHandleInfo, SerializedLambda}
 
 object RuntimeJit {
-
-  private val CoreIdentity = LaunchCore.CoreIdentity
 
   def config: Either[String, LaunchConfig] = {
     def value(key: String, env: String): Option[String] =
@@ -30,8 +28,7 @@ object RuntimeJit {
   }
 
   def classBytes(loader: ClassLoader): BytecodeResolver.ClassBytes = owner =>
-    Option(Launch.lookupClassBytes(loader, owner.replace('.', '/')))
-      .orElse(BytecodeResolver.runtimeClasses(owner))
+    BytecodeResolver.loaderClasses(loader)(owner).orElse(BytecodeResolver.runtimeClasses(owner))
 
   def captureKind(tpe: p.Type): Option[Char] = tpe match {
     case p.Type.Ptr(component, _) if PrimOfType.contains(component) => Some('a')
@@ -127,21 +124,7 @@ object RuntimeJit {
         Split(envFields, Nil),
         results
       )
-      identity <- Identity.parse(CoreIdentity)
-      assembled <- LaunchCore.assembleParts(
-        LaunchCore.Assembly(
-          hostOnly,
-          fqcn,
-          identity,
-          p.Type.Unit0,
-          'V',
-          List(p.Type.IntS64, LaunchCore.callableType(callable)),
-          List(p.Program.TypeSize(p.Type.IntS64, 8)),
-          List("LJ1", LaunchCore.specOf(callable.environment)),
-          List(callable),
-          callable.result
-        )
-      )
+      assembled <- LaunchCore.regionAssembly(hostOnly, fqcn, callable).flatMap(LaunchCore.assembleParts(_))
     } yield (assembled.descriptor, assembled.binary)
   }
 }

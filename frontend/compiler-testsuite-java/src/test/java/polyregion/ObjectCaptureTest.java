@@ -191,13 +191,7 @@ public class ObjectCaptureTest extends BaseSuite {
   @Test
   public void rejectsEnumWithInstanceState() {
     Weighted w = Weighted.HEAVY;
-    OffloadFunction<Integer> region = () -> w.ordinal();
-    try {
-      polyregion.javalang.Runtime.offload(region);
-      org.junit.Assert.fail("expected a stateful enum to be rejected");
-    } catch (UnsupportedOperationException e) {
-      org.junit.Assert.assertTrue(e.getMessage(), e.getMessage().contains("carry state"));
-    }
+    assertRejected("carry state", () -> w.ordinal());
   }
 
   @Test

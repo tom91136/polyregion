@@ -81,7 +81,6 @@ extern "C" bool SPIRVTranslate(Module *M, std::string &SpirvObj, std::string &Er
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/IPO.h"
 #include "llvm/Transforms/IPO/AlwaysInliner.h"
-#include "llvm/Transforms/IPO/GlobalDCE.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
 #include "llvm/Transforms/Scalar/DCE.h"
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
@@ -1481,17 +1480,8 @@ static llvm::GlobalVariable *flatConstantOf(llvm::Module &M, llvm::GlobalVariabl
   return flat;
 }
 
-static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::SmallVectorImpl<llvm::Value *> &idxs,
-                        llvm::Type *&leaf);
-static bool descendPathFloor(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::SmallVectorImpl<llvm::Value *> &idxs,
-                             llvm::Type *&leaf);
-
-static llvm::Type *pointeeOf(llvm::Value *v) {
-  if (const auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) return gep->getResultElementType();
-  if (const auto *g = llvm::dyn_cast<llvm::GlobalVariable>(v)) return g->getValueType();
-  if (const auto *a = llvm::dyn_cast<llvm::AllocaInst>(v)) return a->getAllocatedType();
-  return nullptr;
-}
+static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, bool strict,
+                        llvm::SmallVectorImpl<llvm::Value *> &idxs, llvm::Type *&leaf);
 
 static llvm::Value *respaceChain(llvm::Value *p, llvm::Value *from, llvm::Value *to, llvm::IRBuilder<> &B, const llvm::DataLayout &dl) {
   if (p == from) return to;
@@ -1501,7 +1491,7 @@ static llvm::Value *respaceChain(llvm::Value *p, llvm::Value *from, llvm::Value 
     llvm::Type *src = gep->getSourceElementType();
     const bool byteArray = llvm::isa<llvm::ArrayType>(src) && llvm::cast<llvm::ArrayType>(src)->getElementType()->isIntegerTy(8);
     if (src->isIntegerTy(8) || byteArray) {
-      llvm::Type *baseTy = pointeeOf(base);
+      llvm::Type *baseTy = realPointeeOf(base);
       if (!baseTy || gep->getNumIndices() != 1) return nullptr;
       const uint64_t scale = byteArray ? llvm::cast<llvm::ArrayType>(src)->getNumElements() : 1;
       llvm::SmallVector<llvm::Value *> idxs{llvm::ConstantInt::get(llvm::Type::getInt32Ty(p->getContext()), 0)};
@@ -1509,8 +1499,8 @@ static llvm::Value *respaceChain(llvm::Value *p, llvm::Value *from, llvm::Value 
         llvm::Type *leaf = nullptr;
         const uint64_t offset = ci->getZExtValue() * scale;
         llvm::SmallVector<llvm::Value *> exact(idxs);
-        if (descendPath(baseTy, dl, offset, exact, leaf)) idxs = exact;
-        else if (!descendPathFloor(baseTy, dl, offset, idxs, leaf)) return nullptr;
+        if (descendPath(baseTy, dl, offset, true, exact, leaf)) idxs = exact;
+        else if (!descendPath(baseTy, dl, offset, false, idxs, leaf)) return nullptr;
       } else {
         llvm::Type *walk = baseTy;
         uint64_t inner = 0;
@@ -1559,49 +1549,27 @@ static llvm::Value *typedBaseOf(llvm::Value *p, llvm::Type *&type, uint64_t &off
   return p;
 }
 
-static bool descendPathFloor(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::SmallVectorImpl<llvm::Value *> &idxs,
-                             llvm::Type *&leaf) {
+static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, bool strict,
+                        llvm::SmallVectorImpl<llvm::Value *> &idxs, llvm::Type *&leaf) {
   if (!type->isAggregateType()) {
     leaf = type;
-    return true;
-  }
-  if (const uint64_t size = dl.getTypeAllocSize(type).getFixedValue(); offset >= size) return false;
-  if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(type)) {
-    auto *elem = arr->getElementType();
-    const uint64_t elemSize = dl.getTypeAllocSize(elem).getFixedValue();
-    if (elemSize == 0 || arr->getNumElements() == 0 || offset / elemSize >= arr->getNumElements()) return false;
-    idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt64Ty(type->getContext()), offset / elemSize));
-    return descendPathFloor(elem, dl, offset % elemSize, idxs, leaf);
-  }
-  if (auto *st = llvm::dyn_cast<llvm::StructType>(type); st && st->getNumElements() > 0) {
-    const auto *layout = dl.getStructLayout(st);
-    const unsigned field = layout->getElementContainingOffset(offset);
-    idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt32Ty(type->getContext()), field));
-    return descendPathFloor(st->getElementType(field), dl, offset - layout->getElementOffset(field), idxs, leaf);
-  }
-  return false;
-}
-
-static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::SmallVectorImpl<llvm::Value *> &idxs,
-                        llvm::Type *&leaf) {
-  if (!type->isAggregateType()) {
-    leaf = type;
-    return offset == 0;
+    return !strict || offset == 0;
   }
   if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(type)) {
     auto *elem = arr->getElementType();
     const uint64_t size = dl.getTypeAllocSize(elem).getFixedValue();
     if (size == 0 || offset >= size * arr->getNumElements()) return false;
     idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt64Ty(type->getContext()), offset / size));
-    return descendPath(elem, dl, offset % size, idxs, leaf);
+    return descendPath(elem, dl, offset % size, strict, idxs, leaf);
   }
   if (auto *st = llvm::dyn_cast<llvm::StructType>(type)) {
+    if (!strict && offset >= dl.getTypeAllocSize(st).getFixedValue()) return false;
     const auto *layout = dl.getStructLayout(st);
     const unsigned field = layout->getElementContainingOffset(offset);
     const uint64_t inner = offset - layout->getElementOffset(field);
-    if (inner >= dl.getTypeAllocSize(st->getElementType(field)).getFixedValue()) return false;
+    if (strict && inner >= dl.getTypeAllocSize(st->getElementType(field)).getFixedValue()) return false;
     idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt32Ty(type->getContext()), field));
-    return descendPath(st->getElementType(field), dl, inner, idxs, leaf);
+    return descendPath(st->getElementType(field), dl, inner, strict, idxs, leaf);
   }
   return false;
 }
@@ -1609,7 +1577,7 @@ static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t o
 static bool pathToSubobject(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::Type *target,
                             llvm::SmallVectorImpl<llvm::Value *> &idxs) {
   llvm::Type *leaf = nullptr;
-  return descendPath(type, dl, offset, idxs, leaf) && leaf == target;
+  return descendPath(type, dl, offset, true, idxs, leaf) && leaf == target;
 }
 
 struct AggregateLeaf {
@@ -1656,7 +1624,7 @@ static bool rewriteByteGepsToTyped(llvm::Function &F, llvm::Module &module, cons
     const bool byteArray = llvm::isa<llvm::ArrayType>(src) && llvm::cast<llvm::ArrayType>(src)->getElementType()->isIntegerTy(8);
     if (!src->isIntegerTy(8) && !byteArray) continue;
     auto *root = rootValueOf(gep);
-    llvm::Type *rootTy = pointeeOf(root);
+    llvm::Type *rootTy = realPointeeOf(root);
     if (!rootTy || !rootTy->isAggregateType()) continue;
     llvm::Value *to = root;
     if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(root); g && g->isConstant()) to = flatConstantOf(module, g, clones);
@@ -1751,36 +1719,20 @@ static bool normaliseConstantAggregateAccesses(llvm::Function &F, const llvm::Da
   return changed;
 }
 
-static llvm::Value *lowerCttz64(llvm::CallInst *call, llvm::IRBuilder<> &B) {
+static llvm::Value *lowerBitScan64(llvm::CallInst *call, llvm::IRBuilder<> &B, const bool trailing) {
   llvm::Type *i64 = call->getType();
   llvm::Value *original = call->getArgOperand(0);
   llvm::Value *x = original;
   llvm::Value *n = llvm::ConstantInt::get(i64, 0);
-  const uint64_t masks[] = {0xffffffffULL, 0xffffULL, 0xffULL, 0xfULL, 0x3ULL, 0x1ULL};
-  const uint64_t shifts[] = {32, 16, 8, 4, 2, 1};
-  for (unsigned i = 0; i < 6; ++i) {
-    llvm::Value *zero = B.CreateICmpEQ(B.CreateAnd(x, llvm::ConstantInt::get(i64, masks[i])), llvm::ConstantInt::get(i64, 0));
-    n = B.CreateAdd(n, B.CreateSelect(zero, llvm::ConstantInt::get(i64, shifts[i]), llvm::ConstantInt::get(i64, 0)));
-    x = B.CreateSelect(zero, B.CreateLShr(x, llvm::ConstantInt::get(i64, shifts[i])), x);
+  for (uint64_t s = 32; s; s >>= 1) {
+    const uint64_t mask = trailing ? (1ULL << s) - 1 : ~0ULL << (64 - s);
+    llvm::Value *zero = B.CreateICmpEQ(B.CreateAnd(x, llvm::ConstantInt::get(i64, mask)), llvm::ConstantInt::get(i64, 0));
+    n = B.CreateAdd(n, B.CreateSelect(zero, llvm::ConstantInt::get(i64, s), llvm::ConstantInt::get(i64, 0)));
+    llvm::Value *shifted = trailing ? B.CreateLShr(x, llvm::ConstantInt::get(i64, s)) : B.CreateShl(x, llvm::ConstantInt::get(i64, s));
+    x = B.CreateSelect(zero, shifted, x);
   }
-  if (const auto *flag = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1)); flag && !flag->isOne())
-    return B.CreateSelect(B.CreateICmpEQ(original, llvm::ConstantInt::get(i64, 0)), llvm::ConstantInt::get(i64, 64), n);
-  return n;
-}
-
-static llvm::Value *lowerCtlz64(llvm::CallInst *call, llvm::IRBuilder<> &B) {
-  llvm::Type *i64 = call->getType();
-  llvm::Value *original = call->getArgOperand(0);
-  llvm::Value *x = original;
-  llvm::Value *n = llvm::ConstantInt::get(i64, 0);
-  const uint64_t masks[] = {0xffffffff00000000ULL, 0xffff000000000000ULL, 0xff00000000000000ULL,
-                            0xf000000000000000ULL, 0xc000000000000000ULL, 0x8000000000000000ULL};
-  const uint64_t shifts[] = {32, 16, 8, 4, 2, 1};
-  for (unsigned i = 0; i < 6; ++i) {
-    llvm::Value *zero = B.CreateICmpEQ(B.CreateAnd(x, llvm::ConstantInt::get(i64, masks[i])), llvm::ConstantInt::get(i64, 0));
-    n = B.CreateAdd(n, B.CreateSelect(zero, llvm::ConstantInt::get(i64, shifts[i]), llvm::ConstantInt::get(i64, 0)));
-    x = B.CreateSelect(zero, B.CreateShl(x, llvm::ConstantInt::get(i64, shifts[i])), x);
-  }
+  const auto *flag = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+  if (trailing && (!flag || flag->isOne())) return n;
   return B.CreateSelect(B.CreateICmpEQ(original, llvm::ConstantInt::get(i64, 0)), llvm::ConstantInt::get(i64, 64), n);
 }
 
@@ -1827,9 +1779,9 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
       llvm::Value *sign = B.CreateAnd(signBits, llvm::ConstantInt::get(intTy, signBit));
       result = B.CreateBitCast(B.CreateOr(mag, sign), ty);
     } else if (id == llvm::Intrinsic::cttz) {
-      result = lowerCttz64(call, B);
+      result = lowerBitScan64(call, B, true);
     } else if (id == llvm::Intrinsic::ctlz) {
-      result = lowerCtlz64(call, B);
+      result = lowerBitScan64(call, B, false);
     } else if (id == llvm::Intrinsic::fshl || id == llvm::Intrinsic::fshr) {
       result = lowerFunnelShift(call, B, id == llvm::Intrinsic::fshr);
     } else {
@@ -1842,19 +1794,21 @@ static void normaliseVulkanIntrinsics(llvm::Function &F) {
   }
 }
 
-void llvmc::normaliseVulkanIntrinsicsForTest(llvm::Module &M) {
+template <typename Fn> static void forEachDefinedFn(llvm::Module &M, Fn &&fn) {
   for (llvm::Function &F : M)
-    if (!F.isDeclaration() && !F.getEntryBlock().empty()) normaliseVulkanIntrinsics(F);
+    if (!F.isDeclaration() && !F.getEntryBlock().empty()) fn(F);
+}
+
+void llvmc::normaliseVulkanIntrinsicsForTest(llvm::Module &M) {
+  forEachDefinedFn(M, [](llvm::Function &F) { normaliseVulkanIntrinsics(F); });
 }
 
 void llvmc::normaliseTypePunnedForTest(llvm::Module &M) {
-  for (llvm::Function &F : M)
-    if (!F.isDeclaration() && !F.getEntryBlock().empty()) normaliseTypePunnedAccesses(F, M.getDataLayout());
+  forEachDefinedFn(M, [&](llvm::Function &F) { normaliseTypePunnedAccesses(F, M.getDataLayout()); });
 }
 
 void llvmc::normaliseConstantAggregateForTest(llvm::Module &M) {
-  for (llvm::Function &F : M)
-    if (!F.isDeclaration() && !F.getEntryBlock().empty()) normaliseConstantAggregateAccesses(F, M.getDataLayout());
+  forEachDefinedFn(M, [&](llvm::Function &F) { normaliseConstantAggregateAccesses(F, M.getDataLayout()); });
 }
 
 // Drop fills of stack slots that are never read; logical SPIR-V cannot lower them.
@@ -1938,48 +1892,47 @@ static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bo
   cleanup.addPass(llvm::InferAddressSpacesPass());
   cleanup.addPass(llvm::EarlyCSEPass());
   cleanup.addPass(llvm::DCEPass());
-  for (llvm::Function &F : M)
-    if (!F.isDeclaration() && !F.getEntryBlock().empty()) {
-      if (logical) {
-        normaliseConstantAggregateAccesses(F, M.getDataLayout());
-        normaliseTypePunnedAccesses(F, M.getDataLayout());
-        normaliseVulkanIntrinsics(F);
-      }
-      FPM.run(F, FAM);
-      if (logical) {
-        foldNonNullPointerChecks(F);
-        specialisePointersByBooleanPhi(F);
-        // Full SimplifyCFG drops SPIR-V merge structure from some lowered exits. Only fold constant
-        // guards, which releases otherwise unreachable null edges that pin private pointer phis.
-        foldConstantBranches(F);
-        sinkLoadsThroughPointerPhis(F); // a pointer OpPhi is only invalid under Vulkan's logical model
-        indexPointerArithmetic(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-      }
-      cleanup.run(F, FAM);
-      if (logical) {
-        // SROA can expose another constant guard around a now-scalar aggregate; finish the same
-        // narrow cleanup to a fixed shape without simplifying non-constant structured branches.
-        foldConstantBranches(F);
-        sinkLoadsThroughPointerPhis(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-        cleanup.run(F, FAM);
-        specialisePointersByBooleanPhi(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-        cleanup.run(F, FAM);
-        normaliseUnitSignSelects(F);
-        if (foldResourceByteOffsets(F)) {
-          FAM.invalidate(F, llvm::PreservedAnalyses::none());
-          cleanup.run(F, FAM);
-        }
-        restoreSubobjectGeps(F);
-      }
-      llvmc::restoreLeafGeps(F);
-      if (logical) {
-        normaliseByteGeps(F);
-        bypassWideDivision(F);
-      }
+  forEachDefinedFn(M, [&](llvm::Function &F) {
+    if (logical) {
+      normaliseConstantAggregateAccesses(F, M.getDataLayout());
+      normaliseTypePunnedAccesses(F, M.getDataLayout());
+      normaliseVulkanIntrinsics(F);
     }
+    FPM.run(F, FAM);
+    if (logical) {
+      foldNonNullPointerChecks(F);
+      specialisePointersByBooleanPhi(F);
+      // Full SimplifyCFG drops SPIR-V merge structure from some lowered exits. Only fold constant
+      // guards, which releases otherwise unreachable null edges that pin private pointer phis.
+      foldConstantBranches(F);
+      sinkLoadsThroughPointerPhis(F); // a pointer OpPhi is only invalid under Vulkan's logical model
+      indexPointerArithmetic(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+    }
+    cleanup.run(F, FAM);
+    if (logical) {
+      // SROA can expose another constant guard around a now-scalar aggregate; finish the same
+      // narrow cleanup to a fixed shape without simplifying non-constant structured branches.
+      foldConstantBranches(F);
+      sinkLoadsThroughPointerPhis(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+      cleanup.run(F, FAM);
+      specialisePointersByBooleanPhi(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+      cleanup.run(F, FAM);
+      normaliseUnitSignSelects(F);
+      if (foldResourceByteOffsets(F)) {
+        FAM.invalidate(F, llvm::PreservedAnalyses::none());
+        cleanup.run(F, FAM);
+      }
+      restoreSubobjectGeps(F);
+    }
+    llvmc::restoreLeafGeps(F);
+    if (logical) {
+      normaliseByteGeps(F);
+      bypassWideDivision(F);
+    }
+  });
   if (logical) {
     for (auto &G : llvm::make_early_inc_range(M.globals()))
       if (G.isConstant() && G.getAddressSpace() != 0 && G.use_empty()) G.eraseFromParent();
@@ -2152,14 +2105,14 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
         // promote the O0 spill-everything allocas to SSA before translate: we emit unoptimised IR and lean on the
         // device driver to optimise, but rusticl's Mesa nir_opt_cse runs away (20GB+) on the load/store-heavy
         // std::string-capture blob; SROA shrinks the kernel ~10x and sidesteps that
-        scalariseForSpirv(TM, *m, TM.getTargetTriple().getOS() == llvm::Triple::Vulkan);
         const bool isVulkanOS = TM.getTargetTriple().getOS() == llvm::Triple::Vulkan;
+        scalariseForSpirv(TM, *m, isVulkanOS);
         if (isVulkanOS) declareFloatControls(*m);
         if (emplaceEvent && captureModuleIr())
           events.emplace_back(compiler::nowMs(), 0, "llvm_to_spirv_ir", module2Ir(*m), std::vector<polyast::CompileEvent>{});
         // Vulkan forces CodeGenOptLevel::None: at O1+ LoopStrengthReduce rewrites the array GEP into a
         // pointer induction var with no logical SPIR-V form; physical SPIR-V keeps genOpt
-        const auto spvOpt = TM.getTargetTriple().getOS() == llvm::Triple::Vulkan ? llvm::CodeGenOptLevel::None : genOpt;
+        const auto spvOpt = isVulkanOS ? llvm::CodeGenOptLevel::None : genOpt;
         std::string spvBlob, errMsg;
         std::optional<uint64_t> arenaViewStart;
         if (const auto *views = m->getNamedMetadata(ArenaViewStartMetadata); views && views->getNumOperands() > 0)
@@ -2178,7 +2131,7 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
         spvBlob = patchSpirvConstantNull(std::move(spvBlob));
         spvBlob = normaliseSpirvNarrowIntegerOperands(std::move(spvBlob));
         // only Vulkan's logical memory model assumes no-alias by default; OpenCL is C-like (may-alias), already sound
-        if (TM.getTargetTriple().getOS() == llvm::Triple::Vulkan) {
+        if (isVulkanOS) {
           spvBlob = lowerSpirvControlBarrierCalls(std::move(spvBlob));
           spvBlob = declareSpirvNarrowAccess(std::move(spvBlob));
           spvBlob = patchSpirvAliased(std::move(spvBlob));

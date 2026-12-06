@@ -3,14 +3,13 @@ package polyregion.javalang;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.compileWithoutProcessor;
 
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import javax.tools.JavaCompiler;
-import javax.tools.ToolProvider;
 import org.junit.AfterClass;
 import org.junit.Assume;
 import org.junit.BeforeClass;
@@ -132,20 +131,7 @@ public class RuntimeHostArrayTest {
     Files.createDirectories(source.getParent());
     Files.write(source, SOURCE.getBytes("UTF-8"));
     Path classes = Files.createDirectory(work.resolve("classes"));
-    JavaCompiler javac = ToolProvider.getSystemJavaCompiler();
-    int status =
-        javac.run(
-            null,
-            null,
-            null,
-            "-proc:none",
-            "-nowarn",
-            "-cp",
-            System.getProperty("polyregion.hostClasspath"),
-            "-d",
-            classes.toString(),
-            source.toString());
-    assertEquals("javac failed", 0, status);
+    compileWithoutProcessor(source, classes);
     loader = new URLClassLoader(new URL[] {classes.toUri().toURL()}, RuntimeHostArrayTest.class.getClassLoader());
   }
 

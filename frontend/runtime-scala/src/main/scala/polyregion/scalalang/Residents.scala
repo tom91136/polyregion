@@ -6,33 +6,23 @@ import polyregion.jvm.twin.Marshal
 object Residents {
 
   final class Launch(ctx: rt.Context) {
-    private val arrays = new java.util.LinkedHashMap[java.lang.Long, rt.ReflectedArray]()
+    private val arrays = rt.ReflectedSet(ctx)
 
     val residentPointer: Marshal.ResidentPointer = (root: AnyRef) =>
       reflectedOf(root) match {
-        case array: rt.ReflectedArray =>
-          val key     = java.lang.Long.valueOf(array.address())
-          val address = key.longValue()
-          if (!arrays.containsKey(key)) {
-            array.requireContext(ctx)
-            ctx.prepareHost(address, array.bytes())
-            arrays.put(key, array)
-          }
-          address
-        case null => pointerOf(ctx, root)
+        case array: rt.ReflectedArray => arrays.adopt(array)
+        case null                     => pointerOf(ctx, root)
       }
 
-    def read(): Unit = arrays.values().forEach(array => ctx.readHost(array.address()))
+    def read(): Unit = arrays.read()
 
-    def fence(): Unit = arrays.values().forEach(array => rt.HostArray.reachable(array))
+    def fence(): Unit = arrays.fence()
   }
 
   def launch(ctx: rt.Context): Launch = new Launch(ctx)
 
   def pointerOf(ctx: rt.Context, root: Any): Long = reflectedOf(root) match {
-    case array: rt.ReflectedArray =>
-      array.requireContext(ctx)
-      array.address()
+    case array: rt.ReflectedArray => rt.ReflectedSet.address(ctx, array)
     case null =>
       root match {
         case b: Buffer[?] =>

@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
+import static polyregion.Helpers.backend;
 
 import org.junit.Test;
 import polyregion.javalang.OffloadRunnable;
@@ -111,8 +112,7 @@ public class AllocationTest extends BaseSuite {
   @Test
   public void reportsExhaustedDeviceHeapAsOutOfMemory() {
     assumeTrue(
-        "a device malloc heap is only exhausted on CUDA",
-        System.getProperty("polyregion.platform", "").split("[@!]", 2)[0].equalsIgnoreCase("cuda"));
+        "a device malloc heap is only exhausted on CUDA", backend().equalsIgnoreCase("cuda"));
     int n = 16 * 1024 * 1024;
     OutOfMemoryError failure =
         assertThrows(

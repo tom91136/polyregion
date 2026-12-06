@@ -3,6 +3,7 @@ package polyregion;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.fail;
+import static polyregion.Helpers.collectUntil;
 
 import java.lang.ref.WeakReference;
 import java.net.URL;
@@ -160,10 +161,7 @@ public class LaunchPlanTest {
   @Test
   public void aLoaderThatRanALaunchCanBeCollected() throws Exception {
     WeakReference<ClassLoader> ref = launchedFromACollectableLoader();
-    for (int i = 0; i < 50 && ref.get() != null; i++) {
-      System.gc();
-      Thread.sleep(20);
-    }
+    collectUntil(() -> ref.get() == null, 10_000_000_000L);
     assertNull("the loader stays reachable through the launch caches", ref.get());
   }
 }

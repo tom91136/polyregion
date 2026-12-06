@@ -2,6 +2,7 @@ package polyregion.ast.pass
 
 import java.nio.charset.StandardCharsets
 
+import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 
 import polyregion.ast.Traversal.*
@@ -255,23 +256,29 @@ object StructuredExit extends ProgramPass {
     terms.collect { case p.Term.Select(n, _, _) => n.symbol }.toSet
   }
 
-  private def tainted(body: List[p.Stmt]): Set[String] = {
-    val stmts   = body.collectAll[p.Stmt]
-    var names   = stmts.filter(effectful).flatMap(defined).toSet
-    var changed = true
-    while (changed) {
-      val implicitTaint = stmts.flatMap {
-        case c: p.Stmt.Cond if used(c).exists(names) =>
-          (c.trueBr ::: c.falseBr).flatMap(s => s.collectAll[p.Stmt].flatMap(defined))
-        case l: p.Stmt.While if used(l).exists(names)    => l.body.collectAll[p.Stmt].flatMap(defined)
-        case l: p.Stmt.ForRange if used(l).exists(names) => l.body.collectAll[p.Stmt].flatMap(defined)
-        case _                                           => Nil
-      }
-      val next = names ++ implicitTaint ++ stmts.filter(s => used(s).exists(names)).flatMap(defined)
-      changed = next.size != names.size
-      names = next
+  private object Loop {
+    def unapply(s: p.Stmt): Option[List[p.Stmt]] = s match {
+      case p.Stmt.While(_, body)     => Some(body)
+      case p.Stmt.ForRange(body = b) => Some(b)
+      case _                         => None
     }
-    names
+  }
+
+  private def tainted(body: List[p.Stmt]): Set[String] = {
+    val stmts = body.collectAll[p.Stmt]
+    val flows = stmts.map { s =>
+      val nested = s match {
+        case c: p.Stmt.Cond => (c.trueBr ::: c.falseBr).flatMap(_.collectAll[p.Stmt].flatMap(defined(_)))
+        case Loop(b)        => b.collectAll[p.Stmt].flatMap(defined(_))
+        case _              => Nil
+      }
+      (used(s), defined(s).toList ::: nested)
+    }
+    @tailrec def grow(names: Set[String]): Set[String] = {
+      val next = names ++ flows.flatMap((uses, defs) => if (uses.exists(names)) defs else Nil)
+      if (next.size == names.size) names else grow(next)
+    }
+    grow(stmts.filter(effectful(_)).flatMap(defined(_)).toSet)
   }
 
   private def diverges(ss: List[p.Stmt]): Boolean = ss.exists {
@@ -288,17 +295,13 @@ object StructuredExit extends ProgramPass {
   private def hasDivergentDrain(body: List[p.Stmt], flagNeeded: Boolean): Boolean = {
     def control(ss: List[p.Stmt], taint: Set[String]): Boolean = ss.exists {
       case c: p.Stmt.Cond if diverges(c.trueBr) || diverges(c.falseBr) => used(c).exists(taint)
-      case l: p.Stmt.While                                             => used(l).exists(taint)
-      case l: p.Stmt.ForRange                                          => used(l).exists(taint)
+      case l @ Loop(_)                                                 => used(l).exists(taint)
       case _                                                           => false
     }
     if (!flagNeeded) false
     else
       body.collectAll[p.Stmt].exists {
-        case l @ p.Stmt.While(_, b) if b.exists(containsBarrier) =>
-          val taint = tainted(b)
-          used(l).exists(taint) || control(b, taint)
-        case l @ p.Stmt.ForRange(body = b) if b.exists(containsBarrier) =>
+        case l @ Loop(b) if b.exists(containsBarrier(_)) =>
           val taint = tainted(b)
           used(l).exists(taint) || control(b, taint)
         case _ => false
@@ -527,27 +530,26 @@ object StructuredExit extends ProgramPass {
 
   // Canonical type ordering keeps the dense tags stable in emitted images.
   private def tagTable(f: p.Function): List[Raised] = {
-    val found = ListBuffer.empty[Raised]
-    def walk(body: List[p.Stmt], incomingWhat: Boolean): Unit = {
-      var what = incomingWhat
-      body.foreach {
-        case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == ExceptionWhatSym => what = true
-        case p.Stmt.Raise(_, kind, cleanup) =>
-          found += Raised(kind, cleanup, what)
-          what = false
-        case p.Stmt.Cond(_, taken, other) => walk(taken, what); walk(other, what)
-        case p.Stmt.While(_, loop)        => walk(loop, what)
-        case p.Stmt.ForRange(body = loop) => walk(loop, what)
-        case p.Stmt.Try(attempt, handlers, fin) =>
-          walk(attempt, what)
-          handlers.foreach(h => walk(h.body, what))
-          walk(fin, what)
-        case p.Stmt.Annotated(inner, _, _) => walk(List(inner), what)
-        case _                             => ()
-      }
-    }
-    walk(f.body, false)
-    found.toList.distinctBy(_.thrown).sortBy(x => (x.tpe.canonicalName, x.exceptionKind.sourceName))
+    def walk(body: List[p.Stmt], incomingWhat: Boolean): Vector[Raised] =
+      body
+        .foldLeft((incomingWhat, Vector.empty[Raised])) { case ((what, found), stmt) =>
+          def within(blocks: List[p.Stmt]*) = (what, found ++ blocks.flatMap(walk(_, what)))
+          stmt match {
+            case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == ExceptionWhatSym => (true, found)
+            case p.Stmt.Raise(_, kind, cleanup) => (false, found :+ Raised(kind, cleanup, what))
+            case p.Stmt.Cond(_, taken, other)   => within(taken, other)
+            case p.Stmt.While(_, loop)          => within(loop)
+            case p.Stmt.ForRange(body = loop)   => within(loop)
+            case p.Stmt.Try(attempt, handlers, fin) =>
+              within(attempt :: handlers.map(_.body) ::: List(fin)*)
+            case p.Stmt.Annotated(inner, _, _) => within(List(inner))
+            case _                             => (what, found)
+          }
+        }
+        ._2
+    walk(f.body, incomingWhat = false).toList
+      .distinctBy(_.thrown)
+      .sortBy(x => (x.tpe.canonicalName, x.exceptionKind.sourceName))
   }
 
   private def observesExceptionWhat(stmts: List[p.Stmt]): Boolean = {

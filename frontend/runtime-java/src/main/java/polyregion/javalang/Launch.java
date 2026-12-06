@@ -1,6 +1,7 @@
 package polyregion.javalang;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,7 +19,6 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -40,6 +40,7 @@ import polyregion.jvm.runtime.ModuleImage;
 import polyregion.jvm.runtime.Platforms;
 import polyregion.jvm.runtime.PolyregionRuntimeException;
 import polyregion.jvm.runtime.ReflectedArray;
+import polyregion.jvm.runtime.ReflectedSet;
 import polyregion.jvm.runtime.Type;
 import polyregion.jvm.twin.Layout;
 import polyregion.jvm.twin.Marshal;
@@ -478,18 +479,11 @@ public final class Launch {
       }
     }
     String name = LaunchSite.nameOf(identity, parts);
-    Plan plan = PLANS.get(loader != null ? siteClass(name, loader) : siteOfCaller(name));
-    if (plan.unsupported != null) throw new UnsupportedOperationException(plan.unsupported);
-    if (plan.specs.length != args.length)
-      throw new IllegalStateException(
-          "`" + identity + "` was compiled for " + plan.specs.length + " arguments, called with " + args.length);
+    Plan plan =
+        checked(PLANS.get(loader != null ? siteClass(name, loader) : siteOfCaller(name)), identity, args.length);
 
     Object[][] captured = new Object[args.length][];
-    for (int i = 0; i < args.length; i++)
-      if (lambdas[i] != null) {
-        captured[i] = new Object[lambdas[i].getCapturedArgCount()];
-        for (int c = 0; c < captured[i].length; c++) captured[i][c] = lambdas[i].getCapturedArg(c);
-      }
+    for (int i = 0; i < args.length; i++) if (lambdas[i] != null) captured[i] = capturedOf(lambdas[i]);
     return execute(plan, context, args, captured);
   }
 
@@ -510,14 +504,35 @@ public final class Launch {
 
   static Object step(Class<?> home, String name, Context context, Object[] args, Object[] captured) {
     Plan plan =
-        PLANS.get(SITES.get(home).computeIfAbsent(name, site -> siteClass(site, home.getClassLoader())));
-    if (plan.unsupported != null) throw new UnsupportedOperationException(plan.unsupported);
-    if (plan.specs.length != args.length)
-      throw new IllegalStateException(
-          "`" + name + "` was compiled for " + plan.specs.length + " arguments, called with " + args.length);
+        checked(
+            PLANS.get(SITES.get(home).computeIfAbsent(name, site -> siteClass(site, home.getClassLoader()))),
+            name,
+            args.length);
     Object[][] each = new Object[args.length][];
-    java.util.Arrays.fill(each, captured);
+    Arrays.fill(each, captured);
     return execute(plan, context, args, each);
+  }
+
+  private static Plan supported(Plan plan) {
+    if (plan.unsupported != null) throw new UnsupportedOperationException(plan.unsupported);
+    return plan;
+  }
+
+  private static Plan arityChecked(Plan plan, String name, int argc) {
+    if (plan.specs.length != argc)
+      throw new IllegalStateException(
+          "`" + name + "` was compiled for " + plan.specs.length + " arguments, called with " + argc);
+    return plan;
+  }
+
+  private static Plan checked(Plan plan, String name, int argc) {
+    return arityChecked(supported(plan), name, argc);
+  }
+
+  private static Object[] capturedOf(SerializedLambda lambda) {
+    Object[] captured = new Object[lambda.getCapturedArgCount()];
+    for (int i = 0; i < captured.length; i++) captured[i] = lambda.getCapturedArg(i);
+    return captured;
   }
 
   static Object region(LaunchSite site, Object[] captured) {
@@ -608,22 +623,17 @@ public final class Launch {
   }
 
   private static String digest(String[] parts, byte[][] blobs) {
-    try {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      for (String part : parts) {
-        digest.update(part.getBytes(StandardCharsets.UTF_8));
-        digest.update((byte) 0);
-      }
-      for (byte[] blob : blobs) {
-        digest.update(blob);
-        digest.update((byte) 0);
-      }
-      StringBuilder hex = new StringBuilder();
-      for (byte b : digest.digest()) hex.append(String.format("%02x", b));
-      return hex.toString();
-    } catch (NoSuchAlgorithmException e) {
-      throw new AssertionError(e);
+    MessageDigest digest = LaunchSite.messageDigest("SHA-256");
+    for (String part : parts) {
+      digest.update(part.getBytes(StandardCharsets.UTF_8));
+      digest.update((byte) 0);
     }
+    for (byte[] blob : blobs) {
+      digest.update(blob);
+      digest.update((byte) 0);
+    }
+    byte[] bytes = digest.digest();
+    return LaunchSite.hex(bytes, bytes.length);
   }
 
   private static String digestOf(
@@ -659,7 +669,7 @@ public final class Launch {
     }
     if (in == null) return null;
     try (InputStream stream = in) {
-      java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
       byte[] buffer = new byte[8192];
       for (int n = stream.read(buffer); n >= 0; n = stream.read(buffer)) out.write(buffer, 0, n);
       return out.toByteArray();
@@ -697,9 +707,7 @@ public final class Launch {
 
   public static Object runtime(Object callable, ClassLoader loader) {
     SerializedLambda lambda = serialised(callable);
-    Object[] captured = new Object[lambda.getCapturedArgCount()];
-    for (int i = 0; i < captured.length; i++) captured[i] = lambda.getCapturedArg(i);
-    return runtime(lambda, loader, captured);
+    return runtime(lambda, loader, capturedOf(lambda));
   }
 
   @SuppressWarnings("unchecked")
@@ -711,25 +719,19 @@ public final class Launch {
     runtime((Object) callable, loader);
   }
 
-  public static Object runtime(SerializedLambda lambda, ClassLoader loader, Object[] captured) {
-    RuntimeLowering lowering = Lowerings.INSTANCE;
-    if (lowering == null) {
-      String what =
-          "`"
-              + lambda.getImplClass().replace('/', '.')
-              + "."
-              + lambda.getImplMethodName()
-              + "` has no launch site";
-      if (Lowerings.FAILURE != null)
-        throw new PolyregionRuntimeException(
-            what
-                + " and the runtime-java-jit artefact could not be loaded: "
-                + Lowerings.FAILURE.getMessage());
+  private static RuntimeLowering lowering(String what) {
+    if (Lowerings.INSTANCE != null) return Lowerings.INSTANCE;
+    if (Lowerings.FAILURE != null)
       throw new PolyregionRuntimeException(
-          what
-              + " generated at compile time; add the runtime-java-jit artefact to the class path to"
-              + " lower it at run time");
-    }
+          what + " and the runtime-java-jit artefact could not be loaded: " + Lowerings.FAILURE.getMessage());
+    throw new PolyregionRuntimeException(
+        what + "; add the runtime-java-jit artefact to the class path to lower it at run time");
+  }
+
+  public static Object runtime(SerializedLambda lambda, ClassLoader loader, Object[] captured) {
+    RuntimeLowering lowering =
+        lowering(
+            "`" + lambda.getImplClass().replace('/', '.') + "." + lambda.getImplMethodName() + "` has no launch site");
     ClassLoader scope = loader != null ? loader : defaultLoader();
     String key = digestOf(lowering, lambda, classBytes(scope, lambda.getImplClass()), captured);
     Object entry =
@@ -752,15 +754,7 @@ public final class Launch {
       Object[] args,
       Object[] values,
       Object[] stored) {
-    RuntimeLowering lowering = Lowerings.INSTANCE;
-    if (lowering == null) {
-      String what = "a stored stream chain has no launch site";
-      if (Lowerings.FAILURE != null)
-        throw new PolyregionRuntimeException(
-            what + " and the runtime-java-jit artefact could not be loaded: " + Lowerings.FAILURE.getMessage());
-      throw new PolyregionRuntimeException(
-          what + "; add the runtime-java-jit artefact to the class path to lower it at run time");
-    }
+    RuntimeLowering lowering = lowering("a stored stream chain has no launch site");
     ClassLoader scope = home.getClassLoader() != null ? home.getClassLoader() : defaultLoader();
     SerializedLambda[] lambdas = new SerializedLambda[stored.length];
     int captures = 0;
@@ -786,9 +780,7 @@ public final class Launch {
     Plan plan = plans.get(role);
     if (plan == null)
       throw new PolyregionRuntimeException("No compiled step `" + role + "` for shape `" + shape + "`");
-    if (plan.specs.length != args.length)
-      throw new IllegalStateException(
-          "`" + role + "` was compiled for " + plan.specs.length + " arguments, called with " + args.length);
+    arityChecked(plan, role, args.length);
     Object[] captured = new Object[values.length + captures];
     System.arraycopy(values, 0, captured, 0, Math.min(2, values.length));
     int at = 2;
@@ -796,12 +788,12 @@ public final class Launch {
       for (int c = 0; c < lambda.getCapturedArgCount(); c++) captured[at++] = lambda.getCapturedArg(c);
     if (values.length > 2) System.arraycopy(values, 2, captured, at, values.length - 2);
     Object[][] each = new Object[plan.specs.length][];
-    java.util.Arrays.fill(each, captured);
+    Arrays.fill(each, captured);
     return execute(plan, context, args, each);
   }
 
   private static Object region(Plan plan, Object[] captured) {
-    if (plan.unsupported != null) throw new UnsupportedOperationException(plan.unsupported);
+    supported(plan);
     Object[][] each = new Object[plan.specs.length][];
     each[plan.specs.length - 1] = captured;
     return execute(plan, null, new Object[plan.specs.length], each);
@@ -814,7 +806,7 @@ public final class Launch {
 
     List<Long> pointers = new ArrayList<>();
     List<StaticBinding> statics = new ArrayList<>();
-    java.util.Map<Long, ReflectedArray> reflected = new java.util.LinkedHashMap<>();
+    ReflectedSet reflected = new ReflectedSet(ctx);
     ByteBuffer cell = null;
     ByteBuffer regionCell = null;
     try (Marshal m =
@@ -828,10 +820,10 @@ public final class Launch {
               }
             },
             root -> ctx.queue().devicePointer(root))) {
-      for (Object arg : args) collectReflected(arg, ctx, reflected);
+      for (Object arg : args) reflected.add(arg);
       for (Object[] captureGroup : captured)
-        if (captureGroup != null) for (Object value : captureGroup) collectReflected(value, ctx, reflected);
-      for (ReflectedArray array : reflected.values()) ctx.prepareHost(array.address(), array.bytes());
+        if (captureGroup != null) for (Object value : captureGroup) reflected.add(value);
+      reflected.prepare();
       for (int i = 0; i < plan.specs.length; i++) {
         Spec spec = plan.specs[i];
         switch (spec.shape) {
@@ -902,16 +894,16 @@ public final class Launch {
         pointers.add(m.stage(cell));
       }
       byte[] types = new byte[pointers.size()];
-      java.util.Arrays.fill(types, Type.PTR.value());
+      Arrays.fill(types, Type.PTR.value());
       ByteBuffer data = ByteBuffer.allocate(8 * types.length).order(ByteOrder.nativeOrder());
       for (long pointer : pointers) data.putLong(pointer);
       if (afterPack != null) afterPack.run();
       try {
         ctx.callHost(group.modules, group.program, plan.entry, types, data.array());
         m.settle();
-        for (ReflectedArray array : reflected.values()) ctx.readHost(array.address());
+        reflected.read();
       } finally {
-        for (ReflectedArray array : reflected.values()) Context.reachable(array);
+        reflected.fence();
       }
       for (StaticBinding binding : statics) binding.writeBack();
     }
@@ -919,20 +911,8 @@ public final class Launch {
     return cell == null ? null : get(cell, plan.result);
   }
 
-  private static void collectReflected(Object value, Context context, java.util.Map<Long, ReflectedArray> into) {
-    if (value instanceof ReflectedArray) {
-      ReflectedArray array = (ReflectedArray) value;
-      array.requireContext(context);
-      into.putIfAbsent(array.address(), array);
-    }
-  }
-
   private static long pointerOf(Marshal m, Object value, Context context) {
-    if (value instanceof ReflectedArray) {
-      ReflectedArray array = (ReflectedArray) value;
-      array.requireContext(context);
-      return array.address();
-    }
+    if (value instanceof ReflectedArray) return ReflectedSet.address(context, (ReflectedArray) value);
     return value.getClass().isArray() ? m.array(value) : m.instance(value);
   }
 

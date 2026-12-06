@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static polyregion.Helpers.assertEveryHit;
 
 import java.util.OptionalLong;
 import java.util.stream.IntStream;
@@ -23,7 +24,7 @@ public class StreamChunkTest {
 
   private static final long BASE = (1L << 32) + 7;
 
-  @Rule public final TestRule kernels = LaunchRule.requireLaunch(method -> false);
+  @Rule public final TestRule kernels = LaunchRule.requireLaunch();
 
   private long savedIndex;
   private long savedArray;
@@ -40,10 +41,6 @@ public class StreamChunkTest {
   public void restoreChunks() {
     Streams.indexChunk = savedIndex;
     Streams.arrayChunk = savedArray;
-  }
-
-  private static void assertEveryHit(int[] hits) {
-    for (int i = 0; i < hits.length; i++) assertEquals("element " + i, 1, hits[i]);
   }
 
   @Test

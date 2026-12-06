@@ -2,6 +2,7 @@ package polyregion.ast.pass
 
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 
 import polyregion.ast.{Log, PolyAST as p, *, given}
@@ -27,6 +28,9 @@ import polyregion.ast.pass.AddressRefinement.{Field, elem, fieldsAt, pointee}
 //   ForRange bound / Cond cond       ->  stepped Select hoisted into a Var first (hoistInlineTerms)
 //   reduction scratch arg            ->  kept leading, a real workgroup pointer ahead of the views
 object ArenaView extends ProgramPass {
+
+  private val ScratchPrefix    = "#scratch_"
+  private val ArenaScratchMeta = "#arena_scratch_"
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
@@ -944,7 +948,7 @@ object ArenaView extends ProgramPass {
       captureRoot(entry).flatMap { case (capN, capTpe) =>
         val scratch = homed.zipWithIndex.map { case (symbol, i) =>
           val tpe = locals(symbol).tpe
-          symbol -> p.Named(s"#scratch_${startIndex + i}", p.Type.Ptr(tpe, Global))
+          symbol -> p.Named(s"$ScratchPrefix${startIndex + i}", p.Type.Ptr(tpe, Global))
         }.toMap
         def ptrOf(symbol: String): p.Named =
           locals(symbol).copy(tpe = p.Type.Ptr(locals(symbol).tpe, Global))
@@ -954,7 +958,7 @@ object ArenaView extends ProgramPass {
           def idx(dim: Int)  = p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(dim)))
           def size(dim: Int) = p.Expr.SpecOp(p.Spec.GpuGlobalSize(p.Term.IntU32Const(dim)))
           def dimValue(hint: String, e: p.Expr) = {
-            val n = p.Named(s"#scratch_$hint${ctr.incrementAndGet()}", u32)
+            val n = p.Named(s"$ScratchPrefix$hint${ctr.incrementAndGet()}", u32)
             (n, p.Stmt.Var(n, Some(e), isMutable = false))
           }
           val (x, sx)   = dimValue("x", idx(0))
@@ -1030,41 +1034,36 @@ object ArenaView extends ProgramPass {
       members
     )
     def plan(entry: p.Function, defs: List[p.StructDef]) = {
-      var current      = entry
-      var currentDefs  = defs
-      var scratchIndex = 0
-      var rounds       = 0
-      var analysis = AddressRefinement.solve(
-        input.copy(entry = Some(entry), defs = defs),
-        entry,
-        AddressRefinement.AddressModel.Logical
-      )
-      while (analysis.mixed.nonEmpty && rounds < 32) {
-        homeFreshLocals(current, currentDefs, analysis, scratchIndex) match {
-          case Some((next, nextDefs, added)) =>
-            current = next
-            currentDefs = nextDefs
-            scratchIndex += added.size
-            analysis = AddressRefinement.solve(
-              input.copy(entry = Some(current), defs = currentDefs),
-              current,
-              AddressRefinement.AddressModel.Logical
-            )
-          case None => rounds = 32
-        }
-        rounds += 1
+      @tailrec def settle(
+          current: p.Function,
+          currentDefs: List[p.StructDef],
+          scratchIndex: Int,
+          rounds: Int
+      ): (p.Function, List[p.StructDef], AddressRefinement.Solution) = {
+        val analysis = AddressRefinement.solve(
+          input.copy(entry = Some(current), defs = currentDefs),
+          current,
+          AddressRefinement.AddressModel.Logical
+        )
+        if (analysis.mixed.isEmpty || rounds >= 32) (current, currentDefs, analysis)
+        else
+          homeFreshLocals(current, currentDefs, analysis, scratchIndex) match {
+            case Some((next, nextDefs, added)) => settle(next, nextDefs, scratchIndex + added.size, rounds + 1)
+            case None                          => (current, currentDefs, analysis)
+          }
       }
-      val solved = analysis.requireSolved
+      val (current, currentDefs, analysis) = settle(entry, defs, 0, 0)
+      val solved                           = analysis.requireSolved
       val scratchMeta = currentDefs.collect {
         case d if d.name.fqcn == p.Conventions.TermCaptureStruct =>
           d.members.collect {
-            case m if m.symbol.startsWith("#scratch_") =>
+            case m if m.symbol.startsWith(ScratchPrefix) =>
               val tpe = m.tpe match {
                 case p.Type.Ptr(p.Type.Struct(sym, _), _) => sym.fqcn
                 case other =>
                   throw IllegalArgumentException(s"arena scratch ${m.symbol} is not a struct pointer: ${other.repr}")
               }
-              p.MetaEntry("#arena_scratch_" + m.symbol, tpe)
+              p.MetaEntry(ArenaScratchMeta + m.symbol, tpe)
           }
       }.flatten
       val program     = input.copy(entry = Some(current), defs = currentDefs, metadata = input.metadata ::: scratchMeta)

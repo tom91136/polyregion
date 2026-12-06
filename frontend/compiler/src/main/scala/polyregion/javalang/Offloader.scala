@@ -24,6 +24,12 @@ object Offloader {
   private val HostTarget = ct.Target.LLVM_HOST
   private val HostArch   = "native"
 
+  def withCompiler[A](f: ct.Compiler => A): A = {
+    val compiler = ct.Compiler.create()
+    try f(compiler)
+    finally compiler.close()
+  }
+
   case class Executable(fqcn: String, bytes: Array[Byte], twins: List[TwinEmitter.Emitted] = Nil)
 
   // MonoStruct renames structs, and layouts are reported under the new names
@@ -162,11 +168,8 @@ object Offloader {
     else
       Either.catchNonFatal {
         import polyregion.ast.MsgPack.Codec.given
-        val ast      = MsgPack.encode(CodeGen.structDefsVersioned(prog.defs))
-        val compiler = ct.Compiler.create()
-        val laid =
-          try compiler.layoutOf(ast, ct.Options.of(HostTarget, HostArch))
-          finally compiler.close()
+        val ast    = MsgPack.encode(CodeGen.structDefsVersioned(prog.defs))
+        val laid   = withCompiler(_.layoutOf(ast, ct.Options.of(HostTarget, HostArch)))
         val nameOf = (sym: p.Sym) => hosts.get(sym.repr).fold(sym.repr)(_.binary)
         val defs   = prog.defs.map(d => d.name.repr -> d).toMap
         laid.toList.flatMap { l =>

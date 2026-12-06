@@ -1,6 +1,7 @@
 package polyregion;
 
 import static org.junit.Assert.assertEquals;
+import static polyregion.Helpers.absSum;
 
 import java.util.Arrays;
 import java.util.OptionalDouble;
@@ -19,12 +20,6 @@ public class StreamSumTest {
   private static final double[] LARGE_THEN_TENTHS = {1e16, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, -1e16};
 
   @Rule public final TestRule kernels = LaunchRule.skipOnGap();
-
-  private static double magnitude(double[] terms) {
-    double total = 0;
-    for (double term : terms) total += Math.abs(term);
-    return total;
-  }
 
   private static double[] scattered(int n) {
     Random random = new Random(7);
@@ -100,7 +95,7 @@ public class StreamSumTest {
   public void staysWithinOneUlpOfTheJdkAcrossChunks() {
     double[] terms = scattered(100_000);
     double expected = DoubleStream.of(terms).sum();
-    double bound = Math.ulp(magnitude(terms));
+    double bound = Math.ulp(absSum(terms));
     assertEquals(expected, Arrays.stream(terms).parallel().sum(), bound);
     assertEquals(expected, Par.doubles(terms).sum(), bound);
     assertEquals(expected, IntStream.range(0, terms.length).parallel().mapToDouble(i -> terms[i]).sum(), bound);

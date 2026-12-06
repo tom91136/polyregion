@@ -307,13 +307,24 @@ object LaunchSites {
     } yield callable
   }
 
+  private def lambdaTree(
+      sources: TreeRemapper.Sources,
+      tree: ExpressionTree,
+      expected: String
+  ): Result[(MethodTree, JSymbol.MethodSymbol, Int)] =
+    lambdaOf(tree)
+      .toRight(CompilerException(s"a launch callable must be $expected"))
+      .flatMap { (call, impl) =>
+        treeOf(sources, impl).map((_, impl, call.getArguments.size))
+      }
+
   def compile(
       sources: TreeRemapper.Sources,
       config: LaunchConfig,
       site: Site,
       fqcn: String
   ): Result[Offloader.Executable] = {
-    val entryName = normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
+    val entryName = entryNameOf(fqcn)
     for {
       identity  <- Identity.parse(site.identity)
       arguments <- argumentsOf(site)
@@ -321,15 +332,11 @@ object LaunchSites {
       (rtn, rtnCode) = returned
       lowered <- arguments.zipWithIndex.collect { case (Argument(tree, Kind.Callable), i) => i -> tree }.traverse {
         (i, tree) =>
-          lambdaOf(tree)
-            .toRight(CompilerException("a launch callable must be a lambda expression"))
-            .flatMap { (call, impl) =>
-              treeOf(sources, impl)
-                .flatMap(tree =>
-                  lowerCallable(sources, config, entryName, i, tree, impl, call.getArguments.size, Mode.Site)
-                    .map(i -> _)
-                )
-            }
+          lambdaTree(sources, tree, "a lambda expression")
+            .flatMap((lambda, impl, count) =>
+              lowerCallable(sources, config, entryName, i, lambda, impl, count, Mode.Site)
+            )
+            .map(i -> _)
       }
       byIndex = lowered.toMap
       specs = arguments.zipWithIndex.map {
@@ -447,7 +454,7 @@ object LaunchSites {
         case (Kind.Context, _) => "".success
       }
       name      = LaunchSite.nameOf(site.identity, ("J" :: parts).asJava)
-      entryName = normalise(name.substring(name.lastIndexOf('.') + 1))
+      entryName = entryNameOf(name)
       lowered <- rest.indices.toList
         .filter { i =>
           ks(i) == Kind.Callable
@@ -458,14 +465,11 @@ object LaunchSites {
             lowerCallable(sources, config, entryName, expanded, wrapper, wrapperSym, captured, Mode.Site)
               .map(expanded -> _)
           else
-            lambdaOf(rest(i))
-              .toRight(CompilerException("a launch callable must be a lambda expression or a static method reference"))
-              .flatMap { (call, impl) =>
-                treeOf(sources, impl).flatMap(tree =>
-                  lowerCallable(sources, config, entryName, expanded, tree, impl, call.getArguments.size, Mode.Site)
-                    .map(expanded -> _)
-                )
-              }
+            lambdaTree(sources, rest(i), "a lambda expression or a static method reference")
+              .flatMap((lambda, impl, count) =>
+                lowerCallable(sources, config, entryName, expanded, lambda, impl, count, Mode.Site)
+              )
+              .map(expanded -> _)
         }
       byIndex = lowered.toMap
       argumentTypes = (p.Type.IntS64: p.Type) :: ks.zipWithIndex.map {
@@ -570,29 +574,14 @@ object LaunchSites {
       entry: MethodTree,
       fqcn: String
   ): Result[Offloader.Executable] = {
-    val entryName = normalise(fqcn.substring(fqcn.lastIndexOf('.') + 1))
+    val entryName = entryNameOf(fqcn)
     entry match {
       case decl: JCTree.JCMethodDecl =>
         val impl = decl.sym
         for {
-          _        <- if (config.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
-          core     <- Identity.parse(CoreIdentity)
-          callable <- lowerCallable(sources, config, entryName, 0, entry, impl, impl.params.size, Mode.Region)
-          executable <- assemble(
-            Assembly(
-              config,
-              fqcn,
-              core,
-              p.Type.Unit0,
-              'V',
-              List(p.Type.IntS64, callableType(callable)),
-              List(p.Program.TypeSize(p.Type.IntS64, 8)),
-              List("LJ1", specOf(callable.environment)),
-              List(callable),
-              callable.result
-            ),
-            classOf[LaunchRegion]
-          )
+          _          <- if (config.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
+          callable   <- lowerCallable(sources, config, entryName, 0, entry, impl, impl.params.size, Mode.Region)
+          executable <- regionAssembly(config, fqcn, callable).flatMap(assemble(_, classOf[LaunchRegion]))
         } yield executable
       case _ => s"region `$fqcn` is not a method".fail
     }

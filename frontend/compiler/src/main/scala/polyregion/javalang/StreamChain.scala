@@ -201,16 +201,15 @@ object StreamChain {
 
   def decode(root: JCTree.JCMethodInvocation): Option[Decoded] =
     methodOf(root).flatMap { m =>
-      given Recorder = new Recorder
+      val rec        = new Recorder
+      given Recorder = rec
       val owner      = ownerOf(m)
       val name       = m.name.toString
       val args       = root.args.asScala.toList.map(TreeInfo.skipParens(_))
       val chain: Option[Result[Chain]] =
         if (ArrayCalls.get(owner).exists(_.contains(name)))
           Some(arrays(m, args))
-        else if (JdkKinds.contains(owner) && Terminals.contains(name))
-          Some(terminal(root, m, args))
-        else if (ParKinds.contains(owner) && Terminals.contains(name))
+        else if ((JdkKinds.contains(owner) || ParKinds.contains(owner)) && Terminals.contains(name))
           Some(terminal(root, m, args))
         else if (ParKinds.contains(owner) || owner == ParClass)
           Some(s"`$owner.$name` is not part of a .par chain that ends in a terminal operation".fail)
@@ -221,11 +220,11 @@ object StreamChain {
           root,
           via,
           result,
-          summon[Recorder].source,
-          summon[Recorder].neutral,
-          summon[Recorder].lambdas.toMap,
-          summon[Recorder].context,
-          summon[Recorder].stored.toMap
+          rec.source,
+          rec.neutral,
+          rec.lambdas.toMap,
+          rec.context,
+          rec.stored.toMap
         )
       }
     }

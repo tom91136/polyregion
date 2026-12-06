@@ -74,20 +74,19 @@ object WriteSetAnalysis {
     private val summaries  = mutable.Map.empty[Frame, Summary]
     private val called     = mutable.Set.empty[p.Sym]
 
+    private def isCaptureRoot(n: p.Named): Boolean =
+      n.symbol == p.Conventions.ThisReceiver || n.symbol == p.Conventions.CaptureArg ||
+        n.symbol == p.Conventions.EnvCapture
+
     private def captureStructs(f: p.Function): Set[p.Sym] =
-      (f.receiver.toList ++ f.args ++ f.termCaptures ++ f.moduleCaptures).flatMap { a =>
-        a.named.tpe match {
-          case p.Type.Ptr(p.Type.Struct(s, _), _)
-              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg
-                || a.named.symbol == p.Conventions.EnvCapture =>
-            List(s)
-          case s: p.Type.Struct
-              if a.named.symbol == p.Conventions.ThisReceiver || a.named.symbol == p.Conventions.CaptureArg
-                || a.named.symbol == p.Conventions.EnvCapture =>
-            List(s.name)
-          case _ => Nil
+      (f.receiver.toList ++ f.args ++ f.termCaptures ++ f.moduleCaptures).view
+        .map(_.named)
+        .filter(isCaptureRoot(_))
+        .collect {
+          case p.Named(_, p.Type.Ptr(p.Type.Struct(s, _), _), _) => s
+          case p.Named(_, p.Type.Struct(s, _), _)                => s
         }
-      }.toSet
+        .toSet
 
     private def isPointer(tpe: p.Type): Boolean = tpe match {
       case p.Type.Ptr(_, _) => true
@@ -372,8 +371,7 @@ object WriteSetAnalysis {
       fixpoint(settled = true)
       frames.filterNot(f => called(f.name)).foreach { frame =>
         val escapes = frame.summary.writes.map(frame.params(_)).exists { n =>
-          isPointer(n.tpe) && n.symbol != p.Conventions.ThisReceiver &&
-          n.symbol != p.Conventions.CaptureArg && n.symbol != p.Conventions.EnvCapture
+          isPointer(n.tpe) && !isCaptureRoot(n)
         }
         if (escapes) Walk(frame, settled = true).unknownWrite()
       }

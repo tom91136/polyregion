@@ -192,18 +192,6 @@ object compiletime {
       .getOrElse("")
   }
 
-  private def descriptorOfClass(cls: Class[?]): String =
-    if (cls == java.lang.Integer.TYPE) "I"
-    else if (cls == java.lang.Long.TYPE) "J"
-    else if (cls == java.lang.Short.TYPE) "S"
-    else if (cls == java.lang.Byte.TYPE) "B"
-    else if (cls == java.lang.Character.TYPE) "C"
-    else if (cls == java.lang.Boolean.TYPE) "Z"
-    else if (cls == java.lang.Float.TYPE) "F"
-    else if (cls == java.lang.Double.TYPE) "D"
-    else if (cls.isArray) "[" + descriptorOfClass(cls.getComponentType)
-    else "L" + cls.getName.replace('.', '/') + ";"
-
   private def publicHost(using q: Quoted)(sym: q.Symbol): Boolean =
     !sym.flags.is(q.Flags.Private) && !sym.flags.is(q.Flags.Protected) && !sym.flags.is(q.Flags.Local)
 
@@ -373,7 +361,7 @@ object compiletime {
                 m.getName == f.name && m.getParameterCount == 0 &&
                 !java.lang.reflect.Modifier.isStatic(m.getModifiers) && m.getReturnType != java.lang.Void.TYPE
               }
-              .map(m => m.getName -> descriptorOfClass(m.getReturnType))
+              .map(m => m.getName -> m.getReturnType.descriptorString)
           }
       val getter = symbolGetter.orElse(moduleGetter)
       val setter = setterOf(f.name + "_=")
@@ -422,14 +410,19 @@ object compiletime {
     }
   }
 
+  private def scratchEntries(compilation: ct.Compilation): List[(String, String)] =
+    compilation.scratch.toList.map { entry =>
+      val Array(name, tpe) = entry.split("\\|", 2)
+      name -> tpe
+    }
+
   private def scratchWrites(compilation: ct.Compilation): List[(String, Int, Long)] =
     if (compilation.scratch.isEmpty) Nil
     else {
       val capture = compilation.layouts
         .find(_.name == p.Conventions.TermCaptureStruct)
         .getOrElse(throw RuntimeException("arena scratch has no capture layout"))
-      compilation.scratch.toList.map { entry =>
-        val Array(name, tpe) = entry.split("\\|", 2)
+      scratchEntries(compilation).map { (name, tpe) =>
         val offset = capture.members
           .find(_.name == name)
           .map(_.offsetInBytes.toInt)
@@ -721,8 +714,7 @@ object compiletime {
                     val scratch     = compilation.toList.flatMap(c => scratchWrites(c))
                     val arenaAbi    = compilation.exists(_.entryArgs.contains(p.Conventions.ArenaRoot))
                     val scratchNamed = compilation.toList.flatMap { c =>
-                      c.scratch.toList.map { entry =>
-                        val Array(name, tpe) = entry.split("\\|", 2)
+                      scratchEntries(c).map { (name, tpe) =>
                         p.Named(name, p.Type.Ptr(p.Type.Struct(p.Sym(tpe), Nil), p.Type.Space.Global))
                       }
                     }
@@ -798,38 +790,9 @@ object compiletime {
                           val scratchBuffers = ${
                             if scratch.isEmpty then '{ Array.empty[ByteBuffer] }
                             else {
-                              val totalStride = Expr(scratch.map(_._3).sum)
-                              val offsets     = Expr(scratch.map(_._2).toArray)
-                              val strides     = Expr(scratch.map(_._3).toArray)
-                              '{
-                                val dimValue = $dim
-                                if dimValue.x == 0 || dimValue.y == 0 || dimValue.z == 0 then
-                                  throw new IllegalArgumentException("arena scratch needs a non-empty launch range")
-                                val scratchItems = java.math.BigInteger
-                                  .valueOf(dimValue.x)
-                                  .multiply(java.math.BigInteger.valueOf(dimValue.y))
-                                  .multiply(java.math.BigInteger.valueOf(dimValue.z))
-                                val scratchBytes = scratchItems.multiply(java.math.BigInteger.valueOf($totalStride))
-                                if scratchBytes.bitLength > 31 then
-                                  throw new IllegalArgumentException(
-                                    s"arena scratch needs $scratchBytes bytes for $scratchItems items"
-                                  )
-                                val scratchOffsets = $offsets
-                                val scratchStrides = $strides
-                                val buffers        = new Array[ByteBuffer](scratchOffsets.length)
-                                var scratchIndex   = 0
-                                while scratchIndex < scratchOffsets.length do {
-                                  val bytes = scratchItems
-                                    .multiply(java.math.BigInteger.valueOf(scratchStrides(scratchIndex)))
-                                    .intValue
-                                  buffers(scratchIndex) = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
-                                  rt.Context.recordHost(buffers(scratchIndex))
-                                  fnValues
-                                    .putLong(scratchOffsets(scratchIndex), rt.Context.addressOf(buffers(scratchIndex)))
-                                  scratchIndex += 1
-                                }
-                                buffers
-                              }
+                              val offsets = Expr(scratch.map(_._2).toArray)
+                              val strides = Expr(scratch.map(_._3).toArray)
+                              '{ polyregion.scalalang.LaunchRuntime.scratch($dim, fnValues, $offsets, $strides) }
                             }
                           }
                           val fnBytes = new Array[Byte](${ Expr(imageSize) })
@@ -877,12 +840,7 @@ object compiletime {
                           }
                           marshal.settle()
                           residents.read()
-                          rt.Context.reachable(scratchBuffers)
-                          var scratchRelease = 0
-                          while scratchRelease < scratchBuffers.length do {
-                            $ctx.releaseHost(scratchBuffers(scratchRelease))
-                            scratchRelease += 1
-                          }
+                          polyregion.scalalang.LaunchRuntime.releaseScratch($ctx, scratchBuffers)
                           if (sys.env.contains(Env.PolyregionDebug))
                             println("Kernel completed, tid=" + Thread.currentThread.getId + " cb=" + cb_)
                           Right(())
