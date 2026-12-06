@@ -123,6 +123,14 @@ class Quoted(val underlying: Quotes) {
       }
     }
 
+    def bindParams(params: List[(ValDef, p.Named)]): (List[(ValDef, p.Named)], RemapContext) = {
+      val (bound, c) = params.foldLeft(Vector.empty[(ValDef, p.Named)] -> this) { case ((acc, c), (arg, named)) =>
+        val (name, c0) = c.mkName(arg.symbol)
+        (acc :+ (arg -> named.copy(symbol = name))) -> c0
+      }
+      bound.toList -> c
+    }
+
     // FIXME symbolDefMap should not required any more, it's for solving the non-existent issue
     // where definitions appear in implementation of a macro which can't happen user code.
 //    def findDefTree(s: Symbol): Option[Definition] = symbolDefMap.get(s)

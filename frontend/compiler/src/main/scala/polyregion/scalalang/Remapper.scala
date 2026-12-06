@@ -411,7 +411,8 @@ object Remapper {
 
         // We also run the typer on all the def's arguments, all of which should come in the form of a ValDef.
         // TODO handle default value of args (ValDef.rhs)
-        (fnArgs, fnArgsWit) <- typedTermParams(f)
+        (declaredArgs, fnArgsWit) <- typedTermParams(f)
+        (fnArgs, paramCtx) = c.bindParams(declaredArgs)
 
         // And then work out whether this def is part of a class/object instance or free-standing (e.g. local methods),
         //   class defs will have a `this` receiver arg with the appropriate type.
@@ -429,12 +430,12 @@ object Remapper {
         // Finally, we compile the def body like a closure or return the term if we have one.
         (fnStmts, c) <- fnRtnTerm match {
           case Some(t) =>
-            (p.Stmt.Return(t) :: Nil, c).success
+            (p.Stmt.Return(t) :: Nil, paramCtx).success
           case None =>
             for {
               // We reuse the same context, but reset anything related to the *current* scope.
               // So, delete any existing statement and `this` witness first
-              c <- c
+              c <- paramCtx
                 .copy(root = sym, depth = 0, stmts = Nil, thisCls = None)
                 .success
               (term, c)         <- c.mapTerm(rhs, Some(fnRtnTpe))

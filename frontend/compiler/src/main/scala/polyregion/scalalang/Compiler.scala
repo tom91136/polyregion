@@ -377,7 +377,8 @@ object Compiler {
 
       // We also run the typer on all the def's arguments, all of which should come in the form of a ValDef.
       // TODO handle default value of args (ValDef.rhs)
-      (fnArgs, fnArgsWit) <- Remapper.typedTermParams(f)
+      (declaredArgs, fnArgsWit) <- Remapper.typedTermParams(f)
+      (fnArgs, paramCtx) = q.RemapContext(root = symbol).bindParams(declaredArgs)
 
       fnTypeVars: List[p.Type.Var] =
         f.paramss.flatMap(_.params).collect { case q.TypeDef(name, _) => p.Type.Var(name) }
@@ -408,7 +409,8 @@ object Compiler {
             root = symbol,
             scope = scope, // We pass an empty scope table as we are compiling an independent fn.
             tpeArgs = Nil,
-            intrinsify = intrinsify
+            intrinsify = intrinsify,
+            names = paramCtx.names
           ).map((stmts, _, deps, thisCls) => (stmts, deps, thisCls))
       }
 
@@ -449,7 +451,8 @@ object Compiler {
       root: q.Symbol,
       scope: Map[q.Symbol, p.Expr],
       tpeArgs: List[p.Type],
-      intrinsify: Boolean = true
+      intrinsify: Boolean = true,
+      names: Map[q.Symbol, Int]
   ): Result[(List[p.Stmt], p.Type, q.Dependencies, Option[(q.ClassDef, p.Type.Struct)])] = for {
     log <- sink.subLog {
       val label = Try(term.pos)
@@ -463,7 +466,7 @@ object Compiler {
     )
     _ = log.info("Body (Ascii)", showTree(term))
 
-    (termValue, c)      <- q.RemapContext(root = root, refs = scope).mapTerm(term, None, tpeArgs)
+    (termValue, c)      <- q.RemapContext(root = root, refs = scope, names = names).mapTerm(term, None, tpeArgs)
     (_ -> termTpe, wit) <- Retyper.typer0(term.tpe)
     _ <-
       if (
@@ -808,7 +811,8 @@ object Compiler {
       term = term,
       root = q.Symbol.spliceOwner,
       scope = captureScope.toMap,
-      tpeArgs = Nil // TODO work out how to get the owner's tpe vars
+      tpeArgs = Nil, // TODO work out how to get the owner's tpe vars
+      names = Map.empty
     )
 
     exprFn = p.Function(
