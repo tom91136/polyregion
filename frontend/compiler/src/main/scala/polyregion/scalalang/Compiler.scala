@@ -207,11 +207,7 @@ object Compiler {
                     (xs, depss, clsDepss, moduleSymDepss).success
                   case Nil => // Not there, we now look at actual dependencies
                     val defDef = sym.tree.asInstanceOf[q.DefDef]
-                    // scala.Array's apply/update/length etc. have stub `throw new Error` bodies in the
-                    // stdlib (the JVM lowers their call sites specially). The term compiler can't
-                    // handle `throw`, but Intrinsify handles xs.apply/update/length on Ptr<T>
-                    // receivers directly at IR level. So just skip compiling these - they'll never
-                    // be called as functions.
+                    // scala.Array methods have throwing stub bodies in the stdlib and are lowered by Intrinsify
                     // intrinsics stubs are likewise replaced by Intrinsify at their call sites.
                     val owner              = sym.maybeOwner.fullName
                     val isScalaArrayMethod = owner == "scala.Array" || ArrayAllocators.contains(sym.fullName)
@@ -219,11 +215,6 @@ object Compiler {
                     if (isScalaArrayMethod || isIntrinsicStub)
                       (xs, depss, clsDepss, moduleSymDepss).success
                     else {
-                      // For overrides synthesized by depsWithOverrides, the target ivk's receiver is the
-                      // base type (e.g. Buffer for an xs.apply call), not the override's owner (ListBuffer).
-                      // If a mirror exists for the override's owner, the target's name/receiver won't match
-                      // any fnLut key. As a fallback (only used when the primary signature match finds
-                      // nothing), also match by the sym's own name when sym differs from the target's name.
                       val symFullName    = p.Sym(sym.fullName)
                       val primaryMatches = matchingSignatures(fnLut.keys, target).map(s => fnLut(s)).toList
                       val tpeArgCount    = target.tpeArgs.size
@@ -272,9 +263,6 @@ object Compiler {
                                   .subLog(s"Compile (no replacement): ${target.repr} (${actualSym.fullName})")
                                   .success
                                 (fn0Raw, deps) <- compileFn(log, actualDefDef, Map.empty)
-                                // Apply rename for symbols that collide on fullName (e.g. multiple
-                                // `_$$anon` classes from given declarations) so each compiled override
-                                // gets a unique IR name.
                                 fn0 = renameMap.get(actualSym) match {
                                   case Some(unique) => fn0Raw.copy(decl = fn0Raw.decl.copy(name = unique))
                                   case None         => fn0Raw
@@ -284,11 +272,6 @@ object Compiler {
                                 )
                               } yield (
                                 fn1 :: xs ::: deps.resolvedFunctions,
-                                // Add this function's body-discovered deps to next iteration's queue.
-                                // Avoid duplicates: skip if already in `remaining` (this-iteration queue)
-                                // or `depss` (already-queued-for-next-iter). Importantly, do NOT filter
-                                // against `deps.functions` itself - that's the SOURCE of wit0, so
-                                // filtering against it would empty wit0 entirely and starve the loop.
                                 depss ++ wit0.filterNot(x => remaining.contains(x._1) || depss.contains(x._1)),
                                 clsDeps ++ clsDepss,
                                 moduleDeps ++ moduleSymDepss
@@ -874,10 +857,6 @@ object Compiler {
     )
 
     // We mark all potentially required *concrete* virtual methods in the universe.
-    // Also walk each captured class's tree for nested ClassDefs (e.g. anonymous classes from
-    // `given Monoid[Int] = new Monoid { ... }`); they're the concrete dispatch targets for
-    // abstract trait method calls and don't show up directly in exprDeps.classes since they're
-    // only the runtime types of given fields, not statically-named call receivers.
     declaredClasses = {
       val direct = exprDeps.classes.keys.toList
       val nested = direct.flatMap(c =>
@@ -942,10 +921,7 @@ object Compiler {
       (sym -> ivks) :: overridesFromHierarchy.map(_ -> ivks)
     }
 
-    // Anonymous-class symbols (e.g. multiple `given Monoid[X] = new Monoid {...}` in the same
-    // owner) all collapse to the same `fullName` (e.g. `polyregion.GivenSuite._$$anon`). The IR
-    // function name is built from that fullName, so distinct concrete impls collide. Synthesise
-    // a unique IR name per (anon class symbol, abstract method) using the symbol's identity.
+    // anonymous classes share one fullName, so IR names are made unique by symbol identity
     syntheticOverrideNames: Map[q.Symbol, p.Sym] = {
       val anonClassSymbols = allClassSymbols.filter(c => c.fullName.contains("$$anon"))
       anonClassSymbols.flatMap { c =>
@@ -983,9 +959,6 @@ object Compiler {
           rtn = sig.rtn,
           affinity = p.Function.Affinity.Offload
         ),
-        // Trait/abstract method body: synthesise a single Return of poison so the function is
-        // well-formed. Actual implementation is dispatched dynamically; this body only matters
-        // for the verifier (requires at least one statement and a Return).
         body = p.Stmt.Return(p.Expr.Alias(p.Term.Poison(sig.rtn))) :: Nil,
         visibility = p.Function.Visibility.Exported,
         fpMode = p.Function.FpMode.Relaxed,
@@ -1030,8 +1003,6 @@ object Compiler {
       exprDeps
     )(mirrors.structDefs)
 
-    // We got a compiled fn now, now compile all dependencies. Pass the synthetic-name rename
-    // map so anonymous-class overrides get distinct IR names per (class symbol, method).
     (allRootDependentFns, allRootDependentStructs, allRootDependentModuleSymbols, imported) <-
       compileAllDependencies(
         log,

@@ -90,9 +90,6 @@ object Retyper {
       q.Symbol.requiredClass("scala.reflect.OptManifest"),
       q.Symbol.requiredClass("scala.Equals")
     )
-    // Parents carry their type-arg substitutions. We don't have access to the parent's type-arg
-    // substitutions here (would require resolving the inheritance applied types via
-    // q.typeRef.baseType), so emit erased Var-typed args reflecting the parent's tpeVar count.
     clsSym.typeRef.baseClasses
       .drop(1)
       .filterNot(roots.contains(_))
@@ -106,8 +103,6 @@ object Retyper {
 
   def structDef0(using q: Quoted)(clsSym: q.Symbol): Result[p.StructDef] =
     // Abstract / package symbols can't be reflected via .tree, so treat them as opaque empty structs.
-    // Concrete instantiation isn't possible from inside a kernel, but they can still appear as
-    // type witnesses (e.g. inherited base classes, package-prefix in chained selects).
     if (clsSym.isPackageDef || clsSym.flags.is(q.Flags.Abstract))
       p.StructDef(p.Sym(clsSym.fullName), Nil, Nil, Nil).success
     else {
@@ -154,10 +149,7 @@ object Retyper {
   // !isTypeParam  &&  isAbstractType => class C{ type A }
   // !isTypeParam  && !isAbstractType => class C{ type A = Concrete }
   def clsTypeCtorNames(using q: Quoted)(clsSym: q.Symbol): List[String] =
-    // typeMembers can throw an internal assertion ("Unknown type member found") in some Scala 3
-    // versions when sorting type members of certain stdlib classes (e.g. via sortWith -> typeMembers
-    // recursion). Treat those as "no abstract type members"; symbols we can't introspect can't
-    // contribute usable type ctor names anyway.
+    // typeMembers throws "Unknown type member found" on some stdlib classes; treat as no members
     Try(clsSym.typeMembers).toEither.toOption.toList.flatten
       .filter(t => t.isAbstractType && t.isTypeParam)
       .map(_.tree)
@@ -322,7 +314,6 @@ object Retyper {
             case (Symbols.ArrayMirror, q.ClassKind.Class, (_, comp: p.Type) :: Nil) =>
               (None -> p.Type.Ptr(comp, p.Type.Space.Global), wit).success
             case (Symbols.Array, q.ClassKind.Class, (_, comp: p.Type) :: Nil) =>
-              // scala.Array[A] is a kernel-side raw pointer (matching TypedBuffer's representation).
               (None -> p.Type.Ptr(comp, p.Type.Space.Global), wit).success
 //            case (_, q.ClassKind.Class, (_, comp: p.Type) :: Nil) if tpe <:< argAppliedSeqLikeTpe =>
 //              (None -> p.Type.Array(comp), wit).success
@@ -386,7 +377,6 @@ object Retyper {
                 case _                  => s"$symbol is not a ClassDef".fail
               }
             case s @ p.Type.Struct(_, _) =>
-              // package symbols can't be reflected via .tree; treat them as opaque struct types
               (None -> s, Map(symbol -> Set(s))).success
             case tpe => (None -> tpe, Map.empty).success
           }

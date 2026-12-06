@@ -502,8 +502,7 @@ void NVPTXTargetSpecificHandler::postProcessModule(CodeGen &cg) {
       for (auto &inst : bb)
         llvm::RemapInstruction(&inst, vmap, llvm::RF_IgnoreMissingLocals);
 
-    // Repoint the kernel-entry annotation; without this, `nvvm.annotations` would dangle after
-    // we erase the old function and the verifier rejects the module.
+    // nvvm.annotations must be repointed at the replacement kernel or the verifier rejects the module
     if (auto *md = M.getNamedMetadata("nvvm.annotations")) {
       for (unsigned i = 0; i < md->getNumOperands(); ++i) {
         const llvm::MDNode *node = md->getOperand(i);

@@ -787,7 +787,6 @@ public:
     auto noDispatchIf = fir::IfOp::create(B, uLoc(B), noDispatch, true);
     {
       auto ifNoDispatchB = noDispatchIf.getThenBodyBuilder();
-      // Backend declined or no kernel loaded; fall through to the host doLoop.
       LLVM::StoreOp::create(ifNoDispatchB, uLoc(B), boolConst(ifNoDispatchB, true), executeOriginal);
     }
     {
@@ -1188,10 +1187,6 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
     auto &loopBlock = loopOp.getRegion().front();
     loopBlock.getArgument(0).replaceAllUsesWith(unordered.getInductionVar());
     auto srcReduceArgs = loopBlock.getArguments().drop_front(loopOp.getNumInductionVars() + loopOp.getNumLocalOperands());
-    // Per-allocatable-rv: the synthesised box-storage op and the matching scratch slot. The
-    // post-splice rewrite collapses `box_addr(load(declare(fakeBoxStorage)))` chains in the body
-    // to the slot directly, so the shared fakeBoxStorage stops mattering and each thread reads
-    // and writes its own slot without a race through the shared box descriptor.
     llvm::DenseMap<mlir::Operation *, mlir::Value> fakeBoxStorageToSlot;
     llvm::SmallVector<mlir::Operation *> fakeBoxSetupOps;
     llvm::SmallVector<mlir::Value> localAccumSlots;
@@ -1269,7 +1264,6 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
         auto coor = memref.getDefiningOp<fir::ArrayCoorOp>();
         if (!coor) return;
         if (!(scratchBoxes ^ exists([&](const auto &sb) { return coor.getMemref() == sb; }))) return;
-        // Replace declare uses with the underlying memref so the symbol name no longer aliases.
         for (auto r : op->getResults())
           r.replaceAllUsesWith(op->getOperand(0));
         declsToErase.push_back(op);
@@ -1320,7 +1314,6 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
             fir::StoreOp::create(rb, st.getLoc(), st.getValue(), slot);
             st.erase();
           } else {
-            // Fallback for unexpected users: keep the typed convert.
             OpBuilder rb(user);
             const auto slotAsHeap = fir::ConvertOp::create(rb, ba.getLoc(), ba.getResult().getType(), slot).getResult();
             use.set(slotAsHeap);
@@ -1481,18 +1474,7 @@ void polyfc::rewriteFIR(clang::DiagnosticsEngine &diag, ModuleOp &m, std::vector
       const auto &moduleId = names.first;
       const auto &diagLoc = names.second;
 
-      // The overall outlining logic is as follows:
-      //   bool executeOriginal = true;
-      //   if (isPlatformKind($Kind)) {
-      //     Capture capture = <create $Kind captures>
-      //     if (dispatch(layout, capture, $Kind)) executeOriginal = false;
-      //   } else if(isPlatformKind($Kind)) {
-      //     (repeat)
-      //   }
-      //   if (executeOriginal) { hostFallback(); (call original DoConcurrent) }
-      //
-      // Default-true so unmatched platforms (no backend init succeeded, no compatible GPU)
-      // still run the host doLoop instead of silently no-op'ing, unless host fallback is disabled.
+      // executeOriginal defaults to true so platforms without a backend still run the host doLoop
 
       B.setInsertionPoint(doLoop);
       const auto coreSite = coreSites.find(op);

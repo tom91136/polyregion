@@ -2243,10 +2243,6 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
       // XXX ignore emitDisassembly here as PTX *is* the binary
       auto [_, ptx, ptxStart, ptxElapsed] = //
           mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, M, events, true);
-      // The NVPTX backend used to grow `.ptr .shared` kernel parameters that crash `cuModuleLoad`
-      // with `CUDA_ERROR_INVALID_IMAGE` (LLVM PR 114874). The polyc NVPTX postProcessModule pass
-      // now eliminates those parameters in favour of an `extern .shared` global, so no PTX-level
-      // patching is needed.
       auto ptxStr = std::string(ptx.begin(), ptx.end());
       events.emplace_back(ptxStart, ptxElapsed, "llvm_to_ptx", ptxStr, std::vector<polyast::CompileEvent>{});
       auto features = collectPrecisionFeatures(M);

@@ -262,10 +262,6 @@ Type::Any polyfc::Remapper::handleType(const mlir::Type type, const bool capture
              },
              [&](const fir::HeapType t) -> Type::Any { return handleType(t.getEleTy()); },
              [&](fir::SequenceType t) -> Type::Any {
-               // Bare fir.array (no enclosing fir.ref) shows up as an inline aggregate, e.g. a
-               // sized array field of a record type. handleSeq returns a Ptr (since fir.ref is
-               // handled above), but inline arrays need Type::Arr so struct GEP indexes the
-               // bytes that live alongside the other fields.
                if (!t.hasDynamicExtents() && !t.hasUnknownShape() && t.getDimension() == 1) {
                  return Type::Arr(memoryType(t.getEleTy()), static_cast<int32_t>(t.getConstantArraySize()), TypeSpace::Global());
                }
@@ -616,7 +612,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
       [&](fir::BoxDimsOp dims) {
         const auto boxSelect = handleValueAs<FBoxed>(dims.getVal());
         const auto rank = handleValueAs(dims.getDim());
-        // Expr::Index now requires Term::Any operands; bind the box-dims base and rank to atom Selects.
         const auto dimsBase = newVar(boxSelect.dims());
         const auto rankT = newVar(rank);
         const auto dim = newVar(Expr::Index(dimsBase, rankT, FDimMirror::tpe()).widen());
@@ -927,7 +922,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                 if (auto def = defs ^ get_maybe(*s); def && idx < def->members.size()) return def->members[idx];
               return std::nullopt;
             };
-            // The base type can be the record itself or a fir.ref/fir.box wrapping it.
             const auto resolved =         //
                 resolveFieldByIdx(baseTy) //
                 ^ or_else([&] { return baseTy.get<Type::Ptr>() ^ flat_map([&](const auto &p) { return resolveFieldByIdx(p.comp); }); });
@@ -999,23 +993,19 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                                 [&](const FVarMirror &) { witness(c.getResult(), from); });
           } else {
             from //
-                ^ foreach_partial(
-                    [&](const FVar &e) {
-                      // Expr::Cast now requires Term::Any.
-                      witness(c.getResult(), Expr::Cast(e.value.widen(), as).widen());
-                    },
-                    [&](const FBoxed &e) {
-                      // XXX cast the box's base pointer, not the loaded element. `index0` here
-                      // would emit `*(box.addr+0)` and produce a scalar typed as the ref - which
-                      // then breaks any downstream store/index/array-coor through the cast result.
-                      const auto addr = e.addr();
-                      if (addr.tpe() == as) witness(c.getResult(), addr);
-                      else witness(c.getResult(), Expr::Cast(newVar(addr), as).widen());
-                    },
-                    [&](const FBoxedNone &e) {
-                      poison(c.getResult(),
-                             fmt::format("Cast source is an FBoxNone ({}) but output type is not an FType {}", fRepr(e), repr(as)));
-                    });
+                ^ foreach_partial([&](const FVar &e) { witness(c.getResult(), Expr::Cast(e.value.widen(), as).widen()); },
+                                  [&](const FBoxed &e) {
+                                    // XXX cast the box's base pointer, not the loaded element. `index0` here
+                                    // would emit `*(box.addr+0)` and produce a scalar typed as the ref - which
+                                    // then breaks any downstream store/index/array-coor through the cast result.
+                                    const auto addr = e.addr();
+                                    if (addr.tpe() == as) witness(c.getResult(), addr);
+                                    else witness(c.getResult(), Expr::Cast(newVar(addr), as).widen());
+                                  },
+                                  [&](const FBoxedNone &e) {
+                                    poison(c.getResult(), fmt::format("Cast source is an FBoxNone ({}) but output type is not an FType {}",
+                                                                      fRepr(e), repr(as)));
+                                  });
           }
         } else {
           if (const auto tpe = fTypeOf(c.getType())) {
@@ -1103,15 +1093,11 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                                     unlowered(fmt::format("_FortranAAssign rhs not supported: {}", fRepr(x)), a.getLoc());
                                   });
 
-            *lhs //
-                ^ foreach_total(
-                    [&](const Expr::Any &x) {
-                      // Stmt::Mut needs Term::Select lhs.
-                      push(Stmt::Mut(asSelectF(x), rhs0));
-                    },                                                               //
-                    [&](const FVar &x) { push(Stmt::Mut(x.value, rhs0)); },          //
-                    [&](const FBoxed &x) { push(update0(x.addr(), newVar(rhs0))); }, //
-                    [&](const FBoxedNone &x) { unlowered("_FortranAAssign lhs FBoxedNone not implemented", a.getLoc()); });
+            *lhs                                                                                  //
+                ^ foreach_total([&](const Expr::Any &x) { push(Stmt::Mut(asSelectF(x), rhs0)); }, //
+                                [&](const FVar &x) { push(Stmt::Mut(x.value, rhs0)); },           //
+                                [&](const FBoxed &x) { push(update0(x.addr(), newVar(rhs0))); },  //
+                                [&](const FBoxedNone &x) { unlowered("_FortranAAssign lhs FBoxedNone not implemented", a.getLoc()); });
           } else if (name == "_FortranACharacterCompareScalar1") {
             // lexicographic compare of two length-1 char substrings (s(i:i) == t(j:j)); the result is
             // checked against 0, so a signed byte difference carries the right sign
@@ -1236,8 +1222,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
           return;
         }
 
-        // offset = sum_i (((idx[i] - shift[i]) * sliceStep[i] + (sliceLB[i] - shift[i])) * stride_i)
-        // stride_i = product_{j<i} shape[j]
         Term::Any offset = Term::IntS64Const(0).widen();
         Term::Any stride = Term::IntS64Const(1).widen();
         for (size_t i = 0; i < ranks; ++i) {
@@ -1433,7 +1417,7 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
           witness(x.getResults()[i], Expr::Any(Expr::Alias(accSels[i])));
       },
       [&](const fir::ResultOp r) {
-        // (no-op result, formerly emitted Stmt::Comment)
+        // no-op
       });
   if (!handled && llvm::any_of(op->getResults(), [](const mlir::Value v) { return !v.use_empty(); }))
     unlowered(fmt::format("unhandled op {} with used results", op->getName().getStringRef().str()), op->getLoc());
@@ -1529,8 +1513,6 @@ polyfc::Remapper::DoConcurrentRegion polyfc::Remapper::createRegion( //
                                 return v                   //
                                        ^ fold_total(
                                            [](const Expr::Any &e) -> std::optional<Named> {
-                                             // The new Term::Select carries (root, steps, tpe). The "last" component
-                                             // is the leaf segment - either the last Field's name (with Select.tpe) or root.
                                              if (auto a = e.template get<Expr::Alias>()) {
                                                if (auto sel = a->ref.template get<Term::Select>()) {
                                                  if (auto p = sel->tpe.template get<Type::Ptr>()) {

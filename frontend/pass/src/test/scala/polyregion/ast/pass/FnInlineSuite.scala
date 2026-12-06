@@ -8,10 +8,6 @@ import PassTest.*
 
 class FnInlineSuite extends munit.FunSuite {
 
-  // Spec: every call from the entry function to a known helper should be inlined into the
-  // entry body. After the pass, no Invoke targeting an inlinable helper should remain reachable
-  // from entry, and the helper's effect/return should appear in entry's body.
-
   test("empty entry with no invokes is unchanged") {
     val prog = program(entry())
     val out  = FnInline(prog, NoopLog)

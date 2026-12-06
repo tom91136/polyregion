@@ -14,8 +14,7 @@ class DeadArgEliminationSuite extends munit.FunSuite {
     assertEquals(out.entry.args.map(_.named.symbol), List("x", "y"))
   }
 
-  // the entry's params are the kernel ABI the JVM macro packs before this pass runs; pruning them
-  // would desync host mirroring from the kernel
+  // entry params are the kernel ABI the JVM macro packs; pruning them desyncs host mirroring
   test("entry function: module captures are kept even when unused") {
     val used   = arg("a")
     val unused = arg("u")

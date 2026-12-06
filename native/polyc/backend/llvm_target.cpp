@@ -114,10 +114,7 @@ llvm::PointerType *TargetedContext::loadedPtrTy(llvm::IRBuilder<> &B, const Type
 }
 
 ValPtr TargetedContext::allocaAS(llvm::IRBuilder<> &B, llvm::Type *ty, const unsigned int AS, const std::string &key) const {
-  // SPIRV slots must use the value's AS (stores would otherwise cross disjoint spaces); other
-  // targets are happy with default-AS slots. Non-default-AS pointers (NVPTX `addrspace(3)` for
-  // shared memory) need their AS preserved -- coercing to default AS would have NVPTX emit
-  // `st.b64` instead of `st.shared.b64` on the load.
+  // non-default-AS pointers must keep their AS or NVPTX emits `st.b64` instead of `st.shared.b64`
   const auto preserveAS = ty->isPointerTy() && llvm::cast<llvm::PointerType>(ty)->getAddressSpace() != 0;
   auto *const allocaTy = (ty->isPointerTy() && GenericAS == 0 && !preserveAS) ? B.getPtrTy() : ty;
   llvm::Value *stackPtr;
@@ -179,8 +176,6 @@ llvm::Type *TargetedContext::resolveType(const AnyType &tpe, const Map<std::stri
       [&](const Type::Bool1 &) -> llvm::Type * { return llvm::Type::getIntNTy(actual, functionBoundary ? 8 : 1); }, //
 
       [&](const Type::Struct &x) -> llvm::Type * {
-        // At a function boundary, structs travel as opaque pointers (the kernel runtime passes a
-        // ptr to the encoded struct). Inside the function body, they're materialised on the stack.
         if (functionBoundary) return llvm::PointerType::get(actual, ptrAS(TypeSpace::Global()));
         return structs                   //
                ^ get_maybe(fqcn(x.name)) //
@@ -231,13 +226,6 @@ StructInfo TargetedContext::resolveStruct(const StructDef &def, const Map<std::s
 Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<StructDef> &structs, const Set<std::string> &deAliasedUnions,
                                                              const std::function<bool(const std::string &)> &isDiscontinuityName) {
   // Two-phase resolution to handle recursive defs (e.g., Node -> Option[Node] -> Node).
-  // Phase 1: create opaque struct types for every def so subsequent type resolution can refer
-  // to them by name without requiring the full body.
-  // Also create opaque types for any structs referenced (transitively through members) but not
-  // present in the defs list. The Scala frontend currently doesn't propagate field-type deps,
-  // so e.g. `Node.next: Option[Node]` lands here without an Option struct def. The kernel can't
-  // dereference these opaque structs, but type-only references (capturing Node by-value while
-  // only reading `node.elem`) work fine.
   std::function<Vector<std::string>(const Type::Any &)> referencedStructNames = [&](const Type::Any &t) -> Vector<std::string> {
     if (auto s = t.template get<Type::Struct>()) {
       return Vector<std::string>{fqcn(s->name)} ^ concat(s->args ^ flat_map(referencedStructNames));
@@ -259,9 +247,7 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
   const auto opaqueTypes = structNames                                                                                      //
                            | map([&](const auto &name) { return std::pair{name, llvm::StructType::create(actual, name)}; }) //
                            | to<Map>();
-  // Synthesise StructDefs for any types we created opaque shells for but weren't in the input.
-  // We give them a single i8 placeholder member so LLVM treats them as sized (size 1); empty
-  // structs aren't well-supported by `DataLayout::getAlignment`.
+  // empty structs are not well-supported by `DataLayout::getAlignment`, so shells get a single i8 member
   const auto originalNames = structs | map([](const auto &d) { return fqcn(d.name); }) | to<Set>();
   const auto syntheticDefs = structNames ^ collect([&](const auto &name) -> Opt<StructDef> {
                                if (originalNames ^ contains(name)) return {};
@@ -269,7 +255,6 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
                              });
   const auto allDefs = structs ^ concat(syntheticDefs);
 
-  // Phase 2a: register stubs so resolveType can refer to any struct by name during body resolution.
   const auto resolved =
       allDefs | map([&](const auto &def) {
         const auto name = fqcn(def.name);
@@ -277,12 +262,6 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
                          StructInfo{.def = def, .layout = StructLayout(name, 0, 0, {}), .tpe = opaqueTypes.at(name), .memberIndices = {}}};
       }) //
       | to<Map>();
-  // Phase 2b: setBody on every struct so all types are sized (recursive defs can ask each other for size).
-  // Struct-typed fields are laid out inline (functionBoundary=false) so the layout matches what a
-  // host C++ compiler produces for a captured-by-value struct; the kernel receives a pointer to the
-  // outer struct and reads inline fields directly. The previous design used functionBoundary=true
-  // (8-byte pointer slots) to defend against empty-struct fields computing to 0 bytes; we keep that
-  // defence narrowly by giving empty structs a single placeholder byte.
   const auto typeReadyForUnionStorage = [&](const Type::Any &tpe) {
     // a union's storage size needs getTypeAllocSize over its members, which asserts on any not-yet-sized member.
     // require isSized() (transitive) rather than merely !isOpaque(): a non-union member struct can have had its
@@ -364,7 +343,6 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
       throw BackendException(fmt::format("Could not size union struct {}", fqcn(def.name)));
     }
   });
-  // Phase 2c: now that all bodies are set, compute layouts.
   return allDefs | map([&](const auto &def) {
            auto tpe = opaqueTypes.at(fqcn(def.name));
            const auto table = def.members | map([](const auto &m) { return m.symbol; }) | zip_with_index<size_t>() | to<Map>();

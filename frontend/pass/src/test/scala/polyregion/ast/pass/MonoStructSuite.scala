@@ -6,11 +6,6 @@ import PassTest.*
 
 class MonoStructSuite extends munit.FunSuite {
 
-  // Spec: each generic struct that appears used with concrete type arguments should be cloned
-  // into a monomorphic StructDef whose members have the type variables substituted; the program
-  // is rewritten to reference the monomorphic name; the boundary value is a `Map[Sym, Sym]`
-  // from monomorphic name back to the original generic name (for downstream pickling).
-
   test("non-generic program: no rename mappings produced") {
     val sd          = p.StructDef(sym("Pt"), Nil, List(named("x", p.Type.IntS32)), Nil)
     val (lookup, _) = MonoStruct(program(entry(), defs = List(sd)), NoopLog)

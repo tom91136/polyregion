@@ -6,10 +6,6 @@ import PassTest.*
 
 class VerifySuite extends munit.FunSuite {
 
-  // Spec: Verify collects per-function error messages. A well-formed program has no errors;
-  // a program with an undeclared identifier reference has at least one error against the function
-  // that contains the bad reference.
-
   test("well-formed entry yields no errors") {
     val a = arg("a")
     val e = entry(args = List(a), body = List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))))

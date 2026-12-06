@@ -139,7 +139,6 @@ struct TargetSpecificHandler {
   // Lanes entering a loop together that the target must explicitly reconverge at its exit, or null.
   virtual llvm::Value *loopLanes(CodeGen &gen) { return nullptr; }
   virtual void reconvergeLoopExit(CodeGen &gen, llvm::Value *lanes) {}
-  // Called after all kernel/function bodies have been generated. Default is a no-op.
   virtual void postProcessModule(CodeGen &gen) {}
   virtual ~TargetSpecificHandler();
   static std::unique_ptr<TargetSpecificHandler> from(LLVMBackend::Target target);

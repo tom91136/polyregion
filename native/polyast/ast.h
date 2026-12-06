@@ -111,7 +111,6 @@ struct IndexBuilder {
   Index index;
   explicit IndexBuilder(Index index);
   operator Expr::Any() const; // NOLINT(google-explicit-constructor)
-  // Update lhs requires a Term::Select; convert from the held lhs term if possible.
   Update operator=(const Term::Any &that) const;
 };
 
@@ -167,11 +166,8 @@ Stmt::Any let(const std::string &name, const Type::Any &tpe);
 AssignmentBuilder let(const std::string &name);
 AssignmentBuilder var(const std::string &name);
 
-// DSL shim mirroring the old `Select(init, last)` shape. With the new IR, Select is a Term with a
-// root Named + a list of PathStep::Field; preserve the ergonomic `Select({roots...}, last)` form.
 Term::Select Select(const Vector<Named> &init, const Named &last);
-// Disambiguated NamedBuilder overload: name it differently to avoid ambiguity with the Named
-// overload via implicit conversions from braced-init `{NamedBuilder}` lists.
+// named differently to avoid ambiguity with the Named overload on braced-init `{NamedBuilder}` lists
 Term::Select selectFromBuilders(const Vector<NamedBuilder> &init, const Named &last);
 IntrOp call(const Intr::Any &);
 MathOp call(const Math::Any &);

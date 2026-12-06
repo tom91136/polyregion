@@ -26,8 +26,6 @@ object PassTest {
   ): p.Handler =
     p.Handler(tpe.zip(sourceName).map(p.ExceptionKind.apply), binder, body)
 
-  // The old DSL exposed `select(...)` returning an `Expr.Select`. Under the new shape, Select is
-  // a Term variant; for tests that want it as an Expr we wrap with Alias.
   def selectT(n: p.Named): p.Term.Select                                = p.Term.Select(n, Nil, n.tpe)
   def selectT(name: String, tpe: p.Type = p.Type.IntS32): p.Term.Select = selectT(named(name, tpe))
   def select(n: p.Named): p.Expr                                        = p.Expr.Alias(selectT(n))

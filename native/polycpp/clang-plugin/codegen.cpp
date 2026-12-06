@@ -255,10 +255,6 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
           }
         }) //
       | to_vector();
-  // If targets were requested for this kind but every one of them failed to compile, escalate
-  // to a hard error: a kernel bundle with zero objects compiles cleanly but then fails at run
-  // time with "no compatible image", which is much harder to diagnose than a compile-time
-  // failure that surfaces the original backend error.
   const auto requestedForKind =
       opts.targets ^ count([&](const auto &target, const auto &) { return kind == runtime::targetPlatformKind(target); });
   if (requestedForKind > 0 && objects.empty()) {

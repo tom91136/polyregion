@@ -38,7 +38,6 @@ static Expr::Invoke mkInvoke(const std::string &name, std::vector<Term::Any> arg
   return Expr::Invoke(Type::FnRef(Sym({name})), {}, {}, std::move(args), std::move(rtn));
 }
 
-// Stmt::Mut takes Expr::Any. The DSL helper auto-wraps a Term in Expr::Alias.
 static Stmt::Mut MutT(const Term::Select &name, const Term::Any &term) { return Stmt::Mut(name, Expr::Any(Expr::Alias(term))); }
 
 static Term::Any generateConstTerm(const Tpe::Any &t) {

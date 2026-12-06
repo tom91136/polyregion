@@ -380,7 +380,6 @@ Program dsl::program(const Function &function) { return Program(function, {}, {}
 dsl::IndexBuilder::IndexBuilder(Index index) : index(std::move(index)) {}
 dsl::IndexBuilder::operator Expr::Any() const { return index; }
 Stmt::Update dsl::IndexBuilder::operator=(const Term::Any &that) const {
-  // The new shape demands lhs be a Term::Select; carry whatever the Index wraps.
   auto sel = index.lhs.get<Term::Select>();
   if (!sel) throw std::logic_error("IndexBuilder requires a Term::Select lhs to materialise an Update");
   return Stmt::Update(*sel, index.idx, that);

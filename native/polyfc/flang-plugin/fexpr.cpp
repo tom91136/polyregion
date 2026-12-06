@@ -23,7 +23,6 @@ using namespace polyregion::polyast;
 using namespace aspartame;
 
 Expr::Any polyfc::selectAny(const Expr::Any &base, const Named &that) {
-  // base may already wrap a Term::Select (via Expr::Alias). Unwrap and extend with a Field step.
   if (auto alias = base.get<Expr::Alias>()) {
     if (auto sel = alias->ref.get<Term::Select>()) {
       return Expr::Alias(selectField(*sel, that));
@@ -60,7 +59,6 @@ Type::Any polyfc::FBoxed::comp() const { return mirror.comp(); }
 Expr::Any polyfc::FBoxed::addr() const { return selectAny(base, mirror.addr); }
 Expr::Any polyfc::FBoxed::dims() const { return selectAny(base, mirror.dims); }
 Expr::Any polyfc::FBoxed::dimAt(const size_t rank) const {
-  // Index expects a Term::Any lhs; extract the Term from the Alias-wrapped Expr we built.
   const auto dims = selectAny(base, mirror.dims).get<Expr::Alias>()->ref;
   return Expr::Index(dims, Term::IntS64Const(rank), FDimMirror::tpe());
 }

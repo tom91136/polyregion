@@ -6,10 +6,6 @@ import PassTest.*
 
 class SpecialisationSuite extends munit.FunSuite {
 
-  // Spec: each generic function (one with non-empty tpeVars) should be cloned per unique
-  // applied type at the call sites; the original generic should be replaced/removed; remaining
-  // call sites should reference the specialised functions with concrete types and no tpeArgs.
-
   test("non-generic program is unchanged") {
     val helper = fn("h", args = List(arg("a")), rtn = p.Type.IntS32, body = List(p.Stmt.Return(select("a"))))
     val prog   = program(entry(), List(helper))

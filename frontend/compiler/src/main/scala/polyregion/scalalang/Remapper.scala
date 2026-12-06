@@ -25,8 +25,6 @@ object Remapper {
 
   private def fullyApplyGenExec(exec: p.Type.Exec, tpeArgs: List[p.Type]): p.Type.Exec = {
     val tpeTable = exec.tpeVars.map(_.name).zip(tpeArgs).toMap
-    // Recurse fully so type vars nested inside Struct args, Ptr components, or curried inner Execs
-    // (e.g. `<T>(Int) => <>(ClassTag[T]) => Array[T]`) are all rewritten.
     def resolve(t: p.Type): p.Type = t match {
       case v @ p.Type.Var(name, _) =>
         tpeTable.getOrElse(name, v)
@@ -517,10 +515,6 @@ object Remapper {
           // type vars to type args so we can resolve the concrete field types later.
           tpeVarTable <- rtnTpe match {
             case p.Type.Struct(_, ts) =>
-              // Without parents/tpeVars on Type.Struct, we extract Var-named args from the
-              // ctor's expected return type (`rtnTpe.args`) and align with the call-site's
-              // tpeArgs. Concrete (non-Var) args don't bind: the caller may have already
-              // monomorphised them.
               val varNames = ts.collect { case p.Type.Var(n, _) => n }
               val table    = varNames.zip(tpeArgs).toMap
               table.success
@@ -718,10 +712,7 @@ object Remapper {
             }
           } yield (p.Named("this", tpe), c)
 
-          // When a ref is owned by a class/object (i.e. `c.root`), we add an implicit `this` reference.
-          // Only fire for bare idents and `this.x`-style selects; for `param.x` (e.g. `that.a` in
-          // `def +(that: Float2) = ... + that.a`) the qualifier is the parameter itself, NOT this,
-          // and rewriting it to `this.a` silently drops the parameter access.
+          // implicit `this` only for bare idents and `this.x`; `param.x` qualifies on the parameter
           def handleThisRef(ref: q.Ref, named: p.Named) =
             if (isOwnMember(c.root, ref)) {
               val ownerSym = ref.symbol.owner
@@ -866,7 +857,6 @@ object Remapper {
                     // Otherwise we go through the usual path of resolution  (nested classes where each instance has an `this` reference to the owning class)
                     c.mapTerm(root).flatMap {
                       case (resRoot @ p.Expr.Alias(prev: p.Term.Select), resCtx) =>
-                        // fuse with previous select if we got one: append a Field step.
                         val fused: p.Term.Select =
                           p.Term.Select(prev.root, prev.steps :+ p.PathStep.Field(named.symbol), named.tpe)
                         invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(p.Expr.Alias(fused).success)
@@ -881,8 +871,6 @@ object Remapper {
     }
 
     private def mkMut(t: q.Tree, lhs: p.Expr, rhs: p.Expr): (List[p.Stmt], q.RemapContext) = {
-      // Stmt.Mut.name must be a Term.Select. Pull it out of the Alias wrapper if the caller
-      // already produced one; otherwise this is a programming error at the IR boundary.
       val lhsSelect: p.Term.Select = lhs match {
         case p.Expr.Alias(s: p.Term.Select) => s
         case other => throw IllegalStateException(s"mkMut lhs must be an Alias(Term.Select); got ${other.repr}")
@@ -924,11 +912,7 @@ object Remapper {
           (selectExpr(Nil, name), c.down(term) ::= p.Stmt.Var(name, None))
         }
 
-        // Short-circuit: scala.reflect.ClassTag[T] construction. When Array.ofDim[T](n) summons
-        // an implicit ClassTag, Scala 3.7's stdlib inlines `ClassTag.apply` into the call site,
-        // producing a Block(If(WeakReference cache lookup)) that the term mapper can't traverse
-        // (and shouldn't: the kernel never reads ClassTag fields). Replace any sub-expression of
-        // ClassTag[T] type with an empty ClassTag struct, which matches the mirror.
+        // Scala 3.7 inlines ClassTag.apply into a Block the term mapper cannot traverse; use an empty ClassTag struct
         val isClassTagTpe = termTpe.widenTermRefByName.dealias match {
           case q.AppliedType(ctor, _) => ctor.typeSymbol.fullName == "scala.reflect.ClassTag"
           case _                      => false
@@ -1117,8 +1101,6 @@ object Remapper {
                   } yield (fun, c)
               }
             case (_, _, q.Block(stat, expr)) => // block expression: `{ $stmts...; $expr }`
-              // Type/term args may carry through when an inlined polymorphic call (e.g. ClassTag.apply
-              // for an Array.ofDim implicit) lands as a Block result. Pass them down to the result expr.
               for {
                 (_, c)   <- (c1 !! term).mapTrees(stat)
                 (ref, c) <- c.mapTerm(expr, tpeArgs = tpeArgs, termArgss = termArgss)
@@ -1182,9 +1164,6 @@ object Remapper {
                       ) =>
                     // We got a something like:
                     // `val a : Base = if(???) ClassA() else ClassB() # ClassA <: Base, ClassB <: Base`
-                    // Where the eventual type is widened by the Scala compiler.
-                    // Without parents on Type.Struct we can't verify the subtype relation here; defer
-                    // to the verifier downstream.
                     mkCondStmts(widened)
                   case _ =>
                     s"condition unification failure, then=${thenTerm.repr} else=${elseTerm.repr}, expr tpe=${tpe.repr} actual=${termTpe.widen.simplified.show}".fail
@@ -1195,12 +1174,6 @@ object Remapper {
                 (condTerm, condCtx) <- c1.noStmts.down(term).mapTerm(cond)
                 (_, bodyCtx)        <- condCtx.noStmts.mapTerm(body)
               } yield {
-                // ANF: hoist the cond compute -- condCtx.stmts holds Var bindings (and Cond branches
-                // for short-circuit `&&`/`||`) that produce condTerm. To re-evaluate against
-                // body-mutated state we declare every Var up front with mutable=true (one alloca per
-                // slot) and re-emit the sequence as Muts inside the body each iteration. Without
-                // hoisting, declaring Vars inside Cond branches every iteration creates a fresh
-                // alloca and the loop test reads stale state.
                 def hoistDecls(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
                   case p.Stmt.Var(n, _, _)  => List(p.Stmt.Var(n, None, isMutable = true))
                   case p.Stmt.Cond(c, t, f) => hoistDecls(t) ++ hoistDecls(f)

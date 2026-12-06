@@ -6,9 +6,6 @@ import PassTest.*
 
 class DeadStructEliminationSuite extends munit.FunSuite {
 
-  // Spec: structs that are never referenced anywhere in the program (entry, helper functions,
-  // or other struct definitions) should be removed.
-
   test("orphan struct should be removed when no function references it") {
     val orphan = p.StructDef(sym("orphan"), Nil, Nil, Nil)
     val out    = DeadStructElimination(program(entry(), defs = List(orphan)), NoopLog)

@@ -110,9 +110,6 @@ polyfront::KernelBundle polyfc::compileRegion( //
         return std::nullopt;
       }) //
       | to_vector();
-  // If targets were requested for this kind but every one failed, escalate to a hard error so
-  // the user sees the failure at compile time instead of an opaque "no compatible image" abort
-  // from the runtime later on.
   const auto requestedForKind =
       opts.targets ^ count([&](const auto &target, const auto &) { return runtime::targetPlatformKind(target) == kind; });
   if (requestedForKind > 0 && objects.empty()) {

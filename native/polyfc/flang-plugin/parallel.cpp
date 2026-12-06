@@ -32,7 +32,6 @@ Term::Any letBind(Stmts &out, const std::string &hint, const Expr::Any &e) {
 }
 
 Stmts mappedInductionStmts(const Named &induction, const Term::Any &lowerBound, const Term::Any &step) {
-  // induction := lowerBound + (#i * step), all at induction.tpe
   Stmts out;
   const auto i = Term::Select(Named("#i", Long), {}, Long);
   const auto product = letBind(out, "iStep", Expr::IntrOp(Intr::Mul(i, step, induction.tpe)));
@@ -52,18 +51,13 @@ template <typename P> Stmts elementBody(const P &p) {
 
 } // namespace
 
-Stmt::Any parallel_ops::SingleVarReduction::partialVar() const {
-  // var target = init
-  return Stmt::Var(target, Expr::Alias(init), /*isMutable*/ true);
-}
+Stmt::Any parallel_ops::SingleVarReduction::partialVar() const { return Stmt::Var(target, Expr::Alias(init), /*isMutable*/ true); }
 Stmt::Any parallel_ops::SingleVarReduction::drainPartial(const Term::Select &lhs, const Term::Any &idx) const {
-  // lhs[idx] = target
   return Stmt::Update(lhs, idx, Term::Select(target, {}, target.tpe));
 }
 Stmt::Any parallel_ops::SingleVarReduction::drainPartial(const Term::Any &idx) const { return drainPartial(partialArray, idx); }
 
 Stmts parallel_ops::SingleVarReduction::applyPartial(const Term::Any &lhs, const Term::Any &idx) const {
-  // tmp = lhs[idx]; target = binOp(tmp, target)
   Stmts out;
   const auto loaded = letBind(out, "applyTmp", Expr::Index(lhs, idx, target.tpe));
   out.emplace_back(Stmt::Mut(Term::Select(target, {}, target.tpe), binaryOp(loaded, Term::Select(target, {}, target.tpe))));
@@ -129,8 +123,6 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                                body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
              },
              [&](const GPUParams &p) {
-               // GPU tree reduction: per-thread accumulate into target, drain to local memory, tree-reduce, drain group result.
-               // The local memory layout is contiguous; each reduction component lives at a thread-strided offset.
                const auto localMemArg = Named("#localMem", Ptr(Byte, TypeSpace::Local()));
                const auto localMemSel = Term::Select(localMemArg, {}, localMemArg.tpe);
 
@@ -160,9 +152,7 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                Term::Any offset = letBind(body, "off", Expr::Alias(Term::IntS64Const(0)));
                std::vector<Named> localTargets;
                for (const auto &r : reductions) {
-                 // Slot size must match ManagedPartialReduction::allocatePartialsAsync
-                 // (typeSizeInBytes() * blockSize), or shared-memory access goes out of bounds
-                 // for mixed primitive widths.
+                 // slot size must match ManagedPartialReduction::allocatePartialsAsync (typeSizeInBytes() * blockSize)
                  const auto primSize = polyast::primitiveSize(r.target.tpe);
                  if (!primSize) raise(fmt::format("Unsupported reduction primitive type {}", polyast::repr(r.target.tpe)));
                  const Term::Any compSize = Term::IntS64Const(static_cast<int64_t>(*primSize));
@@ -176,16 +166,13 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                  offset = letBind(body, "off", Expr::IntrOp(Intr::Add(offset, stride, Long)));
                }
 
-               // localTgt[li] = target
                for (size_t i = 0; i < reductions.size(); ++i) {
                  const auto &r = reductions[i];
                  body.emplace_back(
                      Stmt::Update(Term::Select(localTargets[i], {}, localTargets[i].tpe), li, Term::Select(r.target, {}, r.target.tpe)));
                }
 
-               // Tree reduction. Stmt::While's condition is a Term, not an Expr; bind the
-               // predicate to a mutable named slot updated in the body, or LLVM folds the
-               // let-bound value into a constant and the loop never exits.
+               // the While predicate must live in a mutable slot updated in the body, or LLVM folds it and the loop never exits
                const Named offVar("#off", Long);
                body.emplace_back(Stmt::Var(offVar, Expr::IntrOp(Intr::Div(ls, Term::IntS64Const(2), Long)), /*isMutable*/ true));
                const Named whileCondVar(fresh("whileCond"), Bool);
@@ -214,7 +201,6 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
 
                body.emplace_back(Stmt::While(Term::Select(whileCondVar, {}, Bool), whileBody));
 
-               // if (li == 0) { partialArray[groupIdx] = localTgt[li] }
                const auto giU = letBind(body, "giU", call(Spec::GpuGroupIdx(0_(UInt))));
                const auto gi = letBind(body, "gi", Expr::Cast(giU, Long));
                const auto liEqZero = letBind(body, "liEqZero", Expr::IntrOp(Intr::LogicEq(li, Term::IntS64Const(0))));

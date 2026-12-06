@@ -1156,7 +1156,6 @@ std::string backend::CSource::mkStmt(const Stmt::Any &stmt) {
         }
       },
       [&](const Stmt::Return &x) { return "return " + mkExpr(x.value) + ";"; }, //
-      // Annotations carry no codegen meaning; unwrap and recurse.
       [&](const Stmt::Annotated &x) { return mkStmt(x.inner); },
       [&](const Stmt::Try &) -> std::string { throw std::logic_error("Stmt::Try should be erased"); },
       [&](const Stmt::Raise &) -> std::string { throw std::logic_error("Stmt::Raise should be erased"); },

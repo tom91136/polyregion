@@ -961,9 +961,7 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
         if (const auto rhsPtr = x.from.tpe().get<Type::Ptr>()) {
           if (const auto lhsPtr = x.as.get<Type::Ptr>()) {
             // TODO check layout and loss of information
-            // Cross-AS pointer casts need an explicit addrspacecast (e.g. NVPTX `addrspace(3)`
-            // shared -> generic), otherwise the AS is silently dropped on the next load and
-            // shared accesses degrade to generic stores.
+            // cross-AS casts need addrspacecast or NVPTX shared accesses degrade to generic stores
             const auto fromAS = C.addressSpace(rhsPtr->space);
             const auto toAS = C.addressSpace(lhsPtr->space);
             if (fromAS != toAS) return B.CreateAddrSpaceCast(from, toTpe);
@@ -1348,8 +1346,6 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
             B.CreateStore(stackPtr, refSlot);
             stackPtr = refSlot;
           }
-          // Rebind on same-name redeclaration (adjacent `for (int l = 0; ...)` loops);
-          // `emplace` would keep the prior slot and the second loop would see the stale value.
           if (const auto it = stackVarPtrs.find(x.name.symbol); it != stackVarPtrs.end() && it->second.first != x.name.tpe) {
             throw BackendException("Re-declaration of " + x.name.symbol + " changes type from " + to_string(it->second.first) + " to "
                                    + to_string(x.name.tpe));
@@ -1452,11 +1448,6 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
           }
           if (kind != BlockKind::Terminal) B.CreateBr(loopTest);
         }
-        // The loopExit block is a normal continuation point: `loop_test` falls through to it
-        // when the condition first turns false. Return `Normal` (not `Terminal`) so that the
-        // caller knows the current block isn't yet closed; otherwise we may emerge from an
-        // enclosing Cond branch with `kind == Terminal` and skip emitting a branch into the
-        // surrounding cond_exit, leaving loopExit dangling without a terminator.
         B.SetInsertPoint(loopExit);
         if (lanes) targetHandler->reconvergeLoopExit(*this, lanes);
         return BlockKind::Normal;
@@ -1914,9 +1905,7 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
     } catch (const BackendException &error) {
       throw BackendException(fmt::format("{} while lowering function `{}`", error.what(), fqcn(fn.decl.name)));
     }
-    // Abstract method bodies (e.g. typeclass methods like `Monoid.mempty`) emit no terminator.
-    // Insert an `unreachable` so LLVM module verification is happy; the symbol should never
-    // actually be invoked since DynamicDispatchPass routes calls through a vtable.
+    // abstract method bodies emit no terminator; unreachable keeps module verification happy
     if (auto *bb = B.GetInsertBlock(); bb && (bb->empty() || !bb->back().isTerminator())) {
       B.CreateUnreachable();
     }

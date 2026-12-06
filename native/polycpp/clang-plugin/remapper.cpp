@@ -307,8 +307,6 @@ static void defaultInitialiseStruct(Remapper::RemapContext &r, const Type::Struc
     for (const auto &named : (*def)->members) {
       if (named.tpe.template is<Type::Struct>()) continue;
       if (const auto arr = named.tpe.template get<Type::Arr>()) {
-        // In-struct array storage (e.g. std::array<T,N>::_M_elems is `T[N]`); defaultValue would
-        // emit Term::Poison for the Arr, so zero each slot when the element is a primitive.
         if (arr->comp.template get<Type::Struct>()) continue;
         if (arr->comp.template is<Type::Ptr>()) continue;
         if (arr->comp.template is<Type::Arr>()) continue;
@@ -591,7 +589,6 @@ void Remapper::RemapContext::push(const Stmt::Any &stmt) { stmts.push_back(stmt)
 void Remapper::RemapContext::push(const Vector<Stmt::Any> &xs) { stmts ^= concat(xs); }
 Named Remapper::RemapContext::newName(const Type::Any &tpe) { return {"_v" + std::to_string(++counter), tpe}; }
 Term::Any Remapper::RemapContext::newVar(const Expr::Any &expr) {
-  // Atomic Alias-wrapped terms can be used in-place; compound Exprs need a binding.
   if (const auto a = expr.template get<Expr::Alias>()) return a->ref;
   const auto var = Stmt::Var(newName(expr.tpe()), expr, /*isMutable*/ false);
   stmts.push_back(var);
@@ -969,7 +966,6 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
         if (rhsSelectTerm && !r.isEmpty(*rhsStruct)) {
           if (Vector<std::shared_ptr<StructDef>> chain;
               walkParents(r, *rhsStruct, [&](const auto &p) { return p.name == tgtStruct->name; }, chain)) {
-            // Build the augmented Select: existing path + base-of links to the target struct.
             Vector<PathStep::Any> steps = rhsSelectTerm->steps;
             for (const auto &s : chain)
               steps.emplace_back(PathStep::Field(baseMember(*s).symbol));
@@ -979,8 +975,7 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
         }
       }
     }
-    // Any other Ptr-to-Ptr coercion is a no-op under opaque pointers; without this, libstdc++'s
-    // `__aligned_membuf<T>::_M_addr()` returning storage as `void*` poisons _M_valptr's deref.
+    // other Ptr-to-Ptr coercions are no-ops under opaque pointers; libstdc++ _M_addr() returns storage as void*
     return Expr::Cast(r.newVar(expr), targetTpe);
   } else if (const auto rhsKind = rhsTpe.kind(), tgtKind = targetTpe.kind();
              (rhsKind.is<TypeKind::Integral>() || rhsKind.is<TypeKind::Fractional>())
@@ -1116,8 +1111,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
               | to_vector();
   const bool hostStub = emitPackageProgramMode && hostOnlyStub(*decl, decl->getQualifiedNameAsString(), context);
 
-  // Lower clang math builtins (__builtin_sqrtf etc) to Math:: nodes so polyc emits the LLVM
-  // intrinsic / libm call; otherwise <cmath> falls through to the empty-body unimplemented path.
   auto emitUnaryMath = [&](auto &r, const auto &mkOp) {
     if (args.size() != 1) {
       r.push(Stmt::Return(Expr::Alias(Term::Poison(rtnType))));
@@ -1175,8 +1168,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
         switch (static_cast<clang::Builtin::ID>(decl->getBuiltinID())) {
           case clang::Builtin::BImove:
           case clang::Builtin::BIforward: {
-            // std::move<T>(t) and std::forward<T>(t) lower to a Cast on their single value arg.
-            // A receiver shouldn't be present (these are free functions); guard the arg count too.
             if (args.size() != 1 || receiver) {
               r.push(Stmt::Return(Expr::Alias(Term::Poison(rtnType))));
               break;
@@ -1298,10 +1289,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
                     } else if (init->isBaseInitializer()) {
 
                       auto baseTpe = handleType(init->getInit()->getType(), r);
-                      // Empty bases were dropped from the derived struct's field list (see
-                      // EBO handling in handleRecord). Any chained ctor call into them would
-                      // reference a `#base_<Name>` field that no longer exists; the call itself
-                      // is a no-op anyway since the Base ctor body is empty. Skip it.
                       auto baseStruct = baseTpe.template get<Type::Struct>();
                       auto baseDef = baseStruct ? r.structs ^ get_maybe(fqcn(baseStruct->name)) : Opt<std::shared_ptr<StructDef>>{};
                       if (baseDef && r.emptyStruct(**baseDef)) {
@@ -1535,13 +1522,6 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
     for (const auto &argument : specialization->getTemplateArgs().asArray())
       collectTemplateArgument(argument);
 
-  // Insert an opaque stub eagerly. Self-referential types (e.g. std::list's `_List_node_base` whose
-  // `_M_next`/`_M_prev` are `_List_node_base*`) recurse through field types: handleType sees a
-  // pointer-to-self, calls handleType on the pointee, which calls handleRecord on the same decl.
-  // Without the stub, we'd recurse forever and overflow the stack. The recursive call only needs
-  // the *name* (we form `Type::Struct(name)` in handleType, never reading members), so an empty
-  // stub is enough to break the cycle. Members and parents are filled in below by overwriting the
-  // shared_ptr's contents in place.
   auto stub = std::make_shared<StructDef>(Sym({name}), templateVariables, Vector<Named>{}, std::vector<Type::Struct>{}, false);
   r.structs.emplace(name, stub);
 
@@ -1592,11 +1572,7 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
     const auto declCanonicalType = context.getCanonicalTagType(decl);
     const auto sizeInBytes = context.getTypeSizeInChars(declCanonicalType).getQuantity();
     const auto alignmentInBytes = context.getTypeAlignInChars(declCanonicalType).getQuantity();
-    // XXX A class with no own fields and only EBO'd empty bases (e.g. `std::multiplies<T> : binary_function<...>`)
-    // still has C++ sizeof == 1. If we emit it with only `#empty<>` base members, polyc's LLVM DataLayout
-    // sizes it as 0 -- which then misplaces every following field when this type is used as a non-base
-    // member (e.g. as a lambda capture before another non-empty capture). Inject the placeholder byte so
-    // the polyc-side struct picks up the 1-byte size that C++ ABI requires.
+    // XXX a class of only EBO'd empty bases has sizeof 1 but sizes as 0 in polyc's DataLayout; inject a placeholder byte
     const auto inheritedAllEmpty = !inherited.empty() && (inherited ^ forall([&](const auto &p, const auto &) {
                                                             auto s = p.tpe.template get<Type::Struct>();
                                                             return s && fqcn(s->name) == Empty;
@@ -1937,10 +1913,7 @@ Type::Any Remapper::handleType(clang::QualType qual, RemapContext &r) const {
       },
       [&](const clang::PointerType *tpe) { return refTpe(handleType(tpe->getPointeeType(), r), tpe->getPointeeType()); }, // T*
       [&](const clang::ConstantArrayType *tpe) {                                                                          // T[$N]
-        // Ptr no longer carries a length; sized C arrays lower to Type::Arr to preserve N. This
-        // matters for value-captured arrays in lambdas (e.g. `int xs[N]` under `[=]`) where the
-        // lambda struct stores the array inline, not a pointer.
-        return Type::Arr(handleType(tpe->getElementType(), r), //
+        return Type::Arr(handleType(tpe->getElementType(), r),                                                            //
                          static_cast<int32_t>(tpe->getSize().getZExtValue()), TypeSpace::Global());
       },
       [&](const clang::IncompleteArrayType *tpe) -> Type::Any {
@@ -2853,8 +2826,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         failExpr();
         return Expr::Alias(Term::Poison(tpe));
       },
-      // Substituted non-type template param (e.g. PPWI): drop in the replacement value, otherwise
-      // `l < PPWI` lowers to `l < __poison__`.
       [&](const clang::SubstNonTypeTemplateParmExpr *expr) -> Expr::Any { return handleExpr(expr->getReplacement(), r); },
       [&](const clang::CXXBoolLiteralExpr *stmt) -> Expr::Any { return Expr::Alias(Term::Bool1Const(stmt->getValue())); },
       [&](const clang::BuiltinBitCastExpr *expr) -> Expr::Any {
@@ -2952,7 +2923,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             }
             return sourceExpr;
           }
-          // Ptr-to-ptr casts: no-op under opaque pointers, polyc's Cast handler returns the source.
           case clang::CK_BaseToDerived: //
           case clang::CK_BitCast:       //
           case clang::CK_AddressSpaceConversion: {
@@ -2975,8 +2945,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             if (bothStruct) return Expr::Cast(r.newVar(sourceExpr), targetTpe);
             return sourceExpr;
           }
-          // Materialise the implicit `x != 0` / `p != null`: polyc's LLVM backend requires `i1`
-          // for branches and would otherwise assert "May only branch on boolean predicates".
+          // polyc's LLVM backend asserts on non-i1 branch conditions, so materialise `x != 0`
           case clang::CK_IntegralToBoolean: {
             const auto z = r.newVar(integralConstOfType(sourceExpr.tpe(), 0));
             return Expr::IntrOp(Intr::LogicNeq(r.newVar(sourceExpr), z));
@@ -3321,8 +3290,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           }
         }
 
-        // Inline namespace-scope constexpr / const-init refs; otherwise we'd Select an unbound
-        // name and polyc would reject it. Locals stay on the normal stack-lookup path.
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl); var && !var->isLocalVarDeclOrParm()) {
           const bool isConstantInit = var->isConstexpr() || var->getType().isConstQualified();
           if (isConstantInit) {
@@ -3367,9 +3334,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           if (!r.parent) {
             raise("Missing parent for expr: " + pretty_string(expr, context));
           }
-          // Lambda capture / this-member access: the parent struct's fields use unsuffixed source
-          // names (FieldDecl), but the outer VarDecl's declName may carry the shadow-disambiguation
-          // ID suffix. Strip it so the field lookup matches the struct definition.
           if (capturedField) {
             return Expr::Alias(select(r, {Named(This, Type::Ptr(Type::Struct(r.parent->name, {}), r.thisSpace))}, *capturedField));
           } else {
@@ -3394,26 +3358,14 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         const auto idxExpr = r.newVar(handleExpr(expr->getIdx(), r));
         const auto baseExpr = handleExpr(expr->getBase(), r);
         const auto exprTpe = handleType(expr->getType(), r);
-        // A subscript always returns an lvalue, which is then cast to rvalue later if required.
-        // As such, we use RefTo (returning a Ptr) instead of Index. The backend handles the GEP
-        // shape per base type:
-        //   - Ptr[C]       -> &base[idx] (1-index GEP)
-        //   - Ptr[Ptr[C]]  -> array-of-pointers; same 1-index GEP
-        //   - Ptr[Arr[C]]  -> deref to [N x C] then [0, idx] GEP (handled in backend RefTo)
-        //   - Arr[C]       -> sized C array: [0, idx] GEP on the array type
         if (auto arrTpe = baseExpr.tpe().get<Type::Ptr>(); arrTpe) {
-          // Address-space of `&base[idx]` follows the base; otherwise indexing a `Local`/`shared`
-          // pointer would silently produce a `Global` pointer and the backend (NVPTX/AMDGCN)
-          // would emit generic loads/stores against a value that lives in shared memory.
+          // indexing keeps the base address space, otherwise NVPTX/AMDGCN emit generic accesses to shared memory
           const auto baseSpace = arrTpe->space;
           if (auto inner = arrTpe->comp.get<Type::Arr>(); inner && inner->comp == exprTpe) {
-            // Ptr[Arr[C]] => C
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, exprTpe, baseSpace, Region::Opaque());
           } else if (auto ref = arrTpe->comp.get<Type::Ptr>(); ref && ref->comp == exprTpe) {
-            // Ptr[Ptr[C]] => C
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, exprTpe, baseSpace, Region::Opaque());
           } else if (sameTypeShape(arrTpe->comp, exprTpe)) {
-            // Ptr[C] => C
             // As with unary dereference, keep any recursively inferred spaces on a pointer-valued C.
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, arrTpe->comp, baseSpace, Region::Opaque());
           } else if (arrTpe->comp.get<Type::Ptr>() && exprTpe.get<Type::Ptr>()) {
@@ -3668,8 +3620,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           case clang::BO_DivAssign: return Expr::Alias(opAssign(Intr::Div(cl(), cr(), compTpe)));
           case clang::BO_RemAssign: return Expr::Alias(opAssign(Intr::Rem(cl(), cr(), compTpe)));
           case clang::BO_AddAssign:
-            // Pointer +=/-= must rebase the pointer itself; the scalar opAssign path would
-            // write through it.
             if (const auto rebased = rebasePointer(lhs, rhs, tpe_)) {
               return Expr::Alias(*rebased);
             } else {

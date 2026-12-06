@@ -6,10 +6,6 @@ import PassTest.*
 
 class IntrinsifySuite extends munit.FunSuite {
 
-  // Spec: calls into the polyregion.scalalang.intrinsics module should be lowered to the
-  // corresponding Math/Spec/Intr op nodes, removing the Invoke from the AST. Calls to other
-  // unknown symbols should be left alone.
-
   private val intrinsicsTpe  = p.Type.Struct(sym("polyregion", "scalalang", "intrinsics$"), Nil)
   private val intrinsicsRecv = selectT(named("intrinsics$", intrinsicsTpe))
 
