@@ -78,12 +78,7 @@ jobs:
           key: &llvm-key llvm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/darwin-*.cmake', '!./native/toolchains/*-asan.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
 
       - name: Drop compiler matchers for the vendored LLVM build
-        run: |
-          echo "::remove-matcher owner=clang::"
-          echo "::remove-matcher owner=cmake::"
-          echo "::remove-matcher owner=gcc::"
-          echo "::remove-matcher owner=msvc-line::"
-          echo "::remove-matcher owner=msvc-linecol::"
+        uses: ./.github/actions/remove-problem-matchers
 
       - name: Build LLVM
         id: build-llvm

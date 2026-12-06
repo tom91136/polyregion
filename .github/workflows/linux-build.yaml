@@ -127,12 +127,7 @@ jobs:
         run: sudo bash ci/enable_swap.sh
 
       - name: Drop compiler matchers for the vendored LLVM build
-        run: |
-          echo "::remove-matcher owner=clang::"
-          echo "::remove-matcher owner=cmake::"
-          echo "::remove-matcher owner=gcc::"
-          echo "::remove-matcher owner=msvc-line::"
-          echo "::remove-matcher owner=msvc-linecol::"
+        uses: ./.github/actions/remove-problem-matchers
 
       - name: Build LLVM
         id: build-llvm
