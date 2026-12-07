@@ -1,7 +1,7 @@
 package polyregion.ast.pass
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class SourceStorageLegaliseSuite extends munit.FunSuite {
@@ -49,7 +49,7 @@ class SourceStorageLegaliseSuite extends munit.FunSuite {
       out.defs.find(_.name == ownerSym).getOrElse(fail("missing Owner")).members,
       List(named("fn", p.Type.IntU8))
     )
-    assert(out.entry.required.collectAll[p.Expr].exists(_.isInstanceOf[p.Expr.Cast]))
+    assert(out.entry.required.collectAll[p.Expr].collectFirst { case p.Expr.Cast(from, _) => from }.nonEmpty)
     assert(out.entry.required.body.exists {
       case p.Stmt.Var(name, Some(p.Expr.Alias(p.Term.IntU32Const(1))), true) =>
         name.symbol.startsWith("#source_storage_")

@@ -74,6 +74,7 @@ object TreeRemapper {
 
   case class Closure(impl: JSymbol.MethodSymbol, captures: List[Either[p.Term, Closure]])
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Capture {
     case Arg(index: Int)
     case Length(index: Int)
@@ -82,6 +83,7 @@ object TreeRemapper {
     case Receiver
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum RowLength {
     case Uniform(len: p.Term)
     case PerRow(lens: p.Term)
@@ -278,9 +280,11 @@ object TreeRemapper {
     if (owner.isEmpty) sym.name.toString else s"$owner.${sym.name}"
   }
 
-  private val foreignPackages = List("java.", "javax.", "jdk.", "sun.", "com.sun.")
-  private def isUserMethod(sym: JSymbol.MethodSymbol): Boolean =
-    !foreignPackages.exists(ownerName(sym).startsWith)
+  private val ForeignPackages = List("java.", "javax.", "jdk.", "sun.", "com.sun.")
+  private def isUserMethod(sym: JSymbol.MethodSymbol): Boolean = {
+    val owner = ownerName(sym)
+    !ForeignPackages.exists(owner.startsWith(_))
+  }
 
   private val MetafactoryOwner = "java.lang.invoke.LambdaMetafactory"
 
@@ -620,12 +624,7 @@ object TreeRemapper {
         case other                   => s"Cannot compare `null` against a value of type ${other.repr}".fail
       }
 
-  private def isPtr(t: p.Type): Boolean = t match {
-    case p.Type.Ptr(_, _) => true
-    case _                => false
-  }
-
-  private def isReference(t: p.Type): Boolean = isPtr(t) || t == p.Type.Nothing
+  private def isReference(t: p.Type): Boolean = t.isPtr || t == p.Type.Nothing
 
   // reference == is identity, which PolyAST only expresses over integers, so both sides become addresses
   private def referenceCompare(
@@ -637,7 +636,7 @@ object TreeRemapper {
     l0 <- nullAgainst(r.tpe, l)
     r0 <- nullAgainst(l.tpe, r)
     _ <-
-      if (isPtr(l0.tpe) && isPtr(r0.tpe)) ().success
+      if (l0.tpe.isPtr && r0.tpe.isPtr) ().success
       else s"Cannot compare ${l0.tpe.repr} against ${r0.tpe.repr} by reference".fail
   } yield (coerce(scope, buf, l0, p.Type.IntS64), coerce(scope, buf, r0, p.Type.IntS64))
 
@@ -692,12 +691,12 @@ object TreeRemapper {
   }
 
   private def arrayLength(scope: Scope, buf: mutable.ListBuffer[p.Stmt], t: ExpressionTree): Result[p.Term] =
-    symOf(t).flatMap(scope.arrayLengths.get) match {
+    symOf(t).flatMap(scope.arrayLengths.get(_)) match {
       case Some(len) => len.success
       case None =>
         val row = t match {
           case aa: ArrayAccessTree =>
-            symOf(aa.getExpression).flatMap(scope.rowLengths.get).map {
+            symOf(aa.getExpression).flatMap(scope.rowLengths.get(_)).map {
               case RowLength.Uniform(len) => len.success
               case RowLength.PerRow(lens) =>
                 mapExpr(scope, buf, aa.getIndex)
@@ -707,7 +706,7 @@ object TreeRemapper {
         }
         row
           .orElse(
-            symOf(t).flatMap(scope.paramOf.get).filterNot(_ => scope.planned).map { i =>
+            symOf(t).flatMap(scope.paramOf.get(_)).filterNot(_ => scope.planned).map { i =>
               scope.measured += i
               (p.Term.IntS32Const(0): p.Term).success
             }
@@ -844,7 +843,7 @@ object TreeRemapper {
 
   private def ident(scope: Scope, id: IdentifierTree): Result[p.Expr] = {
     val sym = symOf(id)
-    sym.flatMap(scope.locals.get) match {
+    sym.flatMap(scope.locals.get(_)) match {
       case Some(named) => selectExpr(Nil, named).success
       case None =>
         if (id.getName.contentEquals("this") || id.getName.contentEquals("super"))
@@ -985,7 +984,7 @@ object TreeRemapper {
     }
   }
 
-  private val boxTypes = Set(
+  private val BoxTypes = Set(
     "java.lang.Integer",
     "java.lang.Long",
     "java.lang.Short",
@@ -995,7 +994,7 @@ object TreeRemapper {
     "java.lang.Float",
     "java.lang.Double"
   )
-  private val unboxMethods = Set(
+  private val UnboxMethods = Set(
     "intValue",
     "longValue",
     "shortValue",
@@ -1016,9 +1015,9 @@ object TreeRemapper {
         val sym   = symOf(fa)
         val name  = sym.fold("")(_.name.toString)
         val owner = sym.map(ownerName(_))
-        if (name == "valueOf" && owner.exists(boxTypes.contains) && mi.getArguments.size == 1)
+        if (name == "valueOf" && owner.exists(BoxTypes.contains(_)) && mi.getArguments.size == 1)
           Some(mapExpr(scope, buf, mi.getArguments.get(0)))
-        else if (unboxMethods.contains(name) && owner.exists(boxTypes.contains))
+        else if (UnboxMethods.contains(name) && owner.exists(BoxTypes.contains(_)))
           Some(mapExpr(scope, buf, fa.getExpression))
         else None
       case _ => None
@@ -1130,7 +1129,7 @@ object TreeRemapper {
   private def isClosureTree(scope: Scope, t: ExpressionTree): Boolean = t match {
     case par: ParenthesizedTree   => isClosureTree(scope, par.getExpression)
     case tc: TypeCastTree         => isClosureTree(scope, tc.getExpression)
-    case id: IdentifierTree       => symOf(id).exists(scope.closures.contains)
+    case id: IdentifierTree       => symOf(id).exists(scope.closures.contains(_))
     case mi: MethodInvocationTree => dynamicSym(mi).flatMap(metafactoryImpl(_)).isDefined
     case _                        => false
   }
@@ -1143,7 +1142,7 @@ object TreeRemapper {
   ): Option[Result[Closure]] = t match {
     case par: ParenthesizedTree => closureOf(scope, buf, par.getExpression)
     case tc: TypeCastTree       => closureOf(scope, buf, tc.getExpression)
-    case id: IdentifierTree     => symOf(id).flatMap(scope.closures.get).map(_.success)
+    case id: IdentifierTree     => symOf(id).flatMap(scope.closures.get(_)).map(_.success)
     case mi: MethodInvocationTree =>
       dynamicSym(mi).flatMap(metafactoryImpl(_)).map { impl =>
         argValues(scope, buf, mi.getArguments.asScala.toList).map(Closure(impl, _))
@@ -1254,7 +1253,7 @@ object TreeRemapper {
             "value, but its body is not available to inline").fail
       }
       .flatMap { terms =>
-        impl.asType.getParameterTypes.asScala.toList.traverse(JavaTyper.typer).flatMap { paramTpes =>
+        impl.asType.getParameterTypes.asScala.toList.traverse(JavaTyper.typer(_)).flatMap { paramTpes =>
           val args = if (paramTpes.size == terms.size) terms.zip(paramTpes).map(coerce(scope, buf, _, _)) else terms
           intrinsicOf(scope.deps, impl, args) match {
             case Some(e) => e.success
@@ -1270,8 +1269,10 @@ object TreeRemapper {
                   recv.map(r => byReference(scope, buf, referencedObject(r))),
                   args
                     .zip(impl.asType.getParameterTypes.asScala.toList)
-                    .map((a, t) => if (t.getKind == TypeKind.DECLARED) referencedObject(a) else a)
-                    .map(byReference(scope, buf, _)) ++ ls ++ ss,
+                    .map((a, t) =>
+                      byReference(scope, buf, if (t.getKind == TypeKind.DECLARED) referencedObject(a) else a)
+                    ) ++
+                    ls ++ ss,
                   rtn
                 )
               )
@@ -1578,9 +1579,11 @@ object TreeRemapper {
   private def candidateClasses(deps: DepCollector, owner: TypeElement): List[TypeElement] = {
     val ownerTpe = deps.types.erasure(owner.asType)
     (deps.classTable.values.toList ++ deps.witnessed.toList)
-      .filter(c => !c.getModifiers.contains(Modifier.ABSTRACT))
-      .filter(c => c.getKind == ElementKind.CLASS || c.getKind == ElementKind.ENUM || c.getKind == ElementKind.RECORD)
-      .filter(c => deps.types.isSubtype(deps.types.erasure(c.asType), ownerTpe))
+      .filter(c =>
+        !c.getModifiers.contains(Modifier.ABSTRACT) &&
+          (c.getKind == ElementKind.CLASS || c.getKind == ElementKind.ENUM || c.getKind == ElementKind.RECORD) &&
+          deps.types.isSubtype(deps.types.erasure(c.asType), ownerTpe)
+      )
       .distinctBy(JavaTyper.structName(_))
       .sortBy(JavaTyper.structName(_))
   }
@@ -1703,7 +1706,7 @@ object TreeRemapper {
       }
       result = scope.fresh(rtn)
       call   = p.Expr.Invoke(p.Type.FnRef(callee), Nil, Some(self), refArgs ++ extras, rtn)
-      _      = buf += p.Stmt.Var(result, Some(call), isMutable = false)
+      _      = buf += p.Stmt.Var(result, Some(call))
     } yield p.Expr.Alias(if (rtn == p.Type.Unit0) p.Term.Unit0Const else p.Term.Select(result, Nil, rtn))
   }
 
@@ -1833,15 +1836,21 @@ object TreeRemapper {
     case _ => false
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def hasInvocation(t: Tree): Boolean = {
+    val scanner = InvocationScanner()
+    scanner.scan(t, null)
+    scanner.found
+  }
+
+  private class InvocationScanner extends TreeScanner[Void, Void] {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     var found = false
-    new TreeScanner[Void, Void] {
-      override def visitMethodInvocation(node: MethodInvocationTree, p: Void): Void = {
-        found = true
-        super.visitMethodInvocation(node, p)
-      }
-    }.scan(t, null)
-    found
+    @SuppressWarnings(Array("scalafix:NoBoxedPrimitives.boxed-type"))
+    override def visitMethodInvocation(node: MethodInvocationTree, p: Void): Void = {
+      found = true
+      super.visitMethodInvocation(node, p)
+    }
   }
 
   private def directCall(
@@ -1853,7 +1862,7 @@ object TreeRemapper {
       rtn: p.Type
   ): Result[p.Expr] =
     for {
-      paramTpes <- sym.asType.getParameterTypes.asScala.toList.traverse(JavaTyper.typer)
+      paramTpes <- sym.asType.getParameterTypes.asScala.toList.traverse(JavaTyper.typer(_))
       argTrees = mi.getArguments.asScala.toList
       _ <-
         if (
@@ -1866,14 +1875,14 @@ object TreeRemapper {
       lowered <- argTrees.traverse { a =>
         callArg(scope, buf, a).map { e =>
           val len = symOf(a)
-            .flatMap(scope.arrayLengths.get)
+            .flatMap(scope.arrayLengths.get(_))
             .orElse(a match { case _: NewArrayTree => scope.newArrayLengths.get(a); case _ => None })
           (bind(scope, buf, e), len)
         }
       }
       raw = lowered.map(_._1)
       _ = argTrees.zipWithIndex.foreach { (a, i) =>
-        symOf(a).flatMap(scope.paramOf.get).foreach(j => scope.argFlows += ((sym, i, j)))
+        symOf(a).flatMap(scope.paramOf.get(_)).foreach(j => scope.argFlows += ((sym, i, j)))
       }
       argLengths  = lowered.map(_._2)
       viaBytecode = recv.isEmpty && isBytecodeCallee(scope.deps, sym)
@@ -1910,7 +1919,7 @@ object TreeRemapper {
       rtn: p.Type,
       virtual: Boolean
   ): Result[p.Expr] = {
-    val recv = receiver.map(referencedObject)
+    val recv = receiver.map(referencedObject(_))
     if (recv.isEmpty && isBytecodeCallee(scope.deps, sym))
       bytecodeCall(scope.deps, sym, args.map(byReference(scope, buf, _)), rtn).success
     else if (sym.name.toString == "<init>")
@@ -1986,14 +1995,14 @@ object TreeRemapper {
         // aliasing keeps the length: enhanced-for binds the subject to a local before measuring it
         aliased = Option(v.getInitializer).flatMap(symOf(_))
         _ = aliased
-          .flatMap(scope.arrayLengths.get)
-          .orElse(Option(v.getInitializer).map(unparenthesised(_)).flatMap(scope.newArrayLengths.get))
+          .flatMap(scope.arrayLengths.get(_))
+          .orElse(Option(v.getInitializer).map(unparenthesised(_)).flatMap(scope.newArrayLengths.get(_)))
           .foreach(scope.arrayLengths.put(declOf(v), _))
         _ = aliased
-          .flatMap(scope.rowLengths.get)
-          .orElse(Option(v.getInitializer).map(unparenthesised(_)).flatMap(scope.newRowLengths.get))
+          .flatMap(scope.rowLengths.get(_))
+          .orElse(Option(v.getInitializer).map(unparenthesised(_)).flatMap(scope.newRowLengths.get(_)))
           .foreach(scope.rowLengths.put(declOf(v), _))
-        _ = aliased.flatMap(scope.paramOf.get).foreach(scope.paramOf.put(declOf(v), _))
+        _ = aliased.flatMap(scope.paramOf.get(_)).foreach(scope.paramOf.put(declOf(v), _))
       } yield { buf += p.Stmt.Var(named, init, isMutable = true); () }
     case e: ExpressionStatementTree => mapExpr(scope, buf, e.getExpression).map(_ => ())
     case i: IfTree =>
@@ -2519,7 +2528,7 @@ object TreeRemapper {
   private def structSyms(fns: List[p.Function]): List[p.Sym] = {
     def sig(fn: p.Function) =
       (fn.receiver.toList ++ fn.args ++ fn.moduleCaptures ++ fn.termCaptures).map(_.named.tpe) :+ fn.rtn
-    fns.flatMap(sig(_)).flatMap(JavaTyper.structSyms).distinct
+    fns.flatMap(fn => sig(fn).flatMap(JavaTyper.structSyms(_))).distinct
   }
 
   private def saturate[A, B: Ordering](
@@ -2592,8 +2601,9 @@ object TreeRemapper {
   ): Result[(List[p.Function], BytecodeResolver.Resolved)] =
     compileTransitive(trees, deps, entrySym, plan).flatMap { fns =>
       val before = deps.fnSyms.size
-      BytecodeResolver.resolve(deps.bytecodeRoots.toList, deps.classBytes, sourceArms(deps, plan)).flatMap { resolved =>
-        if (deps.fnSyms.size > before) settle(trees, deps, entrySym, plan) else (fns, resolved).success
+      BytecodeResolver.resolve(deps.bytecodeRoots.toList, deps.classBytes, sourceArms(deps, plan)(_)).flatMap {
+        resolved =>
+          if (deps.fnSyms.size > before) settle(trees, deps, entrySym, plan) else (fns, resolved).success
       }
     }
 

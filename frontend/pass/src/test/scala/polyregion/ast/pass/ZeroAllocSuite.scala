@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -31,8 +31,15 @@ class ZeroAllocSuite extends munit.FunSuite {
     )
     assertEquals(whiles(out).size, 1)
     assertEquals(updates(out).map(u => u.lhs.root -> u.value), List(a -> p.Term.IntS32Const(0)))
-    assert(out.body.head.isInstanceOf[p.Stmt.Var])
-    assertEquals(out.body.indexWhere(_.isInstanceOf[p.Stmt.While]), 3)
+    out.body.head match {
+      case p.Stmt.Var(_, _, _) => ()
+      case other               => fail(other.repr)
+    }
+    val loopIndex = out.body.indexWhere {
+      case p.Stmt.While(_, _) => true
+      case _                  => false
+    }
+    assertEquals(loopIndex, 3)
   }
 
   test("allocation of pointers is filled with null pointers") {
@@ -59,7 +66,7 @@ class ZeroAllocSuite extends munit.FunSuite {
       )
     )
     val zeroed = out.collectWhere[p.Stmt] {
-      case p.Stmt.Mut(p.Term.Select(r, List(p.PathStep.Field(f)), _), p.Expr.Alias(z)) => f -> z
+      case p.Stmt.Mut(p.Term.Select(_, List(p.PathStep.Field(f)), _), p.Expr.Alias(z)) => f -> z
     }
     assertEquals(zeroed, List("a" -> p.Term.IntS32Const(0), "b" -> p.Term.NullPtrConst(i32, g, p.Region.Opaque)))
   }
@@ -99,7 +106,7 @@ class ZeroAllocSuite extends munit.FunSuite {
       p.Stmt.Var(x, Some(p.Expr.Index(selectT(replaced), p.Term.IntS32Const(1), i32))),
       p.Stmt.Return(p.Expr.Alias(selectT(x)))
     )
-    val in  = program(withRtn(entry(args = List(n), body = body), i32), Nil, Nil)
+    val in  = program(withRtn(entry(args = List(n), body = body), i32))
     val out = ZeroAlloc(EscapeAnalysis(refuse = true)(in, NoopLog), NoopLog)
     assertEquals(out.entry.required.collectWhere[p.Expr] { case a: p.Expr.Alloc => a.size }, List(selectT(n.named)))
     assertEquals(whiles(out.entry.required).size, 1)

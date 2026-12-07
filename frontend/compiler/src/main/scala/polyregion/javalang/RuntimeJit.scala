@@ -75,16 +75,13 @@ object RuntimeJit {
             .map(_.code)
             .failIfEmpty(returnTypeError(other))
       }
-      origins = entryFn.args.zipWithIndex.map((arg, i) => arg.named.symbol -> i).toMap
-      depFns  = resolved.functions.filterNot(_.decl == entryFn.decl)
-      tags    = Devirtualise.tagsOf(resolved.dispatch.values.flatten.map(_.cls))
-      candidates = resolved.dispatch.view.mapValues { arms =>
-        arms.map(a => Devirtualise.Candidate(p.Type.Struct(a.cls, Nil), a.impl, tags(a.cls), Some(a.args)))
-      }.toMap
-      raw      = p.Program(Some(entryFn), depFns, resolved.structs.distinctBy(_.name))
-      treeTags = tags.map((cls, tag) => cls.fqn.mkString(".") -> tag)
-      captured = entryFn.copy(decl = entryFn.decl.copy(args = Nil, termCaptures = entryFn.args))
-      routed   = Offloader.routeReturnThroughCapture(captured)
+      origins            = entryFn.args.zipWithIndex.map((arg, i) => arg.named.symbol -> i).toMap
+      depFns             = resolved.functions.filterNot(_.decl == entryFn.decl)
+      (tags, candidates) = LaunchCore.candidatesOf(resolved)
+      raw                = p.Program(Some(entryFn), depFns, resolved.structs.distinctBy(_.name))
+      treeTags           = tags.map((cls, tag) => cls.fqn.mkString(".") -> tag)
+      captured           = entryFn.copy(decl = entryFn.decl.copy(args = Nil, termCaptures = entryFn.args))
+      routed             = Offloader.routeReturnThroughCapture(captured)
       optimised <- Offloader.optimise(
         treeTags,
         candidates,
@@ -95,11 +92,7 @@ object RuntimeJit {
         PluginEntry.defaultLog
       )
       (_, optimisedProgram) = optimised
-      unique                = LaunchCore.withUniqueNames(optimisedProgram.entry.toList ::: optimisedProgram.functions)
-      program = optimisedProgram.copy(
-        entry = unique.headOption.filter(_ => optimisedProgram.entry.isDefined),
-        functions = unique.drop(optimisedProgram.entry.toList.size)
-      )
+      program               = LaunchCore.uniquelyNamed(optimisedProgram)
       entry <- program.entry.failIfEmpty(s"$describe lost its entry")
       (results, plain) = entry.decl.termCaptures.partition(_.named.symbol == Offloader.ResultCapture)
       envFields <- plain.traverse { arg =>

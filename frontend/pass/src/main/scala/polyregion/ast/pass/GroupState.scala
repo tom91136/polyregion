@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // work-group state shared by the two lowerings of barrier kernels (GroupRegions, GroupUniform). code is cut into units,
@@ -17,29 +18,29 @@ import polyregion.ast.Traversal.*
 // edge cases:
 //   a rematerialised value that divides                  ->  only by a literal other than 0 and -1, so replays cannot trap
 //   whole-array assignment to a crossing array           ->  declined, the entry keeps the lane abi
-private[pass] object GroupState {
-  import GroupVocabulary.{Base, GroupId, Lanes, Lid, addressOfOwn, isBarrier, sel, u32}
+private object GroupState {
+  import GroupVocabulary.{Base, GroupId, Lanes, Lid, addressOfOwn, isBarrier}
 
-  val U32     = p.Type.IntU32
-  val U64     = p.Type.IntU64
-  val Bool    = p.Type.Bool1
-  val G       = p.Type.Space.Global
-  val Wrapped = "#gf_value"
+  private val U64     = p.Type.IntU64
+  val Bool: p.Type    = p.Type.Bool1
+  val G: p.Type.Space = p.Type.Space.Global
+  private val Wrapped = "#gf_value"
 
-  def alias(t: p.Term): p.Expr = p.Expr.Alias(t)
-  def intr(op: p.Intr): p.Expr = p.Expr.IntrOp(op)
-  def u64(v: Long): p.Term     = p.Term.IntU64Const(v)
+  def alias(t: p.Term): p.Expr     = p.Expr.Alias(t)
+  def intr(op: p.Intr): p.Expr     = p.Expr.IntrOp(op)
+  private def u64(v: Long): p.Term = p.Term.IntU64Const(v)
 
   def hasBarrier(s: p.Stmt): Boolean =
     s.collectFirst_[p.Expr] { case p.Expr.SpecOp(op) if isBarrier(op) => () }.isDefined
 
-  def referenced(stmts: List[p.Stmt]): List[String] =
+  private def referenced(stmts: List[p.Stmt]): List[String] =
     stmts.flatMap(s =>
       s.collectWhere[p.Stmt] { case p.Stmt.Var(n, _, _) => n.symbol } :::
         s.collectWhere[p.Term] { case p.Term.Select(root, _, _) => root.symbol }
     )
 
-  def unwrap(s: p.Stmt): p.Stmt = s match {
+  @tailrec
+  private def unwrap(s: p.Stmt): p.Stmt = s match {
     case p.Stmt.Annotated(inner, _, _) => unwrap(inner)
     case other                         => other
   }
@@ -65,8 +66,8 @@ private[pass] object GroupState {
     def block(stmts: List[p.Stmt]): List[String] = stmts.tails.toList.flatMap {
       case s :: rest =>
         val here = unwrap(s) match {
-          case p.Stmt.Var(n, _, _) if referenced(n.symbol) && rest.exists(hasBarrier) => List(n.symbol)
-          case _                                                                      => Nil
+          case p.Stmt.Var(n, _, _) if referenced(n.symbol) && rest.exists(hasBarrier(_)) => List(n.symbol)
+          case _                                                                         => Nil
         }
         here ::: (unwrap(s) match {
           case p.Stmt.Cond(_, t, f)      => block(t) ::: block(f)
@@ -83,7 +84,7 @@ private[pass] object GroupState {
     (GroupVocabulary.params(prepared.entry) ::: List(Lanes, GroupId, Base)).map(_.symbol).toSet ++
       prepared.prologue.collect { case p.Stmt.Var(n, _, _) => n.symbol }
 
-  def fieldPath(defs: Map[p.Sym, p.StructDef], tpe: p.Type, steps: List[p.PathStep]): Boolean = steps match {
+  private def fieldPath(defs: Map[p.Sym, p.StructDef], tpe: p.Type, steps: List[p.PathStep]): Boolean = steps match {
     case Nil => true
     case p.PathStep.Field(name) :: rest =>
       tpe match {
@@ -163,38 +164,34 @@ private[pass] object GroupState {
     val aliased = addressed(all)
     val fix     = fixed(prepared)
 
-    var uniform                         = Set.empty[String]
-    def uniformTerm(t: p.Term): Boolean = stableTerm(defMap, fix, uniform)(t)
-    def uniformExpr(e: p.Expr): Boolean = e match {
-      case p.Expr.Alias(t)       => uniformTerm(t)
-      case p.Expr.IntrOp(op)     => op.terms.forall(uniformTerm)
-      case p.Expr.MathOp(op)     => op.terms.forall(uniformTerm)
-      case p.Expr.Cast(t, _)     => uniformTerm(t)
-      case p.Expr.BitCast(t, _)  => uniformTerm(t)
-      case p.Expr.SizeOf(_)      => true
-      case p.Expr.OffsetOf(_, _) => true
-      case p.Expr.SpecOp(
-            op @ (_: p.Spec.GpuGroupIdx | _: p.Spec.GpuGroupSize | _: p.Spec.GpuLocalSize | _: p.Spec.GpuGlobalSize)
-          ) =>
-        op.terms.forall(uniformTerm)
-      case p.Expr.RefTo(p.Term.Select(root, Nil, _), Some(idx), _, _, _) =>
-        (fix(root.symbol) || uniform(root.symbol)) && uniformTerm(idx)
-      case _ => false
+    def uniformExpr(uniform: Set[String])(e: p.Expr): Boolean = {
+      def uniformTerm(t: p.Term): Boolean = stableTerm(defMap, fix, uniform)(t)
+      e match {
+        case p.Expr.Alias(t)       => uniformTerm(t)
+        case p.Expr.IntrOp(op)     => op.terms.forall(uniformTerm(_))
+        case p.Expr.MathOp(op)     => op.terms.forall(uniformTerm(_))
+        case p.Expr.Cast(t, _)     => uniformTerm(t)
+        case p.Expr.BitCast(t, _)  => uniformTerm(t)
+        case p.Expr.SizeOf(_)      => true
+        case p.Expr.OffsetOf(_, _) => true
+        case p.Expr.SpecOp(
+              op @ (_: p.Spec.GpuGroupIdx | _: p.Spec.GpuGroupSize | _: p.Spec.GpuLocalSize | _: p.Spec.GpuGlobalSize)
+            ) =>
+          op.terms.forall(uniformTerm(_))
+        case p.Expr.RefTo(p.Term.Select(root, Nil, _), Some(idx), _, _, _) =>
+          (fix(root.symbol) || uniform(root.symbol)) && uniformTerm(idx)
+        case _ => false
+      }
     }
     val candidates = declarations.toList.sortBy(_._1).collect {
       case (sym, List(p.Stmt.Var(n, Some(e), _))) if scalar(n.tpe) && !written(sym) && !aliased(sym) && !pinned(sym) =>
         sym -> e
     }
-    var changed = true
-    while (changed) {
-      changed = false
-      candidates.foreach { (sym, e) =>
-        if (!uniform(sym) && uniformExpr(e)) {
-          uniform += sym
-          changed = true
-        }
+    val uniform = doUntilNotEq(Set.empty[String]) { (_, found) =>
+      candidates.foldLeft(found) { case (known, (sym, e)) =>
+        if (!known(sym) && uniformExpr(known)(e)) known + sym else known
       }
-    }
+    }._2
 
     val replayed = mutable.LinkedHashMap.empty[String, p.Expr]
     def pure(t: p.Term): Boolean = t match {
@@ -207,21 +204,19 @@ private[pass] object GroupState {
       case p.Expr.Alias(t)                          => pure(t)
       case p.Expr.Cast(t, _)                        => pure(t)
       case p.Expr.BitCast(t, _)                     => pure(t)
-      case p.Expr.IntrOp(op)                        => op.terms.forall(pure) && total(op)
-      case p.Expr.MathOp(op)                        => op.terms.forall(pure)
+      case p.Expr.IntrOp(op)                        => op.terms.forall(pure(_)) && total(op)
+      case p.Expr.MathOp(op)                        => op.terms.forall(pure(_))
       case p.Expr.SizeOf(_) | p.Expr.OffsetOf(_, _) => true
       case _                                        => false
     }
-    changed = true
-    while (changed) {
-      changed = false
+    @tailrec def replay(): Unit = {
+      val before = replayed.size
       candidates.foreach { (sym, e) =>
-        if (!uniform(sym) && !replayed.contains(sym) && replayable(e)) {
-          replayed(sym) = e
-          changed = true
-        }
+        if (!uniform(sym) && !replayed.contains(sym) && replayable(e)) replayed(sym) = e
       }
+      if (replayed.size != before) replay()
     }
+    replay()
     val crossing = used.filterNot(n => replayed.contains(n.symbol))
     val remat    = replayed.toList.map((sym, e) => Remat(declarations(sym).head.name, e))
 
@@ -259,7 +254,7 @@ private[pass] object GroupState {
 
   case class Scope(at: Map[String, p.Named], re: Map[String, p.Named], prelude: List[p.Stmt])
 
-  final class Access(prepared: GroupVocabulary.Prepared, classes: Classes) {
+  class Access(prepared: GroupVocabulary.Prepared, classes: Classes) {
     private val fresh   = prepared.fresh
     private val storage = classes.storage
     private val replays = classes.remat.map(r => r.name.symbol -> r).toMap
@@ -294,7 +289,7 @@ private[pass] object GroupState {
         order += sym
       }
       names.toList.sorted.foreach(sym => if (replays.contains(sym) && !declaredHere(sym)) visit(sym))
-      val re = order.toList.map(sym => sym -> fresh(s"${sym}#gf_re", replays(sym).name.tpe)).toMap
+      val re = order.toList.map(sym => sym -> fresh(s"$sym#gf_re", replays(sym).name.tpe)).toMap
       val prelude = order.toList.map { sym =>
         p.Stmt.Var(re(sym), Some(GroupVocabulary.renameRoots(replays(sym).init, re)))
       }

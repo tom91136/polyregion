@@ -48,8 +48,8 @@ object ArithmeticGuard extends ProgramPass {
       )
 
   private def guard(f: p.Function): p.Function = {
-    val fresh = Binders.freshNamer(f, "_arith_")
-    f.copy(body = Binders.mapStmts(f.body) {
+    val fresh = StmtBinders.freshNamer(f, "_arith_")
+    f.copy(body = StmtBinders.mapStmts(f.body) {
       case p.Stmt.Var(name, Some(Division(division)), _) =>
         p.Stmt.Var(name, Some(p.Expr.Alias(constant(name.tpe, 0))), isMutable = true) ::
           guarded(division, fresh, p.Stmt.Mut(p.Term.Select(name, Nil, name.tpe), _))

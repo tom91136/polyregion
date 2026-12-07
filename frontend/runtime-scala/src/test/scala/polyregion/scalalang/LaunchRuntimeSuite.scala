@@ -3,8 +3,9 @@ package polyregion.scalalang
 import polyregion.jvm.runtime as rt
 
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.null"))
 class LaunchRuntimeSuite extends munit.FunSuite {
 
   private class FixedGroup(program: String, hostOnly: Boolean, refused: Option[rt.LoadOutcome])
@@ -16,7 +17,7 @@ class LaunchRuntimeSuite extends munit.FunSuite {
 
   private def refusedSite(outcomes: rt.LoadOutcome*): LaunchRuntime.Site = LaunchRuntime.Site(
     s"refused-${outcomes.mkString("-")}",
-    outcomes.zipWithIndex.map((o, i) => FixedGroup(s"g$i", false, Some(o))).toArray,
+    outcomes.zipWithIndex.map((o, i) => FixedGroup(s"g$i", hostOnly = false, Some(o))).toArray,
     polyregion.jvm.twin.Layout.encodeAll(java.util.List.of())
   )
 
@@ -28,12 +29,12 @@ class LaunchRuntimeSuite extends munit.FunSuite {
     val loader = Thread(() =>
       LaunchRuntime.ensureLoaded("concurrent-first-use", false) {
         started.countDown()
-        release.await()
+        assert(release.await(60, TimeUnit.SECONDS))
         loaded.set(true)
       }
     )
     loader.start()
-    started.await()
+    assert(started.await(60, TimeUnit.SECONDS))
     val waiter = Thread(() =>
       LaunchRuntime.ensureLoaded("concurrent-first-use", false)(fail("the program is loaded twice")) match {
         case () => seenLoaded.set(loaded.get)
@@ -75,8 +76,10 @@ class LaunchRuntimeSuite extends munit.FunSuite {
     import rt.LoadOutcome.*
     List(refusedSite(FORMAT), refusedSite(LACKS, UNPREPARED), refusedSite(NO_DEVICE, LACKS), refusedSite()).foreach {
       site =>
-        val e = intercept[rt.PolyregionRuntimeException](site.select(null))
-        assert(!e.isInstanceOf[rt.CapabilityGapException], e.toString)
+        intercept[rt.PolyregionRuntimeException](site.select(null)) match {
+          case gap: rt.CapabilityGapException => fail(gap.toString)
+          case _                              => ()
+        }
     }
   }
 

@@ -16,6 +16,7 @@ object Generator {
   // XXX rewrite trailing `()` to `(void)` to silence -Wstrict-prototypes
   private val EmptyArgsTail = """\(\s*\)\s*;\s*$""".r
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def splitFnType(qualType: String): (String, String) = {
     @tailrec def loop(i: Int, depth: Int): Option[Int] =
       if (i >= qualType.length) None
@@ -41,10 +42,11 @@ object Generator {
     if (fn.docComment.trim.isEmpty) typedef else s"${fn.docComment}\n$typedef"
   }
 
-  @SuppressWarnings(Array("bonsai:test-only-member"))
+  @SuppressWarnings(Array("bonsai:test-only-member", "scalafix:PublicSignatures.primitive-run"))
   def typedefFromSignature(prefix: String, fnName: String, signature: String): Option[String] =
     typedefFromSignature(prefix, fnName, fnName, signature)
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.primitive-run"))
   def typedefFromSignature(
       prefix: String,
       fnName: String,

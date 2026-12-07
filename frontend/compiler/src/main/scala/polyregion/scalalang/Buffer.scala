@@ -19,6 +19,7 @@ object Buffer {
       inline g: B => Array[A]
   ) = if (buffer.hasArray) g(buffer) else { val xs = Array.ofDim[A](buffer.capacity); f(buffer, xs); xs }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private inline def updateAll[A, B <: Buffer[A]](inline buffer: B, inline xs: A*) = {
     var i = 0
     val n = buffer.length
@@ -213,34 +214,35 @@ object Buffer {
     }
   }
 
-  def fromHostArray(array: rt.IntHostArray): IntBuffer = {
-    val backing = array.view()
-    new IntBuffer(backing, backing.asIntBuffer(), IdCounter.getAndIncrement()) {
-      override def reflected: rt.ReflectedArray = array
-    }
+  def fromHostArray(array: rt.IntHostArray): IntBuffer = HostIntBuffer(array, array.view())
+
+  private class HostIntBuffer(array: rt.IntHostArray, backing: nio.ByteBuffer)
+      extends IntBuffer(backing, backing.asIntBuffer(), IdCounter.getAndIncrement()) {
+    override def reflected: rt.ReflectedArray = array
   }
 
-  def fromHostArray(array: rt.LongHostArray): LongBuffer = {
-    val backing = array.view()
-    new LongBuffer(backing, backing.asLongBuffer(), IdCounter.getAndIncrement()) {
-      override def reflected: rt.ReflectedArray = array
-    }
+  def fromHostArray(array: rt.LongHostArray): LongBuffer = HostLongBuffer(array, array.view())
+
+  private class HostLongBuffer(array: rt.LongHostArray, backing: nio.ByteBuffer)
+      extends LongBuffer(backing, backing.asLongBuffer(), IdCounter.getAndIncrement()) {
+    override def reflected: rt.ReflectedArray = array
   }
 
-  def fromHostArray(array: rt.FloatHostArray): FloatBuffer = {
-    val backing = array.view()
-    new FloatBuffer(backing, backing.asFloatBuffer(), IdCounter.getAndIncrement()) {
-      override def reflected: rt.ReflectedArray = array
-    }
+  def fromHostArray(array: rt.FloatHostArray): FloatBuffer = HostFloatBuffer(array, array.view())
+
+  private class HostFloatBuffer(array: rt.FloatHostArray, backing: nio.ByteBuffer)
+      extends FloatBuffer(backing, backing.asFloatBuffer(), IdCounter.getAndIncrement()) {
+    override def reflected: rt.ReflectedArray = array
   }
 
-  def fromHostArray(array: rt.DoubleHostArray): DoubleBuffer = {
-    val backing = array.view()
-    new DoubleBuffer(backing, backing.asDoubleBuffer(), IdCounter.getAndIncrement()) {
-      override def reflected: rt.ReflectedArray = array
-    }
+  def fromHostArray(array: rt.DoubleHostArray): DoubleBuffer = HostDoubleBuffer(array, array.view())
+
+  private class HostDoubleBuffer(array: rt.DoubleHostArray, backing: nio.ByteBuffer)
+      extends DoubleBuffer(backing, backing.asDoubleBuffer(), IdCounter.getAndIncrement()) {
+    override def reflected: rt.ReflectedArray = array
   }
 
+  @SuppressWarnings(Array("bonsai:as-instance-of", "scalafix:NoBoxedPrimitives.boxed-type"))
   inline def ofDim[A](inline dim: Int): Buffer[A] = inline erasedValue[A] match {
     case _: Double /* */ | _: jl.Double    => DoubleBuffer(dim).asInstanceOf
     case _: Float /*  */ | _: jl.Float     => FloatBuffer(dim).asInstanceOf
@@ -254,6 +256,7 @@ object Buffer {
     case _ => error("Unexpected element type: cannot instantiate Buffer with a type that isn't a primitive")
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private inline def eachN[A](n: Int, a: A)(inline f: (A, Int) => Unit): A = {
     var i = 0
     while (i < n) { f(a, i); i += 1 }
@@ -269,7 +272,7 @@ object Buffer {
   inline def tabulate[A](n: Int)(inline f: Int => A): Buffer[A] =
     eachN(n, ofDim[A](n))((xs, i) => xs(i) = f(i))
 
-  inline def range[A](using inline num: Integral[A])(start: A, end: A, step: A): Buffer[A] = {
+  inline def range[A](using Integral[A])(start: A, end: A, step: A): Buffer[A] = {
     val range = NumericRange[A](start, end, step)
     eachN(range.size, ofDim[A](range.size))((xs, i) => xs(i) = range(i))
   }
@@ -283,7 +286,9 @@ sealed trait Buffer[A] extends mutable.IndexedSeq[A] {
   def backing: nio.ByteBuffer
   def putAll(xs: A*): this.type
   def copyToArray: Array[A]
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   def reflected: rt.ReflectedArray = null
-  protected def checkOpen(): Unit  = if (reflected != null) reflected.requireOpen()
-  override def toString: String    = s"Buffer[$name](${mkString(", ")})"
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
+  protected def checkOpen(): Unit = if (reflected != null) reflected.requireOpen()
+  override def toString: String   = s"Buffer[$name](${mkString(", ")})"
 }

@@ -1,19 +1,17 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
 import scala.compiletime.*
 import scala.reflect.ClassTag
 
 //noinspection DoubleNegationScala,SimplifyBoolean
 class LogicSuite extends BaseSuite {
 
-  private inline def testExpr[A](inline r: => A) = if (Toggles.LogicSuite) {
+  private inline def testExpr(inline r: => Boolean) = if (Toggles.LogicSuite) {
     test(s"${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
   }
 
   // Test both normal and inverse of any expr to weed out any false negatives
-  inline def testExprNormalAndInv(inline r: => Boolean) = {
+  inline def testExprNormalAndInv(inline r: => Boolean): Unit = {
     testExpr(r)
     testExpr(!r)
   }

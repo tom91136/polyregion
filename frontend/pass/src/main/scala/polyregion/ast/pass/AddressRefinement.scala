@@ -1,56 +1,34 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import scala.annotation.tailrec
+
+import scala.collection.mutable
+
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
-private[pass] object LogicalArenaViewAbi {
-  private val Global = p.Type.Space.Global
-
-  val bindings: List[p.Named] =
-    List(
-      p.Type.IntS8,
-      p.Type.IntS16,
-      p.Type.IntS32,
-      p.Type.IntS64,
-      p.Type.Float32,
-      p.Type.Float64,
-      p.Type.Float16
-    ).zipWithIndex
-      .map((tpe, index) => p.Named(s"#av$index", p.Type.Ptr(tpe, Global)))
-
-  val rootBinding: p.Named = p.Named("#aroot", p.Type.IntS64)
-
-  val addressBinding: p.Named = bindings
-    .collectFirst { case binding @ p.Named(_, p.Type.Ptr(p.Type.IntS64, p.Type.Space.Global), _) =>
-      binding
-    }
-    .getOrElse(throw IllegalStateException("logical arena-view ABI lacks its address view"))
-
-  def arenaAddressBindings(bound: Iterable[p.Named]): Set[String] = {
-    val actual = bound.iterator.map(binding => binding.symbol -> binding.tpe).toMap
-    Option
-      .when(bindings.forall(binding => actual.get(binding.symbol).contains(binding.tpe)))(Set(addressBinding.symbol))
-      .getOrElse(Set.empty)
-  }
-}
-
-/** Constraint-based address refinement.
-  *
-  * The PolyAST remains the source tree. Refinements are composed with it in a typed side table and are valid only for
-  * that exact tree. Missing evidence is retained as a diagnostic obligation rather than invented as an address.
-  */
-private[pass] object AddressRefinement {
+// Constraint-based address refinement.
+//
+// The PolyAST remains the source tree. Refinements are composed with it in a typed side table and are valid only for
+// that exact tree. Missing evidence is retained as a diagnostic obligation rather than invented as an address.
+private object AddressRefinement {
 
   enum Encoding {
     case Absolute, ArenaRelative
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Provenance {
     case ArenaRoot(capture: String)
     case Parameter(symbol: String)
     case Local(symbol: String, path: List[p.PathStep] = Nil)
     case Allocation
     case StaticStorage
+
+    def isArenaRoot: Boolean = this match {
+      case ArenaRoot(_) => true
+      case _            => false
+    }
   }
 
   /** One possible abstract address. Keeping the encoding, provenance and address space together prevents joins from
@@ -94,6 +72,7 @@ private[pass] object AddressRefinement {
     case Local, Arena, External, Undetermined
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Query[A] {
     case Binding(symbol: String)                    extends Query[AddressValue]
     case Slot(root: String, path: List[p.PathStep]) extends Query[AddressValue]
@@ -110,7 +89,33 @@ private[pass] object AddressRefinement {
     }
   }
 
-  final case class AddressValue(
+  object AddressValue {
+    val empty: AddressValue     = AddressValue()
+    val nullValue: AddressValue = AddressValue(Set(AbstractAddress.Null))
+
+    def absolute(
+        provenance: Option[Provenance] = None,
+        space: Option[p.Type.Space] = None
+    ): AddressValue = AddressValue(Set(AbstractAddress.Absolute(provenance, space)))
+
+    def absolutes(provenances: Iterable[Provenance], space: Option[p.Type.Space]): AddressValue =
+      if (provenances.isEmpty) absolute(space = space)
+      else AddressValue(provenances.view.map(p => AbstractAddress.Absolute(Some(p), space)).toSet)
+
+    def arenaRoot(capture: String): AddressValue =
+      AddressValue(
+        Set(AbstractAddress.Absolute(Some(Provenance.ArenaRoot(capture)), Some(p.Type.Space.Global)))
+      )
+
+    def arenaRelative(captures: Iterable[String]): AddressValue = {
+      val arenas = Option.when(captures.nonEmpty)(captures.view.map(Some(_)).toSet).getOrElse(Set(None))
+      AddressValue(arenas.map(AbstractAddress.ArenaRelative(_)))
+    }
+
+    def unresolved(obligations: String*): AddressValue = AddressValue(obligations = obligations.toSet)
+  }
+
+  case class AddressValue(
       alternatives: Set[AbstractAddress] = Set.empty,
       references: Set[Query[AddressValue]] = Set.empty,
       obligations: Set[String] = Set.empty,
@@ -130,7 +135,7 @@ private[pass] object AddressRefinement {
       case _                                                          => false
     }
 
-    private[pass] def join(that: AddressValue): AddressValue = {
+    def join(that: AddressValue): AddressValue = {
       val joinedAlternatives = alternatives ++ that.alternatives
       val joinedReferences   = references ++ that.references
       val joinedObligations  = obligations ++ that.obligations
@@ -161,7 +166,7 @@ private[pass] object AddressRefinement {
     )
 
     private[AddressRefinement] def read: AddressValue =
-      encoding.fold(this)(inEncoding)
+      encoding.fold(this)(inEncoding(_))
 
     private[AddressRefinement] def mapAbsolute(
         f: (Option[Provenance], Option[p.Type.Space]) => AbstractAddress
@@ -171,33 +176,8 @@ private[pass] object AddressRefinement {
     })
   }
 
-  object AddressValue {
-    val empty: AddressValue     = AddressValue()
-    val nullValue: AddressValue = AddressValue(Set(AbstractAddress.Null))
-
-    def absolute(
-        provenance: Option[Provenance] = None,
-        space: Option[p.Type.Space] = None
-    ): AddressValue = AddressValue(Set(AbstractAddress.Absolute(provenance, space)))
-
-    def absolutes(provenances: Iterable[Provenance], space: Option[p.Type.Space]): AddressValue =
-      if (provenances.isEmpty) absolute(space = space)
-      else AddressValue(provenances.iterator.map(p => AbstractAddress.Absolute(Some(p), space)).toSet)
-
-    def arenaRoot(capture: String): AddressValue =
-      AddressValue(
-        Set(AbstractAddress.Absolute(Some(Provenance.ArenaRoot(capture)), Some(p.Type.Space.Global)))
-      )
-
-    def arenaRelative(captures: Iterable[String]): AddressValue = {
-      val arenas = Option.when(captures.nonEmpty)(captures.iterator.map(Some(_)).toSet).getOrElse(Set(None))
-      AddressValue(arenas.map(AbstractAddress.ArenaRelative(_)))
-    }
-
-    def unresolved(obligations: String*): AddressValue = AddressValue(obligations = obligations.toSet)
-  }
-
-  final class FactTable private[AddressRefinement] (private val entries: Map[Query[?], Any]) {
+  class FactTable private[AddressRefinement] (private val entries: Map[Query[?], Any]) {
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
     def get[A](token: Query[A]): Option[A] = entries.get(token).map(_.asInstanceOf[A])
 
     private[AddressRefinement] def rekeyed(terms: List[(p.Term, p.Term)], exprs: List[(p.Expr, p.Expr)]): FactTable = {
@@ -220,17 +200,17 @@ private[pass] object AddressRefinement {
   }
 
   @SuppressWarnings(Array("bonsai:test-only-member"))
-  final case class CoercionSite(target: Query[AddressValue], coercion: Coercion)
+  case class CoercionSite(target: Query[AddressValue], coercion: Coercion)
 
-  final case class Diagnostic(code: String, message: String, evidence: List[String] = Nil) {
+  case class Diagnostic(code: String, message: String, evidence: List[String] = Nil) {
     override def toString: String =
       if (evidence.isEmpty) s"$code: $message" else s"$code: $message\n${evidence.map("  " + _).mkString("\n")}"
   }
 
-  final case class MixedFact(token: Query[AddressValue], origins: Set[Provenance])
+  case class MixedFact(token: Query[AddressValue], origins: Set[Provenance])
 
   @SuppressWarnings(Array("bonsai:test-only-member"))
-  final case class Solution(
+  case class Solution(
       function: p.Function,
       model: AddressModel,
       facts: FactTable,
@@ -242,8 +222,8 @@ private[pass] object AddressRefinement {
       diagnostics: List[Diagnostic],
       mixed: List[MixedFact] = Nil
   ) {
-    def value(term: p.Term): AddressValue            = facts.get(Query.TermValue(term)).getOrElse(AddressValue())
-    def result(expr: p.Expr): AddressValue           = facts.get(Query.ExprResult(expr)).getOrElse(AddressValue())
+    def value(term: p.Term): AddressValue            = facts.get(Query.TermValue(term)).getOrElse(AddressValue.empty)
+    def result(expr: p.Expr): AddressValue           = facts.get(Query.ExprResult(expr)).getOrElse(AddressValue.empty)
     def provenancesOf(term: p.Term): Set[Provenance] = facts.get(Query.AddressOf(term)).getOrElse(Set.empty)
     def isLocal(term: p.Term): Boolean = provenancesOf(term).exists {
       case Provenance.Local(_, _) => true
@@ -252,10 +232,8 @@ private[pass] object AddressRefinement {
     def refinedSpace(name: p.Named): Option[p.Type.Space] =
       refinedSpaces.get(name.symbol).flatMap(spaces => Option.when(spaces.size == 1)(spaces.head))
 
-    def requireSolved: Solution = {
+    def requireSolved(): Unit =
       if (diagnostics.nonEmpty) throw IllegalArgumentException(diagnostics.mkString("\n"))
-      this
-    }
 
     /** Re-targets this solution at `to`, which must differ from `function` only in the address spaces of its pointer
       * types.
@@ -267,7 +245,7 @@ private[pass] object AddressRefinement {
     def respaced(to: p.Function): Option[Solution] = {
       lazy val exprs = function.collectAll[p.Expr]
       if (model != AddressModel.Physical || diagnostics.nonEmpty) None
-      else if (exprs.exists { case p.Expr.Invoke(_, _, _, _, _) => true; case _ => false }) None
+      else if (exprs.collectFirst { case p.Expr.Invoke(callee = name) => name }.nonEmpty) None
       else
         Some(
           copy(
@@ -282,16 +260,16 @@ private[pass] object AddressRefinement {
     }
   }
 
-  final case class Handoff(solutions: List[Solution])
+  case class Handoff(solutions: List[Solution])
 
   type Field = (p.Sym, String)
 
-  private[pass] def pointee(t: p.Type): p.Type = t match { case p.Type.Ptr(c, _) => c; case _ => t }
-  private[pass] def elem(t: p.Type): p.Type = t match {
+  def pointee(t: p.Type): p.Type = t match { case p.Type.Ptr(c, _) => c; case _ => t }
+  def elem(t: p.Type): p.Type = t match {
     case p.Type.Ptr(c, _) => c; case p.Type.Arr(c, _, _) => c; case _ => t
   }
 
-  private[pass] def fieldsAt(
+  def fieldsAt(
       rootTpe: p.Type,
       steps: List[p.PathStep],
       members: Map[p.Sym, List[p.Named]]
@@ -314,19 +292,19 @@ private[pass] object AddressRefinement {
       .reverse
   }
 
-  private[pass] def declaredNames(function: p.Function): Map[String, p.Named] = (
-    function.decl.flatParams.iterator.map(_.named) ++
-      function.collectAll[p.Stmt].iterator.collect { case p.Stmt.Var(name, _, _) => name }
+  def declaredNames(function: p.Function): Map[String, p.Named] = (
+    function.decl.flatParams.view.map(_.named) ++
+      function.collectAll[p.Stmt].view.collect { case p.Stmt.Var(name, _, _) => name }
   ).map(name => name.symbol -> name).toMap
 
-  private[pass] def retargetWrites(retarget: p.Term => p.Term)(stmt: p.Stmt): p.Stmt = stmt match {
-    case p.Stmt.Mut(target, expr) => p.Stmt.Mut(retarget(target).asInstanceOf[p.Term.Select], expr)
+  def retargetWrites(retarget: p.Term => p.Term)(stmt: p.Stmt): p.Stmt = stmt match {
+    case p.Stmt.Mut(target, expr) => p.Stmt.Mut(TypeOps.selection(retarget(target)), expr)
     case p.Stmt.Update(target, index, value) =>
-      p.Stmt.Update(retarget(target).asInstanceOf[p.Term.Select], index, value)
+      p.Stmt.Update(TypeOps.selection(retarget(target)), index, value)
     case other => other
   }
 
-  final case class LogicalAddressPlan(
+  case class LogicalAddressPlan(
       arenaStructs: Set[p.Sym],
       identityFields: Set[Field],
       fieldAliases: Map[p.Named, (Field, p.Term)],
@@ -334,34 +312,34 @@ private[pass] object AddressRefinement {
       directLocalPointerKeys: Set[String]
   )
 
-  private final case class StorageInfo(tpe: p.Type, region: StorageRegion)
-  private final case class Pending(
+  private case class StorageInfo(tpe: p.Type, region: StorageRegion)
+  private case class Pending(
       target: Query[AddressValue],
       slot: Option[(p.Named, List[p.PathStep])],
       expr: p.Expr
   )
-  private final case class SlotCopy(
+  private case class SlotCopy(
       target: p.Named,
       targetPrefix: List[p.PathStep],
       source: p.Named,
       sourcePrefix: List[p.PathStep],
       tpe: p.Type
   )
-  private final case class CallKey(function: String, boundary: List[(String, AddressValue)], model: AddressModel)
-  private final class InferenceContext(program: p.Program) {
-    val calls = scala.collection.mutable.Map.empty[CallKey, AddressValue]
-    val roots = scala.collection.mutable.Map.empty[(String, AddressModel), Solution]
+  private case class CallKey(function: String, boundary: List[(String, AddressValue)], model: AddressModel)
+  private class InferenceContext(program: p.Program) {
+    val calls = mutable.Map.empty[CallKey, AddressValue]
+    val roots = mutable.Map.empty[(String, AddressModel), Solution]
     val functionsByName: Map[p.Sym, List[p.Function]] =
-      (program.entry.iterator ++ program.functions.iterator).toList.groupMap(_.name)(identity)
-    val definitions: Map[p.Sym, p.StructDef] = program.defs.iterator.map(d => d.name -> d).toMap
+      (program.entry.view ++ program.functions.view).toList.groupMap(_.name)(identity)
+    val definitions: Map[p.Sym, p.StructDef] = program.defs.view.map(d => d.name -> d).toMap
     val members: Map[p.Sym, Map[String, p.Type]] =
       definitions.view.mapValues(_.members.map(m => m.symbol -> m.tpe).toMap).toMap
-    val baseByField: Map[String, p.Sym] = definitions.keysIterator.map { symbol =>
+    val baseByField: Map[String, p.Sym] = definitions.keys.view.map { symbol =>
       s"${p.Conventions.BaseFieldPrefix}_${symbol.fqcn}" -> symbol
     }.toMap
   }
 
-  final class Session private[AddressRefinement] (program: p.Program, model: AddressModel) {
+  class Session private[AddressRefinement] (program: p.Program, model: AddressModel) {
     private val context = InferenceContext(program)
 
     def solve(function: p.Function): Solution =
@@ -372,11 +350,6 @@ private[pass] object AddressRefinement {
   }
 
   def session(program: p.Program, model: AddressModel = AddressModel.Physical): Session = Session(program, model)
-
-  def isPtr(t: p.Type): Boolean = t match {
-    case p.Type.Ptr(_, _) => true
-    case _                => false
-  }
 
   def reassignedIn(function: p.Function): Set[String] =
     function.collectAll[p.Stmt].collect { case p.Stmt.Mut(p.Term.Select(name, Nil, _), _) => name.symbol }.toSet
@@ -397,21 +370,17 @@ private[pass] object AddressRefinement {
     case _                           => None
   }
 
-  private def staticPathKey(steps: List[p.PathStep]): Option[String] =
-    if (steps.exists(_.isInstanceOf[p.PathStep.IndexDyn])) None
-    else
-      Some(
-        steps
-          .map {
-            case p.PathStep.Field(name) => s"field:$name"
-            case p.PathStep.Deref       => "deref"
-            case p.PathStep.Index(idx)  => s"index:$idx"
-            case p.PathStep.IndexDyn(_) => throw IllegalStateException("dynamic step in static arena path")
-          }
-          .mkString("/")
-      )
+  private def staticPathKey(steps: List[p.PathStep]): Option[String] = {
+    val keys = steps.map {
+      case p.PathStep.Field(name) => Some(s"field:$name")
+      case p.PathStep.Deref       => Some("deref")
+      case p.PathStep.Index(idx)  => Some(s"index:$idx")
+      case p.PathStep.IndexDyn(_) => None
+    }
+    Option.when(keys.forall(_.nonEmpty))(keys.flatten.mkString("/"))
+  }
 
-  private[pass] def localReferenceKey(base: p.Term.Select, index: Option[p.Term]): Option[String] =
+  def localReferenceKey(base: p.Term.Select, index: Option[p.Term]): Option[String] =
     for {
       path <- staticPathKey(base.steps)
       idx  <- staticIndex(index)
@@ -421,12 +390,6 @@ private[pass] object AddressRefinement {
     case p.Type.Ptr(_, space)    => Some(space)
     case p.Type.Arr(_, _, space) => Some(space)
     case _                       => None
-  }
-
-  def withSpace(tpe: p.Type, space: p.Type.Space): p.Type = tpe match {
-    case p.Type.Ptr(component, _)       => p.Type.Ptr(component, space)
-    case p.Type.Arr(component, size, _) => p.Type.Arr(component, size, space)
-    case other                          => other
   }
 
   /** Whether `prefix` denotes an abstract storage prefix of `path`.
@@ -452,17 +415,13 @@ private[pass] object AddressRefinement {
   def logicalAddressPlan(program: p.Program, analysis: Solution): LogicalAddressPlan = {
     require(analysis.model == AddressModel.Logical, "logical address planning requires the logical model")
     val function = analysis.function
-    val members  = program.defs.iterator.map(d => d.name -> d.members).toMap
+    val members  = program.defs.view.map(d => d.name -> d.members).toMap
 
-    def isArray(tpe: p.Type): Boolean = tpe match {
-      case p.Type.Arr(_, _, _) => true
-      case _                   => false
-    }
     def referencedStructs(tpe: p.Type): Set[p.Sym] = tpe match {
-      case p.Type.Struct(symbol, args) => Set(symbol) ++ args.flatMap(referencedStructs)
+      case p.Type.Struct(symbol, args) => Set(symbol) ++ args.flatMap(referencedStructs(_))
       case p.Type.Ptr(component, _)    => referencedStructs(component)
       case p.Type.Arr(component, _, _) => referencedStructs(component)
-      case p.Type.Exec(_, args, rtn)   => args.flatMap(referencedStructs).toSet ++ referencedStructs(rtn)
+      case p.Type.Exec(_, args, rtn)   => args.flatMap(referencedStructs(_)).toSet ++ referencedStructs(rtn)
       case _                           => Set.empty
     }
     val arenaStructs = doUntilNotEq(captureRoot(function).map(_._2.name).toSet) { (_, seen) =>
@@ -471,14 +430,14 @@ private[pass] object AddressRefinement {
     val reassignedPointers = reassignedPointersIn(function)
     val localPointerKeys = function.collectAll[p.Stmt].foldLeft(Map.empty[p.Named, String]) {
       case (known, p.Stmt.Var(name, Some(p.Expr.RefTo(lhs = base: p.Term.Select, idx = index)), _))
-          if isPtr(name.tpe) && !reassignedPointers(name) && analysis.isLocal(base) =>
+          if name.tpe.isPtr && !reassignedPointers(name) && analysis.isLocal(base) =>
         localReferenceKey(base, index).fold(known)(key => known.updated(name, key))
       case (known, p.Stmt.Var(name, Some(p.Expr.Alias(p.Term.Select(root, Nil, _))), _))
-          if isPtr(name.tpe) && !reassignedPointers(name) && !reassignedPointers(root) && known.contains(root) =>
+          if name.tpe.isPtr && !reassignedPointers(name) && !reassignedPointers(root) && known.contains(root) =>
         known.updated(name, known(root))
       case (known, p.Stmt.Var(name, Some(p.Expr.Cast(source @ p.Term.Select(root, Nil, _), p.Type.Ptr(_, _))), _))
-          if isPtr(name.tpe) && !reassignedPointers(name) && !reassignedPointers(root) &&
-            (known.contains(root) || (isArray(root.tpe) && analysis.isLocal(source))) =>
+          if name.tpe.isPtr && !reassignedPointers(name) && !reassignedPointers(root) &&
+            (known.contains(root) || (root.tpe.isArr && analysis.isLocal(source))) =>
         known.updated(name, known.getOrElse(root, s"${root.symbol}:array"))
       case (known, _) => known
     }
@@ -544,7 +503,7 @@ private[pass] object AddressRefinement {
       case _ => Nil
     }
     def tally(fields: List[Field]): Map[Field, Int] = fields.groupMapReduce(identity)(_ => 1)(_ + _)
-    val totalUses                                   = tally(function.collectAll[p.Term].flatMap(traversedPointerFields))
+    val totalUses = tally(function.collectAll[p.Term].flatMap(traversedPointerFields(_)))
     val identityUses = tally(
       function.collectAll[p.Stmt].flatMap {
         case p.Stmt.Mut(target: p.Term.Select, p.Expr.Alias(rhs)) =>
@@ -553,8 +512,8 @@ private[pass] object AddressRefinement {
         case p.Stmt.Var(_, Some(p.Expr.Alias(source)), _) => directSelectedField(source).toList
         case _                                            => Nil
       } ::: function.collectAll[p.Expr].flatMap {
-        case p.Expr.IntrOp(p.Intr.LogicEq(x, y))  => List(x, y).flatMap(directSelectedField)
-        case p.Expr.IntrOp(p.Intr.LogicNeq(x, y)) => List(x, y).flatMap(directSelectedField)
+        case p.Expr.IntrOp(p.Intr.LogicEq(x, y))  => List(x, y).flatMap(directSelectedField(_))
+        case p.Expr.IntrOp(p.Intr.LogicNeq(x, y)) => List(x, y).flatMap(directSelectedField(_))
         case _                                    => Nil
       }
     )
@@ -581,6 +540,7 @@ private[pass] object AddressRefinement {
     }
     val unsupported = function
       .collectAll[p.Expr]
+      .view
       .flatMap {
         case p.Expr.IntrOp(p.Intr.LogicEq(x, y))  => List(x -> y, y -> x)
         case p.Expr.IntrOp(p.Intr.LogicNeq(x, y)) => List(x -> y, y -> x)
@@ -595,7 +555,7 @@ private[pass] object AddressRefinement {
 
   private def isAddressInt(t: p.Type): Boolean = t == p.Type.IntU64 || t == p.Type.IntS64
 
-  private def isCarrier(t: p.Type): Boolean = isPtr(t) || isAddressInt(t)
+  private def isCarrier(t: p.Type): Boolean = t.isPtr || isAddressInt(t)
 
   private def carrierResult(e: p.Expr): Boolean = isCarrier(e.tpe)
 
@@ -604,6 +564,7 @@ private[pass] object AddressRefinement {
   def solve(program: p.Program, function: p.Function, model: AddressModel = AddressModel.Physical): Solution =
     session(program, model).solve(function)
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def solve(
       program: p.Program,
       function: p.Function,
@@ -644,8 +605,8 @@ private[pass] object AddressRefinement {
     val terms        = function.collectAll[p.Term]
     val expressions  = function.collectAll[p.Expr]
     val declarations = declaredNames(function)
-    val localAggregates = statements.iterator.collect {
-      case p.Stmt.Var(n, _, _) if !isPtr(n.tpe) => n.symbol
+    val localAggregates = statements.view.collect {
+      case p.Stmt.Var(n, _, _) if !n.tpe.isPtr => n.symbol
     }.toSet
     val definitions = context.definitions
     val members     = context.members
@@ -698,7 +659,7 @@ private[pass] object AddressRefinement {
             val downcasts = inheritancePaths(to, from)
             fact.copy(alternatives = fact.alternatives.flatMap {
               case original @ AbstractAddress.Absolute(Some(Provenance.Local(symbol, path)), space) =>
-                val matching = downcasts.filter(path.endsWith)
+                val matching = downcasts.filter(path.endsWith(_))
                 if (matching.isEmpty) Set(original)
                 else
                   matching.map(candidate =>
@@ -714,7 +675,8 @@ private[pass] object AddressRefinement {
       case p.Type.Struct(symbol, _) if !seen(symbol) =>
         members
           .getOrElse(symbol, Map.empty)
-          .valuesIterator
+          .values
+          .view
           .map {
             case p.Type.Ptr(_, _) => 1
             case member =>
@@ -728,66 +690,65 @@ private[pass] object AddressRefinement {
         if (nested > 0) nested + 1 else 0
       case _ => 0
     }
-    val syntacticSlotDepth = terms.iterator
+    val syntacticSlotDepth = terms.view
       .collect { case p.Term.Select(_, steps, _) => steps.size }
       .maxOption
       .getOrElse(0)
     val declaredSlotDepth =
-      declarations.valuesIterator.map(_.tpe).toSet.iterator.map(pointerSlotDepth(_)).maxOption.getOrElse(0)
+      declarations.values.view.map(_.tpe).toSet.view.map(pointerSlotDepth(_)).maxOption.getOrElse(0)
     val maxSlotDepth             = math.max(syntacticSlotDepth, declaredSlotDepth)
-    val bound                    = (function.receiver.iterator ++ function.args.iterator).map(_.named).toList
+    val bound                    = (function.receiver.view ++ function.args.view).map(_.named).toList
     val logicalArenaAddressViews = LogicalArenaViewAbi.arenaAddressBindings(bound)
 
     def directSlot(root: p.Named, steps: List[p.PathStep], tpe: p.Type): Option[(Query.Slot, StorageInfo)] =
-      if (steps.isEmpty || !isPtr(tpe)) None
+      if (steps.isEmpty || !tpe.isPtr) None
       else if (capture.exists(_.symbol == root.symbol))
         Some(Query.Slot(root.symbol, steps) -> StorageInfo(tpe, StorageRegion.Arena))
       else if (localAggregates(root.symbol))
         Some(Query.Slot(root.symbol, steps)    -> StorageInfo(tpe, StorageRegion.Local))
       else Some(Query.Slot(root.symbol, steps) -> StorageInfo(tpe, StorageRegion.Undetermined))
 
-    val pending = statements.flatMap { stmt =>
-      stmt match {
-        case p.Stmt.Var(n, Some(expr), _) if isCarrier(n.tpe) =>
-          Some(Pending(Query.Binding(n.symbol), None, expr))
-        case p.Stmt.Mut(p.Term.Select(n, Nil, tpe), expr) if isCarrier(tpe) =>
-          Some(Pending(Query.Binding(n.symbol), None, expr))
-        case p.Stmt.Mut(p.Term.Select(root, steps, tpe), expr) =>
-          directSlot(root, steps, tpe).map { case (slot, _) =>
-            Pending(slot, Some(root -> steps), expr)
-          }
-        case _ => None
-      }
+    val pending = statements.flatMap {
+      case p.Stmt.Var(n, Some(expr), _) if isCarrier(n.tpe) =>
+        Some(Pending(Query.Binding(n.symbol), None, expr))
+      case p.Stmt.Mut(p.Term.Select(n, Nil, tpe), expr) if isCarrier(tpe) =>
+        Some(Pending(Query.Binding(n.symbol), None, expr))
+      case p.Stmt.Mut(p.Term.Select(root, steps, tpe), expr) =>
+        directSlot(root, steps, tpe).map { case (slot, _) =>
+          Pending(slot, Some(root -> steps), expr)
+        }
+      case _ =>
+        None
     }
 
-    val bindingInfo = declarations.valuesIterator.collect {
+    val bindingInfo = declarations.values.view.collect {
       case n if isCarrier(n.tpe) =>
         val domain =
           if (boundaryFacts.contains(n.symbol)) StorageRegion.Undetermined
           else if (capture.exists(_.symbol == n.symbol)) StorageRegion.Arena
-          else if (isPtr(n.tpe) && bound.exists(_.symbol == n.symbol)) StorageRegion.External
+          else if (n.tpe.isPtr && bound.exists(_.symbol == n.symbol)) StorageRegion.External
           else StorageRegion.Local
         Query.Binding(n.symbol) -> StorageInfo(n.tpe, domain)
     }.toMap
-    val slotInfo = statements.iterator.flatMap {
+    val slotInfo = statements.view.flatMap {
       case p.Stmt.Mut(p.Term.Select(root, steps, tpe), _) => directSlot(root, steps, tpe)
       case _                                              => None
     }.toMap
     val slotCopies = statements.flatMap {
-      case p.Stmt.Var(target, Some(p.Expr.Alias(p.Term.Select(source, prefix, _))), _) if !isPtr(target.tpe) =>
+      case p.Stmt.Var(target, Some(p.Expr.Alias(p.Term.Select(source, prefix, _))), _) if !target.tpe.isPtr =>
         Some(SlotCopy(target, Nil, source, prefix, target.tpe))
       case p.Stmt.Mut(
             p.Term.Select(target, targetPrefix, tpe),
             p.Expr.Alias(p.Term.Select(source, sourcePrefix, _))
-          ) if !isPtr(tpe) =>
+          ) if !tpe.isPtr =>
         Some(SlotCopy(target, targetPrefix, source, sourcePrefix, tpe))
       case _ => None
     }
     val storage: Map[Query[AddressValue], StorageInfo] =
-      (bindingInfo.iterator.map((token, info) => (token: Query[AddressValue]) -> info) ++
-        slotInfo.iterator.map((token, info) => (token: Query[AddressValue]) -> info)).toMap
+      (bindingInfo.view.map((token, info) => (token: Query[AddressValue]) -> info) ++
+        slotInfo.view.map((token, info) => (token: Query[AddressValue]) -> info)).toMap
 
-    val seeds = storage.iterator.map { case (token, info) =>
+    val seeds = storage.view.map { case (token, info) =>
       val fact = token match {
         case Query.Binding(symbol) if boundaryFacts.contains(symbol) => boundaryFacts(symbol)
         case Query.Binding(symbol) if capture.exists(_.symbol == symbol) =>
@@ -796,15 +757,13 @@ private[pass] object AddressRefinement {
           AddressValue.absolute(Some(Provenance.Parameter(symbol)), spaceOf(info.tpe))
         case Query.Slot(_, _) if info.region == StorageRegion.Arena =>
           AddressValue.arenaRelative(capture.map(_.symbol))
-        case _ => AddressValue()
+        case _ => AddressValue.empty
       }
       token -> fact
     }.toMap
 
-    def classifyProvenance(origins: Set[Provenance]): (Boolean, Boolean) = {
-      val arena = origins.exists { case Provenance.ArenaRoot(_) => true; case _ => false }
-      arena -> origins.exists { case Provenance.ArenaRoot(_) => false; case _ => true }
-    }
+    def classifyProvenance(origins: Set[Provenance]): (Boolean, Boolean) =
+      origins.exists(_.isArenaRoot) -> origins.exists(!_.isArenaRoot)
 
     def domainOf(
         token: Query[AddressValue],
@@ -814,10 +773,10 @@ private[pass] object AddressRefinement {
         token match {
           case Query.Slot(root, _) if localAggregates(root) => StorageRegion.Local
           case Query.Slot(root, _) =>
-            val origins        = state.getOrElse(Query.Binding(root), AddressValue()).provenances
+            val origins        = state.getOrElse(Query.Binding(root), AddressValue.empty).provenances
             val (arena, other) = classifyProvenance(origins)
             if (arena && !other) StorageRegion.Arena
-            else if (origins.exists { case Provenance.Local(_, _) => true; case _ => false } && !arena)
+            else if (!arena && origins.collectFirst { case Provenance.Local(symbol, _) => symbol }.nonEmpty)
               StorageRegion.Local
             else if (other && !arena) StorageRegion.External
             else StorageRegion.Undetermined
@@ -864,7 +823,7 @@ private[pass] object AddressRefinement {
     }
 
     def refineEncodings(state: Map[Query[AddressValue], AddressValue]): Map[Query[AddressValue], AddressValue] =
-      state.iterator.map { case (token, fact) => token -> select(token, fact, state) }.toMap
+      state.view.map { case (token, fact) => token -> select(token, fact, state) }.toMap
 
     def selectValue(fact: AddressValue): AddressValue = {
       val encoding =
@@ -882,7 +841,9 @@ private[pass] object AddressRefinement {
       if (arena && other)
         AddressValue.unresolved(s"$context has both arena and non-arena origins")
       else if (arena)
-        AddressValue.arenaRelative(base.provenances.collect { case Provenance.ArenaRoot(capture) => capture })
+        AddressValue.arenaRelative(base.provenances.collect { case Provenance.ArenaRoot(rootCapture) =>
+          rootCapture
+        })
       else if (other)
         AddressValue.absolutes(base.provenances, spaceOf(tpe))
       else
@@ -894,6 +855,7 @@ private[pass] object AddressRefinement {
         root: p.Named,
         steps: List[p.PathStep]
     ): Query.Slot = {
+      @tailrec
       def structOf(tpe: p.Type): Option[p.Sym] = tpe match {
         case p.Type.Struct(symbol, _)    => Some(symbol)
         case p.Type.Ptr(component, _)    => structOf(component)
@@ -901,7 +863,7 @@ private[pass] object AddressRefinement {
         case _                           => None
       }
       def member(tpe: p.Type, name: String): Option[p.Type] =
-        structOf(tpe).flatMap(members.get).flatMap(_.get(name))
+        structOf(tpe).flatMap(members.get(_)).flatMap(_.get(name))
       def advance(tpe: p.Type, step: p.PathStep): p.Type = step match {
         case CellPointer.Marker => tpe
         case p.PathStep.Field(name) =>
@@ -932,7 +894,7 @@ private[pass] object AddressRefinement {
               if baseName.startsWith(p.Conventions.BaseFieldPrefix) &&
                 (baseName == memberName ||
                   (member(current, memberName).nonEmpty &&
-                    baseByField.get(baseName).flatMap(members.get).forall(!_.contains(memberName)))) =>
+                    baseByField.get(baseName).flatMap(members.get(_)).forall(!_.contains(memberName)))) =>
             loop(current, next :: tail, result)
           case step :: tail => loop(advance(current, step), tail, step :: result)
           case Nil          => result.reverse
@@ -942,7 +904,7 @@ private[pass] object AddressRefinement {
       def evidencedBaseAlias(root: String, path: List[p.PathStep]): List[p.PathStep] =
         if (state.contains(Query.Slot(root, path))) path
         else {
-          val candidates = path.iterator.zipWithIndex
+          val candidates = path.view.zipWithIndex
             .flatMap { (step, index) =>
               step match {
                 case p.PathStep.Field(name) if name.startsWith(p.Conventions.BaseFieldPrefix) =>
@@ -956,13 +918,13 @@ private[pass] object AddressRefinement {
         }
 
       val locals = state
-        .getOrElse(Query.Binding(root.symbol), AddressValue())
+        .getOrElse(Query.Binding(root.symbol), AddressValue.empty)
         .provenances
         .collect { case Provenance.Local(symbol, path) => symbol -> path }
       if (locals.size == 1) {
         val (storage, prefix) = locals.head
         val suffix =
-          if (!declarations.get(storage).exists(n => isPtr(n.tpe)) && steps.headOption.contains(p.PathStep.Deref))
+          if (!declarations.get(storage).exists(n => n.tpe.isPtr) && steps.headOption.contains(p.PathStep.Deref))
             steps.tail
           else steps
         val path = declarations
@@ -980,7 +942,7 @@ private[pass] object AddressRefinement {
       cachedSlots match {
         case Some((cached, index)) if cached eq state => index
         case _ =>
-          val index = state.iterator
+          val index = state.view
             .collect { case (Query.Slot(root, path), fact) =>
               root -> (path -> fact)
             }
@@ -1013,7 +975,7 @@ private[pass] object AddressRefinement {
       val slot = canonicalSlot(state, root, steps)
       val matching = slotsByRoot(state)
         .getOrElse(slot.root, Nil)
-        .iterator
+        .view
         .collect {
           case (path, fact) if slotPrefix(path, slot.path) =>
             path.size -> fact.read
@@ -1022,12 +984,12 @@ private[pass] object AddressRefinement {
       matching
         .map(_._1)
         .maxOption
-        .map(depth => depth -> matching.iterator.collect { case (`depth`, fact) => fact }.reduce(_.join(_)))
+        .map(depth => depth -> matching.view.collect { case (`depth`, fact) => fact }.reduce(_.join(_)))
     }
 
     var materialisedState: Option[Map[Query[AddressValue], AddressValue]] = None
-    val materialisedTerms       = scala.collection.mutable.HashMap.empty[p.Term, AddressValue]
-    val materialisedExpressions = scala.collection.mutable.HashMap.empty[p.Expr, AddressValue]
+    val materialisedTerms                                                 = mutable.HashMap.empty[p.Term, AddressValue]
+    val materialisedExpressions                                           = mutable.HashMap.empty[p.Expr, AddressValue]
 
     def termFact(state: Map[Query[AddressValue], AddressValue], term: p.Term): AddressValue =
       if (materialisedState.exists(_ eq state))
@@ -1040,10 +1002,10 @@ private[pass] object AddressRefinement {
         AddressValue.absolute(Some(Provenance.StaticStorage), Some(p.Type.Space.Constant))
       case p.Term.IntU64Const(value) => if (value == 0) AddressValue.nullValue else AddressValue.empty
       case p.Term.IntS64Const(value) => if (value == 0) AddressValue.nullValue else AddressValue.empty
-      case p.Term.Defer(tpe) if isPtr(tpe) =>
+      case p.Term.Defer(tpe) if tpe.isPtr =>
         AddressValue.unresolved(s"deferred pointer ${tpe.repr}")
       case p.Term.Select(root, Nil, tpe) if isCarrier(tpe) => read(state, tokenOf(root))
-      case p.Term.Select(root, steps, tpe) if isPtr(tpe) =>
+      case p.Term.Select(root, steps, tpe) if tpe.isPtr =>
         val slot = canonicalSlot(state, root, steps)
         slotFact(state, root, steps) match {
           case Some((depth, fact)) if depth == slot.path.size => fact
@@ -1051,7 +1013,7 @@ private[pass] object AddressRefinement {
           case None if localAggregates(slot.root) =>
             val known = slotsByRoot(state)
               .getOrElse(slot.root, Nil)
-              .iterator
+              .view
               .map { case (path, _) => Query.Slot(slot.root, path).label }
               .toList
               .sorted
@@ -1061,8 +1023,8 @@ private[pass] object AddressRefinement {
             )
           case None => pointerFromMemory(read(state, tokenOf(root)), tpe, s"pointer field ${slot.label}")
         }
-      case _ if isPtr(term.tpe) => AddressValue.unresolved(s"unsupported pointer term ${term.repr}")
-      case _                    => AddressValue()
+      case _ if term.tpe.isPtr => AddressValue.unresolved(s"unsupported pointer term ${term.repr}")
+      case _                   => AddressValue.empty
     }
 
     def addressFact(
@@ -1075,13 +1037,13 @@ private[pass] object AddressRefinement {
       term match {
         // Pointer arithmetic on a pointer-valued field follows the stored pointer. Only a RefTo whose component is
         // the pointer itself materialises the address of the field's storage.
-        case selected: p.Term.Select if selected.steps.nonEmpty && isPtr(selected.tpe) && !pointsToBinding =>
+        case selected: p.Term.Select if selected.steps.nonEmpty && selected.tpe.isPtr && !pointsToBinding =>
           termFact(state, selected).copy(references = Set.empty)
-        case p.Term.Select(root, Nil, tpe) if isPtr(tpe) && pointsToBinding =>
+        case p.Term.Select(root, Nil, tpe) if tpe.isPtr && pointsToBinding =>
           AddressValue
             .absolute(Some(Provenance.Local(root.symbol)), Some(space))
             .copy(references = Set(tokenOf(root)))
-        case p.Term.Select(root, Nil, tpe) if isPtr(tpe) =>
+        case p.Term.Select(root, Nil, tpe) if tpe.isPtr =>
           state.get(Query.Binding(root.symbol)) match {
             case Some(fact) => fact.copy(references = Set.empty)
             case None =>
@@ -1090,7 +1052,7 @@ private[pass] object AddressRefinement {
         case p.Term.Select(root, steps, _) =>
           slotFact(state, root, steps).fold {
             // an address beyond a stored pointer lies in that pointer's storage, known once its slot is
-            val crossesStoredPointer = !isPtr(root.tpe) && steps
+            val crossesStoredPointer = !root.tpe.isPtr && steps
               .dropRight(1)
               .scanLeft(root.tpe) {
                 case (current, CellPointer.Marker) => current
@@ -1099,9 +1061,9 @@ private[pass] object AddressRefinement {
                 case (p.Type.Arr(component, _, _), p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => component
                 case _                                                                           => p.Type.Nothing
               }
-              .exists(isPtr)
-            if (crossesStoredPointer) AddressValue()
-            else if (localAggregates(root.symbol) || !isPtr(root.tpe))
+              .exists(_.isPtr)
+            if (crossesStoredPointer) AddressValue.empty
+            else if (localAggregates(root.symbol) || !root.tpe.isPtr)
               AddressValue.absolute(
                 Some(Provenance.Local(root.symbol, steps)),
                 Some(
@@ -1124,7 +1086,7 @@ private[pass] object AddressRefinement {
                 AddressValue.unresolved(s"address through ${root.symbol} has mixed memory origins")
               else if (arena)
                 AddressValue.arenaRelative(
-                  base.provenances.collect { case Provenance.ArenaRoot(capture) => capture }
+                  base.provenances.collect { case Provenance.ArenaRoot(rootCapture) => rootCapture }
                 )
               else if (nonArena)
                 base.mapAbsolute { (provenance, addressSpace) =>
@@ -1171,7 +1133,7 @@ private[pass] object AddressRefinement {
         addressFact(
           state,
           term,
-          index.isEmpty && isPtr(term.tpe) && comp == term.tpe,
+          index.isEmpty && term.tpe.isPtr && comp == term.tpe,
           materialisesStorageAddress = true,
           space
         )
@@ -1180,10 +1142,10 @@ private[pass] object AddressRefinement {
       case p.Expr.Index(p.Term.Select(root, _, _), _, comp)
           if isAddressInt(comp) && logicalArenaAddressViews(root.symbol) =>
         AddressValue.arenaRelative(Set(root.symbol))
-      case p.Expr.Index(base, _, comp) if isPtr(comp) =>
+      case p.Expr.Index(base, _, comp) if comp.isPtr =>
         val fact = termFact(state, base)
         if (fact.references.nonEmpty)
-          fact.references.iterator.map(read(state, _)).foldLeft(AddressValue())(_.join(_))
+          fact.references.view.map(read(state, _)).foldLeft(AddressValue.empty)(_.join(_))
         else pointerFromMemory(fact, comp, s"pointer load from ${base.repr}")
       case p.Expr.IntrOp(p.Intr.Add(x, y, _)) if carrierResult(expr) =>
         val left  = termFact(state, x)
@@ -1220,11 +1182,11 @@ private[pass] object AddressRefinement {
           case Some(target) =>
             val formals     = target.receiver.toList.map(_.named) ::: target.args.map(_.named)
             val actualFacts = actuals.map(term => selectValue(termFact(state, term)))
-            val inherited = (target.moduleCaptures.iterator ++ target.termCaptures.iterator)
+            val inherited = (target.moduleCaptures.view ++ target.termCaptures.view)
               .map(_.named)
               .flatMap(formal => state.get(Query.Binding(formal.symbol)).map(formal.symbol -> _))
               .toMap
-            val overrides = inherited ++ formals.iterator.map(_.symbol).zip(actualFacts).toMap
+            val overrides = inherited ++ formals.view.map(_.symbol).zip(actualFacts).toMap
             val key       = CallKey(target.signatureKey, overrides.toList.sortBy(_._1), model)
             context.calls.getOrElseUpdate(
               key,
@@ -1233,9 +1195,9 @@ private[pass] object AddressRefinement {
         }
       case p.Expr.SpecOp(p.Spec.RemoteAlloc(_, _)) =>
         AddressValue.absolute(Some(Provenance.Allocation), Some(p.Type.Space.Global))
-      case _ if isAddressInt(expr.tpe) => AddressValue()
+      case _ if isAddressInt(expr.tpe) => AddressValue.empty
       case _ if carrierResult(expr)    => AddressValue.unresolved(s"unsupported pointer result ${expr.repr}")
-      case _                           => AddressValue()
+      case _                           => AddressValue.empty
     }
 
     def isScalarConstant(term: p.Term): Boolean = term match {
@@ -1250,7 +1212,7 @@ private[pass] object AddressRefinement {
           case p.Type.Struct(symbol, _) =>
             members.getOrElse(symbol, Map.empty).toList.flatMap { case (name, memberType) =>
               val path = prefix :+ p.PathStep.Field(name)
-              if (isPtr(memberType)) (path -> memberType) :: Nil
+              if (memberType.isPtr) (path -> memberType) :: Nil
               else pointerSlots(memberType, path, remaining - 1)
             }
           case p.Type.Arr(component, size, _) =>
@@ -1263,7 +1225,7 @@ private[pass] object AddressRefinement {
       case p.Type.Ptr(_, _)            => true
       case p.Type.Arr(component, _, _) => bearsPointers(component, seen)
       case p.Type.Struct(symbol, _) if !seen(symbol) =>
-        members.getOrElse(symbol, Map.empty).valuesIterator.exists(bearsPointers(_, seen + symbol))
+        members.getOrElse(symbol, Map.empty).values.exists(bearsPointers(_, seen + symbol))
       case _ => false
     }
 
@@ -1281,8 +1243,8 @@ private[pass] object AddressRefinement {
       if (localAggregates(source.root)) Nil
       else
         pointerSlots(tpe, Nil, maxSlotDepth - target.path.size).collect {
-          case (path, slotType @ p.Type.Ptr(pointee, _))
-              if (model == AddressModel.Logical || bearsPointers(pointee)) &&
+          case (path, slotType @ p.Type.Ptr(pointeeType, _))
+              if (model == AddressModel.Logical || bearsPointers(pointeeType)) &&
                 !known(Query.Slot(target.root, target.path ++ path)) =>
             Query.Slot(target.root, target.path ++ path) ->
               termFact(state, p.Term.Select(sourceRoot, sourcePrefix ++ path, slotType))
@@ -1310,12 +1272,12 @@ private[pass] object AddressRefinement {
       val assigned = pending.foldLeft(current) { (facts, assignment) =>
         val target = targetOf(assignment, current)
         // Missing-evidence messages describe the current approximation, not lattice facts. Carrying them through
-        // closure makes a resolved pointer graph alternate between "not known yet" and its eventual origin.
+        // closure makes a resolved pointer graph alternate between missing evidence and a known origin.
         // Re-evaluate those obligations against the closed refinement below instead.
         val source = exprFact(current, assignment.expr).copy(obligations = Set.empty)
         facts.updated(
           target,
-          facts.getOrElse(target, AddressValue()).join(source)
+          facts.getOrElse(target, AddressValue.empty).join(source)
         )
       }
       val nextRaw = slotCopies.foldLeft(assigned) { (facts, copy) =>
@@ -1324,7 +1286,7 @@ private[pass] object AddressRefinement {
         val sourceDepth = source.path.size
         val copied = slotsByRoot(current)
           .getOrElse(source.root, Nil)
-          .iterator
+          .view
           .collect {
             case (path, fact) if slotPrefix(source.path, path) =>
               Query.Slot(target.root, target.path ++ path.drop(sourceDepth)) -> fact.copy(obligations = Set.empty)
@@ -1335,13 +1297,13 @@ private[pass] object AddressRefinement {
           loadedSlots(current, copy.source, copy.sourcePrefix, source, target, copy.tpe, copied.map(_._1).toSet)
             .map((slot, fact) => slot -> fact.copy(obligations = Set.empty))
         (copied ++ loaded).foldLeft(facts) { case (acc, (slot, fact)) =>
-          acc.updated(slot, acc.getOrElse(slot, AddressValue()).join(fact))
+          acc.updated(slot, acc.getOrElse(slot, AddressValue.empty).join(fact))
         }
       }
       val next = refineEncodings(nextRaw)
       if (next == current) next -> Map.empty
       else if (remaining == 0)
-        next -> (next.keySet ++ current.keySet).iterator
+        next -> (next.keySet ++ current.keySet).view
           .filter(token => next.get(token) != current.get(token))
           .map(token => token.label -> s"before=${current.get(token)}; after=${next.get(token)}")
           .toMap
@@ -1351,7 +1313,7 @@ private[pass] object AddressRefinement {
     materialisedState = Some(solved)
 
     def coercion(target: Query[AddressValue], source: AddressValue): Either[Diagnostic, Coercion] = {
-      val targetFact = solved.getOrElse(target, AddressValue())
+      val targetFact = solved.getOrElse(target, AddressValue.empty)
       val sourceRep  = source.encoding.orElse(source.encodings.headOption)
       (targetFact.encoding, sourceRep) match {
         case (_, None) if source.includesNull                        => Right(Coercion.Preserve)
@@ -1381,8 +1343,8 @@ private[pass] object AddressRefinement {
     val coercions             = assignmentResults.collect { case (target, Right(c)) => CoercionSite(target, c) }
     val conversionDiagnostics = assignmentResults.collect { case (_, Left(diagnostic)) => diagnostic }
 
-    val aggregateParameterSeeds = bound.iterator
-      .filterNot(n => isPtr(n.tpe))
+    val aggregateParameterSeeds = bound.view
+      .filterNot(n => n.tpe.isPtr)
       .flatMap { root =>
         pointerSlots(root.tpe, Nil, maxSlotDepth).map { case (path, tpe) =>
           (Query.Slot(root.symbol, path): Query[AddressValue]) ->
@@ -1393,7 +1355,7 @@ private[pass] object AddressRefinement {
 
     def storedFact(target: Query[AddressValue], source: AddressValue): AddressValue = {
       val encoding = solved.get(target).flatMap(_.encoding).orElse(selectValue(source).encoding)
-      encoding.fold(source)(source.inEncoding)
+      encoding.fold(source)(source.inEncoding(_))
     }
 
     def mergeFacts(left: AddressValue, right: AddressValue): AddressValue =
@@ -1436,7 +1398,7 @@ private[pass] object AddressRefinement {
       val targetDepth = target.path.size
       val copied = slotsByRoot(state)
         .getOrElse(source.root, Nil)
-        .iterator
+        .view
         .collect {
           case (path, fact)
               if slotPrefix(source.path, path) &&
@@ -1480,12 +1442,12 @@ private[pass] object AddressRefinement {
       unresolvedFact(term.repr, selectValue(termFact(state, term)), context)
 
     def pointerOperand(term: p.Term): Option[p.Term] = term match {
-      case pointer if isPtr(pointer.tpe)                => Some(pointer)
-      case p.Term.Select(root, _, _) if isPtr(root.tpe) => Some(p.Term.Select(root, Nil, root.tpe))
-      case _                                            => None
+      case pointer if pointer.tpe.isPtr                => Some(pointer)
+      case p.Term.Select(root, _, _) if root.tpe.isPtr => Some(p.Term.Select(root, Nil, root.tpe))
+      case _                                           => None
     }
 
-    def pointee(tpe: p.Type): p.Type = tpe match {
+    def pointeeType(tpe: p.Type): p.Type = tpe match {
       case p.Type.Ptr(component, _)    => component
       case p.Type.Arr(component, _, _) => component
       case other                       => other
@@ -1493,11 +1455,11 @@ private[pass] object AddressRefinement {
     def stepType(current: p.Type, step: p.PathStep): p.Type = step match {
       case CellPointer.Marker => current
       case p.PathStep.Field(name) =>
-        pointee(current) match {
+        pointeeType(current) match {
           case p.Type.Struct(symbol, _) => members.get(symbol).flatMap(_.get(name)).getOrElse(p.Type.Nothing)
           case _                        => p.Type.Nothing
         }
-      case p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_) => pointee(current)
+      case p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_) => pointeeType(current)
     }
 
     def traversedPointers(term: p.Term.Select): List[p.Term] = {
@@ -1508,7 +1470,7 @@ private[pass] object AddressRefinement {
             val nextPrefixRev = step :: prefixRev
             val nextType      = stepType(current, step)
             val next =
-              if (isPtr(nextType) && index < depth - 1)
+              if (nextType.isPtr && index < depth - 1)
                 p.Term.Select(term.root, nextPrefixRev.reverse, nextType) :: found
               else found
             (nextType, nextPrefixRev, next)
@@ -1519,7 +1481,7 @@ private[pass] object AddressRefinement {
     def diagnosticsIn(stmt: p.Stmt, state: FlowState): List[Diagnostic] = {
       val terms = stmt.collectAll[p.Term].flatMap {
         case term @ p.Term.Select(root, steps, _) if steps.nonEmpty =>
-          val rootUse = Option.when(isPtr(root.tpe))(p.Term.Select(root, Nil, root.tpe))
+          val rootUse = Option.when(root.tpe.isPtr)(p.Term.Select(root, Nil, root.tpe))
           (rootUse.toList ++ traversedPointers(term))
             .flatMap(pointer => unresolvedUse(state, pointer, s"stepped select ${term.repr}"))
         case _ => None
@@ -1539,7 +1501,7 @@ private[pass] object AddressRefinement {
             if isAddressInt(tpe) && isScalarConstant(value) &&
               state
                 .get(Query.Binding(name.symbol))
-                .exists(_.provenances.exists { case Provenance.ArenaRoot(_) => true; case _ => false }) =>
+                .exists(_.provenances.exists(_.isArenaRoot)) =>
           List(
             Diagnostic(
               "incompatible-address-encoding",
@@ -1547,13 +1509,14 @@ private[pass] object AddressRefinement {
             )
           )
         case p.Stmt.Update(lhs, _, _) => pointerOperand(lhs).flatMap(unresolvedUse(state, _, "update")).toList
-        case p.Stmt.Return(value) if isPtr(function.rtn) =>
+        case p.Stmt.Return(value) if function.rtn.isPtr =>
           unresolvedFact(value.repr, selectValue(exprFact(state, value)), "exported return").toList
         case _ => Nil
       }
       terms ::: expressions ::: direct
     }
 
+    @tailrec
     def transfer(stmt: p.Stmt, state: FlowState): (FlowState, Summary) = stmt match {
       case update: p.Stmt.Update if indexedAssignment(update).isDefined =>
         transfer(indexedAssignment(update).get, state)
@@ -1561,22 +1524,22 @@ private[pass] object AddressRefinement {
         val target = Query.Binding(name.symbol)
         val value  = storedFact(target, selectValue(exprFact(state, expr)))
         rememberSlots(state, state.updated(target, value), Nil) -> Option
-          .when(isPtr(name.tpe))(name.symbol -> value)
+          .when(name.tpe.isPtr)(name.symbol -> value)
           .toMap
       case p.Stmt.Mut(p.Term.Select(name, Nil, tpe), expr) if isCarrier(tpe) =>
         val target = Query.Binding(name.symbol)
         val value  = storedFact(target, selectValue(exprFact(state, expr)))
-        rememberSlots(state, state.updated(target, value), Nil) -> Option.when(isPtr(tpe))(name.symbol -> value).toMap
-      case p.Stmt.Mut(p.Term.Select(root, steps, tpe), expr) if steps.nonEmpty && isPtr(tpe) =>
+        rememberSlots(state, state.updated(target, value), Nil) -> Option.when(tpe.isPtr)(name.symbol -> value).toMap
+      case p.Stmt.Mut(p.Term.Select(root, steps, tpe), expr) if steps.nonEmpty && tpe.isPtr =>
         val target = canonicalSlot(state, root, steps)
         val value  = storedFact(target, selectValue(exprFact(state, expr)))
         rememberSlots(state, state.updated(target, value), List(target -> value)) -> Map.empty
-      case p.Stmt.Var(target, Some(p.Expr.Alias(p.Term.Select(source, prefix, _))), _) if !isPtr(target.tpe) =>
+      case p.Stmt.Var(target, Some(p.Expr.Alias(p.Term.Select(source, prefix, _))), _) if !target.tpe.isPtr =>
         copySlots(state, target, Nil, source, prefix, target.tpe) -> Map.empty
       case p.Stmt.Mut(
             p.Term.Select(target, targetPrefix, tpe),
             p.Expr.Alias(p.Term.Select(source, sourcePrefix, _))
-          ) if !isPtr(tpe) =>
+          ) if !tpe.isPtr =>
         copySlots(state, target, targetPrefix, source, sourcePrefix, tpe) -> Map.empty
       case _ => state -> Map.empty
     }
@@ -1637,7 +1600,7 @@ private[pass] object AddressRefinement {
       loop(entry, Map.empty, Nil, limit)
     }
 
-    val flowSeeds = seeds.iterator.map { case (token, fact) =>
+    val flowSeeds = seeds.view.map { case (token, fact) =>
       // StructuredExit payload slots are a tagged union: they are only read after the matching tag is written.
       val pendingExceptionPayload = token match {
         case Query.Binding(symbol) => symbol.startsWith(StructuredExit.ExceptionSlotPrefix)
@@ -1653,10 +1616,10 @@ private[pass] object AddressRefinement {
     }.toMap
     val flowInitial                                      = refineEncodings(flowSeeds ++ aggregateParameterSeeds)
     val (_, flowSummary, flowConverged, flowDiagnostics) = analyse(function.body, flowInitial)
-    val refinedSpaces = flowSummary.iterator.collect {
+    val refinedSpaces = flowSummary.view.collect {
       case (symbol, fact) if fact.spaces.nonEmpty => symbol -> fact.spaces
     }.toMap
-    val carrierDiagnostics = solved.iterator.collect {
+    val carrierDiagnostics = solved.view.collect {
       case (token, fact)
           if storage.get(token).exists(info => isAddressInt(info.tpe)) &&
             fact.encodings.contains(Encoding.Absolute) &&
@@ -1669,7 +1632,7 @@ private[pass] object AddressRefinement {
     val mixedFacts =
       if (model != AddressModel.Logical) Nil
       else
-        solved.iterator
+        solved.view
           .collect {
             case (token, fact)
                 if fact.hasNonArenaAbsolute &&
@@ -1713,34 +1676,34 @@ private[pass] object AddressRefinement {
       convergenceDiagnostics ++ conversionDiagnostics ++ carrierDiagnostics ++ logicalDiagnostics ++
         flowDiagnostics
     ).distinct
-    val valueEntries = terms.iterator.map { term =>
+    val valueEntries = terms.view.map { term =>
       (Query.TermValue(term): Query[?]) -> selectValue(termFact(solved, term))
     }
-    val producerEntries = expressions.iterator.map { expr =>
+    val producerEntries = expressions.view.map { expr =>
       (Query.ExprResult(expr): Query[?]) -> selectValue(exprFact(solved, expr))
     }
-    val addressEntries = terms.iterator.map { term =>
+    val addressEntries = terms.view.map { term =>
       val origins = term match {
         case p.Term.Select(root, steps, _) if localAggregates(root.symbol) =>
           Set[Provenance](Provenance.Local(root.symbol, steps))
         case p.Term.Select(root, _, _) =>
-          solved.getOrElse(Query.Binding(root.symbol), AddressValue()).provenances
+          solved.getOrElse(Query.Binding(root.symbol), AddressValue.empty).provenances
         case _ => Set.empty[Provenance]
       }
       (Query.AddressOf(term): Query[?]) -> origins
     }
     val entries: Map[Query[?], Any] = (
-      solved.iterator.map { case (token, fact) => (token: Query[?]) -> fact } ++
+      solved.view.map { case (token, fact) => (token: Query[?]) -> fact } ++
         valueEntries ++ producerEntries ++ addressEntries
     ).toMap
-    val bindings = solved.iterator.collect { case (Query.Binding(symbol), fact) => symbol -> fact }.toMap
-    val slots    = solved.iterator.collect { case (slot: Query.Slot, fact) => slot -> fact }.toMap
+    val bindings = solved.view.collect { case (Query.Binding(symbol), fact) => symbol -> fact }.toMap
+    val slots    = solved.view.collect { case (slot: Query.Slot, fact) => slot -> fact }.toMap
     val returned = statements
       .collect { case stmt: p.Stmt.Return => stmt }
-      .iterator
+      .view
       .map(stmt => selectValue(exprFact(solved, stmt.value)))
       .reduceOption(_.join(_))
-      .fold(AddressValue())(selectValue)
+      .fold(AddressValue.empty)(selectValue(_))
     Solution(
       function,
       model,

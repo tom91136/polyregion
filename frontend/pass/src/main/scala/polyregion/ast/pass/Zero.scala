@@ -2,7 +2,7 @@ package polyregion.ast.pass
 
 import polyregion.ast.PolyAST as p
 
-private[pass] object Zero {
+private object Zero {
 
   def term(tpe: p.Type): Option[p.Term] = tpe match {
     case p.Type.Float16          => Some(p.Term.Float16Const(0f))
@@ -21,18 +21,6 @@ private[pass] object Zero {
     case _                       => None
   }
 
-  def one(tpe: p.Type): Option[p.Term] = tpe match {
-    case p.Type.IntU8  => Some(p.Term.IntU8Const(1))
-    case p.Type.IntU16 => Some(p.Term.IntU16Const(1))
-    case p.Type.IntU32 => Some(p.Term.IntU32Const(1))
-    case p.Type.IntU64 => Some(p.Term.IntU64Const(1L))
-    case p.Type.IntS8  => Some(p.Term.IntS8Const(1))
-    case p.Type.IntS16 => Some(p.Term.IntS16Const(1))
-    case p.Type.IntS32 => Some(p.Term.IntS32Const(1))
-    case p.Type.IntS64 => Some(p.Term.IntS64Const(1L))
-    case _             => None
-  }
-
   def members(defs: Map[p.Sym, p.StructDef], tpe: p.Type): Option[List[(String, p.Type)]] = tpe match {
     case p.Type.Struct(name, args) =>
       defs.get(name).filter(d => !d.isUnion && d.tpeVars.size == args.size).map { d =>
@@ -42,7 +30,7 @@ private[pass] object Zero {
     case _ => None
   }
 
-  def into(defs: Map[p.Sym, p.StructDef], target: p.Term.Select): Option[List[p.Stmt]] =
+  private def into(defs: Map[p.Sym, p.StructDef], target: p.Term.Select): Option[List[p.Stmt]] =
     term(target.tpe) match {
       case Some(zero) => Some(List(p.Stmt.Mut(target, p.Expr.Alias(zero))))
       case None =>

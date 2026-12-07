@@ -21,11 +21,14 @@ object StreamChain {
       stored: Map[String, JCTree.JCExpression]
   )
 
-  private final class Recorder {
-    val lambdas                           = mutable.Map.empty[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])]
-    val stored                            = mutable.Map.empty[String, JCTree.JCExpression]
+  private class Recorder {
+    val lambdas = mutable.Map.empty[String, (JSymbol.MethodSymbol, List[JCTree.JCExpression])]
+    val stored  = mutable.Map.empty[String, JCTree.JCExpression]
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     var source: List[JCTree.JCExpression] = Nil
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     var neutral: Option[JCTree.JCExpression] = None
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     var context: Option[JCTree.JCExpression] = None
   }
 
@@ -95,7 +98,7 @@ object StreamChain {
     tpe.tsym.flatName.toString == "java.io.Serializable" ||
       (tpe.tsym match {
         case cls: JSymbol.ClassSymbol =>
-          cls.getInterfaces.asScala.exists(i => serializable(i.asInstanceOf[JType]))
+          cls.getInterfaces.asScala.exists(serializable(_))
         case _ => false
       })
 
@@ -104,16 +107,11 @@ object StreamChain {
       JdkKinds.get(name).map(Via.Jdk -> _).orElse(ParKinds.get(name).map(Via.Par -> _))
     }
 
-  private def symbolOf(impl: JSymbol.MethodSymbol): String = impl.owner match {
-    case cls: JSymbol.ClassSymbol => s"${JavaTyper.structName(cls)}.${impl.name}"
-    case _                        => impl.name.toString
-  }
-
   private def lam(tree: JCTree.JCExpression)(using recorder: Recorder): Result[Lam] =
     LaunchSites.lambdaOf(tree) match {
       case Some((call: JCTree.JCMethodInvocation, impl)) =>
         if (impl.isStatic) {
-          val symbol = symbolOf(impl)
+          val symbol = JavaTyper.methodName(impl)
           val args   = call.args.asScala.toList
           recorder.lambdas(symbol) = (impl, args)
           Right(Lam(symbol, s"$symbol:${impl.`type`}", args.size, impl.`type`.getParameterTypes.size))
@@ -201,7 +199,7 @@ object StreamChain {
 
   def decode(root: JCTree.JCMethodInvocation): Option[Decoded] =
     methodOf(root).flatMap { m =>
-      val rec        = new Recorder
+      val rec        = Recorder()
       given Recorder = rec
       val owner      = ownerOf(m)
       val name       = m.name.toString

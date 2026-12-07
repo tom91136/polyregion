@@ -5,6 +5,8 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, Semaphore, TimeUnit}
 
+import scala.annotation.tailrec
+
 class QueueHookSuite extends munit.FunSuite {
 
   private def waitFor(latch: CountDownLatch, what: String): Unit =
@@ -48,7 +50,7 @@ class QueueHookSuite extends munit.FunSuite {
     t.getState
   }
 
-  private def direct(bytes: Int): ByteBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
+  private def direct(): ByteBuffer = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder)
 
   private case class Row(label: String, device: Option[DeviceInfo])
 
@@ -95,7 +97,7 @@ class QueueHookSuite extends munit.FunSuite {
   rows.foreach { row =>
     test(s"[${row.label}] release waits for an acquire parked between lookup and pending increment") {
       withContext(row) { ctx =>
-        val buffer = direct(64)
+        val buffer = direct()
         register(ctx, buffer)
         val stop      = Stop()
         val completed = CountDownLatch(1)
@@ -130,7 +132,7 @@ class QueueHookSuite extends munit.FunSuite {
 
     test(s"[${row.label}] concurrent releases of one buffer free it once") {
       withContext(row) { ctx =>
-        val buffer = direct(64)
+        val buffer = direct()
         register(ctx, buffer)
         val before   = ctx.queue.stats().releases
         val stop     = Stop()
@@ -164,8 +166,8 @@ class QueueHookSuite extends munit.FunSuite {
 
     test(s"[${row.label}] allocating for a new buffer cannot deadlock with a copy that settles inline") {
       withContext(row) { ctx =>
-        val settling = direct(64)
-        val fresh    = direct(64)
+        val settling = direct()
+        val fresh    = direct()
         register(ctx, settling)
         val nativeLock = Semaphore(1)
         val holding    = CountDownLatch(1)
@@ -200,7 +202,7 @@ class QueueHookSuite extends munit.FunSuite {
   rows.filter(_.label == "host").foreach { row =>
     test(s"[${row.label}] completions run in the order the copies settled, not the order they were issued") {
       withContext(row) { ctx =>
-        val first, second = direct(64)
+        val first, second = direct()
         register(ctx, first)
         register(ctx, second)
         val stop  = Stop()
@@ -232,11 +234,11 @@ class QueueHookSuite extends munit.FunSuite {
 
   private val copyPaths = List(true, false)
 
-  private def gcClears(ref: WeakReference[ByteBuffer]): Boolean =
-    Iterator.range(0, 40).exists { _ =>
+  @tailrec private def gcClears(ref: WeakReference[ByteBuffer], attempts: Int = 40): Boolean =
+    attempts > 0 && {
       System.gc()
       Thread.sleep(25)
-      Option(ref.get).isEmpty
+      Option(ref.get).isEmpty || gcClears(ref, attempts - 1)
     }
 
   rows.foreach { row =>
@@ -254,7 +256,7 @@ class QueueHookSuite extends munit.FunSuite {
             stop.hold()
           }
           val caller = thread("caller") {
-            val buffer = direct(64)
+            val buffer = direct()
             ref.set(WeakReference(buffer))
             val cb: Completion = _ => settled.countDown()
             if (internal) ctx.copyToDeviceDirect(buffer, device, 64, cb) else ctx.copyToDevice(buffer, device, 64, cb)

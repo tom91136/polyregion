@@ -1,7 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class DeadFunctionEliminationSuite extends munit.FunSuite {
@@ -16,11 +15,10 @@ class DeadFunctionEliminationSuite extends munit.FunSuite {
       visibility = p.Function.Visibility.Internal
     )
 
-  private def exported(name: String, body: List[p.Stmt] = Nil) =
+  private def exported(name: String, body: List[p.Stmt]) =
     fn(
       name,
-      body = body ++ List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))),
-      visibility = p.Function.Visibility.Exported
+      body = body ++ List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
     )
 
   private def kept(fns: List[p.Function]): Set[String] =
@@ -64,7 +62,7 @@ class DeadFunctionEliminationSuite extends munit.FunSuite {
   test("every overload of a reached name survives") {
     val all = List(
       exported("a", List(callTo("shared"))),
-      internal("shared").modifyDecl(_.copy(args = List(arg("x", p.Type.IntS32)))),
+      internal("shared").modifyDecl(_.copy(args = List(arg("x")))),
       internal("shared").modifyDecl(_.copy(args = List(arg("x", p.Type.Float32)))),
       internal("orphan")
     )

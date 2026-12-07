@@ -5,13 +5,13 @@ import polyregion.jvm.twin.Marshal
 
 object Residents {
 
-  final class Launch(ctx: rt.Context) {
+  class Launch(ctx: rt.Context) {
     private val arrays = rt.ReflectedSet(ctx)
 
     val residentPointer: Marshal.ResidentPointer = (root: AnyRef) =>
       reflectedOf(root) match {
-        case array: rt.ReflectedArray => arrays.adopt(array)
-        case null                     => pointerOf(ctx, root)
+        case Some(array) => arrays.adopt(array)
+        case None        => pointerOf(ctx, root)
       }
 
     def read(): Unit = arrays.read()
@@ -19,17 +19,18 @@ object Residents {
     def fence(): Unit = arrays.fence()
   }
 
-  def launch(ctx: rt.Context): Launch = new Launch(ctx)
+  def launch(ctx: rt.Context): Launch = Launch(ctx)
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   def pointerOf(ctx: rt.Context, root: Any): Long = reflectedOf(root) match {
-    case array: rt.ReflectedArray => rt.ReflectedSet.address(ctx, array)
-    case null =>
+    case Some(array) => rt.ReflectedSet.address(ctx, array)
+    case None =>
       root match {
         case b: Buffer[?] =>
-          rt.Queue.ownerOf(b.backing) match {
-            case null                        => 0L
-            case owner if owner == ctx.queue => owner.devicePointer(b.backing)
-            case owner =>
+          Option(rt.Queue.ownerOf(b.backing)) match {
+            case None                              => 0L
+            case Some(owner) if owner == ctx.queue => owner.devicePointer(b.backing)
+            case Some(owner) =>
               throw IllegalStateException(
                 s"Buffer is resident on ${owner.context} but launched on $ctx, leave the scope or launch on that context"
               )
@@ -38,9 +39,9 @@ object Residents {
       }
   }
 
-  private def reflectedOf(root: Any): rt.ReflectedArray = root match {
-    case b: Buffer[?]         => b.reflected
-    case a: rt.ReflectedArray => a
-    case _                    => null
+  private def reflectedOf(root: Any): Option[rt.ReflectedArray] = root match {
+    case b: Buffer[?]         => Option(b.reflected)
+    case a: rt.ReflectedArray => Some(a)
+    case _                    => None
   }
 }

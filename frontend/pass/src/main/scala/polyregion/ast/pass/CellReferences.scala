@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{CellPointer, PolyAST as p, *, given}
+import polyregion.ast.{CellPointer, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 import scala.collection.mutable
@@ -33,8 +33,8 @@ object CellReferences {
 
   def isCollection(d: p.StructDef): Boolean = d.members.map(_.symbol).toSet == Reshape
 
-  def sharedElements(defs: List[p.StructDef]): Set[p.Sym] = defs
-    .filter(isCollection)
+  def sharedElements(defs: List[p.StructDef]): Set[p.Sym] = defs.view
+    .filter(isCollection(_))
     .flatMap(_.members)
     .collect { case p.Named("data", p.Type.Ptr(p.Type.Ptr(p.Type.Struct(name, _), _), _), _) => name }
     .toSet
@@ -46,25 +46,29 @@ object CellReferences {
       val next = known ++ program.defs.collect { case d if d.parents.exists(parent => known(parent.name)) => d.name }
       if (next == known) known else withSubclasses(next)
     }
-    val mutable = program.defs
+    val mutable = program.defs.view
       .filter(d => writable(d.name))
       .flatMap(d => CellEligibility.fieldsOf(d.name, d.members, Set.empty))
       .toSet
-    val eligible = program.defs
+    val eligible = program.defs.view
       .map(_.name)
       .filter(n => CellEligibility.needsCells(p.Type.Struct(n, Nil), defs, mutable))
       .toSet
-    val elements = program.defs.filter(isCollection).flatMap { d =>
-      d.members.collect {
-        case p.Named("data", p.Type.Ptr(p.Type.Struct(name, _), _), _) if withSubclasses(Set(name)).exists(eligible) =>
-          d.name -> name
+    val elements = program.defs.view
+      .filter(isCollection(_))
+      .flatMap { d =>
+        d.members.collect {
+          case p.Named("data", p.Type.Ptr(p.Type.Struct(name, _), _), _)
+              if withSubclasses(Set(name)).exists(eligible) =>
+            d.name -> name
+        }
       }
-    }
+      .toList
     if (elements.isEmpty) Right(program)
     else {
       val cells            = withSubclasses(eligible ++ elements.map(_._2))
       val seeds: Set[Node] = elements.map((owner, _) => Node.Field(owner, "data")).toSet
-      new Rewrite(program, defs, cells, seeds).run
+      Rewrite(program, defs, cells, seeds).run
     }
   }
 
@@ -74,7 +78,7 @@ object CellReferences {
     private val entries   = program.entry.size
 
     private val locals: Vector[Map[String, p.Named]] = functions.map { f =>
-      (f.decl.flatParams.map(_.named) ++ f.collectAll[p.Stmt].collect { case p.Stmt.Var(n, _, _) => n })
+      (GroupVocabulary.params(f) ++ f.collectAll[p.Stmt].collect { case p.Stmt.Var(n, _, _) => n })
         .map(n => n.symbol -> n)
         .toMap
     }
@@ -117,7 +121,7 @@ object CellReferences {
       case p.Term.Select(root, steps, _) =>
         steps.last match {
           case p.PathStep.Field(name) =>
-            ownerOf(steps.init.foldLeft(root.tpe)(stepType)).map(Node.Field(_, name))
+            ownerOf(steps.init.foldLeft(root.tpe)(stepType(_, _))).map(Node.Field(_, name))
           case _ => None
         }
       case _ => None
@@ -128,10 +132,11 @@ object CellReferences {
         val named = byName.getOrElse((name, ivk.args.size), Vector.empty).filter { i =>
           functions(i).receiver.size == ivk.receiver.size
         }
+        val argTypes      = ivk.args.map(_.tpe)
+        val receiverTypes = ivk.receiver.map(_.tpe)
         val exact = named.filter { i =>
           val f = functions(i)
-          f.args.map(_.named.tpe) == ivk.args.map(_.tpe) &&
-          f.receiver.map(_.named.tpe) == ivk.receiver.map(_.tpe)
+          f.args.map(_.named.tpe) == argTypes && f.receiver.map(_.named.tpe) == receiverTypes
         }
         if (exact.nonEmpty) exact else named
       case _ => Vector.empty
@@ -144,7 +149,7 @@ object CellReferences {
       case p.Expr.Alias(t @ p.Term.Select(root, steps @ (_ :+ p.PathStep.Field(_)), _)) if isElement(t.tpe) =>
         List(nodeOf(fn, t).fold(Source.Value)(Source.Member(Node.Local(fn, root.symbol), _)))
       case p.Expr.Alias(t)                       => List(nodeOf(fn, t).fold(Source.Value)(copyOf(_, to)))
-      case p.Expr.Cast(t, _: p.Type.Struct)      => List(nodeOf(fn, t).fold(Source.Value)(copyOf(_, to)))
+      case p.Expr.Cast(t, p.Type.Struct(_, _))   => List(nodeOf(fn, t).fold(Source.Value)(copyOf(_, to)))
       case p.Expr.Index(a, _, c) if isElement(c) => List(nodeOf(fn, a).fold(Source.Value)(Source.Read(_)))
       case ivk: p.Expr.Invoke =>
         val targets = targetsOf(ivk)
@@ -153,13 +158,13 @@ object CellReferences {
     }
 
     private def copyOf(from: Node, to: Node): Source = (from, to) match {
-      case (_: Node.Local, _: Node.Local) => Source.Of(from, true)
-      case _                              => Source.Of(from, false)
+      case (Node.Local(_, _), Node.Local(_, _)) => Source.Of(from, copy = true)
+      case _                                    => Source.Of(from, copy = false)
     }
 
     private def collect(fn: Int, stmts: List[p.Stmt], inLoop: Boolean): Unit = stmts.foreach { s =>
       def into(to: Node, tpe: p.Type, e: p.Expr): Unit =
-        if (tracked(tpe)) source(fn, e, to).foreach(from => flows += Flow(fn, from, to, false, inLoop))
+        if (tracked(tpe)) source(fn, e, to).foreach(from => flows += Flow(fn, from, to, argument = false, inLoop))
       def calls(e: p.Expr): Unit = e match {
         case ivk: p.Expr.Invoke =>
           targetsOf(ivk).foreach { i =>
@@ -167,7 +172,7 @@ object CellReferences {
             val passed = callee.receiver.zip(ivk.receiver).toList ::: callee.args.zip(ivk.args)
             passed.foreach { (param, arg) =>
               if (tracked(param.named.tpe)) {
-                val from = nodeOf(fn, arg).fold(Source.Value)(Source.Of(_, false))
+                val from = nodeOf(fn, arg).fold(Source.Value)(Source.Of(_, copy = false))
                 flows += Flow(fn, from, Node.Local(i, param.named.symbol), true, inLoop)
               }
             }
@@ -191,10 +196,10 @@ object CellReferences {
           into(Node.Result(fn), functions(fn).rtn, e)
         case p.Stmt.Update(lhs, _, v) =>
           if (tracked(v.tpe)) nodeOf(fn, lhs).foreach(a => stores += Store(a, nodeOf(fn, v)))
-        case p.Stmt.While(_, body)             => collect(fn, body, true)
-        case p.Stmt.ForRange(_, _, _, _, body) => collect(fn, body, true)
-        case p.Stmt.Cond(_, a, b)              => collect(fn, a, inLoop); collect(fn, b, inLoop)
-        case p.Stmt.Annotated(inner, _, _)     => collect(fn, List(inner), inLoop)
+        case p.Stmt.While(_, body)         => collect(fn, body, inLoop = true)
+        case p.Stmt.ForRange(body = body)  => collect(fn, body, inLoop = true)
+        case p.Stmt.Cond(_, a, b)          => collect(fn, a, inLoop); collect(fn, b, inLoop)
+        case p.Stmt.Annotated(inner, _, _) => collect(fn, List(inner), inLoop)
         case p.Stmt.Try(body, handlers, fin) =>
           collect(fn, body, inLoop); handlers.foreach(h => collect(fn, h.body, inLoop)); collect(fn, fin, inLoop)
         case p.Stmt.Raise(_, _, cleanup) => collect(fn, cleanup, inLoop)
@@ -211,7 +216,7 @@ object CellReferences {
     private def closure(start: Set[Node])(step: Set[Node] => Iterable[Node]): Set[Node] = {
       @scala.annotation.tailrec
       def loop(known: Set[Node]): Set[Node] = {
-        val next = known ++ step(known).filterNot(pinned)
+        val next = known ++ step(known).filterNot(pinned(_))
         if (next.size == known.size) known else loop(next)
       }
       loop(start)
@@ -247,7 +252,7 @@ object CellReferences {
       }
     }
 
-    private lazy val outsideCell: Set[Node] = reachedFrom(flows.filter(converts))
+    private lazy val outsideCell: Set[Node] = reachedFrom(flows.filter(converts(_)))
     private lazy val temporary: Set[Node]   = reachedFrom(flows.filter(f => converts(f) && !interior(f)))
 
     private lazy val hostLaid: Set[p.Sym] = {
@@ -272,19 +277,19 @@ object CellReferences {
           s"unsupported store of a shared object into `${owner.repr}.$name`, whose host layout holds it by value"
       }
       val flowed = flows.toList.flatMap {
-        case f @ Flow(_, _, _: Node.Result, _, _) if converts(f) && !interior(f) =>
+        case f @ Flow(to = _: Node.Result) if converts(f) && !interior(f) =>
           Some("unsupported return of a new object where a shared object may be returned")
-        case f @ Flow(_, _, _, false, true) if converts(f) && !interior(f) =>
+        case f @ Flow(argument = false, inLoop = true) if converts(f) && !interior(f) =>
           Some("unsupported binding of a new object to a shared reference inside a loop")
-        case Flow(_, Source.Of(from, _), _: Node.Field, _, _) if outsideCell(from) =>
+        case Flow(_, Source.Of(from, _), Node.Field(_, _), _, _) if outsideCell(from) =>
           Some("unsupported store of a new object into a field which may hold a shared object")
-        case Flow(fn, Source.Of(from @ Node.Local(_, name), _), _: Node.Result, _, _)
+        case Flow(fn, Source.Of(from @ Node.Local(_, name), _), Node.Result(_), _, _)
             if temporary(from) && !params(fn)(name) =>
           Some("unsupported return of a reference which may point at a new object")
         case _ => None
       }
       val allocated = flows.toList.collect {
-        case Flow(_, Source.Value, to, _, _) if marked(to) && arrayNode(to) =>
+        case Flow(from = Source.Value, to = to) if marked(to) && arrayNode(to) =>
           "unsupported use of a new array where a collection of shared objects is expected"
       }
       (stored ::: fields ::: allocated ::: flowed).distinct
@@ -293,7 +298,7 @@ object CellReferences {
     private def arrayNode(n: Node): Boolean = n match {
       case Node.Local(fn, name)    => locals(fn).get(name).exists(v => isArray(v.tpe))
       case Node.Result(fn)         => isArray(functions(fn).rtn)
-      case Node.Field(owner, name) => member(owner, name).exists(isArray)
+      case Node.Field(owner, name) => member(owner, name).exists(isArray(_))
     }
 
     private def shared(t: p.Type): p.Type = t match {
@@ -303,6 +308,10 @@ object CellReferences {
     }
 
     private def retype(n: Node, t: p.Type): p.Type = if (marked(n)) shared(t) else t
+
+    private lazy val retypedDefs = program.defs.map(d =>
+      d.copy(members = d.members.map(m => m.copy(tpe = retype(Node.Field(d.name, m.symbol), m.tpe))))
+    )
 
     private def isReference(old: p.Type, now: p.Type): Boolean = isElement(old) && (now match {
       case p.Type.Ptr(c, _) => c == old
@@ -316,13 +325,13 @@ object CellReferences {
     private class Body(fn: Int) {
       private val f     = functions(fn)
       private val env   = locals(fn).map((name, n) => name -> p.Named(name, retype(Node.Local(fn, name), n.tpe)))
-      private val fresh = Binders.freshNamer(f, "_ref_")
+      private val fresh = StmtBinders.freshNamer(f, "_ref_")
       private val pre   = mutable.ListBuffer.empty[p.Stmt]
 
       private def sel(n: p.Named): p.Term.Select = p.Term.Select(n, Nil, n.tpe)
       private def bind(tpe: p.Type, e: p.Expr): p.Term.Select = {
         val n = fresh(tpe)
-        pre += p.Stmt.Var(n, Some(e), false)
+        pre += p.Stmt.Var(n, Some(e))
         sel(n)
       }
 
@@ -383,7 +392,7 @@ object CellReferences {
 
       private def invoke(ivk: p.Expr.Invoke): (p.Expr.Invoke, Boolean) = {
         val targets = targetsOf(ivk)
-        def wanted(param: Int => Option[p.Arg]): Boolean =
+        inline def wanted(inline param: Int => Option[p.Arg]): Boolean =
           targets.exists(i => param(i).exists(a => marked(Node.Local(i, a.named.symbol))))
         def pass(t: p.Term, ref: Boolean): p.Term = if (ref) reference(t) else value(t)
         val receiver                              = ivk.receiver.map(pass(_, wanted(functions(_).receiver)))
@@ -402,7 +411,7 @@ object CellReferences {
           })
         case p.Expr.Cast(t, as: p.Type.Struct) if want =>
           p.Expr.Cast(reference(t), p.Type.Ptr(as, p.Type.Space.Private))
-        case p.Expr.Index(a @ p.Term.Select(root, steps, tpe), i, comp) if isElement(comp) =>
+        case p.Expr.Index(p.Term.Select(root, steps, tpe), i, comp) if isElement(comp) =>
           val (array, old) = path(root, steps, tpe)
           if (isSlots(old, array.tpe)) {
             val slot = bind(p.Type.Ptr(comp, p.Type.Space.Global), p.Expr.Alias(CellPointer(array, value(i), comp)))
@@ -418,7 +427,7 @@ object CellReferences {
             p.Expr.Alias(p.Term.Select(ref.root, List(p.PathStep.Deref), ivk.rtn))
           } else p.Expr.Alias(addressOf(bind(call.rtn, call), ivk.rtn))
         case other =>
-          val rewritten = other.modifyAll[p.Term](value)
+          val rewritten = other.modifyAll[p.Term](value(_))
           if (want) p.Expr.Alias(addressOf(bind(rewritten.tpe, rewritten), rewritten.tpe)) else rewritten
       }
 
@@ -429,7 +438,7 @@ object CellReferences {
           val want   = nodeOf(fn, lhs).exists(marked)
           val rhs    = expr(e, want)
           val (s, _) = path(lhs.root, lhs.steps, lhs.tpe)
-          p.Stmt.Mut(if (want) s else value(lhs).asInstanceOf[p.Term.Select], rhs)
+          p.Stmt.Mut(if (want) s else TypeOps.selection(value(lhs)), rhs)
         case p.Stmt.Update(lhs, i, v) =>
           val (array, old) = path(lhs.root, lhs.steps, lhs.tpe)
           if (isSlots(old, array.tpe)) {
@@ -451,7 +460,7 @@ object CellReferences {
       }
 
       def rewrite: p.Function = {
-        val body = Binders.mapStmts(f.body) { s =>
+        val body = StmtBinders.mapStmts(f.body) { s =>
           pre.clear()
           val out = stmt(s)
           pre.toList :+ out
@@ -459,10 +468,10 @@ object CellReferences {
         def arg(a: p.Arg): p.Arg = a.copy(named = env(a.named.symbol))
         f.copy(
           decl = f.decl.copy(
-            receiver = f.receiver.map(arg),
-            args = f.args.map(arg),
-            moduleCaptures = f.moduleCaptures.map(arg),
-            termCaptures = f.termCaptures.map(arg),
+            receiver = f.receiver.map(arg(_)),
+            args = f.args.map(arg(_)),
+            moduleCaptures = f.moduleCaptures.map(arg(_)),
+            termCaptures = f.termCaptures.map(arg(_)),
             rtn = retype(Node.Result(fn), f.rtn)
           ),
           body = body
@@ -471,17 +480,15 @@ object CellReferences {
     }
 
     def run: Either[String, p.Program] = {
-      functions.indices.foreach(i => collect(i, functions(i).body, false))
+      functions.indices.foreach(i => collect(i, functions(i).body, inLoop = false))
       check match {
         case Nil =>
-          val rewritten = functions.indices.toList.map(new Body(_).rewrite)
+          val rewritten = functions.indices.toList.map(Body(_).rewrite)
           Right(
             program.copy(
               entry = program.entry.map(_ => rewritten.head),
               functions = rewritten.drop(entries),
-              defs = program.defs.map(d =>
-                d.copy(members = d.members.map(m => m.copy(tpe = retype(Node.Field(d.name, m.symbol), m.tpe))))
-              )
+              defs = retypedDefs
             )
           )
         case errors => Left(errors.mkString("; "))

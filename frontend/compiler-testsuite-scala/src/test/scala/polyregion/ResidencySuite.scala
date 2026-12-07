@@ -6,6 +6,7 @@ import polyregion.scalalang.blocking.Host
 
 import java.nio.{ByteBuffer, ByteOrder}
 
+@SuppressWarnings(Array("bonsai:loop-boxing"))
 class ResidencySuite extends munit.FunSuite {
 
   private class CountingDoubles(backing: ByteBuffer, id: Long)
@@ -19,16 +20,16 @@ class ResidencySuite extends munit.FunSuite {
   private val ids = java.util.concurrent.atomic.AtomicLong(1000)
 
   private def counting(n: Int): CountingDoubles = {
-    val buffer = new CountingDoubles(ByteBuffer.allocateDirect(n * 8).order(ByteOrder.nativeOrder), ids.getAndIncrement)
+    val buffer = CountingDoubles(ByteBuffer.allocateDirect(n * 8).order(ByteOrder.nativeOrder), ids.getAndIncrement)
     (0 until n).foreach(i => buffer.buffer.put(i, i.toDouble))
     buffer
   }
 
-  private def values(xs: CountingDoubles): List[Double] = (0 until xs.length).map(xs.buffer.get).toList
+  private def values(xs: CountingDoubles): List[Double] = (0 until xs.length).map(xs.buffer.get(_)).toList
 
   private inline def bump(xs: Buffer[Double], n: Int): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(Host.context, outcome = _) {
+    var outcome = Option.empty[Either[Throwable, Unit]]
+    compiletime.offload0(Host.context, result => outcome = Some(result)) {
       var i = 0
       while (i < n) {
         xs(i) = xs(i) + 1.0
@@ -36,7 +37,7 @@ class ResidencySuite extends munit.FunSuite {
       }
       ()
     }
-    outcome.fold(throw _, identity)
+    outcome.get.fold(throw _, identity)
   }
 
   test("outside a scope every launch copies the elements both ways") {
@@ -90,8 +91,8 @@ class ResidencySuite extends munit.FunSuite {
     val resident: Buffer[Double] = xs
     val copied: Buffer[Double]   = ys
     Host.context.resident(resident) {
-      var outcome: Either[Throwable, Unit] = null
-      compiletime.offload0(Host.context, outcome = _) {
+      var outcome = Option.empty[Either[Throwable, Unit]]
+      compiletime.offload0(Host.context, result => outcome = Some(result)) {
         var i = 0
         while (i < n) {
           resident(i) = resident(i) + copied(i)
@@ -99,7 +100,7 @@ class ResidencySuite extends munit.FunSuite {
         }
         ()
       }
-      outcome.fold(throw _, identity)
+      outcome.get.fold(throw _, identity)
     }
     assertEquals(values(xs), (0 until n).map(_.toDouble * 2).toList)
     assertEquals(xs.reads, 0)
@@ -113,9 +114,9 @@ class ResidencySuite extends munit.FunSuite {
     val host  = rt.Context.platforms().flatMap(_.devices).find(d => d.platformKind == 1 && d.moduleFormat == 2).get
     val other = rt.Context.create(host)
     try {
-      var outcome: Either[Throwable, Unit] = null
+      var outcome = Option.empty[Either[Throwable, Unit]]
       Host.context.resident(captured) {
-        compiletime.offload0(other, outcome = _) {
+        compiletime.offload0(other, result => outcome = Some(result)) {
           var i = 0
           while (i < n) {
             captured(i) = captured(i) + 1.0
@@ -124,7 +125,7 @@ class ResidencySuite extends munit.FunSuite {
           ()
         }
       }
-      assert(outcome.left.exists(_.getMessage.contains("is resident on")), String.valueOf(outcome))
+      assert(outcome.get.left.exists(_.getMessage.contains("is resident on")), String.valueOf(outcome))
       assertEquals(values(xs), (0 until n).map(_.toDouble).toList)
     } finally other.close()
   }
@@ -138,8 +139,8 @@ class ResidencySuite extends munit.FunSuite {
   }
 
   private inline def bumpInts(xs: Buffer[Int], n: Int): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(Host.context, outcome = _) {
+    var outcome = Option.empty[Either[Throwable, Unit]]
+    compiletime.offload0(Host.context, result => outcome = Some(result)) {
       var i = 0
       while (i < n) {
         xs(i) = xs(i) + 1
@@ -147,18 +148,18 @@ class ResidencySuite extends munit.FunSuite {
       }
       ()
     }
-    outcome.fold(throw _, identity)
+    outcome.get.fold(throw _, identity)
   }
 
   test("int buffers are resident across launches too") {
     val n  = 32
-    val xs = new CountingInts(ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder), ids.getAndIncrement)
+    val xs = CountingInts(ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder), ids.getAndIncrement)
     (0 until n).foreach(i => xs.buffer.put(i, i))
     val captured: Buffer[Int] = xs
     Host.context.resident(captured) {
       (0 until 4).foreach(_ => bumpInts(captured, n))
     }
-    assertEquals((0 until n).map(xs.buffer.get).toList, (0 until n).map(_ + 4).toList)
+    assertEquals((0 until n).map(xs.buffer.get(_)).toList, (0 until n).map(_ + 4).toList)
     assertEquals(xs.reads, 0)
     assertEquals(xs.writes, 0)
   }

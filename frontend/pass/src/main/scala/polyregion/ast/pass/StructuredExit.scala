@@ -3,10 +3,10 @@ package polyregion.ast.pass
 import java.nio.charset.StandardCharsets
 
 import scala.annotation.tailrec
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 
 // lowers `assert(code, message)` to a structured exit: an asserting lane raises a flag, fences its
 // remaining per-lane work, and drains out - but still runs every collective barrier (and the code that feeds
@@ -40,29 +40,29 @@ object StructuredExit extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private val AssertedSym               = p.Conventions.AssertedFlag
-  private val ErrorSym                  = p.Conventions.ErrorArg
-  private val ErrorPtr                  = p.Type.Ptr(p.Type.IntS8, p.Type.Space.Global)
-  private val CodeBytes                 = 4 // the [code:u32 little-endian] prefix; matches polyrt::assertCodeBytes
-  private val MessageLimit              = p.Conventions.assertMessageLimit
-  private val TagSym                    = "#exn_tag"
-  private[pass] val ExceptionSlotPrefix = "#exn_v"
-  private val SlotPrefix                = ExceptionSlotPrefix
-  private val ExceptionSym              = p.Conventions.ExceptionValue
-  private val ExceptionWhatSym          = p.Conventions.ExceptionWhat
-  private val ExceptionWhatBufferSym    = "#exn_what"
-  private val ExceptionWhatBuffer       = p.Type.Arr(p.Type.IntS8, MessageLimit, p.Type.Space.Private)
-  private val ExceptionWhatPtr          = p.Type.Ptr(p.Type.IntS8, p.Type.Space.Private)
-  private val ExceptionCodeSym          = p.Conventions.ExceptionCode
-  private val AssertTag                 = 0
-  private val HostAssertSym             = p.Conventions.HostAbi.BuiltinAssert
-  private val RaisedSym                 = "#raised"
-  private val RemoteFailedSym           = p.Conventions.HostAbi.RemoteFailed
-  private val ErrorMessageSym           = p.Conventions.HostAbi.ErrorMessage
-  private val RemoteFailedPrefix        = "#remote_failed"
-  private val AssertedPtrSym            = "#asserted_ptr"
-  private val DiscardSym                = "#raised_discard"
-  private val FlagPtr                   = p.Type.Ptr(p.Type.Bool1, p.Type.Space.Private)
+  private val AssertedSym            = p.Conventions.AssertedFlag
+  private val ErrorSym               = p.Conventions.ErrorArg
+  private val ErrorPtr               = p.Type.Ptr(p.Type.IntS8, p.Type.Space.Global)
+  private val CodeBytes              = 4 // the [code:u32 little-endian] prefix; matches polyrt::assertCodeBytes
+  private val MessageLimit           = p.Conventions.assertMessageLimit
+  private val TagSym                 = "#exn_tag"
+  val ExceptionSlotPrefix: String    = "#exn_v"
+  private val SlotPrefix             = ExceptionSlotPrefix
+  private val ExceptionSym           = p.Conventions.ExceptionValue
+  private val ExceptionWhatSym       = p.Conventions.ExceptionWhat
+  private val ExceptionWhatBufferSym = "#exn_what"
+  private val ExceptionWhatBuffer    = p.Type.Arr(p.Type.IntS8, MessageLimit, p.Type.Space.Private)
+  private val ExceptionWhatPtr       = p.Type.Ptr(p.Type.IntS8, p.Type.Space.Private)
+  private val ExceptionCodeSym       = p.Conventions.ExceptionCode
+  private val AssertTag              = 0
+  private val HostAssertSym          = p.Conventions.HostAbi.BuiltinAssert
+  private val RaisedSym              = "#raised"
+  private val RemoteFailedSym        = p.Conventions.HostAbi.RemoteFailed
+  private val ErrorMessageSym        = p.Conventions.HostAbi.ErrorMessage
+  private val RemoteFailedPrefix     = "#remote_failed"
+  private val AssertedPtrSym         = "#asserted_ptr"
+  private val DiscardSym             = "#raised_discard"
+  private val FlagPtr                = p.Type.Ptr(p.Type.Bool1, p.Type.Space.Private)
 
   private val asserted    = sel(p.Named(AssertedSym, p.Type.Bool1))
   private val assertedPtr = p.Named(AssertedPtrSym, FlagPtr)
@@ -73,7 +73,7 @@ object StructuredExit extends ProgramPass {
   private val BoundaryKind = p.ExceptionKind(p.Type.Nothing, p.Conventions.ElementBoundary)
 
   @SuppressWarnings(Array("bonsai:test-only-member"))
-  private[pass] def elementBoundary(body: List[p.Stmt]): p.Stmt =
+  def elementBoundary(body: List[p.Stmt]): p.Stmt =
     p.Stmt.Try(body, List(p.Handler(Some(BoundaryKind), None, Nil)), Nil)
 
   private def isBoundary(t: p.Stmt.Try): Boolean = t.fin.isEmpty && (t.handlers match {
@@ -81,7 +81,7 @@ object StructuredExit extends ProgramPass {
     case _                                      => false
   })
 
-  private def swallows(t: p.Stmt.Try): Boolean = isBoundary(t) && !t.body.exists(containsBarrier)
+  private def swallows(t: p.Stmt.Try): Boolean = isBoundary(t) && !t.body.exists(containsBarrier(_))
 
   private def declarations(body: List[p.Stmt]): List[p.Named] = body.flatMap {
     case p.Stmt.Var(n, _, _)                      => List(n)
@@ -100,25 +100,20 @@ object StructuredExit extends ProgramPass {
       case p.Term.Select(root, steps, tpe) => p.Term.Select(rename(root), steps, tpe)
       case other                           => other
     }
-    .modifyAll[p.Stmt](Binders.renameBinders(rename))
+    .modifyAll[p.Stmt](StmtBinders.renameBinders(rename)(_))
 
-  private final class FinallySymbols(body: List[p.Stmt]) {
-    private var counter = 0L
-    private val occupied = scala.collection.mutable.Set.from(
+  private class FinallySymbols(body: List[p.Stmt]) {
+    private val suffixes = Iterator.from(1)
+    private val occupied = mutable.Set.from(
       declarations(body).map(_.symbol) ::: body.flatMap(
         _.collectWhere[p.Term] { case p.Term.Select(root, _, _) => root.symbol }
       )
     )
 
     def fresh(suffix: String): String = {
-      counter += 1
-      var candidate = s"#finally${counter}_$suffix"
-      while (occupied(candidate)) {
-        counter += 1
-        candidate = s"#finally${counter}_$suffix"
-      }
-      occupied += candidate
-      candidate
+      val name = Iterator.continually(s"#finally${suffixes.next()}_$suffix").dropWhile(occupied).next()
+      occupied += name
+      name
     }
   }
 
@@ -128,7 +123,7 @@ object StructuredExit extends ProgramPass {
       val declared           = declarations(stmts)
       val names              = declared.distinct.map(n => n -> n.copy(symbol = symbols.fresh(n.symbol))).toMap
       def rename(n: p.Named) = names.getOrElse(n, n)
-      renameDeclared(stmts, rename)
+      renameDeclared(stmts, rename(_))
     }
 
     def rewrite(body: List[p.Stmt], cleanups: List[(List[p.Stmt], Int)], loopDepth: Int): List[p.Stmt] = {
@@ -198,8 +193,8 @@ object StructuredExit extends ProgramPass {
   private def containsBarrier(s: p.Stmt): Boolean = s.collectFirst_[p.Stmt] { case x if isBarrier(x) => x }.isDefined
 
   private def pureSpec(spec: p.Spec): Boolean = spec match {
-    case _: p.Spec.GpuGlobalIdx | _: p.Spec.GpuGlobalSize | _: p.Spec.GpuGroupIdx | _: p.Spec.GpuGroupSize |
-        _: p.Spec.GpuLocalIdx | _: p.Spec.GpuLocalSize | p.Spec.GpuLaneIdx | p.Spec.GpuSubgroupSize =>
+    case p.Spec.GpuGlobalIdx(_) | p.Spec.GpuGlobalSize(_) | p.Spec.GpuGroupIdx(_) | p.Spec.GpuGroupSize(_) |
+        p.Spec.GpuLocalIdx(_) | p.Spec.GpuLocalSize(_) | p.Spec.GpuLaneIdx | p.Spec.GpuSubgroupSize =>
       true
     case p.Spec.GpuBarrierGlobal | p.Spec.GpuBarrierLocal | p.Spec.GpuBarrierAll | p.Spec.GpuFenceGlobal |
         p.Spec.GpuFenceLocal | p.Spec.GpuFenceAll =>
@@ -219,12 +214,14 @@ object StructuredExit extends ProgramPass {
   }
 
   private def effectfulTerm(term: p.Term): Boolean = term match {
-    case p.Term.Select(_, steps, tpe) => steps.nonEmpty || tpe.isInstanceOf[p.Type.Ptr]
-    case _                            => false
+    case p.Term.Select(_, steps, tpe) =>
+      steps.nonEmpty || tpe.isPtr
+    case _ => false
   }
 
+  @tailrec
   private def effectful(s: p.Stmt): Boolean = s match {
-    case p.Stmt.Var(_, expr, _)        => expr.exists(effectfulExpr)
+    case p.Stmt.Var(_, expr, _)        => expr.exists(effectfulExpr(_))
     case p.Stmt.Mut(target, expr)      => effectfulTerm(target) || effectfulExpr(expr)
     case p.Stmt.Update(_, _, _)        => true
     case p.Stmt.Raise(_, _, _)         => true
@@ -234,6 +231,7 @@ object StructuredExit extends ProgramPass {
     case _                             => false
   }
 
+  @tailrec
   private def defined(s: p.Stmt): Option[String] = s match {
     case p.Stmt.Var(n, _, _)                        => Some(n.symbol)
     case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => Some(root.symbol)
@@ -278,7 +276,7 @@ object StructuredExit extends ProgramPass {
       val next = names ++ flows.flatMap((uses, defs) => if (uses.exists(names)) defs else Nil)
       if (next.size == names.size) names else grow(next)
     }
-    grow(stmts.filter(effectful(_)).flatMap(defined(_)).toSet)
+    grow(stmts.view.filter(effectful(_)).flatMap(defined(_)).toSet)
   }
 
   private def diverges(ss: List[p.Stmt]): Boolean = ss.exists {
@@ -315,14 +313,13 @@ object StructuredExit extends ProgramPass {
 
   private def guardAllocations(program: p.Program): p.Program = {
     def guardFunction(f: p.Function): p.Function = {
-      val fresh = Binders.freshNamer(f, "_alloc_guard_")
+      val fresh = StmtBinders.freshNamer(f, "_alloc_guard_")
       def guard(a: p.Expr.Alloc, ptr: p.Term): List[p.Stmt] = {
         val code = p.Term.IntU32Const(p.Enums.AssertCode.Allocation.value)
         val assertion =
           p.Stmt.Var(
             fresh(p.Type.Unit0),
-            Some(p.Expr.SpecOp(p.Spec.Assert(code, p.Term.StringConst(allocationMessage)))),
-            false
+            Some(p.Expr.SpecOp(p.Spec.Assert(code, p.Term.StringConst(allocationMessage))))
           )
         val size    = fresh(p.Type.IntS64)
         val nonzero = fresh(p.Type.Bool1)
@@ -335,21 +332,22 @@ object StructuredExit extends ProgramPass {
           p.Stmt.Cond(sel(nonzero), List(p.Stmt.Cond(sel(isNull), List(assertion), Nil)), Nil)
         )
       }
-      val body = Binders.mapStmts(f.body) {
-        case s @ p.Stmt.Var(n, Some(a @ p.Expr.Alloc(_, _, p.Type.Space.Global, _)), _) => s :: guard(a, sel(n))
-        case p.Stmt.Mut(lhs, a @ p.Expr.Alloc(_, _, p.Type.Space.Global, _)) =>
+      val body = StmtBinders.mapStmts(f.body) {
+        case s @ p.Stmt.Var(n, Some(a @ p.Expr.Alloc(space = p.Type.Space.Global)), _) => s :: guard(a, sel(n))
+        case p.Stmt.Mut(lhs, a @ p.Expr.Alloc(space = p.Type.Space.Global)) =>
           val tmp = fresh(p.Type.Ptr(a.comp, a.space))
-          p.Stmt.Var(tmp, Some(a), false) :: guard(a, sel(tmp)) ::: List(p.Stmt.Mut(lhs, p.Expr.Alias(sel(tmp))))
+          p.Stmt.Var(tmp, Some(a)) :: guard(a, sel(tmp)) ::: List(p.Stmt.Mut(lhs, p.Expr.Alias(sel(tmp))))
         case other => List(other)
       }
       f.copy(body = body)
     }
     program.copy(
-      entry = program.entry.map(guardFunction),
+      entry = program.entry.map(guardFunction(_)),
       functions = program.functions.map(f => if (isHost(f)) guardFunction(f) else f)
     )
   }
 
+  @tailrec
   private def isRemote(s: p.Stmt): Boolean = s match {
     case p.Stmt.Var(_, Some(p.Expr.SpecOp(spec)), _) => isRemote(spec)
     case p.Stmt.Mut(_, p.Expr.SpecOp(spec))          => isRemote(spec)
@@ -429,7 +427,7 @@ object StructuredExit extends ProgramPass {
       case other                                                                => other
     }
 
-  private final class Flow(defs: List[p.StructDef], val raising: Set[p.Sym] = Set.empty) {
+  private class Flow(defs: List[p.StructDef], val raising: Set[p.Sym] = Set.empty) {
     private val byName      = defs.map(d => d.name -> d).toMap
     private val baseByField = defs.map(d => s"${p.Conventions.BaseFieldPrefix}_${d.name.fqcn}" -> d).toMap
 
@@ -440,32 +438,23 @@ object StructuredExit extends ProgramPass {
           case (s: p.Type.Struct, target: p.Type.Struct) =>
             byName
               .get(s.name)
-              .toList
+              .view
               .flatMap(_.members)
               .collect {
                 case p.Named(name, parent: p.Type.Struct, _) if name.startsWith(p.Conventions.BaseFieldPrefix) =>
                   name -> parent
               }
-              .iterator
               .flatMap { (name, parent) =>
                 val direct = baseByField.get(name)
                 if (direct.exists(d => d.name == target.name || (d.name != parent.name && d.parents.contains(target))))
                   Some(List(p.PathStep.Field(name)))
                 else projection(parent, to).map(p.PathStep.Field(name) :: _)
               }
-              .nextOption()
+              .headOption
           case _ => None
         }
 
-    private def convertible(raised: p.Type, caught: p.Type): Boolean = (raised, caught) match {
-      case (s: p.Type.Struct, p.Type.Struct(_, _)) =>
-        byName.get(s.name).exists(_.parents.contains(caught)) && projection(raised, caught).isDefined
-      case (p.Type.Ptr(p.Type.Nothing, p.Type.Space.Constant), p.Type.Ptr(_, _))        => true
-      case (p.Type.Ptr(from, _), p.Type.Ptr(p.Type.Unit0, _)) if from != p.Type.Nothing => true
-      case (p.Type.Ptr(from: p.Type.Struct, _), p.Type.Ptr(to: p.Type.Struct, _)) =>
-        byName.get(from.name).exists(_.parents.contains(to)) && projection(from, to).isDefined
-      case _ => false
-    }
+    private val convertible = p.Handler.convertible(byName, projection(_, _).isDefined)
 
     def catches(handler: p.Handler, raised: p.ExceptionKind): Boolean =
       handler.caught.forall(_.catches(raised)(convertible))
@@ -484,8 +473,9 @@ object StructuredExit extends ProgramPass {
       t.handlers.find(h => catches(h, thrown)).forall(h => rethrowsCurrent(h.body))
     }
 
-    def raised(stmts: List[p.Stmt]): Set[p.ExceptionKind] = stmts.iterator.flatMap(raised).toSet
+    def raised(stmts: List[p.Stmt]): Set[p.ExceptionKind] = stmts.view.flatMap(raised(_)).toSet
 
+    @tailrec
     private def raised(s: p.Stmt): Set[p.ExceptionKind] = s match {
       case p.Stmt.Raise(_, exceptionKind, _) => Set(exceptionKind)
       case p.Stmt.Rethrow                    => Set.empty
@@ -506,13 +496,13 @@ object StructuredExit extends ProgramPass {
       case _ if exits(s)                 => true
       case p.Stmt.Raise(_, _, _)         => true
       case p.Stmt.Rethrow                => true
-      case p.Stmt.Cond(_, t, f)          => t.exists(escapes) || f.exists(escapes)
-      case p.Stmt.While(_, b)            => b.exists(escapes)
-      case p.Stmt.ForRange(body = b)     => b.exists(escapes)
+      case p.Stmt.Cond(_, t, f)          => t.exists(escapes(_)) || f.exists(escapes(_))
+      case p.Stmt.While(_, b)            => b.exists(escapes(_))
+      case p.Stmt.ForRange(body = b)     => b.exists(escapes(_))
       case p.Stmt.Annotated(inner, _, _) => escapes(inner)
       case t: p.Stmt.Try if swallows(t)  => false
       case t: p.Stmt.Try =>
-        t.body.exists(mayExit) || t.handlers.exists(_.body.exists(escapes)) || t.fin.exists(escapes) ||
+        t.body.exists(mayExit(_)) || t.handlers.exists(_.body.exists(escapes(_))) || t.fin.exists(escapes(_)) ||
         unhandled(t).nonEmpty
       case _ => false
     }
@@ -523,7 +513,7 @@ object StructuredExit extends ProgramPass {
 
   private def hasStorage(t: p.Type): Boolean = t != p.Type.Unit0 && t != p.Type.Nothing
 
-  private final case class Raised(exceptionKind: p.ExceptionKind, cleanup: List[p.Stmt], carriesWhat: Boolean = false) {
+  private case class Raised(exceptionKind: p.ExceptionKind, cleanup: List[p.Stmt], carriesWhat: Boolean = false) {
     def thrown: p.ExceptionKind = exceptionKind
     def tpe: p.Type             = exceptionKind.tpe
   }
@@ -572,7 +562,7 @@ object StructuredExit extends ProgramPass {
     }
   }
 
-  private final class Lower(
+  private class Lower(
       tags: List[Raised],
       flow: Flow,
       usesWhat: Boolean,
@@ -581,32 +571,31 @@ object StructuredExit extends ProgramPass {
       hasFlag: Boolean
   ) {
 
-    private val tagOf   = tags.map(_.thrown).zipWithIndex.map((t, i) => t -> (i + 1)).toMap
-    private val raised  = tags.map(x => x.thrown -> x).toMap
-    private var counter = 0L
+    private val tagOf       = tags.map(_.thrown).zipWithIndex.map((t, i) => t -> (i + 1)).toMap
+    private val raised      = tags.map(x => x.thrown -> x).toMap
+    private val temporaries = Iterator.from(1)
 
-    private def fresh(tpe: p.Type): p.Named = {
-      counter += 1
-      p.Named(s"#as$counter", tpe)
-    }
+    private def fresh(tpe: p.Type): p.Named = p.Named(s"#as${temporaries.next()}", tpe)
 
     private def freshCopy(stmts: List[p.Stmt]): List[p.Stmt] = {
-      def declarations(body: List[p.Stmt]): List[p.Named] = body.flatMap {
+      def localDeclarations(body: List[p.Stmt]): List[p.Named] = body.flatMap {
         case p.Stmt.Var(n, _, _)                      => List(n)
-        case p.Stmt.While(_, b)                       => declarations(b)
-        case p.Stmt.ForRange(induction = i, body = b) => i :: declarations(b)
-        case p.Stmt.Cond(_, t, f)                     => declarations(t) ::: declarations(f)
+        case p.Stmt.While(_, b)                       => localDeclarations(b)
+        case p.Stmt.ForRange(induction = i, body = b) => i :: localDeclarations(b)
+        case p.Stmt.Cond(_, t, f)                     => localDeclarations(t) ::: localDeclarations(f)
         case p.Stmt.Try(b, hs, fin) =>
-          declarations(b) ::: hs.flatMap(h => h.binder.toList ::: declarations(h.body)) ::: declarations(fin)
-        case p.Stmt.Annotated(inner, _, _) => declarations(List(inner))
+          localDeclarations(b) ::: hs.flatMap(h => h.binder.toList ::: localDeclarations(h.body)) ::: localDeclarations(
+            fin
+          )
+        case p.Stmt.Annotated(inner, _, _) => localDeclarations(List(inner))
         case _                             => Nil
       }
-      val names                       = declarations(stmts).distinct.map(n => n -> fresh(n.tpe)).toMap
+      val names                       = localDeclarations(stmts).distinct.map(n => n -> fresh(n.tpe)).toMap
       def rename(n: p.Named): p.Named = names.getOrElse(n, n)
-      renameDeclared(stmts, rename)
+      renameDeclared(stmts, rename(_))
     }
 
-    private def let(tpe: p.Type, e: p.Expr, into: ListBuffer[p.Stmt]): p.Term = {
+    private def let(tpe: p.Type, e: p.Expr, into: mutable.ListBuffer[p.Stmt]): p.Term = {
       val n = fresh(tpe)
       into += p.Stmt.Var(n, Some(e))
       sel(n)
@@ -673,13 +662,12 @@ object StructuredExit extends ProgramPass {
 
     private def copyCString(
         source: p.Term,
-        bound: Int,
-        initiallyActive: p.Term = p.Term.Bool1Const(true)
+        bound: Int
     )(write: (p.Term, p.Term) => List[p.Stmt]): List[p.Stmt] = {
       require(bound > 0)
       val i      = fresh(p.Type.IntU32)
       val active = fresh(p.Type.Bool1)
-      val body   = ListBuffer.empty[p.Stmt]
+      val body   = mutable.ListBuffer.empty[p.Stmt]
       val ch     = let(p.Type.IntS8, p.Expr.Index(source, sel(i), p.Type.IntS8), body)
       body ++= write(sel(i), ch)
       val next = let(
@@ -697,23 +685,22 @@ object StructuredExit extends ProgramPass {
       body += p.Stmt.Mut(sel(active), p.Expr.IntrOp(p.Intr.LogicAnd(notNul, within)))
       List(
         p.Stmt.Var(i, Some(p.Expr.Alias(p.Term.IntU32Const(0))), isMutable = true),
-        p.Stmt.Var(active, Some(p.Expr.Alias(initiallyActive)), isMutable = true),
+        p.Stmt.Var(active, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
         p.Stmt.While(sel(active), body.toList)
       )
     }
 
-    private def copyMessage(source: p.Term, target: p.Named = messageBuffer): List[p.Stmt] = {
+    private def copyMessage(source: p.Term): List[p.Stmt] =
       source match {
         case p.Term.StringConst(s) =>
           val bytes = s.getBytes(StandardCharsets.UTF_8).take(MessageLimit - 1).toList
-          return bytes.zipWithIndex.map((byte, i) =>
-            p.Stmt.Update(sel(target), p.Term.IntU32Const(i), p.Term.IntS8Const(byte))
-          ) :+ p.Stmt.Update(sel(target), p.Term.IntU32Const(bytes.size), p.Term.IntS8Const(0))
+          bytes.zipWithIndex.map((byte, i) =>
+            p.Stmt.Update(sel(messageBuffer), p.Term.IntU32Const(i), p.Term.IntS8Const(byte))
+          ) :+ p.Stmt.Update(sel(messageBuffer), p.Term.IntU32Const(bytes.size), p.Term.IntS8Const(0))
         case _ =>
+          copyCString(source, MessageLimit - 1)((i, ch) => List(p.Stmt.Update(sel(messageBuffer), i, ch))) :+
+            p.Stmt.Update(sel(messageBuffer), p.Term.IntU32Const(MessageLimit - 1), p.Term.IntS8Const(0))
       }
-      copyCString(source, MessageLimit - 1)((i, ch) => List(p.Stmt.Update(sel(target), i, ch))) :+
-        p.Stmt.Update(sel(target), p.Term.IntU32Const(MessageLimit - 1), p.Term.IntS8Const(0))
-    }
 
     private def copyBuffer(source: p.Named, target: p.Named): List[p.Stmt] = {
       val i  = fresh(p.Type.IntU32)
@@ -736,7 +723,7 @@ object StructuredExit extends ProgramPass {
       Option.when(tags.nonEmpty)(p.Stmt.Mut(tagSel, p.Expr.Alias(p.Term.IntS32Const(AssertTag)))).toList
 
     private def reportCall(code: p.Term, message: p.Term): List[p.Stmt] = {
-      val out  = ListBuffer.empty[p.Stmt]
+      val out  = mutable.ListBuffer.empty[p.Stmt]
       val text = if (message.tpe == ErrorPtr) message else let(ErrorPtr, p.Expr.Cast(message, ErrorPtr), out)
       let(p.Type.Unit0, p.Expr.ForeignCall(HostAssertSym, List(code, text), p.Type.Unit0), out)
       out.toList
@@ -746,7 +733,7 @@ object StructuredExit extends ProgramPass {
       reportCall(code, message) ::: p.Stmt.Mut(asserted, p.Expr.Alias(p.Term.Bool1Const(true))) :: assertTag
 
     private def lowerAssert(code: p.Term, message: p.Term): List[p.Stmt] = {
-      val out = ListBuffer[p.Stmt](p.Stmt.Mut(asserted, p.Expr.Alias(p.Term.Bool1Const(true))))
+      val out = mutable.ListBuffer[p.Stmt](p.Stmt.Mut(asserted, p.Expr.Alias(p.Term.Bool1Const(true))))
       // do not let a handled raise turn a later assertion into a catchable exception
       if (tags.nonEmpty) out += p.Stmt.Mut(tagSel, p.Expr.Alias(p.Term.IntS32Const(AssertTag)))
       (0 until CodeBytes).foreach { k =>
@@ -764,7 +751,7 @@ object StructuredExit extends ProgramPass {
           out += p.Stmt.Var(localMessage, None, isMutable = true)
           out += p.Stmt.Mut(sel(localMessage), p.Expr.Alias(message))
           out ++= copyCString(sel(localMessage), MessageLimit) { (i, ch) =>
-            val write = ListBuffer.empty[p.Stmt]
+            val write = mutable.ListBuffer.empty[p.Stmt]
             val off = let(
               p.Type.IntU32,
               p.Expr.IntrOp(p.Intr.Add(p.Term.IntU32Const(CodeBytes), i, p.Type.IntU32)),
@@ -783,6 +770,7 @@ object StructuredExit extends ProgramPass {
         p.Stmt.Mut(tagSel, p.Expr.Alias(p.Term.IntS32Const(tagOf(exceptionKind))))
       ) ::: (if (hasStorage(v.tpe)) List(p.Stmt.Mut(sel(slotOf(exceptionKind)), p.Expr.Alias(v))) else Nil)
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def materialiseRethrow(
         stmts: List[p.Stmt],
         value: p.Term,
@@ -830,12 +818,12 @@ object StructuredExit extends ProgramPass {
       if (fin.isEmpty) Nil
       else if (!pendingPossible) guard(fin)
       else {
-        val savedFlag  = fresh(p.Type.Bool1)
-        val savedTag   = Option.when(tags.nonEmpty)(fresh(p.Type.IntS32))
-        val savedWhat  = Option.when(tags.nonEmpty && usesWhat)(fresh(ExceptionWhatBuffer))
-        val savedCode  = Option.when(tags.nonEmpty)(fresh(p.Type.IntS32))
-        val savedSlots = tags.collect { case x if hasStorage(x.tpe) => x.thrown -> fresh(x.tpe) }
-        val slotDecls  = savedSlots.map((_, saved) => p.Stmt.Var(saved, None, isMutable = true))
+        val savedFlag        = fresh(p.Type.Bool1)
+        val savedTag         = Option.when(tags.nonEmpty)(fresh(p.Type.IntS32))
+        val savedWhat        = Option.when(tags.nonEmpty && usesWhat)(fresh(ExceptionWhatBuffer))
+        val savedCode        = Option.when(tags.nonEmpty)(fresh(p.Type.IntS32))
+        val savedSlots       = tags.collect { case x if hasStorage(x.tpe) => x.thrown -> fresh(x.tpe) }
+        val slotDeclarations = savedSlots.map((_, saved) => p.Stmt.Var(saved, None, isMutable = true))
         val saveSlots = selectTag(
           tagSel,
           savedSlots.map((tpe, saved) => tpe -> List(p.Stmt.Mut(sel(saved), p.Expr.Alias(sel(slotOf(tpe))))))
@@ -901,7 +889,7 @@ object StructuredExit extends ProgramPass {
           savedCode.toList.map(t =>
             p.Stmt.Var(t, Some(p.Expr.Alias(sel(p.Named(ExceptionCodeSym, p.Type.IntS32)))))
           ) :::
-          slotDecls ::: saveSlots :::
+          slotDeclarations ::: saveSlots :::
           List(p.Stmt.Mut(asserted, p.Expr.Alias(p.Term.Bool1Const(false)))) :::
           assertTag :::
           discardBeforeAbrupt(guard(fin)) :::
@@ -919,11 +907,12 @@ object StructuredExit extends ProgramPass {
           val slot = storage
           (thrown.tpe, caught) match {
             case (from: p.Type.Ptr, to: p.Type.Ptr) if from != to =>
-              val source = sel(slot)
-              val init = (from.comp, to.comp) match {
+              val source              = sel(slot)
+              def bound(init: p.Expr) = p.Stmt.Var(binder, Some(init)) :: body
+              (from.comp, to.comp) match {
                 case (p.Type.Nothing, _) if from.space == p.Type.Space.Constant =>
-                  p.Expr.Alias(p.Term.NullPtrConst(to.comp, to.space, p.Region.Opaque))
-                case (_, p.Type.Unit0) => p.Expr.Cast(source, to)
+                  bound(p.Expr.Alias(p.Term.NullPtrConst(to.comp, to.space, p.Region.Opaque)))
+                case (_, p.Type.Unit0) => bound(p.Expr.Cast(source, to))
                 case (fromComp: p.Type.Struct, toComp: p.Type.Struct) =>
                   val projection = flow.projection(fromComp, toComp).get
                   val projected  = p.Term.Select(slot, p.PathStep.Deref :: projection, toComp)
@@ -940,27 +929,28 @@ object StructuredExit extends ProgramPass {
                       case term @ p.Term.Select(root, Nil, _) if root == binder => term
                     }
                     .isDefined
-                  if (!usesPointerValue) return projectedBody
-                  val nullBinder = fresh(to)
-                  val nullBody = freshCopy(body.modifyAll[p.Term] {
-                    case p.Term.Select(root, steps, tpe) if root == binder =>
-                      p.Term.Select(nullBinder, steps, tpe)
-                    case other => other
-                  })
-                  return ifThen(
-                    nonNull,
-                    p.Stmt.Var(
-                      binder,
-                      Some(p.Expr.RefTo(projected, None, toComp, to.space, p.Region.Opaque))
-                    ) :: projectedBody,
-                    p.Stmt.Var(
-                      nullBinder,
-                      Some(p.Expr.Alias(p.Term.NullPtrConst(to.comp, to.space, p.Region.Opaque)))
-                    ) :: nullBody
-                  )
+                  if (!usesPointerValue) projectedBody
+                  else {
+                    val nullBinder = fresh(to)
+                    val nullBody = freshCopy(body.modifyAll[p.Term] {
+                      case p.Term.Select(root, steps, tpe) if root == binder =>
+                        p.Term.Select(nullBinder, steps, tpe)
+                      case other => other
+                    })
+                    ifThen(
+                      nonNull,
+                      p.Stmt.Var(
+                        binder,
+                        Some(p.Expr.RefTo(projected, None, toComp, to.space, p.Region.Opaque))
+                      ) :: projectedBody,
+                      p.Stmt.Var(
+                        nullBinder,
+                        Some(p.Expr.Alias(p.Term.NullPtrConst(to.comp, to.space, p.Region.Opaque)))
+                      ) :: nullBody
+                    )
+                  }
                 case _ => throw IllegalStateException(s"invalid pointer handler conversion ${from.repr} -> ${to.repr}")
               }
-              p.Stmt.Var(binder, Some(init)) :: body
             case _ =>
               val source = p.Term.Select(slot, flow.projection(thrown.tpe, caught).get, caught)
               val init = binder.tpe match {
@@ -989,7 +979,7 @@ object StructuredExit extends ProgramPass {
         body: List[p.Stmt],
         handlers: List[p.Handler],
         fin: List[p.Stmt],
-        loopDrain: Boolean = false
+        loopDrain: Boolean
     ): List[p.Stmt] = {
       val raised     = flow.raised(body)
       val raisedList = raised.toList
@@ -1010,7 +1000,7 @@ object StructuredExit extends ProgramPass {
                 val info         = this.raised(thrown)
                 val what = savedWhatPtr.fold[p.Term](
                   p.Term.NullPtrConst(p.Type.IntS8, p.Type.Space.Private, p.Region.Opaque)
-                )(sel)
+                )(sel(_))
                 val (handlerBody, rethrows) =
                   materialiseRethrow(h.body, sel(saved), info, sel(rethrowing), what, sel(savedCode))
                 val cleanup = cleanupFor(thrown, saved)
@@ -1055,9 +1045,9 @@ object StructuredExit extends ProgramPass {
             )
           }
       val dispatch = if (chain.isEmpty) Nil else List(p.Stmt.Cond(asserted, chain, Nil))
-      val pendingPossible = body.exists(flow.mayExit) ||
+      val pendingPossible = body.exists(flow.mayExit(_)) ||
         raised.exists(t => !handlers.exists(h => flow.catches(h, t))) || handlers.exists(
-          _.body.exists(flow.escapes)
+          _.body.exists(flow.escapes(_))
         )
       guard(body, loopDrain = loopDrain) ::: dispatch ::: runFinally(fin, pendingPossible)
     }
@@ -1081,10 +1071,10 @@ object StructuredExit extends ProgramPass {
         case t: p.Stmt.Try if swallows(t) => guard(t.body, loopDrain = loopDrain) ::: settle(t.body)
         case p.Stmt.Try(b, hs, f)         => lowerTry(b, hs, f, loopDrain)
         case p.Stmt.While(c, b) =>
-          val draining = loopDrain || b.exists(containsBarrier)
+          val draining = loopDrain || b.exists(containsBarrier(_))
           List(p.Stmt.While(c, drainTop(b, !draining, draining)))
         case p.Stmt.ForRange(i, lb, ub, st, b) =>
-          val draining = loopDrain || b.exists(containsBarrier)
+          val draining = loopDrain || b.exists(containsBarrier(_))
           List(p.Stmt.ForRange(i, lb, ub, st, drainTop(b, !draining, draining)))
         case p.Stmt.Cond(c, t, f) =>
           List(
@@ -1099,7 +1089,7 @@ object StructuredExit extends ProgramPass {
     private def drainTop(body: List[p.Stmt], breaking: Boolean, draining: Boolean): List[p.Stmt] =
       if (breaking) {
         val lowered = guard(body, canBreak = true, breakOnRaise = true)
-        if (body.exists(flow.escapes)) p.Stmt.Cond(asserted, List(p.Stmt.Break), Nil) :: lowered
+        if (body.exists(flow.escapes(_))) p.Stmt.Cond(asserted, List(p.Stmt.Break), Nil) :: lowered
         else lowered
       } else guard(body, loopDrain = draining)
 
@@ -1109,7 +1099,7 @@ object StructuredExit extends ProgramPass {
         breakOnRaise: Boolean = false,
         loopDrain: Boolean = false
     ): List[p.Stmt] = {
-      val out = ListBuffer.empty[p.Stmt]
+      val out = mutable.ListBuffer.empty[p.Stmt]
       @annotation.tailrec
       def go(rest: List[p.Stmt]): Unit = rest match {
         case Nil => ()
@@ -1150,10 +1140,10 @@ object StructuredExit extends ProgramPass {
       val head = (0 until CodeBytes).toList.map { k =>
         p.Stmt.Update(error, p.Term.IntU32Const(k), p.Term.IntS8Const(((code >> (8 * k)) & 0xff).toByte))
       }
-      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((raised, i), els) =>
+      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((exception, i), els) =>
         ifThen(
           p.Expr.IntrOp(p.Intr.LogicEq(tagSel, p.Term.IntS32Const(i + 1))),
-          writeExceptionMessage(error, CodeBytes, CodeBytes + MessageLimit, raised),
+          writeExceptionMessage(error, CodeBytes, CodeBytes + MessageLimit, exception),
           els
         )
       }
@@ -1190,7 +1180,7 @@ object StructuredExit extends ProgramPass {
         target: p.Term.Select,
         base: Int,
         value: p.Term,
-        out: ListBuffer[p.Stmt],
+        out: mutable.ListBuffer[p.Stmt],
         count: Int
     ): Unit =
       integralRep(value.tpe).foreach { (unsigned, bits) =>
@@ -1222,7 +1212,7 @@ object StructuredExit extends ProgramPass {
           val small = fresh(p.Type.Bool1)
           out += p.Stmt.Var(small, Some(p.Expr.IntrOp(p.Intr.LogicLt(sel(digit), numericConst(unsigned, 10)))))
           def branch(add: Long): List[p.Stmt] = {
-            val b     = ListBuffer.empty[p.Stmt]
+            val b     = mutable.ListBuffer.empty[p.Stmt]
             val ascii = fresh(unsigned)
             b += p.Stmt.Var(ascii, Some(p.Expr.IntrOp(p.Intr.Add(sel(digit), numericConst(unsigned, add), unsigned))))
             val byte = fresh(p.Type.IntS8)
@@ -1235,10 +1225,10 @@ object StructuredExit extends ProgramPass {
       }
 
     private def writeWhat(target: p.Term.Select, base: Int, capacity: Int): List[p.Stmt] = {
-      val out = ListBuffer.empty[p.Stmt]
+      val out = mutable.ListBuffer.empty[p.Stmt]
       out ++= copyCString(sel(messageBuffer), capacity) { (i, ch) =>
         val off  = fresh(p.Type.IntU32)
-        val body = ListBuffer.empty[p.Stmt]
+        val body = mutable.ListBuffer.empty[p.Stmt]
         body += p.Stmt.Var(off, Some(p.Expr.IntrOp(p.Intr.Add(p.Term.IntU32Const(base), i, p.Type.IntU32))))
         body += p.Stmt.Update(target, sel(off), ch)
         body.toList
@@ -1248,35 +1238,35 @@ object StructuredExit extends ProgramPass {
     }
 
     private def writeExceptionMessage(target: p.Term.Select, base: Int, total: Int, raised: Raised): List[p.Stmt] = {
-      val out      = ListBuffer.empty[p.Stmt]
+      val out      = mutable.ListBuffer.empty[p.Stmt]
       val name     = raised.thrown.sourceName.getBytes(StandardCharsets.UTF_8)
       val integral = integralRep(raised.tpe)
-      val digits   = integral.map(_._2 / 4).getOrElse(0)
+      val digits   = integral.fold(0)(_._2 / 4)
       val payload  = integral.isDefined || raised.carriesWhat
       val nameCap  = math.max(0, math.min(name.length, total - base - (if (payload) 3 + digits else 1)))
       out ++= writeBytes(target, base, name, nameCap)
       if (!payload) {
         out += p.Stmt.Update(target, p.Term.IntU32Const(base + nameCap), p.Term.IntS8Const(0))
-        return out.toList
-      }
-      val start     = base + nameCap
-      val payloadAt = start + 2
-      out ++= writeBytes(target, start, Array(':'.toByte, ' '.toByte), total - start)
-      val capacity = math.max(0, total - payloadAt - 1)
-      integral match {
-        case Some((_, bits)) =>
-          val written = math.min(bits / 4, capacity)
-          writeHexDigits(target, payloadAt, sel(slotOf(raised.thrown)), out, written)
-          out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt + written), p.Term.IntS8Const(0))
-        case _ if raised.carriesWhat && capacity > 0 => out ++= writeWhat(target, payloadAt, capacity)
-        case _ => out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt), p.Term.IntS8Const(0))
+      } else {
+        val start     = base + nameCap
+        val payloadAt = start + 2
+        out ++= writeBytes(target, start, Array(':'.toByte, ' '.toByte), total - start)
+        val capacity = math.max(0, total - payloadAt - 1)
+        integral match {
+          case Some((_, bits)) =>
+            val written = math.min(bits / 4, capacity)
+            writeHexDigits(target, payloadAt, sel(slotOf(raised.thrown)), out, written)
+            out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt + written), p.Term.IntS8Const(0))
+          case _ if raised.carriesWhat && capacity > 0 => out ++= writeWhat(target, payloadAt, capacity)
+          case _ => out += p.Stmt.Update(target, p.Term.IntU32Const(payloadAt), p.Term.IntS8Const(0))
+        }
       }
       out.toList
     }
 
     private def hostReportFor(raised: Raised, code: p.Term): List[p.Stmt] = {
       val buf = p.Named(s"#exn_report${tagOf(raised.thrown)}", ExceptionWhatBuffer)
-      val out = ListBuffer.empty[p.Stmt]
+      val out = mutable.ListBuffer.empty[p.Stmt]
       out += p.Stmt.Var(buf, None, isMutable = true)
       out ++= writeExceptionMessage(sel(buf), 0, MessageLimit, raised)
       out ++= reportCall(code, let(ErrorPtr, messageRef(buf), out))
@@ -1285,10 +1275,10 @@ object StructuredExit extends ProgramPass {
 
     def hostEscapeReport: List[p.Stmt] = {
       val code = p.Term.IntU32Const(p.Enums.AssertCode.Exception.value)
-      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((raised, i), els) =>
+      val chain = tags.zipWithIndex.foldRight(List.empty[p.Stmt]) { case ((exception, i), els) =>
         ifThen(
           p.Expr.IntrOp(p.Intr.LogicEq(tagSel, p.Term.IntS32Const(i + 1))),
-          hostReportFor(raised, code),
+          hostReportFor(exception, code),
           els
         )
       }
@@ -1308,7 +1298,7 @@ object StructuredExit extends ProgramPass {
     // the exit ends at the element boundary; the host reads the error buffer after the launch
     private def settle(body: List[p.Stmt]): List[p.Stmt] = {
       val raises = flow.raised(body).nonEmpty
-      if (!raises && !body.exists(flow.mayExit)) Nil
+      if (!raises && !body.exists(flow.mayExit(_))) Nil
       else {
         val reported = if (raises && !report) exceptionReport else Nil
         List(p.Stmt.Cond(asserted, reported :+ p.Stmt.Mut(asserted, p.Expr.Alias(p.Term.Bool1Const(false))), Nil))
@@ -1331,7 +1321,7 @@ object StructuredExit extends ProgramPass {
       }
       .isDefined
     val tags       = tagTable(e)
-    val flagNeeded = tags.nonEmpty || e.body.exists(flow.mayExit)
+    val flagNeeded = tags.nonEmpty || e.body.exists(flow.mayExit(_))
     if (!touched) source
     else if (hasDivergentDrain(e.body, flagNeeded))
       throw RuntimeException(
@@ -1349,7 +1339,7 @@ object StructuredExit extends ProgramPass {
       )
       val lowered = lower.guard(e.body)
       // the deferred path predicts the #error arg before lowering, so pure try/finally must not change the ABI
-      if (tags.isEmpty && !e.body.exists(flow.mayExit)) e.copy(body = lowered)
+      if (tags.isEmpty && !e.body.exists(flow.mayExit(_))) e.copy(body = lowered)
       else {
         val tagDecls =
           if (tags.isEmpty) Nil
@@ -1376,12 +1366,13 @@ object StructuredExit extends ProgramPass {
             defaultTerm(e.rtn) -> (lower.hostEscapeReport :::
               Option.when(propagates)(p.Stmt.Update(sel(raisedArg), p.Term.IntU32Const(0), asserted)).toList)
         }
-        val epilogue = if (e.body.exists(flow.escapes)) drain ::: List(p.Stmt.Return(p.Expr.Alias(sentinel))) else Nil
+        val epilogue =
+          if (e.body.exists(flow.escapes(_))) drain ::: List(p.Stmt.Return(p.Expr.Alias(sentinel))) else Nil
         val decl = exit match {
           case Exit.Buffer =>
             log.info(s"${e.signatureKey}: lowered ${tags.size} raised type(s) to a structured drain + error buffer")
             val needsError =
-              e.body.exists(flow.mayExit) || e.body.exists(flow.escapes) || e.body.exists(flow.reportsRaise)
+              e.body.exists(flow.mayExit(_)) || e.body.exists(flow.escapes(_)) || e.body.exists(flow.reportsRaise(_))
             if (!needsError || (e.moduleCaptures ::: e.termCaptures ::: e.args).exists(_.named.symbol == ErrorSym))
               e.decl
             else withLeadingError(e.decl)
@@ -1420,14 +1411,18 @@ object StructuredExit extends ProgramPass {
 
   private def lowerHostExits(input: p.Program, log: Log): (p.Program, Boolean) = {
     val program =
-      input.copy(entry = input.entry.map(checkRemoteFailures), functions = input.functions.map(checkRemoteFailures))
+      input.copy(
+        entry = input.entry.map(checkRemoteFailures(_)),
+        functions = input.functions.map(checkRemoteFailures(_))
+      )
     val flow = Flow(program.defs)
     val callables = program.metadata.collect {
       case p.MetaEntry(key, _) if key.startsWith(p.Conventions.LinkCallableMeta) =>
         key.stripPrefix(p.Conventions.LinkCallableMeta)
     }.toSet
-    val candidates = (program.entry.toList ::: program.functions).filter(isHost)
-    val asserting  = candidates.filter(f => f.body.exists(mayAssert) || flow.raised(f.body).nonEmpty).map(_.name).toSet
+    val candidates = (program.entry.toList ::: program.functions).filter(isHost(_))
+    val asserting =
+      candidates.filter(f => f.body.exists(mayAssert(_)) || flow.raised(f.body).nonEmpty).map(_.name).toSet
     val callees = candidates.map { f =>
       f.name -> f.collectWhere[p.Expr] { case p.Expr.Invoke(p.Type.FnRef(callee), _, _, _, _) => callee }.toSet
     }.toMap
@@ -1471,14 +1466,14 @@ object StructuredExit extends ProgramPass {
       val hasStructuredExit = function
         .collectFirst_[p.Stmt] { case s @ (_: p.Stmt.Raise | _: p.Stmt.Try) => s }
         .isDefined
-      if (hasStructuredExit && !function.body.exists(flow.escapes)) lowerFunction(function, flow, Exit.Buffer, log)
+      if (hasStructuredExit && !function.body.exists(flow.escapes(_))) lowerFunction(function, flow, Exit.Buffer, log)
       else function
     }
     val lowered = host.copy(functions = functions)
     if (hostEntryLowered) lowered else lowerEntry(lowered, log)
   }
 
-  private[pass] def lowerHandledFunction(f: p.Function, defs: List[p.StructDef], log: Log): p.Function = {
+  def lowerHandledFunction(f: p.Function, defs: List[p.StructDef], log: Log): p.Function = {
     val lowered = lowerEntry(p.Program(Some(f), Nil, defs), log).entry.getOrElse(
       throw IllegalStateException(s"RecursionLower: missing lowered function ${f.name.repr}")
     )

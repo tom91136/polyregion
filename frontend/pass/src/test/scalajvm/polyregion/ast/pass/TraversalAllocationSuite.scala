@@ -1,14 +1,17 @@
 package polyregion.ast.pass
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
 
 import java.lang.management.ManagementFactory
 
 class TraversalAllocationSuite extends munit.FunSuite {
 
   test("visitAll scans a large program without materialising traversal results") {
-    val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+    val bean = ManagementFactory.getThreadMXBean match {
+      case b: com.sun.management.ThreadMXBean => b
+      case other                              => fail(s"no allocation counters on $other")
+    }
     assert(bean.isThreadAllocatedMemorySupported)
     bean.setThreadAllocatedMemoryEnabled(true)
     assert(bean.isThreadAllocatedMemoryEnabled)
@@ -57,6 +60,7 @@ class TraversalAllocationSuite extends munit.FunSuite {
         .sum
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def visit(): Long = {
       var count = 0L
       functions.foreach(_.visitAll[p.Type] {
@@ -67,6 +71,7 @@ class TraversalAllocationSuite extends munit.FunSuite {
       count
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def allocated(run: () => Long): (Long, Long) = {
       run()
       val before    = bean.getCurrentThreadAllocatedBytes

@@ -8,7 +8,7 @@ class EscapeSuite extends BaseSuite {
   case class Counter(var n: Int, var total: Int)
   case class Wrapped(p: Pair, c: Int)
 
-  private inline def testExpr[A](inline name: String)(inline r: => A) =
+  private inline def testExpr(inline name: String)(inline r: => Int) =
     test(name)(assertOffloadValue(offload1(r)))
 
   testExpr("struct-temporary") {

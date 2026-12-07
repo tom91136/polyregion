@@ -4,8 +4,9 @@ import scala.quoted.*
 
 object RangeRewrite {
 
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
   def apply(using q: Quotes)(term: q.reflect.Term): Option[q.reflect.Term] = {
-    val decoder = new RangeDecoder(q)
+    val decoder = RangeDecoder(q)
     decoder.rewrite(term.asExpr).map(_.asInstanceOf[q.reflect.Term])
   }
 

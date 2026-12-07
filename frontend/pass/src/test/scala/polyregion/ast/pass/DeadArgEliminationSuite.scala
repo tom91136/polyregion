@@ -1,7 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class DeadArgEliminationSuite extends munit.FunSuite {
@@ -18,7 +17,7 @@ class DeadArgEliminationSuite extends munit.FunSuite {
   test("entry function: module captures are kept even when unused") {
     val used   = arg("a")
     val unused = arg("u")
-    val e      = entry(args = Nil, moduleCaptures = List(used, unused), body = List(p.Stmt.Return(select(used.named))))
+    val e      = entry(moduleCaptures = List(used, unused), body = List(p.Stmt.Return(select(used.named))))
     val out    = DeadArgElimination(program(e), NoopLog)
     assertEquals(out.entry.moduleCaptures.map(_.named.symbol), List("a", "u"))
   }

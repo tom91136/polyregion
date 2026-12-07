@@ -1,10 +1,12 @@
 package polyregion
 
+import polyregion.ProgramFixtures.select
 import polyregion.ast.{CodeGen, MsgPack, PolyAST as p}
 import polyregion.jvm.compiler as ct
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.Platforms
 
+import java.util.concurrent.locks.ReentrantLock
 import java.nio.file.Files
 import java.nio.{ByteBuffer, ByteOrder}
 
@@ -15,44 +17,17 @@ class ContextSuite extends munit.FunSuite {
   private val ObjectFmt   = 2
   private val ManagedKind = 2
 
-  private def select(tpe: p.Type, n: String): (p.Named, p.Term.Select) = {
-    val named = p.Named(n, tpe)
-    named -> p.Term.Select(named, Nil, tpe)
-  }
-
   private def fillProgram: p.Program = {
     val (out, outRef) = select(PtrTpe, "out")
     val (gid, gidRef) = select(p.Type.IntU32, "gid")
     val (idx, idxRef) = select(p.Type.IntS32, "idx")
     val body = List(
-      p.Stmt.Var(gid, Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0)))), false),
-      p.Stmt.Var(idx, Some(p.Expr.Cast(gidRef, p.Type.IntS32)), false),
+      p.Stmt.Var(gid, Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0))))),
+      p.Stmt.Var(idx, Some(p.Expr.Cast(gidRef, p.Type.IntS32))),
       p.Stmt.Update(outRef, idxRef, idxRef),
       p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
     )
-    val decl = p.FunctionDecl(
-      p.Sym("fill"),
-      Nil,
-      None,
-      List(p.Arg(out)),
-      Nil,
-      Nil,
-      p.Type.Unit0,
-      p.Function.Affinity.Offload
-    )
-    p.Program(
-      Some(
-        p.Function(
-          decl,
-          body,
-          p.Function.Visibility.Exported,
-          p.Function.FpMode.Relaxed,
-          p.CallConvention.OffloadEntry
-        )
-      ),
-      Nil,
-      Nil
-    )
+    ProgramFixtures.offloadEntry("fill", List(out), body)
   }
 
   private def assertProgram(code: p.Enums.AssertCode, message: String): p.Program = {
@@ -61,34 +36,11 @@ class ContextSuite extends munit.FunSuite {
       p.Stmt.Update(outRef, p.Term.IntS32Const(0), p.Term.IntS32Const(7)),
       p.Stmt.Var(
         p.Named("trap", p.Type.Unit0),
-        Some(p.Expr.SpecOp(p.Spec.Assert(p.Term.IntU32Const(code.value), p.Term.StringConst(message)))),
-        false
+        Some(p.Expr.SpecOp(p.Spec.Assert(p.Term.IntU32Const(code.value), p.Term.StringConst(message))))
       ),
       p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
     )
-    val decl = p.FunctionDecl(
-      p.Sym("trap"),
-      Nil,
-      None,
-      List(p.Arg(out)),
-      Nil,
-      Nil,
-      p.Type.Unit0,
-      p.Function.Affinity.Offload
-    )
-    p.Program(
-      Some(
-        p.Function(
-          decl,
-          body,
-          p.Function.Visibility.Exported,
-          p.Function.FpMode.Relaxed,
-          p.CallConvention.OffloadEntry
-        )
-      ),
-      Nil,
-      Nil
-    )
+    ProgramFixtures.offloadEntry("trap", List(out), body)
   }
 
   private def probeProgram: p.Program = {
@@ -100,36 +52,15 @@ class ContextSuite extends munit.FunSuite {
     val (adr, adrRef)   = select(p.Type.IntU64, "adr")
     val (seed, seedRef) = select(p.Type.IntU64, "seed")
     val body = List(
-      p.Stmt.Var(mem, Some(p.Expr.SpecOp(p.Spec.RemoteAlloc(ctxRef, p.Term.IntU64Const(64)))), false),
-      p.Stmt.Var(adr, Some(p.Expr.Cast(memRef, p.Type.IntU64)), false),
+      p.Stmt.Var(mem, Some(p.Expr.SpecOp(p.Spec.RemoteAlloc(ctxRef, p.Term.IntU64Const(64))))),
+      p.Stmt.Var(adr, Some(p.Expr.Cast(memRef, p.Type.IntU64))),
       p.Stmt.Update(outRef, p.Term.IntS32Const(0), seedRef),
       p.Stmt.Update(outRef, p.Term.IntS32Const(1), adrRef),
-      p.Stmt.Var(p.Named("freed", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.RemoteFree(ctxRef, memRef))), false),
+      p.Stmt
+        .Var(p.Named("freed", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.RemoteFree(ctxRef, memRef)))),
       p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
     )
-    val decl = p.FunctionDecl(
-      p.Sym("probe"),
-      Nil,
-      None,
-      List(p.Arg(ctx), p.Arg(out), p.Arg(seed)),
-      Nil,
-      Nil,
-      p.Type.Unit0,
-      p.Function.Affinity.Host
-    )
-    p.Program(
-      Some(
-        p.Function(
-          decl,
-          body,
-          p.Function.Visibility.Exported,
-          p.Function.FpMode.Relaxed,
-          p.CallConvention.RegularCall
-        )
-      ),
-      Nil,
-      Nil
-    )
+    ProgramFixtures.entry("probe", List(ctx, out, seed), body, p.Function.Affinity.Host, p.CallConvention.RegularCall)
   }
 
   private def compile(program: p.Program, target: ct.Target, arch: String): ct.Compilation = {
@@ -208,8 +139,7 @@ class ContextSuite extends munit.FunSuite {
             args
           )
         )
-      ),
-      isMutable = false
+      )
     )
   }
 
@@ -224,11 +154,12 @@ class ContextSuite extends munit.FunSuite {
   }
 
   private def refusal(program: p.Program): String = {
-    val images = List(program, usableProgram).map { p =>
+    def written(source: p.Program): java.nio.file.Path = {
       val image = Files.createTempFile("refusal", ".o")
-      Files.write(image, compile(p, ct.Target.LLVM_HOST, "native").program)
+      Files.write(image, compile(source, ct.Target.LLVM_HOST, "native").program)
       image
     }
+    val images = List(written(program), written(usableProgram))
     val (code, output) =
       try
         ChildJvm.run(
@@ -251,10 +182,10 @@ class ContextSuite extends munit.FunSuite {
 
   private def direct(bytes: Int): ByteBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
 
-  private def withRemote[A](bytes: Int)(body: (rt.Context, Long) => A): A = {
+  private inline def withRemote[A](inline body: (rt.Context, Long) => A): A = {
     val ctx = rt.Context.create(hostDevice)
     try {
-      val remote = ctx.malloc(bytes)
+      val remote = ctx.malloc(16)
       try body(ctx, remote)
       finally ctx.free(remote)
     } finally ctx.close()
@@ -265,9 +196,14 @@ class ContextSuite extends munit.FunSuite {
 
   private val ProbeName = "probe@host"
 
-  private def ensureProbe(): Unit = synchronized {
-    if (!rt.Context.hostProgramLoaded(ProbeName))
-      rt.Context.loadHostProgram(ProbeName, compile(probeProgram, ct.Target.LLVM_HOST, "native").program)
+  private val ProbeLock = ReentrantLock()
+
+  private def ensureProbe(): Unit = {
+    ProbeLock.lock()
+    try
+      if (!rt.Context.hostProgramLoaded(ProbeName))
+        rt.Context.loadHostProgram(ProbeName, compile(probeProgram, ct.Target.LLVM_HOST, "native").program)
+    finally ProbeLock.unlock()
   }
 
   private def probe(ctx: rt.Context, seed: Long): (Long, Long) = {
@@ -300,8 +236,8 @@ class ContextSuite extends munit.FunSuite {
 
   test("a created context can be destroyed once") {
     val ctx = rt.Context.create(hostDevice)
-    assertNotEquals(ctx, rt.Context.current())
-    ctx.close()
+    try assertNotEquals(ctx, rt.Context.current())
+    finally ctx.close()
     ctx.close()
   }
 
@@ -419,6 +355,7 @@ class ContextSuite extends munit.FunSuite {
     } finally ctx.close()
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def childLoaderWithFailure(): (java.net.URLClassLoader, String) = {
     val dir    = java.nio.file.Files.createTempDirectory("child-failure")
     val source = dir.resolve("childside").resolve("Outer.java")
@@ -429,7 +366,7 @@ class ContextSuite extends munit.FunSuite {
     )
     val compiler = javax.tools.ToolProvider.getSystemJavaCompiler
     assertEquals(compiler.run(null, null, null, "-d", dir.toString, source.toString), 0)
-    (new java.net.URLClassLoader(Array(dir.toUri.toURL), getClass.getClassLoader), "childside.Outer$Failure")
+    (java.net.URLClassLoader(Array(dir.toUri.toURL), getClass.getClassLoader), "childside.Outer$Failure")
   }
 
   test("a kernel JvmException assert resolves its class through the thread context loader") {
@@ -571,7 +508,7 @@ class ContextSuite extends munit.FunSuite {
     ensureProbe()
     val failures = java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
     val threads = (0 until 8).map { t =>
-      new Thread(
+      Thread(
         (
             () =>
               try {
@@ -589,24 +526,27 @@ class ContextSuite extends munit.FunSuite {
       )
     }
     threads.foreach(_.start())
-    threads.foreach(_.join())
+    threads.foreach { thread =>
+      thread.join(300000)
+      assert(!thread.isAlive)
+    }
     assertEquals(failures.size, 0, failures.toString)
   }
 
   test("copyFromDevice rejects more bytes than the destination holds") {
-    withRemote(16) { (ctx, remote) =>
+    withRemote { (ctx, remote) =>
       intercept[rt.PolyregionRuntimeException](ctx.copyFromDevice(remote, direct(4), 8))
     }
   }
 
   test("copyToDevice rejects more bytes than the source holds") {
-    withRemote(16) { (ctx, remote) =>
+    withRemote { (ctx, remote) =>
       intercept[rt.PolyregionRuntimeException](ctx.copyToDevice(direct(4), remote, 8))
     }
   }
 
   test("copyToDevice counts the bytes from the source position") {
-    withRemote(16) { (ctx, remote) =>
+    withRemote { (ctx, remote) =>
       val source = direct(16)
       (0 until 16).foreach(i => source.put(i, i.toByte))
       source.position(8)
@@ -619,20 +559,20 @@ class ContextSuite extends munit.FunSuite {
   }
 
   test("copyToDeviceAsync rejects more bytes than the source holds") {
-    withRemote(16) { (ctx, remote) =>
+    withRemote { (ctx, remote) =>
       intercept[rt.PolyregionRuntimeException](ctx.copyToDevice(direct(4), remote, 8, (_: Throwable) => ()))
     }
   }
 
   test("copyFromDeviceAsync rejects more bytes than the destination holds") {
-    withRemote(16) { (ctx, remote) =>
+    withRemote { (ctx, remote) =>
       intercept[rt.PolyregionRuntimeException](ctx.copyFromDevice(remote, direct(4), 8, (_: Throwable) => ()))
     }
   }
 
   test("a kernel launches on an NVIDIA device through a created context") {
     nvidiaDevice match {
-      case None => assume(false, "no CUDA device in the catalogue")
+      case None => assume(cond = false, "no CUDA device in the catalogue")
       case Some(device) =>
         val n      = 256
         val target = ct.Target.LLVM_NVPTX64
@@ -653,7 +593,7 @@ class ContextSuite extends munit.FunSuite {
     }
   }
 
-  private def raiseSeven: p.Stmt = p.Stmt.Raise(p.Term.IntS32Const(7), p.ExceptionKind(p.Type.IntS32, "int"), Nil)
+  private def raiseSeven: p.Stmt = p.Stmt.Raise(p.Term.IntS32Const(7), p.ExceptionKind(p.Type.IntS32, "int"))
 
   private def allocation(ctx: p.Named): p.Stmt =
     p.Stmt.Var(

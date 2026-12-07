@@ -1,44 +1,56 @@
 package polyregion.scalalang
 
 import cats.syntax.all.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.MsgPack.Codec.given
 import polyregion.ast.Traversal.*
-import polyregion.scalalang.Compiler
 
-import scala.annotation.{compileTimeOnly, tailrec}
+import scala.annotation.tailrec
 import scala.quoted.*
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class MirrorWitness[A, B]
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 case class MirrorTables(
     functions: Map[p.Signature, (p.Function, Set[p.StructDef])],
     structDefs: Map[p.Sym, p.StructDef]
 )
 
-@compileTimeOnly("This class only exists at compile-time for internal use")
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+trait MirrorHost {
+
+  def deriveSignature(using q: Quoted)(f: q.DefDef): Result[p.Signature]
+
+  def compileFn(using
+      q: Quoted
+  )(
+      sink: Log,
+      f: q.DefDef,
+      scope: Map[q.Symbol, p.Expr],
+      intrinsify: Boolean
+  ): Result[(p.Function, q.Dependencies)]
+
+  def compileAndReplaceStructDependencies(using
+      q: Quoted
+  )(
+      sink: Log,
+      fn: p.Function,
+      deps: q.Dependencies
+  )(clsLut: Map[p.Sym, p.StructDef]): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol])]
+}
+
 object Mirror {
   import Env.debug
 
-  inline def apply[A, B]: MirrorWitness[A, B] = new MirrorWitness
-
-  inline def derivePackedMirrors[T <: Tuple](xs: T): List[p.Mirror] = {
-    type Witnesses[Xs <: Tuple, Ys <: Tuple] <: Tuple = Xs match {
-      case (MirrorWitness[x, y] *: ts) => Witnesses[ts, (x, y) *: Ys]
-      case EmptyTuple                  => Ys
-    }
-
-    derivePackedTypeMirrors[Witnesses[T, EmptyTuple]]
-  }
+  inline def apply[A, B]: MirrorWitness[A, B] = MirrorWitness()
 
   private final val TopRefs =
     Set("scala.Any", classOf[java.lang.Object].getName) // classOf[Any].getName gives "java.lang.Object"
 
   private inline def simplifyTpe(using q: Quoted)(t: q.TypeRepr) = t.dealias.simplified.widenTermRefByName
 
-  private inline def derivePackedTypeMirrors[T <: Tuple]: List[p.Mirror] = ${ derivePackedTypeMirrorsImpl[T] }
-
-  private def derivePackedTypeMirrorsImpl[T <: Tuple](using Q: Quotes)(using Type[T]): Expr[List[p.Mirror]] = {
+  def derivePackedTypeMirrors[T <: Tuple](host: MirrorHost)(using Q: Quotes)(using Type[T]): Expr[List[p.Mirror]] = {
     implicit val q = Quoted(Q)
 
     @tailrec def collectWitnesses[T <: Tuple: Type](
@@ -71,7 +83,7 @@ object Mirror {
       }
       mirrorToSourceTable = typeLUT.toMap
       data <- witnesses.zip(typeLUT).traverse { case ((s, m), (mSym, sSym)) =>
-        derivePackedMirrorsImpl(s, m)(mirrorToSourceTable + (mSym -> sSym))
+        derivePackedMirrorsImpl(host)(s, m)(mirrorToSourceTable + (mSym -> sSym))
       }
     } yield data) match {
       case Left(e)                   => throw e
@@ -108,9 +120,8 @@ object Mirror {
           val flags = m.flags
           flags.is(q.Flags.Method) && !(
             flags.is(q.Flags.Private) || flags.is(q.Flags.Protected) || flags.is(q.Flags.Synthetic)
-          )
+          ) && !TopRefs.contains(m.owner.fullName)
         }
-        .filterNot(x => TopRefs.contains(x.owner.fullName))
         .traverseFilter { s =>
           s.tree match {
             case d: q.DefDef => Some(s -> d).success
@@ -130,15 +141,15 @@ object Mirror {
     case x => x
   }
 
-  private def mirrorMethod(using q: Quoted, sink: RenderedLog) //
-  (sourceMethodSym: q.Symbol, mirrorMethodSym: q.Symbol)       //
+  private def mirrorMethod(host: MirrorHost)(using q: Quoted, sink: RenderedLog) //
+  (sourceMethodSym: q.Symbol, mirrorMethodSym: q.Symbol)                         //
   (mirrorToSourceTable: Map[p.Sym, p.Sym]): Result[(p.Function, q.Dependencies)] = for {
 
     log <- sink.subLog(s"Mirror for $sourceMethodSym -> $mirrorMethodSym").success
     _ = debug(s"Do $sourceMethodSym -> $mirrorMethodSym")
 
     sourceSignature <- sourceMethodSym.tree match {
-      case d: q.DefDef => Compiler.deriveSignature(d)
+      case d: q.DefDef => host.deriveSignature(d)
       case unsupported => s"Unsupported source tree: ${unsupported.show} ".fail
     }
     _ = debug(s"SIG=${sourceSignature.repr}")
@@ -148,7 +159,7 @@ object Mirror {
         debug(d.show)
         for {
 
-          (fn, fnDeps) <- Compiler.compileFn(log, d, Map.empty, intrinsify = true)
+          (fn, fnDeps) <- host.compileFn(log, d, Map.empty, intrinsify = true)
 
           rewrittenMirror =
             fn.copy(
@@ -198,8 +209,8 @@ object Mirror {
     }
   } yield mirrorMethods
 
-  private def derivePackedMirrorsImpl(using q: Quoted, sink: RenderedLog) //
-  (source: q.TypeRepr, mirror: q.TypeRepr)                                //
+  private def derivePackedMirrorsImpl(host: MirrorHost)(using q: Quoted, sink: RenderedLog) //
+  (source: q.TypeRepr, mirror: q.TypeRepr)                                                  //
   (mirrorToSourceTable: Map[p.Sym, p.Sym]): Result[p.Mirror] = {
 
     val m = for {
@@ -227,14 +238,14 @@ object Mirror {
                 .failIfNotSingleton(
                   s"Expected all method name matching $reflectedName from $sourceSym to be the same"
                 )
-              reflectedSig <- Compiler.deriveSignature(reflectedDef)
+              reflectedSig <- host.deriveSignature(reflectedDef)
               // Map the mirrored method to use the source types first, otherwise we're comparing different classes entirely.
               reflectedSigWithSourceTpes = reflectedSig
                 .copy(name = p.Sym(sourceName))
                 .modifyAll[p.Type](_.mapNode(replaceTypes(mirrorToSourceTable)(_)))
 
               sourceSigs <- sources.traverse((sourceSym, sourceDef) =>
-                Compiler.deriveSignature(sourceDef).map(sourceSym -> _)
+                host.deriveSignature(sourceDef).map(sourceSym -> _)
               )
 
               r <- {
@@ -260,7 +271,7 @@ object Mirror {
                 }
               } match {
                 case sourceMirror :: Nil => // single match
-                  mirrorMethod(sourceMirror._1, reflectedSym)(mirrorToSourceTable).map((f, deps) =>
+                  mirrorMethod(host)(sourceMirror._1, reflectedSym)(mirrorToSourceTable).map((f, deps) =>
                     (f :: Nil, deps) :: Nil
                   )
                 case Nil =>
@@ -299,7 +310,7 @@ object Mirror {
       // FIXME we're creating a dummy function so that the replacement works,
       //  shouldn't have to do this really.
       (_, _, dependentStructs, _) <-
-        Compiler.compileAndReplaceStructDependencies(
+        host.compileAndReplaceStructDependencies(
           sink,
           p.Function(
             p.FunctionDecl(

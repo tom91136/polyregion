@@ -1,8 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
 import scala.compiletime.*
 import scala.reflect.ClassTag
 
@@ -16,15 +13,21 @@ class MathSuite extends BaseSuite {
 
   // XXX Short, Byte, Char ops promote to Int
 
-  inline def mk4[A](inline xs: Array[A], inline c: A, inline d: A)(inline f: (A, A, A, A) => Unit): Unit = for {
-    a <- xs
-    b <- xs.reverse
-  } yield f(a, b, c, d)
+  @SuppressWarnings(Array("bonsai:complexity"))
+  inline def mk4[A](inline xs: Array[A], inline c: A, inline d: A)(inline f: (A, A, A, A) => Unit): Unit = {
+    val forward  = xs
+    val backward = forward.reverse
+    for {
+      a <- forward
+      b <- backward
+    } do f(a, b, c, d)
+  }
 
+  @SuppressWarnings(Array("bonsai:complexity"))
   inline def testMix2[A, B](inline xs: Array[A], inline ys: Array[B])(inline f: (A, B) => Unit): Unit = for {
     a <- xs
     b <- ys
-  } yield f(a, b)
+  } do f(a, b)
 
   // TODO test with reverse order (b <op> a) as well
   testMix2(Doubles, Ints) { (a, b) =>

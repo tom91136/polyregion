@@ -5,25 +5,29 @@ import polyregion.ast.PolyAST.{PolyPackageAbi, PolyPassAbi}
 import polyregion.ast.PolyAST as p
 import polyregion.ast.generated.PolyPackageWireSchema
 
+import java.io.PrintWriter
+import java.io.StringWriter
+import scala.collection.mutable
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import scala.scalanative.libc.stdlib
 import scala.scalanative.runtime.{Intrinsics, RawPtr, RawSize, fromRawPtr}
 
-@extern private object BoehmGC {
-  def GC_gcollect_and_unmap(): Unit                     = extern
-  def GC_allow_register_threads(): Unit                 = extern
-  def GC_thread_is_registered(): CInt                   = extern
-  def GC_get_stack_base(base: Ptr[Ptr[Byte]]): CInt     = extern
-  def GC_register_my_thread(base: Ptr[Ptr[Byte]]): CInt = extern
-  def GC_unregister_my_thread(): CInt                   = extern
-}
-
-@extern private object LibC {
-  def free(p: RawPtr): Unit = extern
-}
-
+@SuppressWarnings(Array("scalafix:DisableSyntax.var"))
 object NativeBundle {
+
+  @extern private object BoehmGC {
+    def GC_gcollect_and_unmap(): Unit                     = extern
+    def GC_allow_register_threads(): Unit                 = extern
+    def GC_thread_is_registered(): CInt                   = extern
+    def GC_get_stack_base(base: Ptr[Ptr[Byte]]): CInt     = extern
+    def GC_register_my_thread(base: Ptr[Ptr[Byte]]): CInt = extern
+    def GC_unregister_my_thread(): CInt                   = extern
+  }
+
+  @extern private object LibC {
+    def free(p: RawPtr): Unit = extern
+  }
 
   private val GCSuccess = 0
 
@@ -31,6 +35,7 @@ object NativeBundle {
 
   private val unregistrationFailed = IllegalStateException("PolyPass: GC_unregister_my_thread failed")
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def register(): Option[String] = {
     val base = stackalloc[Ptr[Byte]](2)
     base(0) = null
@@ -61,24 +66,29 @@ object NativeBundle {
     }
   }
 
-  private val plugin: PluginEntry = DefaultPlugin
+  private val Plugin: PluginEntry = DefaultPlugin
 
-  private var errorZone: Zone              = null
-  private var errorCString: CString        = null
-  private var packageErrorZone: Zone       = null
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
+  private var errorZone: Zone = null
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
+  private var errorCString: CString = null
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
+  private var packageErrorZone: Zone = null
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private var packageErrorCString: CString = null
   private val nameZone                     = Zone.open()
   private val nameStrings: Array[CString] = {
-    val arr = new Array[CString](plugin.passNames.length)
+    val arr = Array.ofDim[CString](Plugin.passNames.length)
     var i   = 0
-    while (i < plugin.passNames.length) {
-      arr(i) = toCString(plugin.passNames(i))(using nameZone)
+    while (i < Plugin.passNames.length) {
+      arr(i) = toCString(Plugin.passNames(i))(using nameZone)
       i += 1
     }
     arr
   }
-  private val descrCache: scala.collection.mutable.HashMap[String, CString] = scala.collection.mutable.HashMap.empty
+  private val descrCache: mutable.HashMap[String, CString] = mutable.HashMap.empty
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def setError(msg: String): Unit = {
     if (errorZone != null) errorZone.close()
     if (msg.isEmpty) { errorZone = null; errorCString = null }
@@ -88,6 +98,7 @@ object NativeBundle {
     }
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def setPackageError(msg: String): Unit = {
     if (packageErrorZone != null) packageErrorZone.close()
     if (msg.isEmpty) { packageErrorZone = null; packageErrorCString = null }
@@ -103,12 +114,14 @@ object NativeBundle {
   @exported(PolyPassAbi.PassCount.Name)
   def passCount(): RawSize = Intrinsics.castIntToRawSize(nameStrings.length)
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   @exported(PolyPassAbi.PassName.Name)
   def passName(i: RawSize): CString = {
     val idx = Intrinsics.castRawSizeToInt(i)
     if (idx < 0 || idx >= nameStrings.length) null else nameStrings(idx)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   @exported(PolyPassAbi.PassDescr.Name)
   def passDescr(i: RawSize): CString = {
     val idx = Intrinsics.castRawSizeToInt(i)
@@ -117,7 +130,7 @@ object NativeBundle {
       attached { message =>
         setError(message); null
       }(
-        plugin.passDescr(plugin.passNames(idx)) match {
+        Plugin.passDescr(Plugin.passNames(idx)) match {
           case None    => null
           case Some(d) => descrCache.getOrElseUpdate(d, toCString(d)(using nameZone))
         }
@@ -141,6 +154,7 @@ object NativeBundle {
     )
   )
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def runPassesAttached(
       steps: Ptr[CString],
       inPtr: Ptr[Byte],
@@ -149,7 +163,7 @@ object NativeBundle {
       outLen: Ptr[CSize]
   ): CInt =
     try {
-      val collected = scala.collection.mutable.ArrayBuffer.empty[String]
+      val collected = mutable.ArrayBuffer.empty[String]
       var k         = 0
       while ({ val s = !(steps + k); s != null }) {
         collected += fromCString(!(steps + k))
@@ -157,25 +171,26 @@ object NativeBundle {
       }
 
       val inLenInt = inLen.toInt
-      val inBytes  = new Array[Byte](inLenInt)
+      val inBytes  = Array.ofDim[Byte](inLenInt)
       var i        = 0
       while (i < inLenInt) {
         inBytes(i) = !(inPtr + i)
         i += 1
       }
 
-      val outBytes = plugin.runStepsMsgpack(collected.toVector, inBytes)
+      val outBytes = Plugin.runStepsMsgpack(collected.toVector, inBytes)
 
       if (copyToHeap(outBytes, outPtr, outLen) == null) {
         setError(s"PolyPass: malloc(${outBytes.length}) returned null")
-        return PolyPassAbi.Status.AllocFailed
+        PolyPassAbi.Status.AllocFailed
+      } else {
+        setError("")
+        PolyPassAbi.Status.Ok
       }
-      setError("")
-      PolyPassAbi.Status.Ok
     } catch {
       case t: Throwable =>
-        val sw = java.io.StringWriter()
-        t.printStackTrace(java.io.PrintWriter(sw))
+        val sw = StringWriter()
+        t.printStackTrace(PrintWriter(sw))
         setError(s"PolyPass: ${t.getClass.getName}: ${Option(t.getMessage).getOrElse("<no message>")}\n${sw.toString}")
         PolyPassAbi.Status.PipelineError
     }
@@ -186,7 +201,7 @@ object NativeBundle {
   private def release(p: RawPtr): Unit = LibC.free(p)
 
   private def readBytes(inPtr: Ptr[Byte], inLen: CSize): Array[Byte] = {
-    val bytes = new Array[Byte](inLen.toInt)
+    val bytes = Array.ofDim[Byte](inLen.toInt)
     var i     = 0
     while (i < bytes.length) {
       bytes(i) = !(inPtr + i)
@@ -195,7 +210,9 @@ object NativeBundle {
     bytes
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def copyToHeap(bytes: Array[Byte], outPtr: Ptr[Ptr[Byte]], outLen: Ptr[CSize]): Ptr[Byte] = {
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
     val buffer = stdlib.malloc(bytes.length.toCSize).asInstanceOf[Ptr[Byte]]
     if (buffer != null) {
       var i = 0
@@ -209,6 +226,7 @@ object NativeBundle {
     buffer
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def writeBytes(bytes: Array[Byte], outPtr: Ptr[Ptr[Byte]], outLen: Ptr[CSize]): CInt =
     if (copyToHeap(bytes, outPtr, outLen) == null) {
       setPackageError(s"PolyPackage: malloc(${bytes.length}) returned null")
@@ -265,8 +283,8 @@ object NativeBundle {
         }
       catch {
         case error: Throwable =>
-          val sw = java.io.StringWriter()
-          error.printStackTrace(java.io.PrintWriter(sw))
+          val sw = StringWriter()
+          error.printStackTrace(PrintWriter(sw))
           setPackageError(
             s"PolyPackage $label: ${error.getClass.getName}: ${Option(error.getMessage).getOrElse("<no message>")}\n${sw.toString}"
           )

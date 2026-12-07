@@ -3,6 +3,7 @@ package polyregion.ast.pass
 import polyregion.ast.{Log, PolyAST as p, *}
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 
 object Devirtualise {
 
@@ -20,9 +21,9 @@ object Devirtualise {
   private def word(n: Int): Int = (n + 7) / 8 * 8
 
   private class Sizes(defs: List[p.StructDef], candidates: Map[p.Sym, List[p.Sym]], tags: Map[p.Sym, Int]) {
-    val byName           = defs.map(d => d.name -> d).toMap
-    private val memo     = scala.collection.mutable.Map.empty[p.Sym, Int]
-    private val visiting = scala.collection.mutable.Set.empty[p.Sym]
+    private val byName   = defs.map(d => d.name -> d).toMap
+    private val memo     = mutable.Map.empty[p.Sym, Int]
+    private val visiting = mutable.Set.empty[p.Sym]
 
     def of(tpe: p.Type): Int = tpe match {
       case p.Type.Struct(name, _) =>
@@ -121,8 +122,8 @@ class Devirtualise(candidates: Map[p.Sym, List[Devirtualise.Candidate]]) extends
   }
 
   private def rewrite(f: p.Function, defs: List[p.StructDef]): p.Function = {
-    val fresh = Binders.freshNamer(f, "_devirt_")
-    f.copy(body = Binders.mapStmts(f.body) {
+    val fresh = StmtBinders.freshNamer(f, "_devirt_")
+    f.copy(body = StmtBinders.mapStmts(f.body) {
       case v @ p.Stmt.Var(name @ Tagged(tag), None, _) =>
         val select: p.Term.Select =
           p.Term.Select(name, List(p.PathStep.Field(p.Conventions.DispatchTag)), p.Type.IntS32)

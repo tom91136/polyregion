@@ -1,6 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import scala.collection.mutable
+
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import polyregion.ast.pass.TypeOps.sameType
 
@@ -47,12 +49,12 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
 
   private def renameAll(f: p.Function, ctr: java.util.concurrent.atomic.AtomicLong): p.Function = {
     val id      = ctr.incrementAndGet()
-    val renamed = scala.collection.mutable.HashMap.empty[String, String]
+    val renamed = mutable.HashMap.empty[String, String]
     def semantic(n: p.Named) =
       n.symbol == p.Conventions.ExceptionValue || n.symbol == p.Conventions.ExceptionWhat ||
         n.symbol == p.Conventions.ExceptionCode
     def renameSymbol(symbol: String): String =
-      exceptionSuffixes.find(symbol.endsWith) match {
+      exceptionSuffixes.find(symbol.endsWith(_)) match {
         case Some(suffix) => renameSymbol(symbol.dropRight(suffix.length)) + suffix
         case None         => renamed.getOrElseUpdate(symbol, s"$prefix${id}_${renamed.size}")
       }
@@ -67,7 +69,7 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
         case p.Term.Select(root, steps, tpe)                              => p.Term.Select(rename(root), steps, tpe)
         case x                                                            => x
       }
-      .modifyAll[p.Stmt](Binders.renameBinders(rename))
+      .modifyAll[p.Stmt](StmtBinders.renameBinders(rename(_))(_))
     p.Function(
       f.decl.copy(
         receiver = f.receiver.map(arg => arg.copy(rename(arg.named))),
@@ -95,12 +97,12 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
       if (table.isEmpty) f
       else
         f
-          .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix))
+          .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix)(_))
           .modifyAll[p.Type](_.mapLeaf {
             case p.Type.Var(name, _) if table.contains(name) => table(name)
             case x                                           => x
           })
-          .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix))
+          .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix)(_))
     val renamed = renameAll(typed, ctr)
 
     // ivk.args is the flattened (moduleCaptures ::: termCaptures ::: args) per Compiler.patchIvk.
@@ -119,8 +121,9 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
       name -> conformed
     }
     val sharedReceivers = (renamed.decl.receiver.map(_.named), ivk.receiver) match {
-      case (Some(named), Some(_: p.Term.Select)) if named.tpe.isInstanceOf[p.Type.Struct] => Set(named)
-      case _                                                                              => Set.empty[p.Named]
+      case (Some(named), Some(p.Term.Select(_, _, _))) if named.tpe.isStruct =>
+        Set(named)
+      case _ => Set.empty[p.Named]
     }
     val mutableParameters = renamed
       .collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, _, _), _) =>
@@ -154,7 +157,7 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
       case Nil =>
         throw AssertionError(s"no return in function ${f.signature}")
       case expr :: Nil if directReturn.contains(expr) && !ReturnUnwind.needsUnwind(sunk.body) =>
-        val noReturnBody = sunk.body.flatMap(stripReturn)
+        val noReturnBody = sunk.body.flatMap(stripReturn(_))
         (expr, noReturnBody, renamed.moduleCaptures)
       case _ =>
         val phiName                  = p.Named(s"${prefix}phi_${ctr.incrementAndGet()}", ivk.tpe)
@@ -172,7 +175,7 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
           )
           (p.Expr.Alias(phiSelect), phiDecl :: flagDecl :: unwound, renamed.moduleCaptures)
         } else {
-          val rebound = sunk.body.map(rebindReturn(phiSelect))
+          val rebound = sunk.body.map(rebindReturn(phiSelect)(_))
           (p.Expr.Alias(phiSelect), phiDecl :: rebound, renamed.moduleCaptures)
         }
     }
@@ -206,26 +209,26 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
     case p.Stmt.Annotated(inner, pos, comment) :: rest =>
       val head = sinkAfterReturn(List(inner)).map(p.Stmt.Annotated(_, pos, comment))
       if (alwaysReturns(List(inner))) head else head ::: sinkAfterReturn(rest)
-    case (t: p.Stmt.Try) :: rest => t.mapBlocks(sinkAfterReturn) :: sinkAfterReturn(rest)
+    case (t: p.Stmt.Try) :: rest => t.mapBlocks(sinkAfterReturn(_)) :: sinkAfterReturn(rest)
     case other :: rest           => other :: sinkAfterReturn(rest)
   }
 
   private def stripReturn(s: p.Stmt): List[p.Stmt] = s match {
-    case p.Stmt.Return(_)                  => Nil
-    case p.Stmt.Cond(c, t, f)              => p.Stmt.Cond(c, t.flatMap(stripReturn), f.flatMap(stripReturn)) :: Nil
-    case p.Stmt.While(c, b)                => p.Stmt.While(c, b.flatMap(stripReturn)) :: Nil
-    case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, lb, ub, st, b.flatMap(stripReturn)) :: Nil
-    case t: p.Stmt.Try                     => t.mapBlocks(_.flatMap(stripReturn)) :: Nil
+    case p.Stmt.Return(_)     => Nil
+    case p.Stmt.Cond(c, t, f) => p.Stmt.Cond(c, t.flatMap(stripReturn(_)), f.flatMap(stripReturn(_))) :: Nil
+    case p.Stmt.While(c, b)   => p.Stmt.While(c, b.flatMap(stripReturn(_))) :: Nil
+    case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, lb, ub, st, b.flatMap(stripReturn(_))) :: Nil
+    case t: p.Stmt.Try                     => t.mapBlocks(_.flatMap(stripReturn(_))) :: Nil
     case p.Stmt.Annotated(inner, pos, c)   => stripReturn(inner).map(p.Stmt.Annotated(_, pos, c))
     case other                             => other :: Nil
   }
 
   private def rebindReturn(phi: p.Term.Select)(s: p.Stmt): p.Stmt = s match {
     case p.Stmt.Return(e)                  => p.Stmt.Mut(phi, e)
-    case p.Stmt.Cond(c, t, f)              => p.Stmt.Cond(c, t.map(rebindReturn(phi)), f.map(rebindReturn(phi)))
-    case p.Stmt.While(c, b)                => p.Stmt.While(c, b.map(rebindReturn(phi)))
-    case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, lb, ub, st, b.map(rebindReturn(phi)))
-    case t: p.Stmt.Try                     => t.mapBlocks(_.map(rebindReturn(phi)))
+    case p.Stmt.Cond(c, t, f)              => p.Stmt.Cond(c, t.map(rebindReturn(phi)(_)), f.map(rebindReturn(phi)(_)))
+    case p.Stmt.While(c, b)                => p.Stmt.While(c, b.map(rebindReturn(phi)(_)))
+    case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, lb, ub, st, b.map(rebindReturn(phi)(_)))
+    case t: p.Stmt.Try                     => t.mapBlocks(_.map(rebindReturn(phi)(_)))
     case p.Stmt.Annotated(inner, pos, c)   => p.Stmt.Annotated(rebindReturn(phi)(inner), pos, c)
     case other                             => other
   }
@@ -239,8 +242,8 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
         }
       case _ =>
         sameType(expected, actual.tpe) ||
-        (allowErasedCallable && expected.isInstanceOf[p.Type.Ptr] && (expected match {
-          case p.Type.Ptr(p.Type.Nothing, _) => actual.tpe.isInstanceOf[p.Type.FnRef]
+        (allowErasedCallable && expected.isPtr && (expected match {
+          case p.Type.Ptr(p.Type.Nothing, _) => actual.tpe.isFnRef
           case _                             => false
         }))
     }
@@ -251,12 +254,12 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
         if (varToTpeLut.isEmpty) f.signature
         else
           f.signature
-            .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix))
+            .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix)(_))
             .modifyAll[p.Type](_.mapLeaf {
               case v @ p.Type.Var(n, _) => varToTpeLut.getOrElse(n, v)
               case x                    => x
             })
-            .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix))
+            .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix)(_))
       val flatSigParams = sig.callParams
       sig.receiver.size == ivk.receiver.size &&
       sig.receiver
@@ -381,9 +384,8 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
         f.collectWhere[p.Stmt] {
           case p.Stmt.Var(named, _, _)                => named.symbol
           case p.Stmt.ForRange(induction = induction) => induction.symbol
-        }
+        }.collect { case InlineId(id) => id.toLong }
       )
-      .collect { case InlineId(id) => id.toLong }
       .maxOption
       .getOrElse(0L)
 

@@ -174,7 +174,12 @@ class BytecodeJarDifferentialSuite extends munit.FunSuite {
           .map(_.reverse)
       else Nil
     if (exhaustive.nonEmpty) exhaustive
-    else List.fill(count)(pools.map(ps => ps(rng.nextInt(ps.size))))
+    else
+      List.fill(count) {
+        val picks = List.newBuilder[Any]
+        pools.foreach(ps => picks += ps(rng.nextInt(ps.size)))
+        picks.result()
+      }
   }
 
   private case class Outcome(checked: Int, skipped: Int, disagreed: List[String])

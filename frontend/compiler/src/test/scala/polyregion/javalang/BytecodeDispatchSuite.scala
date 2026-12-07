@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import net.bytebuddy.jar.asm.Type
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 class BytecodeDispatchSuite extends munit.FunSuite {
 
@@ -51,7 +51,7 @@ class BytecodeDispatchSuite extends munit.FunSuite {
     Type.getMethodDescriptor(loaded.loadClass("Disp").getDeclaredMethods.find(_.getName == name).get)
 
   private def resolved(name: String): Result[BytecodeResolver.Resolved] =
-    BytecodeResolver.resolve(List(MethodRef("Disp", name, descOf(name))), loaded.classes.get)
+    BytecodeResolver.resolve(List(MethodRef("Disp", name, descOf(name))), loaded.classes.get(_))
 
   private def refusal(name: String): String = resolved(name) match {
     case Left(e)  => e.getMessage
@@ -113,7 +113,7 @@ class BytecodeDispatchSuite extends munit.FunSuite {
     val sourced = (site: OpenSite) =>
       List(Arm(p.Sym("Disp.Triangle"), p.Sym("Disp.Triangle.area"), Nil)).filter(_ => site == Area).success
     val r = BytecodeResolver
-      .resolve(List(MethodRef("Disp", "areaOf", descOf("areaOf"))), loaded.classes.get, sourced)
+      .resolve(List(MethodRef("Disp", "areaOf", descOf("areaOf"))), loaded.classes.get(_), sourced)
       .fold(e => fail(e.getMessage), identity)
     assertEquals(r.dispatch(Area.callee).map(_.cls.repr), List("Disp.Rect", "Disp.Square", "Disp.Triangle"))
   }
@@ -143,7 +143,7 @@ class BytecodeDispatchSuite extends munit.FunSuite {
   test("an owner whose only state is the outer instance of an inner class is refused") {
     val sourced = (_: OpenSite) => List(Arm(p.Sym("Disp.Other"), p.Sym("Disp.Other.m"), Nil)).success
     val r =
-      BytecodeResolver.resolve(List(MethodRef("Disp", "viaInner", descOf("viaInner"))), loaded.classes.get, sourced)
+      BytecodeResolver.resolve(List(MethodRef("Disp", "viaInner", descOf("viaInner"))), loaded.classes.get(_), sourced)
     val message = r.left.map(_.getMessage).left.getOrElse(fail("expected a refusal"))
     assert(message.contains("`Disp$Holder$Inner` carries instance state"), message)
   }
@@ -152,7 +152,7 @@ class BytecodeDispatchSuite extends munit.FunSuite {
     val sourced = (site: OpenSite) =>
       List(Arm(p.Sym("Disp.Square"), p.Sym("Disp.Square.area"), Nil)).filter(_ => site == Area).success
     val r = BytecodeResolver
-      .resolve(List(MethodRef("Disp", "areaOf", descOf("areaOf"))), loaded.classes.get, sourced)
+      .resolve(List(MethodRef("Disp", "areaOf", descOf("areaOf"))), loaded.classes.get(_), sourced)
       .fold(e => fail(e.getMessage), identity)
     assertEquals(
       r.dispatch(Area.callee).find(_.cls == p.Sym("Disp.Square")).map(_.impl),
@@ -167,7 +167,7 @@ class BytecodeDispatchSuite extends munit.FunSuite {
     val r =
       BytecodeResolver.resolve(
         List(MethodRef("Disp", "statefulBare", descOf("statefulBare"))),
-        loaded.classes.get,
+        loaded.classes.get(_),
         sourced
       )
     val message = r.left.map(_.getMessage).left.getOrElse(fail("expected a refusal"))

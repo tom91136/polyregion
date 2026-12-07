@@ -66,6 +66,11 @@ object JavaTyper {
     case _ => None
   }
 
+  def methodName(impl: JSymbol.MethodSymbol): String = impl.owner match {
+    case cls: JSymbol.ClassSymbol => s"${structName(cls)}.${impl.name}"
+    case _                        => impl.name.toString
+  }
+
   // a local or anonymous class has no qualified name, the flat name is unique per compilation
   def structName(elem: TypeElement): String = (elem.getNestingKind, elem) match {
     case (NestingKind.LOCAL | NestingKind.ANONYMOUS, c: JSymbol.ClassSymbol) => c.flatName.toString
@@ -145,7 +150,7 @@ object JavaTyper {
 
   // objects an array holds are shared by reference when they can be written, so its slots point at them
   private def element(m: TypeMirror): Result[p.Type] = typer(m).map { t =>
-    if (heldByValue(m).exists(needsCells)) p.Type.Ptr(t, p.Type.Space.Global) else t
+    if (heldByValue(m).exists(needsCells(_))) p.Type.Ptr(t, p.Type.Space.Global) else t
   }
 
   def outerRefOf(sym: JSymbol): Option[(String, String)] = sym match {

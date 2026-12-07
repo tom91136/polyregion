@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // Wraps JVM captures in the Ptr(Struct) root ArenaView needs to type their pointer fields.
@@ -10,7 +10,7 @@ object TermCaptureRoot extends ProgramPass {
   private val structTpe = p.Type.Struct(structSym, Nil)
   private val root      = p.Named(p.Conventions.CaptureArg, p.Type.Ptr(structTpe, p.Type.Space.Global))
 
-  private def rooted(named: p.Named): p.Named = named.tpe match {
+  def rooted(named: p.Named): p.Named = named.tpe match {
     case s: p.Type.Struct => named.copy(tpe = p.Type.Ptr(s, p.Type.Space.Global))
     case _                => named
   }
@@ -20,7 +20,7 @@ object TermCaptureRoot extends ProgramPass {
     case Some(entry) =>
       if (captureRoot(entry).isDefined) program
       else {
-        val captures = entry.decl.moduleCaptures.toList ++ entry.decl.termCaptures.toList
+        val captures = entry.decl.moduleCaptures ++ entry.decl.termCaptures
         val bySymbol = captures.map(arg => arg.named.symbol -> arg.named.tpe).toMap
         program.functions.foreach { fn =>
           fn.collectAll[p.Term].foreach {
@@ -32,8 +32,8 @@ object TermCaptureRoot extends ProgramPass {
         val body = entry.body.map(_.modifyAll[p.Term] {
           case p.Term.Select(named, steps, tpe) if bySymbol.contains(named.symbol) =>
             val path = bySymbol(named.symbol) match {
-              case _: p.Type.Struct => p.PathStep.Deref :: steps
-              case _                => steps
+              case p.Type.Struct(_, _) => p.PathStep.Deref :: steps
+              case _                   => steps
             }
             p.Term.Select(root, p.PathStep.Field(named.symbol) :: path, tpe)
           case other => other

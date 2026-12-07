@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -147,7 +147,7 @@ class ArenaLowerSuite extends munit.FunSuite {
           if n.symbol == ptr.symbol =>
         ()
     }.nonEmpty)
-    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(e), _) => e }.exists {
+    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(init), _) => init }.exists {
       case p.Expr.Index(p.Term.Select(root, Nil, _), _, p.Type.IntS8) => root.symbol.startsWith("#ab")
       case _                                                          => false
     })
@@ -161,7 +161,7 @@ class ArenaLowerSuite extends munit.FunSuite {
     val capTpe    = p.Type.Struct(capSym, Nil)
     val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val bufferPtr = named("buffer", p.Type.Ptr(bufferTpe, p.Type.Space.Global))
-    val ch        = named("ch", p.Type.IntS32)
+    val ch        = named("ch")
     val capDef    = p.StructDef(capSym, Nil, List(named("buffer", bufferTpe)), Nil)
     val bufferDef = p.StructDef(bufferSym, Nil, List(named("slots", dataTpe), named("head")), Nil, isUnion = true)
     val buffer    = p.Term.Select(cap, List(p.PathStep.Field("buffer")), bufferTpe)
@@ -180,7 +180,7 @@ class ArenaLowerSuite extends munit.FunSuite {
 
     val out = ArenaLower(program(e, defs = List(capDef, bufferDef)), NoopLog).entry
 
-    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(e), _) => e }.exists {
+    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(init), _) => init }.exists {
       case p.Expr.Index(p.Term.Select(root, List(p.PathStep.Field("slots")), `dataTpe`), _, p.Type.IntS32) =>
         root.symbol.startsWith("#ab")
       case _ => false
@@ -232,7 +232,7 @@ class ArenaLowerSuite extends munit.FunSuite {
           if n.symbol == p2.symbol =>
         ()
     }.nonEmpty)
-    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(e), _) => e }.exists {
+    assert(out.body.collectFirst { case p.Stmt.Var(`ch`, Some(init), _) => init }.exists {
       case p.Expr.Index(p.Term.Select(root, Nil, _), _, p.Type.IntS8) => root.symbol.startsWith("#ab")
       case _                                                          => false
     })
@@ -246,7 +246,7 @@ class ArenaLowerSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val outer     = named("outer", ptrPtrTpe)
     val inner     = named("inner", ptrTpe)
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val capDef    = p.StructDef(capSym, Nil, List(named("data", ptrPtrTpe)), Nil)
     val data      = p.Term.Select(cap, List(p.PathStep.Field("data")), ptrPtrTpe)
     val e = entry(
@@ -287,12 +287,12 @@ class ArenaLowerSuite extends munit.FunSuite {
     val holder    = named("holder", holderTpe)
     val holderPtr = named("holderPtr", p.Type.Ptr(holderTpe, p.Type.Space.Private))
     val loaded    = named("loaded", ptrTpe)
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val capDef    = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
     val holderDef = p.StructDef(holderSym, Nil, List(named("data", ptrTpe)), Nil)
     val data      = p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)
-    val slot =
-      p.Term.Select(holderPtr, List(p.PathStep.Field("data")), ptrTpe).asInstanceOf[p.Term.Select]
+    val slot: p.Term.Select =
+      p.Term.Select(holderPtr, List(p.PathStep.Field("data")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -348,17 +348,17 @@ class ArenaLowerSuite extends munit.FunSuite {
     val holderPtr = named("holderPtr", p.Type.Ptr(holderTpe, p.Type.Space.Private))
     val copied    = named("copied", holderTpe)
     val loaded    = named("loaded", ptrTpe)
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val capDef    = p.StructDef(capSym, Nil, List(named("head", ptrTpe)), Nil)
     val holderDef = p.StructDef(holderSym, Nil, List(named("node", ptrTpe)), Nil)
     val nodeDef = p.StructDef(
       nodeSym,
       Nil,
-      List(named("next", ptrTpe), named("value", p.Type.IntS32)),
+      List(named("next", ptrTpe), named("value")),
       Nil
     )
-    val holderSlot = p.Term.Select(holderPtr, List(p.PathStep.Field("node")), ptrTpe).asInstanceOf[p.Term.Select]
-    val copiedSlot = p.Term.Select(copied, List(p.PathStep.Field("node")), ptrTpe).asInstanceOf[p.Term.Select]
+    val holderSlot: p.Term.Select = p.Term.Select(holderPtr, List(p.PathStep.Field("node")), ptrTpe)
+    val copiedSlot: p.Term.Select = p.Term.Select(copied, List(p.PathStep.Field("node")), ptrTpe)
     val next = p.Term.Select(
       copied,
       List(p.PathStep.Field("node"), p.PathStep.Field("next")),
@@ -424,11 +424,11 @@ class ArenaLowerSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val copied    = named("copied", holderTpe)
     val data      = named("data", dataPtr)
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val capDef    = p.StructDef(capSym, Nil, List(named("holder", holderTpe)), Nil)
     val holderDef = p.StructDef(holderSym, Nil, List(named("node", nodePtr), named("plain", dataPtr)), Nil)
     val nodeDef   = p.StructDef(nodeSym, Nil, List(named("data", dataPtr)), Nil)
-    val nodeSlot  = p.Term.Select(copied, List(p.PathStep.Field("node")), nodePtr).asInstanceOf[p.Term.Select]
+    p.Term.Select(copied, List(p.PathStep.Field("node")), nodePtr)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -463,26 +463,26 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("pointer fields reached through a nested local alias are not rebased twice") {
-    val capSym      = sym("Cap")
-    val ownerSym    = sym("Owner")
-    val outerSym    = sym("Outer")
-    val ptrTpe      = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val capTpe      = p.Type.Struct(capSym, Nil)
-    val ownerTpe    = p.Type.Struct(ownerSym, Nil)
-    val outerTpe    = p.Type.Struct(outerSym, Nil)
-    val ownerPtrTpe = p.Type.Ptr(ownerTpe, p.Type.Space.Private)
-    val cap         = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val source      = named("source", ownerTpe)
-    val outer       = named("outer", outerTpe)
-    val nested      = named("nested", ownerPtrTpe)
-    val target      = named("target", ownerTpe)
-    val targetPtr   = named("targetPtr", ownerPtrTpe)
-    val capDef      = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
-    val ownerDef    = p.StructDef(ownerSym, Nil, List(named("data", ptrTpe)), Nil)
-    val outerDef    = p.StructDef(outerSym, Nil, List(named("owner", ownerTpe)), Nil)
-    val sourceSlot  = p.Term.Select(source, List(p.PathStep.Field("data")), ptrTpe).asInstanceOf[p.Term.Select]
-    val targetSlot  = p.Term.Select(targetPtr, List(p.PathStep.Field("data")), ptrTpe).asInstanceOf[p.Term.Select]
-    val nestedData  = p.Term.Select(nested, List(p.PathStep.Field("data")), ptrTpe)
+    val capSym                    = sym("Cap")
+    val ownerSym                  = sym("Owner")
+    val outerSym                  = sym("Outer")
+    val ptrTpe                    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val capTpe                    = p.Type.Struct(capSym, Nil)
+    val ownerTpe                  = p.Type.Struct(ownerSym, Nil)
+    val outerTpe                  = p.Type.Struct(outerSym, Nil)
+    val ownerPtrTpe               = p.Type.Ptr(ownerTpe, p.Type.Space.Private)
+    val cap                       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val source                    = named("source", ownerTpe)
+    val outer                     = named("outer", outerTpe)
+    val nested                    = named("nested", ownerPtrTpe)
+    val target                    = named("target", ownerTpe)
+    val targetPtr                 = named("targetPtr", ownerPtrTpe)
+    val capDef                    = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
+    val ownerDef                  = p.StructDef(ownerSym, Nil, List(named("data", ptrTpe)), Nil)
+    val outerDef                  = p.StructDef(outerSym, Nil, List(named("owner", ownerTpe)), Nil)
+    val sourceSlot: p.Term.Select = p.Term.Select(source, List(p.PathStep.Field("data")), ptrTpe)
+    val targetSlot: p.Term.Select = p.Term.Select(targetPtr, List(p.PathStep.Field("data")), ptrTpe)
+    val nestedData                = p.Term.Select(nested, List(p.PathStep.Field("data")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -490,7 +490,7 @@ class ArenaLowerSuite extends munit.FunSuite {
         p.Stmt.Mut(sourceSlot, p.Expr.Alias(p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe))),
         p.Stmt.Var(outer, None, isMutable = true),
         p.Stmt.Mut(
-          p.Term.Select(outer, List(p.PathStep.Field("owner")), ownerTpe).asInstanceOf[p.Term.Select],
+          p.Term.Select(outer, List(p.PathStep.Field("owner")), ownerTpe),
           p.Expr.Alias(p.Term.Select(source, Nil, ownerTpe))
         ),
         p.Stmt.Var(
@@ -533,21 +533,21 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("arena pointer loaded into a local aggregate is rebased before a field mutation") {
-    val capSym       = sym("Cap")
-    val nodeSym      = sym("Node")
-    val iteratorSym  = sym("Iterator")
-    val nodeTpe      = p.Type.Struct(nodeSym, Nil)
-    val nodePtr      = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
-    val capTpe       = p.Type.Struct(capSym, Nil)
-    val iteratorTpe  = p.Type.Struct(iteratorSym, Nil)
-    val cap          = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val iterator     = named("iterator", iteratorTpe)
-    val next         = named("next", nodePtr)
-    val capDef       = p.StructDef(capSym, Nil, List(named("head", nodePtr)), Nil)
-    val nodeDef      = p.StructDef(nodeSym, Nil, List(named("next", nodePtr)), Nil)
-    val iteratorDef  = p.StructDef(iteratorSym, Nil, List(named("node", nodePtr)), Nil)
-    val iteratorNode = p.Term.Select(iterator, List(p.PathStep.Field("node")), nodePtr).asInstanceOf[p.Term.Select]
-    val nextField    = p.Term.Select(next, List(p.PathStep.Field("next")), nodePtr)
+    val capSym                      = sym("Cap")
+    val nodeSym                     = sym("Node")
+    val iteratorSym                 = sym("Iterator")
+    val nodeTpe                     = p.Type.Struct(nodeSym, Nil)
+    val nodePtr                     = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val capTpe                      = p.Type.Struct(capSym, Nil)
+    val iteratorTpe                 = p.Type.Struct(iteratorSym, Nil)
+    val cap                         = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val iterator                    = named("iterator", iteratorTpe)
+    val next                        = named("next", nodePtr)
+    val capDef                      = p.StructDef(capSym, Nil, List(named("head", nodePtr)), Nil)
+    val nodeDef                     = p.StructDef(nodeSym, Nil, List(named("next", nodePtr)), Nil)
+    val iteratorDef                 = p.StructDef(iteratorSym, Nil, List(named("node", nodePtr)), Nil)
+    val iteratorNode: p.Term.Select = p.Term.Select(iterator, List(p.PathStep.Field("node")), nodePtr)
+    val nextField                   = p.Term.Select(next, List(p.PathStep.Field("next")), nodePtr)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -572,20 +572,20 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("arena offset loaded through a private pointer slot is rebased") {
-    val capSym      = sym("Cap")
-    val closureSym  = sym("Closure")
-    val ptrTpe      = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val ptrSlotTpe  = p.Type.Ptr(ptrTpe, p.Type.Space.Private)
-    val capTpe      = p.Type.Struct(capSym, Nil)
-    val closureTpe  = p.Type.Struct(closureSym, Nil)
-    val cap         = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val offset      = named("offset", ptrTpe)
-    val closure     = named("closure", closureTpe)
-    val loaded      = named("loaded", ptrTpe)
-    val value       = named("value", p.Type.IntS32)
-    val capDef      = p.StructDef(capSym, Nil, List(named("value", p.Type.IntS32)), Nil)
-    val closureDef  = p.StructDef(closureSym, Nil, List(named("slot", ptrSlotTpe)), Nil)
-    val closureSlot = p.Term.Select(closure, List(p.PathStep.Field("slot")), ptrSlotTpe)
+    val capSym                     = sym("Cap")
+    val closureSym                 = sym("Closure")
+    val ptrTpe                     = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val ptrSlotTpe                 = p.Type.Ptr(ptrTpe, p.Type.Space.Private)
+    val capTpe                     = p.Type.Struct(capSym, Nil)
+    val closureTpe                 = p.Type.Struct(closureSym, Nil)
+    val cap                        = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val offset                     = named("offset", ptrTpe)
+    val closure                    = named("closure", closureTpe)
+    val loaded                     = named("loaded", ptrTpe)
+    val value                      = named("value")
+    val capDef                     = p.StructDef(capSym, Nil, List(named("value")), Nil)
+    val closureDef                 = p.StructDef(closureSym, Nil, List(named("slot", ptrSlotTpe)), Nil)
+    val closureSlot: p.Term.Select = p.Term.Select(closure, List(p.PathStep.Field("slot")), ptrSlotTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -604,7 +604,7 @@ class ArenaLowerSuite extends munit.FunSuite {
         ),
         p.Stmt.Var(closure, None, isMutable = true),
         p.Stmt.Mut(
-          closureSlot.asInstanceOf[p.Term.Select],
+          closureSlot,
           p.Expr.RefTo(
             p.Term.Select(offset, Nil, ptrTpe),
             None,
@@ -687,27 +687,27 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("encoded arena pointer arithmetic remains an arena offset") {
-    val capSym    = sym("Cap")
-    val holderSym = sym("Holder")
-    val ptrTpe    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val capTpe    = p.Type.Struct(capSym, Nil)
-    val holderTpe = p.Type.Struct(holderSym, Nil)
-    val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val address   = named("address", p.Type.IntU64)
-    val advanced  = named("advanced", p.Type.IntU64)
-    val ptr       = named("ptr", ptrTpe)
-    val moving    = named("moving", ptrTpe)
-    val next      = named("next", ptrTpe)
-    val holder    = named("holder", holderTpe)
-    val holderPtr = named("holderPtr", p.Type.Ptr(holderTpe, p.Type.Space.Private))
-    val value     = named("value", p.Type.IntS32)
-    val moved     = named("moved", p.Type.IntS32)
-    val capDef    = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
-    val holderDef = p.StructDef(holderSym, Nil, List(named("data", ptrTpe), named("direct", ptrTpe)), Nil)
-    val data      = p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)
-    val slot      = p.Term.Select(holderPtr, List(p.PathStep.Field("data")), ptrTpe).asInstanceOf[p.Term.Select]
-    val directSlot =
-      p.Term.Select(holder, List(p.PathStep.Field("direct")), ptrTpe).asInstanceOf[p.Term.Select]
+    val capSym              = sym("Cap")
+    val holderSym           = sym("Holder")
+    val ptrTpe              = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val capTpe              = p.Type.Struct(capSym, Nil)
+    val holderTpe           = p.Type.Struct(holderSym, Nil)
+    val cap                 = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val address             = named("address", p.Type.IntU64)
+    val advanced            = named("advanced", p.Type.IntU64)
+    val ptr                 = named("ptr", ptrTpe)
+    val moving              = named("moving", ptrTpe)
+    val next                = named("next", ptrTpe)
+    val holder              = named("holder", holderTpe)
+    val holderPtr           = named("holderPtr", p.Type.Ptr(holderTpe, p.Type.Space.Private))
+    val value               = named("value")
+    val moved               = named("moved")
+    val capDef              = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
+    val holderDef           = p.StructDef(holderSym, Nil, List(named("data", ptrTpe), named("direct", ptrTpe)), Nil)
+    val data                = p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)
+    val slot: p.Term.Select = p.Term.Select(holderPtr, List(p.PathStep.Field("data")), ptrTpe)
+    val directSlot: p.Term.Select =
+      p.Term.Select(holder, List(p.PathStep.Field("direct")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -793,7 +793,7 @@ class ArenaLowerSuite extends munit.FunSuite {
     val address  = named("address", p.Type.IntU64)
     val advanced = named("advanced", p.Type.IntU64)
     val ptr      = named("ptr", capPtr)
-    val value    = named("value", p.Type.IntS32)
+    val value    = named("value")
     val capDef   = p.StructDef(capSym, Nil, List(named("value")), Nil)
     val e = entry(
       args = List(p.Arg(cap)),
@@ -829,19 +829,19 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("null-initialized arena pointer may converge through a self update") {
-    val capSym    = sym("Cap")
-    val holderSym = sym("Holder")
-    val ptrTpe    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val capTpe    = p.Type.Struct(capSym, Nil)
-    val holderTpe = p.Type.Struct(holderSym, Nil)
-    val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val pointer   = named("pointer", ptrTpe)
-    val address   = named("address", p.Type.IntU64)
-    val advanced  = named("advanced", p.Type.IntU64)
-    val holder    = named("holder", holderTpe)
-    val capDef    = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
-    val holderDef = p.StructDef(holderSym, Nil, List(named("data", ptrTpe)), Nil)
-    val slot      = p.Term.Select(holder, List(p.PathStep.Field("data")), ptrTpe).asInstanceOf[p.Term.Select]
+    val capSym              = sym("Cap")
+    val holderSym           = sym("Holder")
+    val ptrTpe              = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val capTpe              = p.Type.Struct(capSym, Nil)
+    val holderTpe           = p.Type.Struct(holderSym, Nil)
+    val cap                 = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val pointer             = named("pointer", ptrTpe)
+    val address             = named("address", p.Type.IntU64)
+    val advanced            = named("advanced", p.Type.IntU64)
+    val holder              = named("holder", holderTpe)
+    val capDef              = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
+    val holderDef           = p.StructDef(holderSym, Nil, List(named("data", ptrTpe)), Nil)
+    val slot: p.Term.Select = p.Term.Select(holder, List(p.PathStep.Field("data")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -881,16 +881,16 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("direct reference to the capture base remains a real pointer in local storage") {
-    val capSym    = sym("Cap")
-    val holderSym = sym("Holder")
-    val capTpe    = p.Type.Struct(capSym, Nil)
-    val capPtr    = p.Type.Ptr(capTpe, p.Type.Space.Global)
-    val holderTpe = p.Type.Struct(holderSym, Nil)
-    val cap       = named(p.Conventions.CaptureArg, capPtr)
-    val holder    = named("holder", holderTpe)
-    val capDef    = p.StructDef(capSym, Nil, List(named("value")), Nil)
-    val holderDef = p.StructDef(holderSym, Nil, List(named("ptr", capPtr)), Nil)
-    val slot      = p.Term.Select(holder, List(p.PathStep.Field("ptr")), capPtr).asInstanceOf[p.Term.Select]
+    val capSym              = sym("Cap")
+    val holderSym           = sym("Holder")
+    val capTpe              = p.Type.Struct(capSym, Nil)
+    val capPtr              = p.Type.Ptr(capTpe, p.Type.Space.Global)
+    val holderTpe           = p.Type.Struct(holderSym, Nil)
+    val cap                 = named(p.Conventions.CaptureArg, capPtr)
+    val holder              = named("holder", holderTpe)
+    val capDef              = p.StructDef(capSym, Nil, List(named("value")), Nil)
+    val holderDef           = p.StructDef(holderSym, Nil, List(named("ptr", capPtr)), Nil)
+    val slot: p.Term.Select = p.Term.Select(holder, List(p.PathStep.Field("ptr")), capPtr)
     val reference =
       p.Expr.RefTo(p.Term.Select(cap, Nil, capPtr), None, capTpe, p.Type.Space.Global, p.Region.Rooted(cap))
     val e = entry(
@@ -914,7 +914,7 @@ class ArenaLowerSuite extends munit.FunSuite {
     val address = named("address", p.Type.IntU64)
     val delta   = named("delta", p.Type.IntU64)
     val pointer = named("pointer", ptrTpe)
-    val value   = named("value", p.Type.IntS32)
+    val value   = named("value")
     val capDef  = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
     val data    = p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)
     val e = entry(
@@ -976,17 +976,17 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("arena lowering treats separately bound capture pointers as real in mixed joins") {
-    val capSym    = sym("Cap")
-    val valueTpe  = p.Type.IntS64
-    val ptrTpe    = p.Type.Ptr(valueTpe, p.Type.Space.Global)
-    val capTpe    = p.Type.Struct(capSym, Nil)
-    val cap       = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val external  = named("#capture_ptr_0", ptrTpe)
-    val endpoint  = named("endpoint", ptrTpe)
-    val result    = named("result", valueTpe)
-    val nField    = named("n", valueTpe)
-    val capDef    = p.StructDef(capSym, Nil, List(nField), Nil)
-    val endpointT = p.Term.Select(endpoint, Nil, ptrTpe).asInstanceOf[p.Term.Select]
+    val capSym                   = sym("Cap")
+    val valueTpe                 = p.Type.IntS64
+    val ptrTpe                   = p.Type.Ptr(valueTpe, p.Type.Space.Global)
+    val capTpe                   = p.Type.Struct(capSym, Nil)
+    val cap                      = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val external                 = named("#capture_ptr_0", ptrTpe)
+    val endpoint                 = named("endpoint", ptrTpe)
+    val result                   = named("result", valueTpe)
+    val nField                   = named("n", valueTpe)
+    val capDef                   = p.StructDef(capSym, Nil, List(nField), Nil)
+    val endpointT: p.Term.Select = p.Term.Select(endpoint, Nil, ptrTpe)
     val e = entry(
       args = List(p.Arg(cap), p.Arg(external)),
       body = List(
@@ -1088,20 +1088,20 @@ class ArenaLowerSuite extends munit.FunSuite {
   }
 
   test("capture-derived pointer fields retain offsets when stored through arena pointers") {
-    val capSym     = sym("Cap")
-    val nodeSym    = sym("Node")
-    val ptrTpe     = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val nodeTpe    = p.Type.Struct(nodeSym, Nil)
-    val nodePtr    = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
-    val capTpe     = p.Type.Struct(capSym, Nil)
-    val cap        = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
-    val node       = named("node", nodePtr)
-    val other      = named("other", ptrTpe)
-    val capDef     = p.StructDef(capSym, Nil, List(named("node", nodePtr), named("other", ptrTpe)), Nil)
-    val nodeDef    = p.StructDef(nodeSym, Nil, List(named("next", ptrTpe)), Nil)
-    val nodeField  = p.Term.Select(cap, List(p.PathStep.Field("node")), nodePtr)
-    val otherField = p.Term.Select(cap, List(p.PathStep.Field("other")), ptrTpe)
-    val next       = p.Term.Select(node, List(p.PathStep.Field("next")), ptrTpe).asInstanceOf[p.Term.Select]
+    val capSym              = sym("Cap")
+    val nodeSym             = sym("Node")
+    val ptrTpe              = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val nodeTpe             = p.Type.Struct(nodeSym, Nil)
+    val nodePtr             = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val capTpe              = p.Type.Struct(capSym, Nil)
+    val cap                 = named(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val node                = named("node", nodePtr)
+    val other               = named("other", ptrTpe)
+    val capDef              = p.StructDef(capSym, Nil, List(named("node", nodePtr), named("other", ptrTpe)), Nil)
+    val nodeDef             = p.StructDef(nodeSym, Nil, List(named("next", ptrTpe)), Nil)
+    val nodeField           = p.Term.Select(cap, List(p.PathStep.Field("node")), nodePtr)
+    val otherField          = p.Term.Select(cap, List(p.PathStep.Field("other")), ptrTpe)
+    val next: p.Term.Select = p.Term.Select(node, List(p.PathStep.Field("next")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -1131,12 +1131,12 @@ class ArenaLowerSuite extends munit.FunSuite {
     val pointerTpe      = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Private)
     val stalePointerTpe = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
     val values          = named("values", valuesTpe)
-    val fallback        = named("fallback", p.Type.IntS32)
+    val fallback        = named("fallback")
     val fromArray       = named("fromArray", pointerTpe)
     val fromScalar      = named("fromScalar", pointerTpe)
     val selected        = named("selected", pointerTpe)
     val winner          = named("winner", pointerTpe)
-    val result          = named("result", p.Type.IntS32)
+    val result          = named("result")
     val capDef          = p.StructDef(capSym, Nil, List(named("unused")), Nil)
     val e = entry(
       args = List(p.Arg(cap), p.Arg(condition)),

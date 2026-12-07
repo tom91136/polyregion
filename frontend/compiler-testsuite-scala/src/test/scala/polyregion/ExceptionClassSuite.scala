@@ -2,8 +2,10 @@ package polyregion
 
 import polyregion.scalalang.*
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class TopLevelFailure(message: String) extends RuntimeException(message)
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object Failures {
   class Inner(message: String) extends Exception(message)
   object Deeper {
@@ -30,28 +32,28 @@ class ExceptionClassSuite extends RangeSuiteBase {
   }
 
   raisesInstance[java.lang.IllegalStateException]("throw-new-illegal-state", "x") {
-    throw new java.lang.IllegalStateException("x")
+    throw java.lang.IllegalStateException("x")
     ()
   }
   raisesInstance[java.lang.ArrayIndexOutOfBoundsException]("throw-new-index", "idx") {
-    throw new java.lang.ArrayIndexOutOfBoundsException("idx")
+    throw java.lang.ArrayIndexOutOfBoundsException("idx")
     ()
   }
   raisesInstance[java.lang.ArithmeticException]("divide-by-zero", "/ by zero") {
-    val zero    = 0
-    val one     = 1
-    val ignored = one / zero
+    val zero = 0
+    val one  = 1
+    one / zero
     ()
   }
   raisesInstance[java.lang.IllegalStateException]("throw-as-call-argument", "arg")(
-    throw new java.lang.IllegalStateException("arg")
+    throw java.lang.IllegalStateException("arg")
   )
   raisesInstance[java.lang.IllegalStateException]("bmp-message", "caf\u00e9 \u2603") {
-    throw new java.lang.IllegalStateException("caf\u00e9 \u2603")
+    throw java.lang.IllegalStateException("caf\u00e9 \u2603")
     ()
   }
   raisesInstance[java.lang.IllegalStateException]("non-bmp-message", "smile \uD83D\uDE00") {
-    throw new java.lang.IllegalStateException("smile \uD83D\uDE00")
+    throw java.lang.IllegalStateException("smile \uD83D\uDE00")
     ()
   }
 

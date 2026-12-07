@@ -1,8 +1,10 @@
 package polyregion.ast.pass
 
+import scala.collection.mutable
+
 import polyregion.ast.Traversal.*
 import polyregion.ast.pass.TypeOps.sameType
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 // monomorphises generic functions: one specialised copy per distinct tpeArg set reached from entry,
 // rewrites each Invoke to the monomorphic name + drops tpeArgs, then removes generic templates
@@ -178,7 +180,7 @@ object Specialisation extends ProgramPass {
         }
         .flatMap(bindings =>
           Option.when(kernel.tpeVars.forall(variable => bindings.contains(variable.name)))(
-            kernel.tpeVars.map(variable => bindings(variable.name))
+            closureArgs(kernel, bindings)
           )
         )
     }
@@ -190,142 +192,144 @@ object Specialisation extends ProgramPass {
   private def inferScalarLaunchArguments(kernel: p.Function, args: List[p.Type]): Option[List[p.Type]] =
     inferLaunchArguments(kernel, args, compatibleArgumentType(_, _, allowScalarConversion = true))
 
-  private def inferLaunchArguments(fn: p.Function, overloads: Map[p.Sym, List[p.Function]]): p.Function = {
-    val hasRemoteLaunch = fn
-      .collectFirst_[p.Expr] { case p.Expr.SpecOp(p.Spec.RemoteLaunch(_, _, _, _, _, _, _, _, _, _, _)) => true }
-      .isDefined
-    if (!hasRemoteLaunch) return fn
-
-    val inferred = fn.modifyAll[p.Expr] {
-      case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) if launch.tpeArgs.isEmpty =>
-        val inferred = launch.kernel.tpe match {
-          case p.Type.FnRef(name) =>
-            val kernels = overloads
-              .getOrElse(name, Nil)
-            val argTypes = launch.args.map(_.tpe)
-            val exact = kernels
-              .flatMap(kernel => inferExactLaunchArguments(kernel, argTypes))
-              .distinct
-            val matches =
-              if (exact.nonEmpty) exact
-              else
-                kernels
-                  .flatMap(kernel => inferScalarLaunchArguments(kernel, argTypes))
-                  .distinct
-            matches match {
-              case arguments :: Nil => Some(arguments)
-              case _                => None
-            }
-          case _ => None
-        }
-        p.Expr.SpecOp(inferred.fold(launch)(arguments => launch.copy(tpeArgs = arguments)))
-      case expr => expr
-    }
-
-    var temporaryIndex = 0
-    val usedSymbols = scala.collection.mutable.HashSet.from(
-      (inferred.receiver.toList ::: inferred.moduleCaptures ::: inferred.termCaptures ::: inferred.args)
-        .map(_.named.symbol)
-    )
-    def recordDeclarations(statement: p.Stmt): Unit = statement match {
-      case p.Stmt.Var(name, _, _) => usedSymbols += name.symbol
-      case p.Stmt.While(_, body)  => body.foreach(recordDeclarations)
-      case p.Stmt.ForRange(induction = induction, body = body) =>
-        usedSymbols += induction.symbol
-        body.foreach(recordDeclarations)
-      case p.Stmt.Cond(_, trueBr, falseBr) =>
-        trueBr.foreach(recordDeclarations)
-        falseBr.foreach(recordDeclarations)
-      case p.Stmt.Annotated(inner, _, _) => recordDeclarations(inner)
-      case p.Stmt.Try(body, handlers, fin) =>
-        body.foreach(recordDeclarations)
-        handlers.foreach { handler =>
-          handler.binder.foreach(named => usedSymbols += named.symbol)
-          handler.body.foreach(recordDeclarations)
-        }
-        fin.foreach(recordDeclarations)
-      case p.Stmt.Raise(_, _, cleanup) => cleanup.foreach(recordDeclarations)
-      case _                           => ()
-    }
-    inferred.body.foreach(recordDeclarations)
-    def temporary(tpe: p.Type): p.Named = {
-      while (usedSymbols(s"#launch_cast_${temporaryIndex}")) temporaryIndex += 1
-      val named = p.Named(s"#launch_cast_${temporaryIndex}", tpe)
-      temporaryIndex += 1
-      usedSymbols += named.symbol
-      named
-    }
-    def normalize(launch: p.Spec.RemoteLaunch): (List[p.Stmt], p.Spec.RemoteLaunch) =
-      launch.kernel.tpe match {
-        case p.Type.FnRef(name) =>
-          val callsite    = Callsite(name, launch.tpeArgs, None, launch.args.map(_.tpe), None)
-          val specialised = candidates(callsite, overloads).map(_.function)
-          val concrete = overloads
-            .getOrElse(name, Nil)
-            .filter(function =>
-              function.tpeVars.isEmpty && launch.tpeArgs.isEmpty && erasedCallableBindings(callsite, function).isEmpty
-            )
-          val available = (specialised ::: concrete).distinct
-          val exact     = available.filter(matches(callsite, _, allowScalarConversion = false))
-          val resolved =
-            if (exact.nonEmpty) exact
-            else available.filter(matches(callsite, _, allowScalarConversion = true))
-          resolved match {
-            case kernel :: Nil =>
-              val parameters = launchParams(kernel).map(_.named.tpe)
-              val (preludeReversed, argumentsReversed) =
-                parameters.zip(launch.args).foldLeft(List.empty[p.Stmt] -> List.empty[p.Term]) {
-                  case ((statements, terms), (expected, actual)) =>
-                    val normalized = normalizeLaunchArgument(expected, actual)
-                    if (sameType(expected, normalized.tpe)) statements -> (normalized :: terms)
-                    else if (isScalar(expected) && isScalar(normalized.tpe)) {
-                      val named = temporary(expected)
-                      (p.Stmt.Var(named, Some(p.Expr.Cast(normalized, expected))) :: statements) ->
-                        (p.Term.Select(named, Nil, expected) :: terms)
-                    } else statements -> (normalized :: terms)
-                }
-              preludeReversed.reverse -> launch.copy(args = argumentsReversed.reverse)
-            case _ => Nil -> launch
+  private def inferLaunchArguments(fn: p.Function, overloads: Map[p.Sym, List[p.Function]]): p.Function =
+    if (
+      fn.collectFirst_[p.Expr] { case p.Expr.SpecOp(p.Spec.RemoteLaunch(_, _, _, _, _, _, _, _, _, _, _)) => () }
+        .isEmpty
+    ) fn
+    else {
+      val inferred = fn.modifyAll[p.Expr] {
+        case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) if launch.tpeArgs.isEmpty =>
+          val inferred = launch.kernel.tpe match {
+            case p.Type.FnRef(name) =>
+              val kernels = overloads
+                .getOrElse(name, Nil)
+              val argTypes = launch.args.map(_.tpe)
+              val exact = kernels
+                .flatMap(kernel => inferExactLaunchArguments(kernel, argTypes))
+                .distinct
+              val matches =
+                if (exact.nonEmpty) exact
+                else
+                  kernels
+                    .flatMap(kernel => inferScalarLaunchArguments(kernel, argTypes))
+                    .distinct
+              matches match {
+                case arguments :: Nil => Some(arguments)
+                case _                => None
+              }
+            case _ => None
           }
-        case _ => Nil -> launch
+          p.Expr.SpecOp(inferred.fold(launch)(arguments => launch.copy(tpeArgs = arguments)))
+        case expr => expr
       }
 
-    def normalizeExpr(expr: p.Expr): (List[p.Stmt], p.Expr) = expr match {
-      case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) =>
-        val (prelude, normalized) = normalize(launch)
-        prelude -> p.Expr.SpecOp(normalized)
-      case _ => Nil -> expr
-    }
+      val temporaries = Iterator.from(0).map(index => s"#launch_cast_$index")
+      val usedSymbols = mutable.HashSet.from(
+        (inferred.receiver.toList ::: inferred.moduleCaptures ::: inferred.termCaptures ::: inferred.args)
+          .map(_.named.symbol)
+      )
+      def recordDeclarations(statement: p.Stmt): Unit = statement match {
+        case p.Stmt.Var(name, _, _) => usedSymbols += name.symbol
+        case p.Stmt.While(_, body)  => body.foreach(recordDeclarations(_))
+        case p.Stmt.ForRange(induction = induction, body = body) =>
+          usedSymbols += induction.symbol
+          body.foreach(recordDeclarations(_))
+        case p.Stmt.Cond(_, trueBr, falseBr) =>
+          trueBr.foreach(recordDeclarations(_))
+          falseBr.foreach(recordDeclarations(_))
+        case p.Stmt.Annotated(inner, _, _) => recordDeclarations(inner)
+        case p.Stmt.Try(body, handlers, fin) =>
+          body.foreach(recordDeclarations(_))
+          handlers.foreach { handler =>
+            handler.binder.foreach(named => usedSymbols += named.symbol)
+            handler.body.foreach(recordDeclarations(_))
+          }
+          fin.foreach(recordDeclarations(_))
+        case p.Stmt.Raise(_, _, cleanup) => cleanup.foreach(recordDeclarations(_))
+        case _                           => ()
+      }
+      inferred.body.foreach(recordDeclarations(_))
+      def temporary(tpe: p.Type): p.Named = {
+        val name = Iterator.continually(temporaries.next()).dropWhile(usedSymbols).next()
+        usedSymbols += name
+        p.Named(name, tpe)
+      }
+      def normalize(launch: p.Spec.RemoteLaunch): (List[p.Stmt], p.Spec.RemoteLaunch) =
+        launch.kernel.tpe match {
+          case p.Type.FnRef(name) =>
+            val callsite    = Callsite(name, launch.tpeArgs, None, launch.args.map(_.tpe), None)
+            val specialised = candidates(callsite, overloads).map(_.function)
+            val concrete = overloads
+              .getOrElse(name, Nil)
+              .filter(function =>
+                function.tpeVars.isEmpty && launch.tpeArgs.isEmpty && erasedCallableBindings(callsite, function).isEmpty
+              )
+            val available = (specialised ::: concrete).distinct
+            val exact     = available.filter(matches(callsite, _, allowScalarConversion = false))
+            val resolved =
+              if (exact.nonEmpty) exact
+              else available.filter(matches(callsite, _, allowScalarConversion = true))
+            resolved match {
+              case kernel :: Nil =>
+                val parameters = launchParams(kernel).map(_.named.tpe)
+                val (preludeReversed, argumentsReversed) =
+                  parameters.zip(launch.args).foldLeft(List.empty[p.Stmt] -> List.empty[p.Term]) {
+                    case ((statements, terms), (expected, actual)) =>
+                      val normalized = normalizeLaunchArgument(expected, actual)
+                      if (sameType(expected, normalized.tpe)) statements -> (normalized :: terms)
+                      else if (isScalar(expected) && isScalar(normalized.tpe)) {
+                        val named = temporary(expected)
+                        (p.Stmt.Var(named, Some(p.Expr.Cast(normalized, expected))) :: statements) ->
+                          (p.Term.Select(named, Nil, expected) :: terms)
+                      } else statements -> (normalized :: terms)
+                  }
+                preludeReversed.reverse -> launch.copy(args = argumentsReversed.reverse)
+              case _ => Nil -> launch
+            }
+          case _ => Nil -> launch
+        }
 
-    def rewrite(body: List[p.Stmt]): List[p.Stmt] = body.flatMap {
-      case p.Stmt.Var(name, Some(expr), isMutable) =>
-        val (prelude, normalized) = normalizeExpr(expr)
-        prelude :+ p.Stmt.Var(name, Some(normalized), isMutable)
-      case p.Stmt.Mut(name, expr) =>
-        val (prelude, normalized) = normalizeExpr(expr)
-        prelude :+ p.Stmt.Mut(name, normalized)
-      case p.Stmt.Return(value) =>
-        val (prelude, normalized) = normalizeExpr(value)
-        prelude :+ p.Stmt.Return(normalized)
-      case p.Stmt.While(cond, body) => List(p.Stmt.While(cond, rewrite(body)))
-      case p.Stmt.ForRange(induction, lbIncl, ubExcl, step, body) =>
-        List(p.Stmt.ForRange(induction, lbIncl, ubExcl, step, rewrite(body)))
-      case p.Stmt.Cond(cond, trueBr, falseBr) => List(p.Stmt.Cond(cond, rewrite(trueBr), rewrite(falseBr)))
-      case p.Stmt.Annotated(inner, pos, comment) =>
-        val statements = rewrite(List(inner))
-        statements.lastOption.fold(Nil)(last => statements.dropRight(1) :+ p.Stmt.Annotated(last, pos, comment))
-      case p.Stmt.Try(body, handlers, fin) =>
-        List(
-          p.Stmt
-            .Try(body = rewrite(body), handlers = handlers.map(h => h.copy(body = rewrite(h.body))), fin = rewrite(fin))
-        )
-      case p.Stmt.Raise(value, exceptionKind, cleanup) =>
-        List(p.Stmt.Raise(value, exceptionKind, rewrite(cleanup)))
-      case statement => List(statement)
-    }
+      def normalizeExpr(expr: p.Expr): (List[p.Stmt], p.Expr) = expr match {
+        case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) =>
+          val (prelude, normalized) = normalize(launch)
+          prelude -> p.Expr.SpecOp(normalized)
+        case _ => Nil -> expr
+      }
 
-    inferred.copy(body = rewrite(inferred.body))
-  }
+      def rewrite(body: List[p.Stmt]): List[p.Stmt] = body.flatMap {
+        case p.Stmt.Var(name, Some(expr), isMutable) =>
+          val (prelude, normalized) = normalizeExpr(expr)
+          prelude :+ p.Stmt.Var(name, Some(normalized), isMutable)
+        case p.Stmt.Mut(name, expr) =>
+          val (prelude, normalized) = normalizeExpr(expr)
+          prelude :+ p.Stmt.Mut(name, normalized)
+        case p.Stmt.Return(value) =>
+          val (prelude, normalized) = normalizeExpr(value)
+          prelude :+ p.Stmt.Return(normalized)
+        case p.Stmt.While(cond, loopBody) => List(p.Stmt.While(cond, rewrite(loopBody)))
+        case p.Stmt.ForRange(induction, lbIncl, ubExcl, step, loopBody) =>
+          List(p.Stmt.ForRange(induction, lbIncl, ubExcl, step, rewrite(loopBody)))
+        case p.Stmt.Cond(cond, trueBr, falseBr) => List(p.Stmt.Cond(cond, rewrite(trueBr), rewrite(falseBr)))
+        case p.Stmt.Annotated(inner, pos, comment) =>
+          val statements = rewrite(List(inner))
+          statements.lastOption.fold(Nil)(last => statements.dropRight(1) :+ p.Stmt.Annotated(last, pos, comment))
+        case p.Stmt.Try(tryBody, handlers, fin) =>
+          List(
+            p.Stmt
+              .Try(
+                body = rewrite(tryBody),
+                handlers = handlers.map(h => h.copy(body = rewrite(h.body))),
+                fin = rewrite(fin)
+              )
+          )
+        case p.Stmt.Raise(value, exceptionKind, cleanup) =>
+          List(p.Stmt.Raise(value, exceptionKind, rewrite(cleanup)))
+        case statement => List(statement)
+      }
+
+      inferred.copy(body = rewrite(inferred.body))
+    }
 
   private def callsites(fn: p.Function): List[Callsite] =
     fn.collectWhere[p.Expr] {
@@ -351,10 +355,9 @@ object Specialisation extends ProgramPass {
     case xs      => p.Sym(segment :: xs)
   }
 
-  def monomorphicName(calleeName: p.Sym, tpeArgs: List[p.Type]): p.Sym = {
-    if (tpeArgs.isEmpty) return calleeName
-    insertSegment(calleeName, tpeArgs.map(_.monomorphicName).mkString("_"))
-  }
+  def monomorphicName(calleeName: p.Sym, tpeArgs: List[p.Type]): p.Sym =
+    if (tpeArgs.isEmpty) calleeName
+    else insertSegment(calleeName, tpeArgs.map(_.monomorphicName).mkString("_"))
 
   def monomorphicName(ivk: p.Expr.Invoke): p.Sym =
     monomorphicName(ivk.calleeName, appliedTypeArgs(ivk.receiver, ivk.tpeArgs))
@@ -375,11 +378,8 @@ object Specialisation extends ProgramPass {
         // is not necessarily present in the helper's template arguments.  Keep callable-specialised names compact:
         // vendor kernel symbols can be thousands of characters long after template instantiation.
         val identity = uncoveredCallables.map(_.fqn.mkString(".")).mkString("\u0000")
-        var hash     = -3750763034362895579L // FNV-1a offset basis as a signed Long
-        identity.foreach { ch =>
-          hash ^= ch.toLong
-          hash *= 1099511628211L
-        }
+        // FNV-1a, with the offset basis as a signed Long
+        val hash  = identity.foldLeft(-3750763034362895579L)((acc, ch) => (acc ^ ch.toLong) * 1099511628211L)
         val token = s"callable_${java.lang.Long.toUnsignedString(hash, 16)}"
         insertSegment(typedBase, token)
       }
@@ -470,13 +470,13 @@ object Specialisation extends ProgramPass {
         val renames = closureTemplates(fn, tpeLut, overloads).map(t => t.name -> closureName(t, tpeLut)).toMap
         val substituted = fn
           .copy(decl = fn.decl.copy(name = newName, tpeVars = Nil))
-          .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix))
+          .modifyAll[p.Type](Binders.protectExec(ExecBinderPrefix)(_))
           .modifyAll[p.Type] {
             case v @ p.Type.Var(name, _) => tpeLut.getOrElse(name, v)
             case p.Type.FnRef(name)      => p.Type.FnRef(renames.getOrElse(name, name))
             case x                       => x
           }
-          .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix))
+          .modifyAll[p.Type](Binders.unprotectExec(ExecBinderPrefix)(_))
         bindClosureCallees(substituted, overloads)
       }
 
@@ -529,7 +529,7 @@ object Specialisation extends ProgramPass {
     else if (inferred.size == fn.tpeVars.size) Some(inferred)
     else if (inferred.size < fn.tpeVars.size) {
       val variables = fn.tpeVars.map(_.name).toSet
-      val initial   = fn.tpeVars.iterator.map(_.name).zip(inferred).toMap
+      val initial   = fn.tpeVars.view.map(_.name).zip(inferred).toMap
       val receiverPatterns = fn.receiver.map(_.named.tpe).zip(callsite.receiver).toList.map { case (expected, actual) =>
         (expected, actual, false)
       }
@@ -553,7 +553,7 @@ object Specialisation extends ProgramPass {
         }
         .flatMap(bindings =>
           Option.when(fn.tpeVars.forall(variable => bindings.contains(variable.name)))(
-            fn.tpeVars.map(variable => bindings(variable.name))
+            closureArgs(fn, bindings)
           )
         )
     } else None
@@ -638,11 +638,11 @@ object Specialisation extends ProgramPass {
     }
   }
 
-  private def typeComplexity(tpe: p.Type): Int = tpe match {
-    case p.Type.Struct(_, args)    => 1 + args.map(typeComplexity).sum
+  def typeComplexity(tpe: p.Type): Int = tpe match {
+    case p.Type.Struct(_, args)    => 1 + args.map(typeComplexity(_)).sum
     case p.Type.Ptr(comp, _)       => 1 + typeComplexity(comp)
     case p.Type.Arr(comp, _, _)    => 1 + typeComplexity(comp)
-    case p.Type.Exec(_, args, rtn) => 1 + args.map(typeComplexity).sum + typeComplexity(rtn)
+    case p.Type.Exec(_, args, rtn) => 1 + args.map(typeComplexity(_)).sum + typeComplexity(rtn)
     case _                         => 1
   }
 
@@ -671,8 +671,8 @@ object Specialisation extends ProgramPass {
               val history = ancestry.getOrElse(candidate.templateKey, Nil)
               history.takeRight(2) match {
                 case previousPrevious :: previous :: Nil
-                    if candidate.tpeArgs.map(typeComplexity).sum > previous.map(typeComplexity).sum &&
-                      previous.map(typeComplexity).sum > previousPrevious.map(typeComplexity).sum =>
+                    if candidate.tpeArgs.map(typeComplexity(_)).sum > previous.map(typeComplexity(_)).sum &&
+                      previous.map(typeComplexity(_)).sum > previousPrevious.map(typeComplexity(_)).sum =>
                   throw IllegalStateException(
                     s"Specialisation detected expanding polymorphic recursion in ${callsite.calleeName.repr}: " +
                       s"${previousPrevious.map(_.repr).mkString("[", ", ", "]")} -> " +
@@ -708,8 +708,7 @@ object Specialisation extends ProgramPass {
     if (log.enabled) {
       val allCallsites =
         (program.entry.toList ::: program.functions)
-          .map(inferLaunchArguments(_, fnOverloads))
-          .flatMap(callsites)
+          .flatMap(f => callsites(inferLaunchArguments(f, fnOverloads)))
           .distinct
 
       log.info("functions", program.functions.map(_.signatureKey)*)
@@ -772,7 +771,7 @@ object Specialisation extends ProgramPass {
     }
 
     program.copy(
-      entry = program.entry.map(doReplace),
+      entry = program.entry.map(doReplace(_)),
       functions = (program.functions.filter(_.tpeVars.isEmpty) ++ specialisations).map(doReplace(_))
     )
 

@@ -1,8 +1,8 @@
 package polyregion
 
-import polyregion.scalalang.*
-
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class AliasCell(var v: Int)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class CapturedAliasCell(var v: Int)
 
 class AliasSuite extends BaseSuite {
@@ -34,7 +34,7 @@ class AliasSuite extends BaseSuite {
   }
 
   test("two captured references alias one object") {
-    val c = new CapturedAliasCell(1)
+    val c = CapturedAliasCell(1)
     val a = c
     val b = c
     val got = offload1(using AssertTarget.Offload) {

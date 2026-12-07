@@ -3,7 +3,7 @@ package polyregion.intrinsic
 import polyregion.ast.Interpreter.{V, Vm}
 import polyregion.ast.pass.{PluginEntry, Verify}
 import polyregion.ast.Traversal.*
-import polyregion.ast.{Interpreter, PolyAST as p, *, given}
+import polyregion.ast.{Interpreter, PolyAST as p, *}
 
 import java.lang.reflect.{InvocationTargetException, Method}
 
@@ -166,30 +166,32 @@ class IntrinsicTableSuite extends munit.FunSuite {
   }
 
   test("every entry agrees with the JVM on sampled inputs") {
-    val mismatches = IntrinsicTable.entries.map(_._1).flatMap { key =>
+    val mismatches = List.newBuilder[String]
+    IntrinsicTable.entries.map(_._1).foreach { key =>
       val (params, rtn) = Descriptor.parse(key.descriptor).get
       val fn            = IntrinsicTable.function(key).get
       val vm            = Vm(p.Program(None, List(fn), Nil))
       val method = jvm(if (key.owner == "java/lang/StrictMath") key.copy(owner = "java/lang/Math") else key, params)
       val inputs =
         if (key.name.startsWith("floor") && key.name.endsWith("Mod") || key.name == "floorDiv")
-          cross(params.map(samples(_))).filterNot(_.last.asInstanceOf[Number].longValue == 0)
+          cross(params.map(samples(_))).filterNot(_.last == 0)
         else if (key.name == "intBitsToFloat") intInputs
         else if (key.name == "longBitsToDouble") longInputs
         else if (key.name.startsWith("rotate"))
           cross(List(samples(params.head), rotateAmount))
         else cross(params.map(samples(_)))
-      inputs.flatMap { args =>
+      inputs.foreach { args =>
+        @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
         val expected =
-          try Right(normalise(method.invoke(null, args.map(_.asInstanceOf[AnyRef])*)))
+          try Right(normalise(method.invoke(null, args.map { case ref: AnyRef => ref }*)))
           catch { case e: InvocationTargetException => Left(e.getCause.toString) }
         val actual =
           try Right(observed(vm.call(fn.name, args.zip(params).map((a, t) => interpreted(a, t))), rtn))
           catch { case e: Interpreter.AssertionRaised => Left(s"java.lang.ArithmeticException: ${e.message}") }
-        Option.when(expected != actual)(s"${key.repr}(${args.mkString(", ")}): expected $expected, got $actual")
+        if (expected != actual) mismatches += s"${key.repr}(${args.mkString(", ")}): expected $expected, got $actual"
       }
     }
-    assertEquals(mismatches.take(40).toList, Nil)
+    assertEquals(mismatches.result().take(40), Nil)
   }
 
   test("StrictMath keeps only the exactly specified entries") {

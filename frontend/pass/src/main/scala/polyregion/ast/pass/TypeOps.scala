@@ -3,7 +3,12 @@ package polyregion.ast.pass
 import polyregion.ast.CellPointer
 import polyregion.ast.PolyAST as p
 
-private[pass] object TypeOps {
+private object TypeOps {
+
+  def selection(term: p.Term): p.Term.Select = term match {
+    case select: p.Term.Select => select
+    case other                 => throw IllegalStateException(s"expected a select, got ${other.repr}")
+  }
 
   def launchShaped(candidate: p.Function, tpeArgCount: Int, parameters: List[?], argCount: Int): Boolean =
     candidate.affinity == p.Function.Affinity.Offload &&
@@ -54,7 +59,7 @@ private[pass] object TypeOps {
     case _                                              => None
   }
 
-  def fieldType(defs: Map[p.Sym, p.StructDef], owner: p.Type, field: String): p.Type = {
+  private def fieldType(defs: Map[p.Sym, p.StructDef], owner: p.Type, field: String): p.Type = {
     val structure = owner match {
       case value: p.Type.Struct                => value
       case p.Type.Ptr(value: p.Type.Struct, _) => value

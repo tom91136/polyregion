@@ -29,11 +29,10 @@ class StreamProgramNeutralSuite extends munit.FunSuite {
   test("the stage program imports no javac types") {
     val packages = imports.filter(_.startsWith("com.sun."))
     assert(packages.isEmpty, s"javac imports in $source: $packages")
+    val javacTypes = Set("JCTree", "TreeMaker", "Names", "JSymbol", "Symbol", "Symtab", "Types")
     val names = imports
       .map(_.split('.').last)
-      .filter(
-        Set("JCTree", "TreeMaker", "Names", "JSymbol", "Symbol", "Symtab", "Types").contains
-      )
+      .filter(javacTypes.contains(_))
     assert(names.isEmpty, s"javac type imports in $source: $names")
   }
 }

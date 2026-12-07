@@ -6,9 +6,10 @@ import scala.reflect.ClassTag
 
 object LBM {
 
-  type Num = Float
+  private type Num = Float
 
-  class Speed(
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private class Speed(
       var s0: Num = 0f,
       var s1: Num = 0f,
       var s2: Num = 0f,
@@ -20,11 +21,10 @@ object LBM {
       var s8: Num = 0f
   )
 
-  def parseInt(s: String): Either[Exception, Int] = s.trim.toIntOption.toRight(Exception(s"No parse[Int]: $s"))
-  def parseFloat(s: String): Either[Exception, Float] =
+  private def parseInt(s: String): Either[Exception, Int] = s.trim.toIntOption.toRight(Exception(s"No parse[Int]: $s"))
+  private def parseFloat(s: String): Either[Exception, Float] =
     s.trim.toFloatOption.toRight(Exception(s"No parse[Float]: $s"))
 
-  case class Param(nx: Int, ny: Int, maxIters: Int, reynoldsDim: Int, density: Num, accel: Num, omega: Num)
   object Param {
     def apply(file: File): Either[Exception, Param] =
       file.lines.toList match {
@@ -42,8 +42,9 @@ object LBM {
       }
   }
 
-  case class Simulation(param: Param, obstacles: Image2d[Boolean], occupied: Int)
-  object Simulation {
+  case class Param(nx: Int, ny: Int, maxIters: Int, reynoldsDim: Int, density: Num, accel: Num, omega: Num)
+
+  private object Simulation {
 
     def apply(param: File, obstacle: File): Either[Exception, Simulation] =
       for {
@@ -63,30 +64,33 @@ object LBM {
           case Nil => Right(())
           case xs  => Left(Exception(xs.map(_.getMessage).mkString("\n")))
         }
-        obstacles = new Image2d[Boolean](p.nx, p.ny, false)
+        obstacles = Image2d[Boolean](p.nx, p.ny, false)
         _         = blocks.foreach { case (x, y) => obstacles.set(x, y)(true) }
       } yield Simulation(p, obstacles, blocks.size)
   }
 
+  private case class Simulation(param: Param, obstacles: Image2d[Boolean], occupied: Int)
+
   class Image2d[@specialized A: ClassTag](x: Int, y: Int, v: => A) {
-    val data: Array[Array[A]]                                = Array.tabulate(x, y)((_, _) => v)
+    private val data: Array[Array[A]]                        = Array.tabulate(x, y)((_, _) => v)
     inline def apply(inline x: Int, inline y: Int): A        = data(x)(y)
     inline def set(inline x: Int, inline y: Int)(a: A): Unit = data(x)(y) = a
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     inline def foreach(inline f: (Int, Int, A) => Unit): Unit = {
-      var y = 0
-      while (y < this.y) {
-        var x = 0
-        while (x < this.x) {
-          f(x, y, apply(x, y))
-          x += 1
+      var row = 0
+      while (row < y) {
+        var column = 0
+        while (column < x) {
+          f(column, row, apply(column, row))
+          column += 1
         }
-        y += 1
+        row += 1
       }
     }
   }
 
-  def initialiseBuffer(param: Param): Image2d[Speed] = {
-    val image   = new Image2d[Speed](param.nx, param.ny, Speed())
+  private def initialiseBuffer(param: Param): Image2d[Speed] = {
+    val image   = Image2d[Speed](param.nx, param.ny, Speed())
     val w0: Num = param.density * 4f / 9f
     val w1: Num = param.density / 9f
     val w2: Num = param.density / 36f
@@ -104,7 +108,8 @@ object LBM {
     image
   }
 
-  def avVelocity(sim: Simulation, image: Image2d[Speed]): Num = {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private def avVelocity(sim: Simulation, image: Image2d[Speed]): Num = {
     var uSum: Num = 0f
     image.foreach { (x, y, s) =>
       if (!sim.obstacles(x, y)) {
@@ -117,38 +122,10 @@ object LBM {
     uSum / (sim.param.nx * sim.param.ny - sim.occupied)
   }
 
-  def calcReynolds(sim: Simulation, image: Image2d[Speed]): Num =
+  private def calcReynolds(sim: Simulation, image: Image2d[Speed]): Num =
     avVelocity(sim, image) * sim.param.reynoldsDim / (1f / 6f * (2f / sim.param.omega - 1f))
 
-  def write(sim: Simulation, image: Image2d[Speed], out: File): Unit = {
-    out.clear()
-    val c_sq = 1f / 3f
-    image.foreach { (x, y, s) =>
-      val (u_x, u_y, u, pressure) =
-        if (sim.obstacles(x, y)) { // an occupied cell
-          (0f, 0f, 0f, sim.param.density * c_sq)
-        } else { // no obstacle
-          val localDensity = s.s0 + s.s1 + s.s2 + s.s3 + s.s4 + s.s5 + s.s6 + s.s7 + s.s8
-          val u_x          = (s.s1 + s.s5 + s.s8 - (s.s3 + s.s6 + s.s7)) / localDensity
-          val u_y          = (s.s2 + s.s5 + s.s6 - (s.s4 + s.s7 + s.s8)) / localDensity
-          (u_x, u_y, math.sqrt((u_x * u_x) + (u_y * u_y)).toFloat, localDensity * c_sq)
-        }
-      out.appendLine(
-        String.format(
-          "%d %d %.12E %.12E %.12E %.12E %d\n",
-          x,
-          y,
-          u_x,
-          u_y,
-          u,
-          pressure,
-          if (sim.obstacles(x, y)) 1 else 0
-        )
-      )
-    }
-  }
-
-  def accelerateFlow(sim: Simulation, image: Image2d[Speed]): Unit = {
+  private def accelerateFlow(sim: Simulation, image: Image2d[Speed]): Unit = {
     val param = sim.param
     val w1    = param.density * param.accel / 9f
     val w2    = param.density * param.accel / 36f
@@ -171,7 +148,8 @@ object LBM {
       )
   }
 
-  def collision(sim: Simulation, cells: Image2d[Speed], buffer: Image2d[Speed]): Num = {
+  @SuppressWarnings(Array("bonsai:duplicate-code", "scalafix:DisableSyntax.var"))
+  private def collision(sim: Simulation, cells: Image2d[Speed], buffer: Image2d[Speed]): Num = {
 
     val cSq      = 1f / 3f
     val x2cSq    = 2f * cSq
@@ -248,8 +226,8 @@ object LBM {
     uSum / (param.nx * param.ny - sim.occupied)
   }
 
-  def timestep(sim: Simulation, image: Image2d[Speed]): Unit = {
-    val buffer = new Image2d[Speed](sim.param.nx, sim.param.ny, Speed())
+  private def timestep(sim: Simulation, image: Image2d[Speed]): Unit = {
+    val buffer = Image2d[Speed](sim.param.nx, sim.param.ny, Speed())
     val avVels = Array.ofDim[Num](sim.param.maxIters)
     for (iter <- 0 until sim.param.maxIters by 2) {
       accelerateFlow(sim, image)

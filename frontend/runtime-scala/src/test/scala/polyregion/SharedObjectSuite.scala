@@ -2,6 +2,7 @@ package polyregion
 
 import polyregion.jvm.runtime.Context
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object SharedObjectProbe {
   def main(args: Array[String]): Unit =
     for {

@@ -8,7 +8,7 @@ class CudaHostArraySuite extends HostArrayBase {
     .platforms()
     .flatMap(_.devices)
     .find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
-    .map(rt.Context.create)
+    .map(rt.Context.create(_))
 
   override protected def available: Boolean = cuda.isDefined
 

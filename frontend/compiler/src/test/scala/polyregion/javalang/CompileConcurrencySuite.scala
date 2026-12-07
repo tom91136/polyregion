@@ -5,7 +5,7 @@ import polyregion.ast.{MsgPack, PolyAST as p}
 import polyregion.jvm.compiler.{Compiler, Opt}
 import polyregion.scalalang.LaunchConfig
 
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*
 
 class CompileConcurrencySuite extends munit.FunSuite {
@@ -50,15 +50,15 @@ class CompileConcurrencySuite extends munit.FunSuite {
 
   private def contend(rounds: Range): Unit = {
     val config =
-      LaunchConfig(List(LaunchConfig.DeviceTarget("host", "native")), Opt.O2, false, roots, List(capabilities))
+      LaunchConfig(List(LaunchConfig.DeviceTarget("host", "native")), Opt.O2, jit = false, roots, List(capabilities))
     val threads = 8
-    val start   = new CountDownLatch(1)
+    val start   = CountDownLatch(1)
     val errors  = ConcurrentLinkedQueue[Throwable]()
     val workers = (0 until threads).map { worker =>
-      new Thread(() => {
+      Thread { () =>
         val compiler = Compiler.create()
         try {
-          start.await()
+          assert(start.await(60, TimeUnit.SECONDS))
           rounds.foreach { round =>
             val entry = s"concurrent_${worker}_$round"
             val bundles = compiler.compileInterface(
@@ -79,11 +79,14 @@ class CompileConcurrencySuite extends munit.FunSuite {
             errors.add(error)
             ()
         } finally compiler.close()
-      })
+      }
     }
     workers.foreach(_.start())
     start.countDown()
-    workers.foreach(_.join())
+    workers.foreach { worker =>
+      worker.join(60000)
+      assert(!worker.isAlive)
+    }
     assert(errors.isEmpty, errors.toString)
   }
 

@@ -1,6 +1,7 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import scala.annotation.targetName
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // well-formedness checks over a program
@@ -15,10 +16,14 @@ import polyregion.ast.Traversal.*
 object Verify {
 
   case class Context(declared: Set[p.Named] = Set.empty, errors: List[String] = Nil) {
+    @targetName("merge")
     def |+|(y: Context): Context = copy(declared ++ y.declared, errors ::: y.errors)
-    def +(n: p.Named): Context   = copy(declared + n)
+    @targetName("declare")
+    def +(n: p.Named): Context = copy(declared + n)
 
+    @targetName("reject")
     def ~(error: String): Context = copy(errors = error :: errors)
+    @targetName("use")
     def !!(n: p.Named, tree: String): Context =
       if (declared.contains(n)) this
       else {
@@ -45,11 +50,10 @@ object Verify {
     }
     (program.entry.toList ::: program.functions)
       .flatMap { f =>
-        f.collectWhere[p.Expr] { case a: p.Expr.Alloc => (f, a) }
-      }
-      .collect {
-        case (f, p.Expr.Alloc(_, size, p.Type.Space.Local, _)) if !isConstSize(size) =>
-          s"Alloc Local in ${f.name.repr} requires a constant size; got ${size.repr}"
+        f.collectWhere[p.Expr] {
+          case p.Expr.Alloc(_, size, p.Type.Space.Local, _) if !isConstSize(size) =>
+            s"Alloc Local in ${f.name.repr} requires a constant size; got ${size.repr}"
+        }
       }
   }
 
@@ -79,7 +83,7 @@ object Verify {
   def validateRegions(program: p.Program): List[String] =
     validateRegions(program, AddressRefinement.session(program))
 
-  private[pass] def validateRegions(program: p.Program, analysis: AddressRefinement.Session): List[String] =
+  def validateRegions(program: p.Program, analysis: AddressRefinement.Session): List[String] =
     (program.entry.toList ::: program.functions).flatMap { f =>
       analysis.solve(f).diagnostics.map(diagnostic => s"${f.name.repr}: $diagnostic")
     }
@@ -87,12 +91,12 @@ object Verify {
   def validateRegionSpaces(program: p.Program): List[String] =
     validateRegionSpaces(program, AddressRefinement.session(program))
 
-  private[pass] def validateRegionSpaces(program: p.Program, refinement: AddressRefinement.Session): List[String] =
+  def validateRegionSpaces(program: p.Program, refinement: AddressRefinement.Session): List[String] =
     locally {
       (program.entry.toList ::: program.functions).flatMap { f =>
         val analysis = refinement.solve(f)
         val declared = AddressRefinement.declaredNames(f)
-        declared.valuesIterator.flatMap { name =>
+        declared.values.view.flatMap { name =>
           for {
             declaredSpace <- AddressRefinement.spaceOf(name.tpe)
             refinedSpace  <- analysis.refinedSpace(name)
@@ -117,11 +121,11 @@ object Verify {
       val folded = term.steps
         .foldLeft((initial, term.root.tpe: p.Type)) { case ((acc, currTpe), step) =>
           step match {
-            case step @ (p.PathStep.Deref | p.PathStep.Index(_)) =>
+            case access @ (p.PathStep.Deref | p.PathStep.Index(_)) =>
               currTpe match {
                 case p.Type.Ptr(comp, _) => (acc, comp)
                 case other =>
-                  val kind = if step == p.PathStep.Deref then "Deref" else "Index"
+                  val kind = if (access == p.PathStep.Deref) "Deref" else "Index"
                   (acc ~ s"$kind step on non-pointer type ${other.repr} in `$termRepr`", other)
               }
             case p.PathStep.IndexDyn(_) =>
@@ -134,7 +138,7 @@ object Verify {
             case CellPointer.Marker => (acc, currTpe)
             case p.PathStep.Field(name) =>
               currTpe match {
-                case s @ p.Type.Struct(sym, args) =>
+                case p.Type.Struct(sym, args) =>
                   sdefLUT.get(sym) match {
                     case None =>
                       (acc ~ s"Unknown struct type ${sym.repr} in `$termRepr`", currTpe)
@@ -169,16 +173,16 @@ object Verify {
 
     def validateSpec(c: Context, op: p.Spec): Context = {
       val c0 = op.terms.foldLeft(c)(validateTerm(_, _))
-      def requireTpe(context: Context, term: p.Term, valid: p.Type => Boolean, message: String): Context =
-        if (valid(term.tpe)) context else context ~ s"$message; got ${term.tpe.repr}"
-      def u32(tpe: p.Type): Boolean = tpe == p.Type.IntU32
-      def u64(tpe: p.Type): Boolean = tpe == p.Type.IntU64
-      def globalPointer(tpe: p.Type): Boolean = tpe match {
+      def requireTpe(context: Context, term: p.Term, valid: Boolean, message: String): Context =
+        if (valid) context else context ~ s"$message; got ${term.tpe.repr}"
+      def u32(term: p.Term): Boolean = term.tpe == p.Type.IntU32
+      def u64(term: p.Term): Boolean = term.tpe == p.Type.IntU64
+      def globalPointer(term: p.Term): Boolean = term.tpe match {
         case p.Type.Ptr(_, p.Type.Space.Global) => true
         case _                                  => false
       }
       def context(c: Context, term: p.Term): Context =
-        requireTpe(c, term, _ == p.Spec.ContextType, "execution context has the wrong type")
+        requireTpe(c, term, term.tpe == p.Spec.ContextType, "execution context has the wrong type")
 
       op match {
         case x: p.Spec.RemoteLaunch =>
@@ -195,30 +199,35 @@ object Verify {
             requireTpe(
               context(c0, x.context),
               x.kernel,
-              _.isInstanceOf[p.Type.FnRef],
+              x.kernel.tpe.isFnRef,
               "kernel must be a function reference"
             )
           val dimensionsChecked = dimensions.foldLeft(kernelChecked) { case (context, (name, term)) =>
-            requireTpe(context, term, u32, s"launch dimension $name must be U32")
+            requireTpe(context, term, u32(term), s"launch dimension $name must be U32")
           }
           dimensionsChecked
         case x: p.Spec.RemoteAlloc =>
-          requireTpe(context(c0, x.context), x.bytes, u64, "allocation byte count must be U64")
+          requireTpe(context(c0, x.context), x.bytes, u64(x.bytes), "allocation byte count must be U64")
         case x: p.Spec.RemoteTempAlloc =>
-          requireTpe(context(c0, x.context), x.bytes, u64, "temporary allocation byte count must be U64")
+          requireTpe(context(c0, x.context), x.bytes, u64(x.bytes), "temporary allocation byte count must be U64")
         case x: p.Spec.RemoteFree =>
-          requireTpe(context(c0, x.context), x.ptr, globalPointer, "free operand must be a global pointer")
+          requireTpe(context(c0, x.context), x.ptr, globalPointer(x.ptr), "free operand must be a global pointer")
         case x: p.Spec.RemoteMemcpy =>
           val dstChecked =
-            requireTpe(context(c0, x.context), x.dst, globalPointer, "copy destination must be a global pointer")
-          val srcChecked = requireTpe(dstChecked, x.src, globalPointer, "copy source must be a global pointer")
-          requireTpe(srcChecked, x.bytes, u64, "copy byte count must be U64")
+            requireTpe(context(c0, x.context), x.dst, globalPointer(x.dst), "copy destination must be a global pointer")
+          val srcChecked = requireTpe(dstChecked, x.src, globalPointer(x.src), "copy source must be a global pointer")
+          requireTpe(srcChecked, x.bytes, u64(x.bytes), "copy byte count must be U64")
         case x: p.Spec.RemoteSync =>
           context(c0, x.context)
         case x: p.Spec.RemoteExtent =>
           val ptrChecked =
-            requireTpe(context(c0, x.context), x.ptr, _.isInstanceOf[p.Type.Ptr], "extent operand must be a pointer")
-          requireTpe(ptrChecked, x.bytes, u64, "extent byte count must be U64")
+            requireTpe(
+              context(c0, x.context),
+              x.ptr,
+              x.ptr.tpe.isPtr,
+              "extent operand must be a pointer"
+            )
+          requireTpe(ptrChecked, x.bytes, u64(x.bytes), "extent byte count must be U64")
         case _ => c0
       }
     }
@@ -307,7 +316,7 @@ object Verify {
       case p.Stmt.Try(body, handlers, fin) =>
         def isolated(initial: Context, stmts: List[p.Stmt]): List[String] =
           stmts.foldLeft(initial.copy(errors = Nil))(validateStmt(_, _)).errors
-        val errors = handlers.flatMap(p.Handler.validationErrors) :::
+        val errors = handlers.flatMap(p.Handler.validationErrors(_)) :::
           isolated(c, body) :::
           handlers.flatMap(h => isolated(h.binder.fold(c)(c + _), h.body)) :::
           isolated(c, fin)
@@ -317,7 +326,7 @@ object Verify {
     val referenceAndTypeErrors = f.body match {
       case Nil => List("Function does not contain any statement")
       case xs =>
-        val initialNames = Context(f.decl.flatParams.map(_.named).toSet)
+        val initialNames = Context(GroupVocabulary.params(f).toSet)
         xs.foldLeft(initialNames)(validateStmt(_, _)).errors
     }
 
@@ -344,7 +353,7 @@ object Verify {
       if (!verifyFunction) Nil
       else
         f.collectWhere[p.Expr] { case ivk: p.Expr.Invoke =>
-          ivk.calleeSym.flatMap(allFnLUT.get) match {
+          ivk.calleeSym.flatMap(allFnLUT.get(_)) match {
             case None | Some(Nil) => s"Callsite `${ivk.repr}` invokes an undefined function" :: Nil
             case Some(candidates) =>
               val argCount    = ivk.args.size
@@ -401,7 +410,7 @@ object Verify {
 
   def apply(program: p.Program, log: Log, verifyFunction: Boolean): List[(p.Function, List[String])] = {
     val allFunctions = program.entry.toList ::: program.functions
-    val sdefLUT      = program.defs.iterator.map(d => d.name -> d).toMap
+    val sdefLUT      = program.defs.view.map(d => d.name -> d).toMap
     val allFnLUT     = allFunctions.groupBy(_.name)
     val perFn =
       allFunctions.map(f => f -> validateSingle(f, program.defs, allFunctions, verifyFunction, sdefLUT, allFnLUT))

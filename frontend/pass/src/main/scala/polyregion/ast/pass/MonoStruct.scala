@@ -1,7 +1,9 @@
 package polyregion.ast.pass
 
+import scala.collection.mutable
+
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 // monomorphises StructDefs the way Specialisation does functions: one concrete StructDef per distinct
 // applied-type-args use, members type-substituted, parents and every Type reference rewritten to the
@@ -15,7 +17,7 @@ import polyregion.ast.{PolyAST as p, *, given}
 //                           structurally (same name + same recursively-replaced args) for a nested use
 object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
 
-  override def phase = p.Pass.Phase.PostMono
+  override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
   override def apply(program: p.Program, log: Log): (Map[p.Sym, p.Sym], p.Program) = {
     val definitionErrors =
@@ -41,10 +43,10 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
         case _ => throw AssertionError(s"struct substitution changed ${struct.repr} to a non-struct type")
       }
       p.StructDef(
-        name = if sdef.tpeVars.isEmpty then sdef.name else p.Sym(struct.monomorphicName),
+        name = if (sdef.tpeVars.isEmpty) sdef.name else p.Sym(struct.monomorphicName),
         tpeVars = Nil,
         members = sdef.members.map(member => member.copy(tpe = subst(member.tpe))),
-        parents = sdef.parents.map(substStruct),
+        parents = sdef.parents.map(substStruct(_)),
         isUnion = sdef.isUnion,
         unionTag = sdef.unionTag,
         readOnlyMembers = sdef.readOnlyMembers
@@ -52,14 +54,6 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
     }
 
     case class Pending(struct: p.Type.Struct, ancestry: Map[p.Sym, List[p.Type.Struct]])
-
-    def typeComplexity(tpe: p.Type): Int = tpe match {
-      case p.Type.Struct(_, args)    => 1 + args.map(typeComplexity).sum
-      case p.Type.Ptr(comp, _)       => 1 + typeComplexity(comp)
-      case p.Type.Arr(comp, _, _)    => 1 + typeComplexity(comp)
-      case p.Type.Exec(_, args, rtn) => 1 + args.map(typeComplexity).sum + typeComplexity(rtn)
-      case _                         => 1
-    }
 
     @annotation.tailrec
     def closeStructs(
@@ -73,8 +67,8 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
         val history = ancestry.getOrElse(struct.name, Nil)
         history.takeRight(2) match {
           case previousPrevious :: previous :: Nil
-              if typeComplexity(struct) > typeComplexity(previous) &&
-                typeComplexity(previous) > typeComplexity(previousPrevious) =>
+              if Specialisation.typeComplexity(struct) > Specialisation.typeComplexity(previous) &&
+                Specialisation.typeComplexity(previous) > Specialisation.typeComplexity(previousPrevious) =>
             throw IllegalStateException(
               s"MonoStruct detected expanding polymorphic recursion in ${struct.name.repr}: " +
                 s"${previousPrevious.repr} -> ${previous.repr} -> ${struct.repr}"
@@ -92,10 +86,7 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
 
     val structUses = closeStructs(scala.collection.immutable.Queue.from(rootStructs.map(Pending(_, Map.empty))))
 
-    if (log.enabled) {
-      log.info("uses", structUses.map(_.repr)*)
-      log.info("defs", program.defs.map(_.repr)*)
-    }
+    if (log.enabled) { log.info("uses", structUses.map(_.repr)*); log.info("defs", program.defs.map(_.repr)*) }
     val monoStructDefs   = structUses.flatMap(struct => instantiate(struct).map(struct -> _))
     val replacementTable = monoStructDefs.toMap
 
@@ -104,7 +95,7 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
 
     val replacementsByName: Map[p.Sym, List[(p.Type.Struct, p.StructDef)]] = replacementTable.toList.groupBy(_._1.name)
 
-    val replacementCache                 = scala.collection.mutable.HashMap.empty[p.Type, p.Type]
+    val replacementCache                 = mutable.HashMap.empty[p.Type, p.Type]
     def doReplacement(t: p.Type): p.Type = replacementCache.getOrElseUpdate(t, computeReplacement(t))
     def computeReplacement(t: p.Type): p.Type = t match {
       case s @ p.Type.Struct(name, args) =>
@@ -117,7 +108,7 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
           else {
             val argCount = newArgs.size
             replacementsByName.getOrElse(name, Nil).collectFirst {
-              case (key, sdef) if key.args.size == argCount && key.args.map(doReplacement) == newArgs =>
+              case (key, sdef) if key.args.size == argCount && key.args.map(doReplacement(_)) == newArgs =>
                 sdef
             }
           }
@@ -135,11 +126,10 @@ object MonoStruct extends BoundaryPass[Map[p.Sym, p.Sym]] {
     }
 
     val rootStructDefs = monoStructDefs
-      .map(_._2)
-      .map(s =>
-        s.copy(
-          members = s.members.modifyAll[p.Type](doReplacement(_)),
-          parents = s.parents.map(replaceStruct)
+      .map((_, sdef) =>
+        sdef.copy(
+          members = sdef.members.modifyAll[p.Type](doReplacement(_)),
+          parents = sdef.parents.map(replaceStruct(_))
         )
       )
 

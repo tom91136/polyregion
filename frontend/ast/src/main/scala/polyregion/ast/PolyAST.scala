@@ -1,5 +1,6 @@
 package polyregion.ast
 
+import scala.annotation.targetName
 import scala.collection.immutable.ArraySeq
 import polyregion.ast.PolyAST.Type.Space
 import polyregion.ast.PolyAST.Type.Kind
@@ -7,16 +8,11 @@ import polyregion.ast.PolyAST.Type.Kind
 object PolyAST {
 
   trait NoIdentity {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
     override def equals(that: Any): Boolean = that != null && that.getClass == this.getClass
     override def hashCode(): Int            = getClass.hashCode
   }
 
-  case class Sym(fqn: List[String]) derives MsgPack.Codec {
-    infix def :+(s: String): Sym = Sym(fqn :+ s)
-    infix def ~(s: Sym): Sym     = Sym(fqn ++ s.fqn)
-    def last: String             = fqn.last
-    def fqcn: String             = fqn.mkString(".")
-  }
   object Sym {
     def apply(raw: String): Sym = {
       require(raw.trim.nonEmpty)
@@ -24,6 +20,15 @@ object PolyAST {
     }
     def unapply(xs: List[String]): Option[(Sym, String)] =
       xs.lastOption.map(x => Sym(xs.init) -> x)
+  }
+
+  case class Sym(fqn: List[String]) derives MsgPack.Codec {
+    @targetName("append")
+    infix def :+(s: String): Sym = Sym(fqn :+ s)
+    @targetName("concat")
+    infix def ~(s: Sym): Sym = Sym(fqn ++ s.fqn)
+    def last: String         = fqn.last
+    def fqcn: String         = fqn.mkString(".")
   }
 
   object Type {
@@ -116,6 +121,7 @@ object PolyAST {
     case IndexDyn(idx: Term)
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Term(val tpe: Type) derives MsgPack.Codec {
     case Float16Const(value: Float)  extends Term(Type.Float16)
     case Float32Const(value: Float)  extends Term(Type.Float32)
@@ -143,6 +149,7 @@ object PolyAST {
     case Select(root: Named, steps: List[PathStep], override val tpe: Type) extends Term(tpe)
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Expr(val tpe: Type) derives MsgPack.Codec {
     case Alias(ref: Term)                        extends Expr(ref.tpe)
     case SpecOp(op: Spec)                        extends Expr(op.tpe)
@@ -177,13 +184,18 @@ object PolyAST {
         }
   }
 
-  case class Handler(
-      caught: Option[ExceptionKind], // `caught` of None is a catch-all and `binder` of None discards the raised value
-      binder: Option[Named],
-      body: List[Stmt]
-  ) derives MsgPack.Codec
-
   object Handler {
+    def convertible(defs: Map[Sym, StructDef], projects: (Type, Type) => Boolean)(raised: Type, caught: Type): Boolean =
+      (raised, caught) match {
+        case (s: Type.Struct, Type.Struct(_, _)) =>
+          defs.get(s.name).exists(_.parents.contains(caught)) && projects(raised, caught)
+        case (Type.Ptr(Type.Nothing, Type.Space.Constant), Type.Ptr(_, _))        => true
+        case (Type.Ptr(from, _), Type.Ptr(Type.Unit0, _)) if from != Type.Nothing => true
+        case (Type.Ptr(from: Type.Struct, _), Type.Ptr(to: Type.Struct, _)) =>
+          defs.get(from.name).exists(_.parents.contains(to)) && projects(from, to)
+        case _ => false
+      }
+
     def validationErrors(handler: Handler): List[String] = {
       val binder = (handler.caught, handler.binder) match {
         case (None, Some(_)) => List("catch-all handler cannot bind a value")
@@ -200,6 +212,13 @@ object PolyAST {
     }
   }
 
+  case class Handler(
+      caught: Option[ExceptionKind], // `caught` of None is a catch-all and `binder` of None discards the raised value
+      binder: Option[Named],
+      body: List[Stmt]
+  ) derives MsgPack.Codec
+
+  @SuppressWarnings(Array("bonsai:field-stutter"))
   enum Stmt derives MsgPack.Codec {
     case Var(name: Named, expr: Option[Expr], isMutable: Boolean = false)
     case Mut(name: Term.Select, expr: Expr)
@@ -225,29 +244,32 @@ object PolyAST {
   enum Direction derives MsgPack.Codec { case LocalToRemote, RemoteToLocal, RemoteToRemote }
 
   object Spec {
-    inline def ContextType = Type.Ptr(Type.IntU8, Type.Space.Global)
-    inline def GpuIndex    = List(Overload(List(Type.IntU32), Type.IntU32))
-    inline def NullaryUnit = List(Overload(List[Type](), Type.Unit0))
-    inline def NullaryU32  = List(Overload(List[Type](), Type.IntU32))
-    inline def AssertSig   = List(Overload(List(Type.IntU32, Type.Ptr(Type.IntS8, Type.Space.Constant)), Type.Unit0))
-    inline def Unchecked   = List[Overload]()
+    inline def ContextType: Type.Ptr       = Type.Ptr(Type.IntU8, Type.Space.Global)
+    inline def GpuIndex: List[Overload]    = List(Overload(List(Type.IntU32), Type.IntU32))
+    inline def NullaryUnit: List[Overload] = List(Overload(List.empty[Type], Type.Unit0))
+    inline def NullaryU32: List[Overload]  = List(Overload(List.empty[Type], Type.IntU32))
+    inline def AssertSig: List[Overload] = List(
+      Overload(List(Type.IntU32, Type.Ptr(Type.IntS8, Type.Space.Constant)), Type.Unit0)
+    )
+    inline def Unchecked: List[Overload] = List.empty[Overload]
   }
+  @SuppressWarnings(Array("bonsai:common-factor", "bonsai:identical-cases"))
   enum Spec(val overloads: List[Overload], val terms: List[Term], val tpe: Type) derives MsgPack.Codec {
     case Assert(code: Term, message: Term) extends Spec(Spec.AssertSig, List(code, message), Type.Unit0)
-    case GpuBarrierGlobal                  extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
-    case GpuBarrierLocal                   extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
-    case GpuBarrierAll                     extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
-    case GpuFenceGlobal                    extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
-    case GpuFenceLocal                     extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
-    case GpuFenceAll                       extends Spec(Spec.NullaryUnit, List[Term](), Type.Unit0)
+    case GpuBarrierGlobal                  extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
+    case GpuBarrierLocal                   extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
+    case GpuBarrierAll                     extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
+    case GpuFenceGlobal                    extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
+    case GpuFenceLocal                     extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
+    case GpuFenceAll                       extends Spec(Spec.NullaryUnit, List.empty[Term], Type.Unit0)
     case GpuGlobalIdx(dim: Term)           extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
     case GpuGlobalSize(dim: Term)          extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
     case GpuGroupIdx(dim: Term)            extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
     case GpuGroupSize(dim: Term)           extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
     case GpuLocalIdx(dim: Term)            extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
     case GpuLocalSize(dim: Term)           extends Spec(Spec.GpuIndex, List(dim), Type.IntU32)
-    case GpuLaneIdx                        extends Spec(Spec.NullaryU32, List[Term](), Type.IntU32)
-    case GpuSubgroupSize                   extends Spec(Spec.NullaryU32, List[Term](), Type.IntU32)
+    case GpuLaneIdx                        extends Spec(Spec.NullaryU32, List.empty[Term], Type.IntU32)
+    case GpuSubgroupSize                   extends Spec(Spec.NullaryU32, List.empty[Term], Type.IntU32)
     case GpuShuffleDown(value: Term, delta: Term, width: Term, mask: Term, rtn: Type)
         extends Spec(Spec.Unchecked, List(value, delta, width, mask), rtn)
     case GpuShuffleUp(value: Term, delta: Term, width: Term, mask: Term, rtn: Type)
@@ -303,7 +325,7 @@ object PolyAST {
   }
 
   object Intr {
-    inline def UnaryUniformNumeric = List(
+    inline def UnaryUniformNumeric: List[Overload] = List(
       Overload(List(Type.Float16), Type.Float16),
       Overload(List(Type.Float32), Type.Float32),
       Overload(List(Type.Float64), Type.Float64),
@@ -317,7 +339,7 @@ object PolyAST {
       Overload(List(Type.IntS64), Type.IntS64)
     )
 
-    inline def BinaryUniformNumeric = List(
+    inline def BinaryUniformNumeric: List[Overload] = List(
       Overload(List(Type.Float16, Type.Float16), Type.Float16),
       Overload(List(Type.Float32, Type.Float32), Type.Float32),
       Overload(List(Type.Float64, Type.Float64), Type.Float64),
@@ -331,7 +353,7 @@ object PolyAST {
       Overload(List(Type.IntS64, Type.IntS64), Type.IntS64)
     )
 
-    inline def BinaryUniformIntegral = List(
+    inline def BinaryUniformIntegral: List[Overload] = List(
       Overload(List(Type.IntU8, Type.IntU8), Type.IntU8),
       Overload(List(Type.IntU16, Type.IntU16), Type.IntU16),
       Overload(List(Type.IntU32, Type.IntU32), Type.IntU32),
@@ -342,7 +364,7 @@ object PolyAST {
       Overload(List(Type.IntS64, Type.IntS64), Type.IntS64)
     )
 
-    inline def UnaryUniformIntegral = List(
+    inline def UnaryUniformIntegral: List[Overload] = List(
       Overload(List(Type.IntU8), Type.IntU8),
       Overload(List(Type.IntU16), Type.IntU16),
       Overload(List(Type.IntU32), Type.IntU32),
@@ -353,7 +375,7 @@ object PolyAST {
       Overload(List(Type.IntS64), Type.IntS64)
     )
 
-    inline def BinaryUniformLogic = List(
+    inline def BinaryUniformLogic: List[Overload] = List(
       Overload(List(Type.Float16, Type.Float16), Type.Bool1),
       Overload(List(Type.Float32, Type.Float32), Type.Bool1),
       Overload(List(Type.Float64, Type.Float64), Type.Bool1),
@@ -366,18 +388,18 @@ object PolyAST {
       Overload(List(Type.IntS32, Type.IntS32), Type.Bool1),
       Overload(List(Type.IntS64, Type.IntS64), Type.Bool1)
     )
-    inline def UnaryUniformSIntegral = List(
+    inline def UnaryUniformSIntegral: List[Overload] = List(
       Overload(List(Type.IntS8), Type.IntS8),
       Overload(List(Type.IntS16), Type.IntS16),
       Overload(List(Type.IntS32), Type.IntS32),
       Overload(List(Type.IntS64), Type.IntS64)
     )
 
-    inline def BinaryUniformBool = List(Overload(List(Type.Bool1, Type.Bool1), Type.Bool1))
-    inline def GpuIndex          = List(Overload(List(Type.IntU32), Type.IntU32))
-    inline def NullaryUnit       = List(Overload(List[Type](), Type.Unit0))
+    inline def BinaryUniformBool: List[Overload] = List(Overload(List(Type.Bool1, Type.Bool1), Type.Bool1))
+    inline def GpuIndex: List[Overload]          = List(Overload(List(Type.IntU32), Type.IntU32))
+    inline def NullaryUnit: List[Overload]       = List(Overload(List.empty[Type], Type.Unit0))
   }
-  @SuppressWarnings(Array("bonsai:common-factor"))
+  @SuppressWarnings(Array("bonsai:common-factor", "bonsai:identical-cases"))
   enum Intr(val overloads: List[Overload], val terms: List[Term], val tpe: Type) derives MsgPack.Codec {
     case BNot(x: Term, rtn: Type)          extends Intr(Intr.UnaryUniformIntegral, List(x), rtn)
     case LogicNot(x: Term)                 extends Intr(Intr.BinaryUniformBool, List(x), Type.Bool1)
@@ -408,23 +430,23 @@ object PolyAST {
   }
 
   object Math {
-    inline def UnaryUniformFractional = List(
+    inline def UnaryUniformFractional: List[Overload] = List(
       Overload(List(Type.Float16), Type.Float16),
       Overload(List(Type.Float32), Type.Float32),
       Overload(List(Type.Float64), Type.Float64)
     )
-    inline def BinaryUniformFractional = List(
+    inline def BinaryUniformFractional: List[Overload] = List(
       Overload(List(Type.Float16, Type.Float16), Type.Float16),
       Overload(List(Type.Float32, Type.Float32), Type.Float32),
       Overload(List(Type.Float64, Type.Float64), Type.Float64)
     )
-    inline def TernaryUniformFractional = List(
+    inline def TernaryUniformFractional: List[Overload] = List(
       Overload(List(Type.Float16, Type.Float16, Type.Float16), Type.Float16),
       Overload(List(Type.Float32, Type.Float32, Type.Float32), Type.Float32),
       Overload(List(Type.Float64, Type.Float64, Type.Float64), Type.Float64)
     )
   }
-  @SuppressWarnings(Array("bonsai:common-factor"))
+  @SuppressWarnings(Array("bonsai:common-factor", "bonsai:identical-cases"))
   enum Math(val overloads: List[Overload], val terms: List[Term], val tpe: Type) derives MsgPack.Codec {
     case Abs(x: Term, rtn: Type)                   extends Math(Intr.BinaryUniformNumeric, List(x), rtn)
     case Sin(x: Term, rtn: Type)                   extends Math(Math.UnaryUniformFractional, List(x), rtn)
@@ -467,6 +489,7 @@ object PolyAST {
   object Arg {
     enum Access derives MsgPack.Codec { case Read, Write, ReadWrite }
 
+    @SuppressWarnings(Array("bonsai:identical-cases"))
     enum SizeExpr derives MsgPack.Codec {
       case Param(index: Int)
       case Const(value: Long)
@@ -476,6 +499,7 @@ object PolyAST {
       case Result(bound: SizeExpr)
     }
 
+    @SuppressWarnings(Array("bonsai:identical-cases"))
     enum Extent derives MsgPack.Codec {
       case Elements(size: SizeExpr)
       case Bytes(size: SizeExpr)
@@ -542,18 +566,6 @@ object PolyAST {
   case class Interface(name: Sym, declarations: List[FunctionDecl], metadata: List[MetaEntry] = Nil)
       derives MsgPack.Codec
 
-  case class Program(
-      entry: Option[Function],
-      functions: List[Function],
-      defs: List[StructDef],
-      phase: Pass.Phase = Pass.Phase.Initial,
-      metadata: List[MetaEntry] = Nil
-  ) derives MsgPack.Codec {
-    def hostFunctions: List[Function]     = functions.filter(_.affinity == Function.Affinity.Host)
-    def offloadFunctions: List[Function]  = functions.filter(_.affinity == Function.Affinity.Offload)
-    def meta(key: String): Option[String] = metadata.find(_.key == key).map(_.value)
-  }
-
   object Program {
     case class TypeSize(tpe: Type, sizeInBytes: Int) derives MsgPack.Codec
 
@@ -567,7 +579,18 @@ object PolyAST {
     ) derives MsgPack.Codec
   }
 
-  case class Package(interface: Interface, program: Program) derives MsgPack.Codec
+  case class Program(
+      entry: Option[Function],
+      functions: List[Function],
+      defs: List[StructDef],
+      phase: Pass.Phase = Pass.Phase.Initial,
+      metadata: List[MetaEntry] = Nil
+  ) derives MsgPack.Codec {
+    def hostFunctions: List[Function]     = functions.filter(_.affinity == Function.Affinity.Host)
+    def offloadFunctions: List[Function]  = functions.filter(_.affinity == Function.Affinity.Offload)
+    def meta(key: String): Option[String] = metadata.find(_.key == key).map(_.value)
+  }
+
   object Package {
     case class Fragment(identity: String, program: Program) derives MsgPack.Codec
 
@@ -578,6 +601,8 @@ object PolyAST {
         pruneUnimplementedDeclarations: Boolean = false
     ) derives MsgPack.Codec
   }
+
+  case class Package(interface: Interface, program: Program) derives MsgPack.Codec
 
   object StructLayout {
     case class Member(name: Named, offsetInBytes: Long, sizeInBytes: Long) derives MsgPack.Codec
@@ -695,6 +720,7 @@ object PolyAST {
     }
 
     object Free {
+      @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
       def apply(ptr: Any): Unit           = docs("Release a buffer returned by " + RunPasses.Name + ".")
       transparent inline def Name: String = AbiMacros.cName[this.type](Prefix)
     }
@@ -747,6 +773,7 @@ object PolyAST {
     }
 
     object Free {
+      @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
       def apply(ptr: Any): Unit           = docs("Release a buffer returned by a package operation.")
       transparent inline def Name: String = AbiMacros.cName[this.type](Prefix)
     }
@@ -771,6 +798,7 @@ object PolyAST {
     }
 
     // Runtime capture constant keyed by #this field path and canonical type name.
+    @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
     case class SpecConst(field: String, typeName: String, data: Array[Byte])
 
     object Compile {
@@ -796,6 +824,7 @@ object PolyAST {
     }
 
     object Free {
+      @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
       def apply(ptr: Any): Unit           = docs("Release a buffer returned by " + Compile.Name + ".")
       transparent inline def Name: String = AbiMacros.cName[this.type](Prefix)
     }
@@ -907,8 +936,8 @@ object PolyAST {
       (a & 0xff) | ((b & 0xff) << 8) | ((c & 0xff) << 16) | ((d & 0xff) << 24)
 
     enum AssertCode(val value: Int) extends Variant {
-      def namespace = "invoke"
-      def cppExport = true
+      def namespace: String  = "invoke"
+      def cppExport: Boolean = true
       case Error             extends AssertCode(fourCC('E', 'R', 'R', 'O'))
       case Assert            extends AssertCode(fourCC('A', 'S', 'R', 'T'))
       case RecursionLimit    extends AssertCode(fourCC('R', 'L', 'I', 'M'))
@@ -933,8 +962,8 @@ object PolyAST {
     }
 
     enum Backend(val value: Int) extends Variant {
-      def namespace = "invoke"
-      def cppExport = true
+      def namespace: String  = "invoke"
+      def cppExport: Boolean = true
       case CUDA              extends Backend(0)
       case HIP               extends Backend(1)
       case HSA               extends Backend(2)
@@ -947,18 +976,18 @@ object PolyAST {
     }
 
     enum Access(val value: Int, override val java: Option[String]) extends Variant {
-      def namespace           = "invoke"
-      def cppExport           = false
-      override def javaMirror = Some(JavaMirror("runtime", "Access"))
+      def namespace: String                       = "invoke"
+      def cppExport: Boolean                      = false
+      override def javaMirror: Option[JavaMirror] = Some(JavaMirror("runtime", "Access"))
       case RW extends Access(1, Some("RW"))
       case RO extends Access(2, Some("RO"))
       case WO extends Access(3, Some("WO"))
     }
 
     enum Target(val value: Int, override val java: Option[String]) extends Variant {
-      def namespace           = "compiletime"
-      def cppExport           = true
-      override def javaMirror = Some(JavaMirror("compiler", "Target"))
+      def namespace: String                       = "compiletime"
+      def cppExport: Boolean                      = true
+      override def javaMirror: Option[JavaMirror] = Some(JavaMirror("compiler", "Target"))
       case Object_LLVM_HOST            extends Target(10, Some("LLVM_HOST"))
       case Object_LLVM_x86_64          extends Target(11, Some("LLVM_X86_64"))
       case Object_LLVM_AArch64         extends Target(12, Some("LLVM_AARCH64"))
@@ -975,9 +1004,9 @@ object PolyAST {
     }
 
     enum OptLevel(val value: Int, override val java: Option[String]) extends Variant {
-      def namespace           = "compiletime"
-      def cppExport           = true
-      override def javaMirror = Some(JavaMirror("compiler", "Opt"))
+      def namespace: String                       = "compiletime"
+      def cppExport: Boolean                      = true
+      override def javaMirror: Option[JavaMirror] = Some(JavaMirror("compiler", "Opt"))
       case O0    extends OptLevel(10, Some("O0"))
       case O1    extends OptLevel(11, Some("O1"))
       case O2    extends OptLevel(12, Some("O2"))
@@ -987,9 +1016,9 @@ object PolyAST {
 
     enum Type(val value: Int, override val java: Option[String] = None, override val javaSize: Option[String] = None)
         extends Variant {
-      def namespace           = "runtime"
-      def cppExport           = true
-      override def javaMirror = Some(JavaMirror("runtime", "Type"))
+      def namespace: String                       = "runtime"
+      def cppExport: Boolean                      = true
+      override def javaMirror: Option[JavaMirror] = Some(JavaMirror("runtime", "Type"))
       case Void    extends Type(1, Some("VOID"), Some("0"))
       case Bool1   extends Type(2, Some("BOOL"), Some("Byte.BYTES"))
       case IntU8   extends Type(3)
@@ -1008,15 +1037,15 @@ object PolyAST {
     }
 
     enum PlatformKind(val value: Int) extends Variant {
-      def namespace = "runtime"
-      def cppExport = true
+      def namespace: String  = "runtime"
+      def cppExport: Boolean = true
       case HostThreaded extends PlatformKind(1)
       case Managed      extends PlatformKind(2)
     }
 
     enum ModuleFormat(val value: Int) extends Variant {
-      def namespace = "runtime"
-      def cppExport = true
+      def namespace: String  = "runtime"
+      def cppExport: Boolean = true
       case Source          extends ModuleFormat(1)
       case Object          extends ModuleFormat(2)
       case DSO             extends ModuleFormat(3)
@@ -1028,9 +1057,9 @@ object PolyAST {
 
     // refusals are ordered by severity, so the worst outcome of several attempts is the largest value
     enum LoadOutcome(val value: Int, override val java: Option[String]) extends Variant {
-      def namespace           = "runtime"
-      def cppExport           = true
-      override def javaMirror = Some(JavaMirror("runtime", "LoadOutcome"))
+      def namespace: String                       = "runtime"
+      def cppExport: Boolean                      = true
+      override def javaMirror: Option[JavaMirror] = Some(JavaMirror("runtime", "LoadOutcome"))
       case Loaded     extends LoadOutcome(0, Some("LOADED"))
       case Format     extends LoadOutcome(1, Some("FORMAT"))
       case Lacks      extends LoadOutcome(2, Some("LACKS"))
@@ -1193,13 +1222,15 @@ object PolyAST {
           case Spec.GpuBallot(m, p)               => s"'gpuBallot(${m.repr}, ${p.repr})"
           case Spec.GpuVoteAny(m, p)              => s"'gpuVoteAny(${m.repr}, ${p.repr})"
           case Spec.GpuVoteAll(m, p)              => s"'gpuVoteAll(${m.repr}, ${p.repr})"
-          case Spec.GpuAtomicRMW(op, p, v, s, o, _) =>
-            s"'gpuAtomic${op.repr}(${p.repr}, ${v.repr}, ${s.repr}, ${o.repr})"
+          case Spec.GpuAtomicRMW(rmwOp, p, v, s, o, _) =>
+            s"'gpuAtomic${rmwOp.repr}(${p.repr}, ${v.repr}, ${s.repr}, ${o.repr})"
           case Spec.GpuAtomicCAS(p, e, d, s, o, _) =>
             s"'gpuAtomicCAS(${p.repr}, ${e.repr}, ${d.repr}, ${s.repr}, ${o.repr})"
-          case Spec.GpuGroupReduce(op, v, _)        => s"'gpuGroupReduce${op.repr}(${v.repr})"
-          case Spec.GpuGroupInclusiveScan(op, v, _) => s"'gpuGroupInclusiveScan${op.repr}(${v.repr})"
-          case Spec.GpuGroupExclusiveScan(op, v, _) => s"'gpuGroupExclusiveScan${op.repr}(${v.repr})"
+          case Spec.GpuGroupReduce(reduceOp, v, _) => s"'gpuGroupReduce${reduceOp.repr}(${v.repr})"
+          case Spec.GpuGroupInclusiveScan(inclusiveOp, v, _) =>
+            s"'gpuGroupInclusiveScan${inclusiveOp.repr}(${v.repr})"
+          case Spec.GpuGroupExclusiveScan(exclusiveOp, v, _) =>
+            s"'gpuGroupExclusiveScan${exclusiveOp.repr}(${v.repr})"
           case Spec.RemoteLaunch(c, k, ts, gx, gy, gz, bx, by, bz, sh, as) =>
             s"'remoteLaunch(${c.repr}, ${k.repr}[${ts
                 .map(_.repr)
@@ -1216,54 +1247,54 @@ object PolyAST {
         }
       case Expr.MathOp(op) =>
         op match {
-          case Math.Abs(x, tpe)       => s"'abs(${x.repr})"
-          case Math.Sin(x, tpe)       => s"'sin(${x.repr})"
-          case Math.Cos(x, tpe)       => s"'cos(${x.repr})"
-          case Math.Tan(x, tpe)       => s"'tan(${x.repr})"
-          case Math.Asin(x, tpe)      => s"'asin(${x.repr})"
-          case Math.Acos(x, tpe)      => s"'acos(${x.repr})"
-          case Math.Atan(x, tpe)      => s"'atan(${x.repr})"
-          case Math.Sinh(x, tpe)      => s"'sinh(${x.repr})"
-          case Math.Cosh(x, tpe)      => s"'cosh(${x.repr})"
-          case Math.Tanh(x, tpe)      => s"'tanh(${x.repr})"
-          case Math.Signum(x, tpe)    => s"'signum(${x.repr})"
-          case Math.Round(x, tpe)     => s"'round(${x.repr})"
-          case Math.Ceil(x, tpe)      => s"'ceil(${x.repr})"
-          case Math.Floor(x, tpe)     => s"'floor(${x.repr})"
-          case Math.Rint(x, tpe)      => s"'rint(${x.repr})"
-          case Math.Sqrt(x, tpe)      => s"'sqrt(${x.repr})"
-          case Math.Cbrt(x, tpe)      => s"'cbrt(${x.repr})"
-          case Math.Exp(x, tpe)       => s"'exp(${x.repr})"
-          case Math.Expm1(x, tpe)     => s"'expm1(${x.repr})"
-          case Math.Log(x, tpe)       => s"'log(${x.repr})"
-          case Math.Log1p(x, tpe)     => s"'log1p(${x.repr})"
-          case Math.Log10(x, tpe)     => s"'log10(${x.repr})"
-          case Math.Pow(x, y, tpe)    => s"'pow(${x.repr}, ${y.repr})"
-          case Math.Atan2(x, y, tpe)  => s"'atan2(${x.repr}, ${y.repr})"
-          case Math.Hypot(x, y, tpe)  => s"'hypot(${x.repr}, ${y.repr})"
-          case Math.Fma(x, y, z, tpe) => s"'fma(${x.repr}, ${y.repr}, ${z.repr})"
+          case Math.Abs(x, _)       => s"'abs(${x.repr})"
+          case Math.Sin(x, _)       => s"'sin(${x.repr})"
+          case Math.Cos(x, _)       => s"'cos(${x.repr})"
+          case Math.Tan(x, _)       => s"'tan(${x.repr})"
+          case Math.Asin(x, _)      => s"'asin(${x.repr})"
+          case Math.Acos(x, _)      => s"'acos(${x.repr})"
+          case Math.Atan(x, _)      => s"'atan(${x.repr})"
+          case Math.Sinh(x, _)      => s"'sinh(${x.repr})"
+          case Math.Cosh(x, _)      => s"'cosh(${x.repr})"
+          case Math.Tanh(x, _)      => s"'tanh(${x.repr})"
+          case Math.Signum(x, _)    => s"'signum(${x.repr})"
+          case Math.Round(x, _)     => s"'round(${x.repr})"
+          case Math.Ceil(x, _)      => s"'ceil(${x.repr})"
+          case Math.Floor(x, _)     => s"'floor(${x.repr})"
+          case Math.Rint(x, _)      => s"'rint(${x.repr})"
+          case Math.Sqrt(x, _)      => s"'sqrt(${x.repr})"
+          case Math.Cbrt(x, _)      => s"'cbrt(${x.repr})"
+          case Math.Exp(x, _)       => s"'exp(${x.repr})"
+          case Math.Expm1(x, _)     => s"'expm1(${x.repr})"
+          case Math.Log(x, _)       => s"'log(${x.repr})"
+          case Math.Log1p(x, _)     => s"'log1p(${x.repr})"
+          case Math.Log10(x, _)     => s"'log10(${x.repr})"
+          case Math.Pow(x, y, _)    => s"'pow(${x.repr}, ${y.repr})"
+          case Math.Atan2(x, y, _)  => s"'atan2(${x.repr}, ${y.repr})"
+          case Math.Hypot(x, y, _)  => s"'hypot(${x.repr}, ${y.repr})"
+          case Math.Fma(x, y, z, _) => s"'fma(${x.repr}, ${y.repr}, ${z.repr})"
         }
       case Expr.IntrOp(op) =>
         op match {
-          case Intr.BNot(x, tpe) => s"('~${x.repr})"
-          case Intr.LogicNot(x)  => s"('!${x.repr})"
-          case Intr.Pos(x, tpe)  => s"('+${x.repr})"
-          case Intr.Neg(x, tpe)  => s"('-${x.repr})"
+          case Intr.BNot(x, _)  => s"('~${x.repr})"
+          case Intr.LogicNot(x) => s"('!${x.repr})"
+          case Intr.Pos(x, _)   => s"('+${x.repr})"
+          case Intr.Neg(x, _)   => s"('-${x.repr})"
 
-          case Intr.Add(x, y, tpe)  => s"(${x.repr} '+ ${y.repr})"
-          case Intr.Sub(x, y, tpe)  => s"(${x.repr} '- ${y.repr})"
-          case Intr.Mul(x, y, tpe)  => s"(${x.repr} '* ${y.repr})"
-          case Intr.Div(x, y, tpe)  => s"(${x.repr} '/ ${y.repr})"
-          case Intr.Rem(x, y, tpe)  => s"(${x.repr} '% ${y.repr})"
-          case Intr.Min(x, y, tpe)  => s"'min(${x.repr}, ${y.repr})"
-          case Intr.Max(x, y, tpe)  => s"'max(${x.repr}, ${y.repr})"
-          case Intr.BAnd(x, y, tpe) => s"(${x.repr} '& ${y.repr})"
-          case Intr.BOr(x, y, tpe)  => s"(${x.repr} '| ${y.repr})"
-          case Intr.BXor(x, y, tpe) => s"(${x.repr} '^ ${y.repr})"
-          case Intr.BSL(x, y, tpe)  => s"(${x.repr} '<< ${y.repr})"
-          case Intr.BSR(x, y, tpe)  => s"(${x.repr} '>> ${y.repr})"
-          case Intr.BZSR(x, y, tpe) => s"(${x.repr} '>>> ${y.repr})"
-          case Intr.PopCount(x, _)  => s"'popcount(${x.repr})"
+          case Intr.Add(x, y, _)   => s"(${x.repr} '+ ${y.repr})"
+          case Intr.Sub(x, y, _)   => s"(${x.repr} '- ${y.repr})"
+          case Intr.Mul(x, y, _)   => s"(${x.repr} '* ${y.repr})"
+          case Intr.Div(x, y, _)   => s"(${x.repr} '/ ${y.repr})"
+          case Intr.Rem(x, y, _)   => s"(${x.repr} '% ${y.repr})"
+          case Intr.Min(x, y, _)   => s"'min(${x.repr}, ${y.repr})"
+          case Intr.Max(x, y, _)   => s"'max(${x.repr}, ${y.repr})"
+          case Intr.BAnd(x, y, _)  => s"(${x.repr} '& ${y.repr})"
+          case Intr.BOr(x, y, _)   => s"(${x.repr} '| ${y.repr})"
+          case Intr.BXor(x, y, _)  => s"(${x.repr} '^ ${y.repr})"
+          case Intr.BSL(x, y, _)   => s"(${x.repr} '<< ${y.repr})"
+          case Intr.BSR(x, y, _)   => s"(${x.repr} '>> ${y.repr})"
+          case Intr.BZSR(x, y, _)  => s"(${x.repr} '>>> ${y.repr})"
+          case Intr.PopCount(x, _) => s"'popcount(${x.repr})"
 
           case Intr.LogicAnd(x, y) => s"(${x.repr} '&& ${y.repr})"
           case Intr.LogicOr(x, y)  => s"(${x.repr} '|| ${y.repr})"
@@ -1301,8 +1332,8 @@ object PolyAST {
         s"while(${cond.repr})${"{"}\n${body.map(_.repr).mkString("\n").indent(2)}\n${"}"}"
       case Stmt.ForRange(ind, lb, ub, step, body) =>
         s"for(${ind.symbol}: ${ind.tpe.repr} = ${lb.repr}; < ${ub.repr}; += ${step.repr})${"{"}\n${body.map(_.repr).mkString("\n").indent(2)}\n${"}"}"
-      case Stmt.Break        => s"break;"
-      case Stmt.Cont         => s"continue;"
+      case Stmt.Break        => "break;"
+      case Stmt.Cont         => "continue;"
       case Stmt.Return(expr) => s"return ${expr.repr}"
       case Stmt.Cond(cond, trueBr, falseBr) =>
         s"if(${cond.repr}) ${"{"}\n${trueBr.map(_.repr).mkString("\n").indent(2)}\n${"}"}${

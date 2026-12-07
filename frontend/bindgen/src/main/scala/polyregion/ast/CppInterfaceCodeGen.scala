@@ -1,11 +1,12 @@
 package polyregion.ast
 
-import java.util.Locale
-
 import polyregion.ast.PolyAST as p
 
-private[ast] object CppInterfaceCodeGen {
+private object CppInterfaceCodeGen {
   import InterfaceCodeGenSupport.*
+
+  private val FallbackMarker = "polyregion_interface_fallback"
+  private val ContextMarker  = "polyregion_interface_context"
 
   private val Keywords = Set(
     "alignas",
@@ -94,15 +95,15 @@ private[ast] object CppInterfaceCodeGen {
     "xor_eq"
   )
 
-  private[ast] def identifier(value: String, what: String): String = {
+  def identifier(value: String, what: String): String = {
     targetIdentifier(value, s"C++ $what", Keywords)
     if (value.startsWith("_")) fail(s"C++ $what identifier `$value` is reserved") else value
   }
 
-  private[ast] def pascalCase(name: String): String =
-    name.split('_').iterator.filter(_.nonEmpty).map(word => word.head.toUpper +: word.tail).mkString
+  def pascalCase(name: String): String =
+    name.split('_').view.filter(_.nonEmpty).map(word => word.head.toUpper +: word.tail).mkString
 
-  private[ast] def tpe(value: p.Type): String = value match {
+  def tpe(value: p.Type): String = value match {
     case p.Type.Float16           => fail("Float16 has no exact C++17 interfaceDef projection")
     case p.Type.Float32           => "float"
     case p.Type.Float64           => "double"
@@ -144,7 +145,7 @@ private[ast] object CppInterfaceCodeGen {
       fail(s"generic callable argument `${arg.named.symbol}` is not supported yet")
     case p.Type.Exec(_, args, rtn) =>
       val invokeArgs =
-        (s"${pascalCase(arg.named.symbol)} &" :: args.map(tpe(_)).map("const " + _ + " &")).mkString(", ")
+        (s"${pascalCase(arg.named.symbol)} &" :: args.map(arg => "const " + tpe(arg) + " &")).mkString(", ")
       List(
         s"static_assert(std::is_same_v<std::invoke_result_t<$invokeArgs>, ${tpe(rtn)}>, \"callable signature mismatch\");"
       )
@@ -164,7 +165,8 @@ private[ast] object CppInterfaceCodeGen {
       case _                                      => ()
     }
     val callableTemplates = decl.args.collect {
-      case arg if arg.named.tpe.isInstanceOf[p.Type.Exec] => s"class ${pascalCase(arg.named.symbol)}"
+      case arg if arg.named.tpe.isExec =>
+        s"class ${pascalCase(arg.named.symbol)}"
     }
     val templates = decl.tpeVars.map(variable => s"class ${variable.name}") ++ callableTemplates
     if (templates.distinct.size != templates.size)
@@ -195,17 +197,21 @@ private[ast] object CppInterfaceCodeGen {
       decl.tpeVars.foreach(variable => identifier(variable.name, "type variable"))
       decl.args.foreach(arg => identifier(arg.named.symbol, "parameter"))
       decl.args
-        .collect { case arg if arg.named.tpe.isInstanceOf[p.Type.Exec] => pascalCase(arg.named.symbol) }
+        .collect {
+          case arg if arg.named.tpe.isExec =>
+            pascalCase(arg.named.symbol)
+        }
         .foreach(identifier(_, "callable template"))
     }
-    val macroPrefix         = s"POLYREGION_${interfaceDef.name.fqn.mkString("_").toUpperCase(Locale.ROOT)}"
+    val macroPrefix         = s"POLYREGION_${interfaceDef.name.fqn.mkString("_").toUpperCase(java.util.Locale.ROOT)}"
     val annotationMacro     = s"${macroPrefix}_ANNOTATE"
     val implementationMacro = s"${macroPrefix}_IMPLEMENT"
     val fallbackMacro       = s"${macroPrefix}_FALLBACK"
     val body = decls
-      .flatMap(decl => (false :: Option.when(contextOverloads)(true).toList).map(withContext => (decl, withContext)))
-      .map((decl, withContext) =>
-        declaration(interfaceDef, annotationMacro, fallbackMacro, implementationMacro, decl, withContext)
+      .flatMap(decl =>
+        (false :: Option.when(contextOverloads)(true).toList).map(withContext =>
+          declaration(interfaceDef, annotationMacro, fallbackMacro, implementationMacro, decl, withContext)
+        )
       )
       .mkString("\n\n")
     s"""#pragma once

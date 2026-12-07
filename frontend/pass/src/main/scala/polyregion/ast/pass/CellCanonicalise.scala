@@ -5,11 +5,11 @@ import polyregion.ast.{PolyAST as p, *}
 object CellCanonicalise {
 
   def receivers(program: p.Program): p.Program =
-    program.copy(entry = program.entry.map(receivers), functions = program.functions.map(receivers))
+    program.copy(entry = program.entry.map(receivers(_)), functions = program.functions.map(receivers(_)))
 
   private def receivers(f: p.Function): p.Function = {
-    val fresh = Binders.freshNamer(f, "_cell_")
-    val body = Binders.mapStmts(f.body) {
+    val fresh = StmtBinders.freshNamer(f, "_cell_")
+    val body = StmtBinders.mapStmts(f.body) {
       case p.Stmt.Var(name, Some(e), mutable) =>
         val (pre, e1) = invoke(e, fresh)
         pre ::: List(p.Stmt.Var(name, Some(e1), mutable))
@@ -27,10 +27,9 @@ object CellCanonicalise {
   private def invoke(e: p.Expr, fresh: p.Type => p.Named): (List[p.Stmt], p.Expr) = e match {
     case ivk: p.Expr.Invoke =>
       ivk.receiver match {
-        case Some(sel @ p.Term.Select(_, steps, tpe))
-            if steps.lastOption.contains(CellPointer.Marker) && tpe.isInstanceOf[p.Type.Ptr] =>
+        case Some(sel @ p.Term.Select(_, steps, tpe)) if steps.lastOption.contains(CellPointer.Marker) && tpe.isPtr =>
           val ptr = fresh(tpe)
-          val pre = p.Stmt.Var(ptr, Some(p.Expr.Alias(sel)), false) :: Nil
+          val pre = p.Stmt.Var(ptr, Some(p.Expr.Alias(sel))) :: Nil
           (pre, ivk.copy(receiver = Some(p.Term.Select(ptr, Nil, tpe))))
         case _ => (Nil, e)
       }

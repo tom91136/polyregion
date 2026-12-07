@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -22,7 +22,10 @@ class IntrinsifySuite extends munit.FunSuite {
     val invokes = out.entry.body.flatMap(_.collectWhere[p.Expr] { case i: p.Expr.Invoke => i })
     assert(invokes.isEmpty, s"sin call should be lowered, got: ${invokes.map(_.repr)}")
     val maths = out.entry.body.flatMap(_.collectWhere[p.Expr] { case m: p.Expr.MathOp => m })
-    assert(maths.exists(_.op.isInstanceOf[p.Math.Sin]), s"expected Math.Sin, got: ${maths.map(_.repr)}")
+    assert(
+      maths.map(_.op).collectFirst { case p.Math.Sin(x, _) => x }.nonEmpty,
+      s"expected Math.Sin, got: ${maths.map(_.repr)}"
+    )
   }
 
   test("intrinsics.gpuBarrierGlobal() lowers to a SpecOp") {
@@ -91,7 +94,7 @@ class IntrinsifySuite extends munit.FunSuite {
   test("promotion statements produced inside try remain inside the try") {
     val x   = arg("x", p.Type.IntS8)
     val y   = arg("y", p.Type.IntS8)
-    val sum = named("sum", p.Type.IntS32)
+    val sum = named("sum")
     val invoke = p.Expr.Invoke(
       p.Type.FnRef(sym("scala", "Byte", "+")),
       Nil,
@@ -106,7 +109,10 @@ class IntrinsifySuite extends munit.FunSuite {
 
     val out = Intrinsify(program(e), NoopLog)
     assertEquals(out.entry.body.size, 1)
-    val body = out.entry.body.head.asInstanceOf[p.Stmt.Try].body
+    val body = out.entry.body.head match {
+      case t: p.Stmt.Try => t.body
+      case other         => fail(s"expected a try, got ${other.repr}")
+    }
     assert(body.size > 1, s"expected promotion temporaries in the try body, got ${body.map(_.repr)}")
     assert(body.flatMap(_.collectWhere[p.Expr] { case i: p.Expr.Invoke => i }).isEmpty)
   }
@@ -115,7 +121,7 @@ class IntrinsifySuite extends munit.FunSuite {
     val x = arg("x", p.Type.IntS8)
     val y = arg("y", p.Type.IntS8)
     def sum(name: String) = p.Stmt.Var(
-      named(name, p.Type.IntS32),
+      named(name),
       Some(
         p.Expr.Invoke(
           p.Type.FnRef(sym("scala", "Byte", "+")),
@@ -152,12 +158,15 @@ class IntrinsifySuite extends munit.FunSuite {
       List(selectT(y.named)),
       p.Type.IntS32
     )
-    val cleanup = p.Stmt.Var(named("sum", p.Type.IntS32), Some(invoke))
+    val cleanup = p.Stmt.Var(named("sum"), Some(invoke))
     val e       = entry(args = List(x, y), body = List(raise(p.Term.IntS32Const(1), "int", List(cleanup))))
 
     val out = Intrinsify(program(e), NoopLog).entry.body
     assertEquals(out.size, 1)
-    val lowered = out.head.asInstanceOf[p.Stmt.Raise].cleanup
+    val lowered = out.head match {
+      case r: p.Stmt.Raise => r.cleanup
+      case other           => fail(s"expected a raise, got ${other.repr}")
+    }
     assert(lowered.size > 1, s"expected promotion temporaries in cleanup, got ${lowered.map(_.repr)}")
     assert(lowered.flatMap(_.collectWhere[p.Expr] { case i: p.Expr.Invoke => i }).isEmpty)
   }

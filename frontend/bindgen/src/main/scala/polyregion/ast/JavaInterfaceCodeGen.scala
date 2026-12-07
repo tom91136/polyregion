@@ -2,7 +2,7 @@ package polyregion.ast
 
 import polyregion.ast.PolyAST as p
 
-private[ast] object JavaInterfaceCodeGen {
+private object JavaInterfaceCodeGen {
   import InterfaceCodeGenSupport.*
 
   private val Keywords = Set(
@@ -65,7 +65,7 @@ private[ast] object JavaInterfaceCodeGen {
   private val Annotation = "polyregion.javalang.Interface"
   private val Sugar      = "polyregion.javalang.LaunchSugar"
 
-  private final case class Prim(name: String, boxed: String, code: Char, bytes: Int, zero: String)
+  private case class Prim(name: String, boxed: String, code: Char, bytes: Int, zero: String)
 
   private val Prims: Map[p.Type, Prim] = Map(
     p.Type.Float32 -> Prim("float", "Float", 'F', 4, "0.0f"),
@@ -81,8 +81,9 @@ private[ast] object JavaInterfaceCodeGen {
   private val PrimsByCode: Map[Char, Prim] = Prims.values.map(prim => prim.code -> prim).toMap
 
   private val Primitives: List[Prim] = List(p.Type.IntS32, p.Type.IntS64, p.Type.Float32, p.Type.Float64).map(Prims)
+  private val PrimitiveWidths        = Primitives.map(_.bytes).toSet
 
-  private val EntriesPerPart = 64
+  private val EntriesPerPart = 16
 
   private enum Choice {
     case Primitive(prim: Prim)
@@ -116,11 +117,11 @@ private[ast] object JavaInterfaceCodeGen {
     case Choice.Ref             => name
   }
 
-  private final case class Shape(args: List[Char], rtn: Char) {
+  private case class Shape(args: List[Char], rtn: Char) {
     def name: String = s"Fn${args.mkString}_$rtn"
   }
 
-  private final case class Callable(shape: Shape, refs: List[String])
+  private case class Callable(shape: Shape, refs: List[String])
 
   private def callable(assignment: Assignment, args: List[p.Type], rtn: p.Type): Callable = {
     val positions = (args :+ rtn).map {
@@ -163,23 +164,24 @@ private[ast] object JavaInterfaceCodeGen {
   }
 
   private def arrayVariables(decl: p.FunctionDecl): Set[String] =
-    decl.args.flatMap(arg => componentOf(arg.named.tpe)).collect { case p.Type.Var(name, _) => name }.toSet
+    decl.args.flatMap(arg => componentOf(arg.named.tpe).collect { case p.Type.Var(name, _) => name }).toSet
 
   private def classify(decl: p.FunctionDecl): Set[String] = {
     val arrays  = arrayVariables(decl)
-    val scalars = decl.args.map(_.named.tpe).collect { case p.Type.Var(name, _) => name }.toSet -- arrays
+    val scalars = decl.args.collect { case p.Arg(named = p.Named(tpe = p.Type.Var(name, _))) => name }.toSet -- arrays
     val fqn     = decl.name.fqn.mkString(".")
-    decl.tpeVars.map(_.name).filterNot(name => arrays(name) || scalars(name)).foreach { name =>
+    decl.tpeVars.map(_.name).view.filterNot(name => arrays(name) || scalars(name)).foreach { name =>
       fail(s"type variable `$name` of `$fqn` is not determined by an array or scalar argument")
     }
     decl.tpeVars.foreach { variable =>
-      variable.exactSizeInBytes.filterNot(width => Primitives.exists(_.bytes == width)).foreach { width =>
+      variable.exactSizeInBytes.filterNot(PrimitiveWidths).foreach { width =>
         fail(s"type variable `${variable.name}` of `$fqn` has no primitive binding of $width bytes")
       }
     }
     scalars
   }
 
+  @SuppressWarnings(Array("bonsai:complexity"))
   private def assignments(decl: p.FunctionDecl): List[Assignment] = {
     val names  = decl.tpeVars.map(_.name)
     val arrays = arrayVariables(decl)
@@ -193,7 +195,18 @@ private[ast] object JavaInterfaceCodeGen {
     primitives.map(names.zip(_).toMap) ++ reference
   }
 
-  private final case class Stub(source: String, callables: List[Callable])
+  private case class Stub(source: String, callables: List[Callable])
+
+  private def typeParameters(decl: p.FunctionDecl, assignment: Assignment): String =
+    decl.tpeVars.view.map(_.name).filter(assignment(_) == Choice.Ref).toList match {
+      case Nil   => ""
+      case names => names.mkString("<", ", ", "> ")
+    }
+
+  private def wrapped(prefix: String, items: List[String], suffix: String, indent: String): String = {
+    val inline = s"$prefix${items.mkString(", ")}$suffix"
+    if (inline.length <= 100) inline else s"$prefix\n${items.map(indent + _).mkString(",\n")}$suffix"
+  }
 
   private def stub(
       interfaceDef: p.Interface,
@@ -202,20 +215,13 @@ private[ast] object JavaInterfaceCodeGen {
       context: Option[String]
   ): Stub = {
     val scalarOnly = classify(decl)
-    val typeParams = decl.tpeVars.map(_.name).filter(assignment(_) == Choice.Ref) match {
-      case Nil   => ""
-      case names => names.mkString("<", ", ", "> ")
-    }
+    val typeParams = typeParameters(decl, assignment)
     val parameters = decl.args.map(arg => parameter(assignment, scalarOnly, arg.named.tpe) -> arg.named.symbol)
     val rendered = context.map(tpe => s"$tpe $ContextParameter").toList ++ parameters.map { case ((tpe, _), name) =>
       s"$tpe $name"
     }
-    val prefix = s"  public static $typeParams${result(assignment, decl.rtn)} ${decl.name.last}("
-    val signature = {
-      val inline = s"$prefix${rendered.mkString(", ")}) {"
-      if (inline.length <= 100) inline
-      else s"$prefix\n${rendered.map("      " + _).mkString(",\n")}) {"
-    }
+    val prefix    = s"  public static $typeParams${result(assignment, decl.rtn)} ${decl.name.last}("
+    val signature = wrapped(prefix, rendered, ") {", "      ")
     val identity  = interfaceIdentity(interfaceDef, decl)
     val resultTpe = result(assignment, decl.rtn)
     val values    = parameters.map(_._2).mkString(", ")
@@ -252,18 +258,11 @@ private[ast] object JavaInterfaceCodeGen {
       }
       (tpe, c, arg.named.symbol)
     }
-    val typeParams = decl.tpeVars.map(_.name).filter(assignment(_) == Choice.Ref) match {
-      case Nil   => ""
-      case names => names.mkString("<", ", ", "> ")
-    }
+    val typeParams = typeParameters(decl, assignment)
     val rendered = context.map(tpe => s"$tpe $ContextParameter").toList ++
       dims.map(dim => s"long $dim") ++ params.map { case (tpe, _, symbol) => s"$tpe $symbol" }
-    val prefix = s"  public static $typeParams${result(assignment, decl.rtn)} $name("
-    val signature = {
-      val inline = s"$prefix${rendered.mkString(", ")}) {"
-      if (inline.length <= 100) inline
-      else s"$prefix\n${rendered.map("      " + _).mkString(",\n")}) {"
-    }
+    val prefix    = s"  public static $typeParams${result(assignment, decl.rtn)} $name("
+    val signature = wrapped(prefix, rendered, ") {", "      ")
     val identity  = interfaceIdentity(interfaceDef, decl)
     val resultTpe = result(assignment, decl.rtn)
     val values    = dims ++ params.map(_._3)
@@ -326,16 +325,24 @@ private[ast] object JavaInterfaceCodeGen {
       context    <- contexts(config)
     } yield stub(interfaceDef, decl, assignment, context)
     val sugars = config.region.toList.flatMap { _ =>
-      decls.filter(isIndexed).flatMap { decl =>
-        assignments(decl).flatMap { assignment =>
-          contexts(config)
-            .flatMap(context => Ranks.map(rank => sugar(interfaceDef, decl, assignment, context, rank, decl.name.last)))
+      decls.view
+        .filter(isIndexed(_))
+        .flatMap { decl =>
+          assignments(decl).flatMap { assignment =>
+            contexts(config)
+              .flatMap(context =>
+                Ranks.map(rank => sugar(interfaceDef, decl, assignment, context, rank, decl.name.last))
+              )
+          }
         }
-      } ++ decls.filter(isTask).flatMap { decl =>
-        assignments(decl).flatMap(assignment =>
-          contexts(config).map(context => sugar(interfaceDef, decl, assignment, context, 0, "task"))
-        )
-      }
+        .toList ++ decls.view
+        .filter(isTask(_))
+        .flatMap { decl =>
+          assignments(decl).flatMap(assignment =>
+            contexts(config).map(context => sugar(interfaceDef, decl, assignment, context, 0, "task"))
+          )
+        }
+        .toList
     }
     val shapes = (stubs ++ sugars).flatMap(_.callables.map(_.shape)).distinct.sortBy(_.name).map(functionalInterface(_))
     val body   = (shapes ++ stubs.map(_.source) ++ sugars.map(_.source)).mkString("\n\n")
@@ -357,19 +364,20 @@ private[ast] object JavaInterfaceCodeGen {
 
   private def zero(value: p.Type): String = Prims.get(value).fold("null")(_.zero)
 
+  private def zeroResult(assignment: Assignment, rtn: p.Type): String = rtn match {
+    case p.Type.Unit0 => "{ }"
+    case p.Type.Var(name, _) =>
+      assignment(name) match {
+        case Choice.Primitive(prim) => prim.zero
+        case Choice.Ref             => "null"
+      }
+    case other => zero(other)
+  }
+
   private def surfaceArgument(assignment: Assignment, arg: p.Type): String = arg match {
     case p.Type.Exec(_, args, rtn) =>
       val parameters = args.indices.map(i => s"arg$i").mkString("(", ", ", ")")
-      val body = rtn match {
-        case p.Type.Unit0 => "{ }"
-        case p.Type.Var(name, _) =>
-          assignment(name) match {
-            case Choice.Primitive(prim) => prim.zero
-            case Choice.Ref             => "null"
-          }
-        case other => zero(other)
-      }
-      s"$parameters -> $body"
+      s"$parameters -> ${zeroResult(assignment, rtn)}"
     case p.Type.Var(name, _) =>
       assignment(name) match {
         case Choice.Primitive(prim) => prim.zero
@@ -388,15 +396,11 @@ private[ast] object JavaInterfaceCodeGen {
       }
   }
 
-  private def surfaceCall(prefix: String, args: List[String]): String = {
-    val inline = s"$prefix${args.mkString(", ")});"
-    if (inline.length <= 100) inline else s"$prefix\n${args.map("        " + _).mkString(",\n")});"
-  }
-
   private def sugarSurface(config: JavaConfig, decls: List[p.FunctionDecl]): List[String] =
     config.region.toList.flatMap { _ =>
       val indexed = for {
-        decl       <- decls.filter(isIndexed)
+        decl <- decls
+        if isIndexed(decl)
         assignment <- assignments(decl)
         context    <- contexts(config)
         rank       <- Ranks
@@ -404,20 +408,11 @@ private[ast] object JavaInterfaceCodeGen {
         val rest = decl.args.tail.zipWithIndex.map { (arg, i) =>
           arg.named.tpe match {
             case p.Type.Exec(Nil, _, rtn) if i == decl.args.tail.indexWhere(a => isIndexCallable(a.named.tpe)) =>
-              val returned = rtn match {
-                case p.Type.Unit0 => "{ }"
-                case p.Type.Var(name, _) =>
-                  assignment(name) match {
-                    case Choice.Primitive(prim) => prim.zero
-                    case Choice.Ref             => "null"
-                  }
-                case other => zero(other)
-              }
-              s"(${List.tabulate(rank)(i => s"arg$i").mkString(", ")}) -> $returned"
+              s"(${List.tabulate(rank)(i => s"arg$i").mkString(", ")}) -> ${zeroResult(assignment, rtn)}"
             case other => surfaceArgument(assignment, other)
           }
         }
-        val args = context.map(_ => ContextParameter).toList ++ List.fill(rank)("0L") ++ rest
+        val args = List.concat(context.map(_ => ContextParameter), List.fill(rank)("0L"), rest)
         val profile = decl.tpeVars.map { variable =>
           s"${variable.name}=${assignment(variable.name) match {
               case Choice.Primitive(prim) => prim.name
@@ -425,17 +420,22 @@ private[ast] object JavaInterfaceCodeGen {
             }}"
         }
         val label = (profile ++ context.map(_ => ContextParameter) :+ s"rank $rank").mkString(": ")
-        s"    // ${decl.name.last}: $label\n${surfaceCall(s"    ${config.className}.${decl.name.last}(", args)}"
+        val call  = wrapped(s"    ${config.className}.${decl.name.last}(", args, ");", "        ")
+        s"    // ${decl.name.last}: $label\n$call"
       }
-      val tasks = decls.filter(isTask).flatMap { decl =>
-        assignments(decl).flatMap { assignment =>
-          contexts(config).map { context =>
-            val args  = context.map(_ => ContextParameter).toList :+ "() -> { }"
-            val label = (assignment.keys ++ context.map(_ => ContextParameter)).mkString(": ")
-            s"    // task${if (label.isEmpty) "" else s": $label"}\n${surfaceCall(s"    ${config.className}.task(", args)}"
+      val tasks = decls.view
+        .filter(isTask(_))
+        .flatMap { decl =>
+          assignments(decl).flatMap { assignment =>
+            contexts(config).map { context =>
+              val args  = context.map(_ => ContextParameter).toList :+ "() -> { }"
+              val label = (assignment.keys ++ context.map(_ => ContextParameter)).mkString(": ")
+              val call  = wrapped(s"    ${config.className}.task(", args, ");", "        ")
+              s"    // task${if (label.isEmpty) "" else s": $label"}\n$call"
+            }
           }
         }
-      }
+        .toList
       indexed ++ tasks
     }
 
@@ -459,7 +459,7 @@ private[ast] object JavaInterfaceCodeGen {
       val args =
         context.map(_ => ContextParameter).toList ++ decl.args.map(arg => surfaceArgument(assignment, arg.named.tpe))
       val prefix = s"    ${config.className}.${decl.name.last}("
-      comment + surfaceCall(prefix, args)
+      comment + wrapped(prefix, args, ");", "        ")
     }
     val contextDeclaration =
       config.region.fold("")(region => s"      ${region.contextType} $ContextParameter = null;\n")
@@ -474,7 +474,7 @@ private[ast] object JavaInterfaceCodeGen {
          |      double[] doubles = new double[n];
          |      Value[] values = new Value[n];
          |$contextDeclaration
-         |${group.map(indented).mkString("\n\n")}
+         |${group.map(indented(_)).mkString("\n\n")}
          |    }
          |  }
          |""".stripMargin

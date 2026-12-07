@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
@@ -153,6 +153,7 @@ class StructuredExitSuite extends munit.FunSuite {
     val functions = List(driver, body, forward, helper, device)
     val callable  = p.MetaEntry(p.Conventions.LinkCallableMeta + body.name.fqcn, "root")
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def run(in: p.Program): (List[Long], Int) = {
       val out     = StructuredExit(in, NoopLog)
       val vm      = Interpreter.Vm(out)
@@ -364,7 +365,10 @@ class StructuredExitSuite extends munit.FunSuite {
   test("an asserting entry gains a leading error-buffer arg and a drain return") {
     val out = lower(Nil, List(assertStmt(), ret))
     assertEquals(out.entry.args.headOption.map(_.named.tpe), Some(errT)) // the leading Ptr<i8> the dispatch binds
-    assert(out.entry.body.lastOption.exists(_.isInstanceOf[p.Stmt.Return]), "drains to a return")
+    out.entry.body.lastOption match {
+      case Some(p.Stmt.Return(_)) => ()
+      case other                  => fail(s"drains to a return, got $other")
+    }
   }
 
   test("a leading error-buffer arg rebases boundary extents") {
@@ -420,7 +424,7 @@ class StructuredExitSuite extends munit.FunSuite {
     }
     assertEquals(messageLocals.size, 1)
     assert(
-      out.entry.body.take(messageLocals.head).exists(_.isInstanceOf[p.Stmt.Update]),
+      out.entry.body.take(messageLocals.head).collectFirst { case p.Stmt.Update(lhs, _, _) => lhs }.nonEmpty,
       "the message pointer must be materialised at its assertion site, after the error-code writes"
     )
 
@@ -899,7 +903,7 @@ class StructuredExitSuite extends munit.FunSuite {
             )
           ),
           p.Stmt.Try(
-            List(p.Stmt.Raise(selectT(thrown), exceptionKind, Nil)),
+            List(p.Stmt.Raise(selectT(thrown), exceptionKind)),
             List(
               p.Handler(
                 Some(p.ExceptionKind(basePtr, "Base *")),
@@ -1032,9 +1036,9 @@ class StructuredExitSuite extends munit.FunSuite {
     vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(a)))
     assertEquals((0 until 4).map(k => i32At(vm, a + 4L * k)).toList, List(1L, 2L, 0L, 0L))
     val drainBreaks = out.collectWhere[p.Stmt] {
-      case c @ p.Stmt.Cond(p.Term.Select(root, Nil, _), List(p.Stmt.Break), Nil)
+      case guard @ p.Stmt.Cond(p.Term.Select(root, Nil, _), List(p.Stmt.Break), Nil)
           if root.symbol == p.Conventions.AssertedFlag =>
-        c
+        guard
     }
     assertEquals(drainBreaks.size, 2) // loop entry plus the post-assert tail fence
   }

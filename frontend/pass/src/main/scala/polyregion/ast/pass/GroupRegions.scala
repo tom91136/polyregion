@@ -1,9 +1,9 @@
 package polyregion.ast.pass
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 
 // runs a barrier kernel as a per-lane state machine over regions, one call per work-group (continuation-based
 // synchronisation). a region starts at the entry, after each barrier, and at the head, latch, exit and join of a
@@ -27,8 +27,8 @@ import polyregion.ast.Traversal.*
 //   return before a barrier                         ->  pc = exit; later barriers no longer wait for the lane
 //   return inside a barrier-free loop               ->  exit flag and break chain, then exit at region level
 //   whole-array assignment to a crossing array      ->  declined, the entry keeps the lane abi
-private[pass] object GroupRegions {
-  import GroupVocabulary.{Lanes, Lid, isBarrier, sel, u32}
+private object GroupRegions {
+  import GroupVocabulary.{Lanes, Lid, U32, isBarrier, u32}
   import GroupState.*
 
   private val Parked = Int.MinValue
@@ -58,14 +58,14 @@ private[pass] object GroupRegions {
 
   private def escapes(s: p.Stmt): Boolean = s match {
     case p.Stmt.Break | p.Stmt.Cont    => true
-    case p.Stmt.Cond(_, t, f)          => t.exists(escapes) || f.exists(escapes)
+    case p.Stmt.Cond(_, t, f)          => t.exists(escapes(_)) || f.exists(escapes(_))
     case p.Stmt.Annotated(inner, _, _) => escapes(inner)
     case _                             => false
   }
 
   private def transforms(s: p.Stmt): Boolean = hasBarrier(s) || ReturnUnwind.containsReturn(s) || escapes(s)
 
-  private final class Formation(fresh: Fresh) {
+  private class Formation(fresh: Fresh) {
     val bodies = mutable.ArrayBuffer.empty[List[Item]]
 
     private def alloc(): Int = {
@@ -116,24 +116,21 @@ private[pass] object GroupRegions {
 
     // region code for `stmts` that ends in a transition to `fall`, or falls through when `fall` is empty
     private def gen(stmts: List[p.Stmt], fall: Option[Target], loops: List[Loop]): List[Item] = {
-      val out  = List.newBuilder[Item]
-      var rest = stmts
-      var open = true
-      while (open) rest match {
-        case Nil =>
-          out ++= fall.map(jump(_, loops))
-          open = false
+      val out = List.newBuilder[Item]
+      @tailrec def go(rest: List[p.Stmt]): Unit = rest match {
+        case Nil => out ++= fall.map(jump(_, loops))
         case s :: tail if !transforms(s) =>
           out += Item.S(s)
-          rest = tail
+          go(tail)
         case s :: tail =>
           val (items, next) = split(s, tail, fall, loops)
           out ++= items
           next match {
-            case Some(more) => rest = more
-            case None       => open = false
+            case Some(more) => go(more)
+            case None       => ()
           }
       }
+      go(stmts)
       out.result()
     }
 
@@ -184,7 +181,7 @@ private[pass] object GroupRegions {
         (List(Item.S(p.Stmt.Var(i, Some(alias(lb)), isMutable = true)), jump(Target.To(head), loops)), None)
       case loop @ (_: p.Stmt.While | _: p.Stmt.ForRange) =>
         val flag    = fresh("#gf_ret", Bool)
-        val unwound = ReturnUnwind(List(loop), sel(flag), onReturn, () => fresh("#gf_pending", Bool))
+        val unwound = ReturnUnwind(List(loop), sel(flag), onReturn(_), () => fresh("#gf_pending", Bool))
         val items = Item.S(p.Stmt.Var(flag, Some(alias(p.Term.Bool1Const(false))), isMutable = true)) ::
           unwound.map(Item.S(_)) ::: List(Item.Branch(sel(flag), List(jump(Target.Exit, loops)), Nil, None, None))
         (items, Some(rest))
@@ -206,12 +203,9 @@ private[pass] object GroupRegions {
 
   // regions in reverse post-order of the graph without back edges; unreachable regions are dropped
   private def ordered(bodies: IndexedSeq[List[Item]], entry: Int): Vector[List[Item]] = {
-    val seen = mutable.Set.empty[Int]
-    val post = mutable.ArrayBuffer.empty[Int]
-    def visit(id: Int): Unit = if (seen.add(id)) {
-      forward(bodies(id)).foreach(visit)
-      post += id
-    }
+    val seen                 = mutable.Set.empty[Int]
+    val post                 = mutable.ArrayBuffer.empty[Int]
+    def visit(id: Int): Unit = if (seen.add(id)) { forward(bodies(id)).foreach(visit(_)); post += id }
     visit(entry)
     val order = post.reverse.toVector
     val ids   = order.zipWithIndex.toMap
@@ -242,7 +236,7 @@ private[pass] object GroupRegions {
       regions: Vector[List[Item]],
       pinned: Set[String]
   ): Either[String, Lowered] =
-    classify(prepared, defs, regions.map(statements), pinned).map(emit(prepared, regions, _))
+    classify(prepared, defs, regions.map(statements(_)), pinned).map(emit(prepared, regions, _))
 
   private def emit(prepared: GroupVocabulary.Prepared, regions: Vector[List[Item]], classes: Classes): Lowered = {
     val fresh  = prepared.fresh

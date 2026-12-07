@@ -9,9 +9,10 @@ object ClassLoaderLifecycle {
   private def leak(): WeakReference[ClassLoader] = {
     val session = isolated()
     session.openLibrary("polyc-JNI")
-    new WeakReference(session.loader)
+    WeakReference(session.loader)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
   def main(args: Array[String]): Unit =
     System.getenv("LIFECYCLE_SCENARIO") match {
       case "double-close" =>

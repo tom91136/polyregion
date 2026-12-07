@@ -1,11 +1,7 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
-import scala.collection.mutable.ArrayBuffer
-import scala.collection.{BuildFrom, Factory, mutable}
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class InlineArraySuite extends BaseSuite {

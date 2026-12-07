@@ -1,29 +1,16 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
-import scala.compiletime.*
 import scala.reflect.ClassTag
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable
 
-class ValueReturnSuite extends BaseSuite {
-
-  inline def testValueReturn[A](inline r: A) = if (Toggles.ValueReturnSuite) {
-    test(s"${r.getClass}-const=$r")(assertOffloadValue(offload1(r)))
-    val x: A = r
-    test(s"${r.getClass}-ref1=$r")(assertOffloadValue(offload1(x)))
-    val y: A = x
-    test(s"${r.getClass}-ref2=$r")(assertOffloadValue(offload1(y)))
-    val z: A = y
-    test(s"${r.getClass}-ref3=$r")(assertOffloadValue(offload1(z)))
-  }
+class ValueReturnSuite extends ValueReturnBase {
 
   assertOffloadEffect {
     class MyCls {
       var fieldA = 42
       var fieldB = 0.1
     }
-    val a = new MyCls
+    val a = MyCls()
     offload0 {
       a.fieldA += 1
       a.fieldB *= a.fieldA
@@ -65,15 +52,15 @@ class ValueReturnSuite extends BaseSuite {
       var fieldA = 10
     }
 
-    var a = new MyCls
+    var a = MyCls()
 
     class MyBox {
       var value = a
     }
 
-    var box = new MyBox
+    var box = MyBox()
 
-    val m = ListBuffer(1 , 2 , 3 )
+    val m = mutable.ListBuffer(1 , 2 , 3 )
     // val m = new polyregion.ValueReturnSuite#MyCls
 
     val u = (42,42.0)
@@ -135,40 +122,6 @@ class ValueReturnSuite extends BaseSuite {
   testValueReturn[Short](-1)
   testValueReturn[Short](0)
   testValueReturn[Short](42)
-
-  testValueReturn[Int](0x80000000)
-  testValueReturn[Int](0x7fffffff)
-  testValueReturn[Int](1)
-  testValueReturn[Int](-1)
-  testValueReturn[Int](0)
-  testValueReturn[Int](42)
-
-  testValueReturn[Long](0x8000000000000000L)
-  testValueReturn[Long](0x7fffffffffffffffL)
-  testValueReturn[Long](1)
-  testValueReturn[Long](-1)
-  testValueReturn[Long](0)
-  testValueReturn[Long](42)
-
-  testValueReturn[Float](1.4e-45f)
-  testValueReturn[Float](1.17549435e-38f)
-  testValueReturn[Float](3.4028235e+38f)
-  testValueReturn[Float](0.0f / 0.0f)
-  testValueReturn[Float](1)
-  testValueReturn[Float](-1)
-  testValueReturn[Float](0)
-  testValueReturn[Float](42)
-  testValueReturn[Float](3.14159265358979323846f)
-
-  testValueReturn[Double](4.9e-324d)
-  testValueReturn[Double](2.2250738585072014e-308d)
-  testValueReturn[Double](1.7976931348623157e+308d)
-  testValueReturn[Double](0.0f / 0.0d)
-  testValueReturn[Double](1)
-  testValueReturn[Double](-1)
-  testValueReturn[Double](0)
-  testValueReturn[Double](42)
-  testValueReturn[Double](3.14159265358979323846d)
 
   testValueReturn(true)
   testValueReturn(false)

@@ -3,7 +3,7 @@ package polyregion.scalalang
 import cats.syntax.all.*
 import polyregion.ast.generated.PolyPackageWireSchema
 import polyregion.ast.{MsgPack, PolyAST as p, *}
-import polyregion.javalang.JavaTyper
+import polyregion.javalang.{JavaTyper, LaunchCore}
 import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.jvm.{compiler as ct, runtime as rt}
 
@@ -132,7 +132,7 @@ object LaunchMacro {
           case Argument(_, Kind.Prim(tpe, size, _))      => p.Program.TypeSize(tpe, size)
           case Argument(_, Kind.Arr(component, size, _)) => p.Program.TypeSize(component, size)
         } ++ rtn.collect { case (tpe, size, _) => p.Program.TypeSize(tpe, size) }
-      root = importRoot(entryName, p.Sym(declaration), argumentTypes, rtn.fold(p.Type.Unit0: p.Type)(_._1))
+      root = LaunchCore.importRoot(entryName, p.Sym(declaration), argumentTypes, rtn.fold(p.Type.Unit0: p.Type)(_._1))
       request = p.Program.LinkRequest(
         Nil,
         p.Program(None, root :: callables.map(_._2.function), environments.map(_.definition)),
@@ -162,25 +162,6 @@ object LaunchMacro {
         .map(Some(_))
         .toRight(CompilerException(s"launch result type ${repr.show} is not supported"))
   }
-
-  private def importRoot(entryName: String, declaration: p.Sym, args: List[p.Type], rtn: p.Type): p.Function =
-    p.Function(
-      p.FunctionDecl(
-        p.Sym(entryName),
-        Nil,
-        None,
-        args.zipWithIndex.map((tpe, index) => p.Arg(p.Named(s"arg$index", tpe))),
-        Nil,
-        Nil,
-        rtn,
-        p.Function.Affinity.Host
-      ),
-      Nil,
-      p.Function.Visibility.Exported,
-      p.Function.FpMode.Relaxed,
-      p.CallConvention.RegularCall,
-      Some(declaration)
-    )
 
   private def compileCallable(using
       q: Quoted
@@ -251,7 +232,7 @@ object LaunchMacro {
       )
     }
 
-  private[scalalang] def layoutOf(definition: p.StructDef, config: LaunchConfig): Result[ct.Layout] = {
+  def layoutOf(definition: p.StructDef, config: LaunchConfig): Result[ct.Layout] = {
     val compiler = ct.Compiler.create()
     try
       for {
@@ -263,16 +244,7 @@ object LaunchMacro {
               s"$name@$arch" -> layout
             }
         }
-        shape = (layout: ct.Layout) =>
-          (
-            layout.sizeInBytes,
-            layout.alignment,
-            layout.members.map(m => (m.name, m.offsetInBytes, m.sizeInBytes)).toList
-          )
-        agreed <-
-          if (layouts.map(entry => shape(entry._2)).distinct.size == 1) layouts.head._2.success
-          else
-            s"the layout of `${definition.name.repr}` differs between the targets ${layouts.map(_._1).mkString(", ")}".fail
+        agreed <- LaunchCore.agreedLayout(definition, layouts)
       } yield agreed
     finally compiler.close()
   }
@@ -312,6 +284,7 @@ object LaunchMacro {
     finally compiler.close()
   }
 
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
   private def emit[R: Type](using
       Quotes
   )(

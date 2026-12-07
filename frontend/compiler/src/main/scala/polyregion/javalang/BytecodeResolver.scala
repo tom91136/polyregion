@@ -122,9 +122,12 @@ object BytecodeResolver {
       shadowed: Set[p.Sym],
       bytesOf: ClassBytes
   ): Result[List[(Arm, MethodRef)]] =
-    allocated.distinct.sorted
-      .filterNot(c => ClassLayouts.isPlatform(c.replace('.', '/')))
-      .filter(c => c == site.owner || ClassLayouts.ancestors(c, bytesOf).contains(site.owner))
+    allocated.distinct
+      .filter(c =>
+        !ClassLayouts.isPlatform(c.replace('.', '/')) &&
+          (c == site.owner || ClassLayouts.ancestors(c, bytesOf).contains(site.owner))
+      )
+      .sorted
       .flatTraverse { cls =>
         (ClassLayouts.isConcrete(cls, bytesOf), ClassLayouts.structName(cls, bytesOf)).tupled.flatMap {
           (concrete, name) =>

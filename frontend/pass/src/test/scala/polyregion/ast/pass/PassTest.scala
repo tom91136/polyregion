@@ -1,7 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import java.nio.charset.StandardCharsets
+
+import polyregion.ast.{Log, PolyAST as p, *}
 
 object PassTest {
 
@@ -11,6 +12,16 @@ object PassTest {
     def subLog(name: String): Log                     = this
   }
 
+  def errorMessage(vm: Interpreter.Vm, err: Long): String = String(
+    Iterator
+      .from(4)
+      .map(o => vm.load(err + o, p.Type.IntU8) match { case Interpreter.V.I(v) => v.toInt; case _ => 0 })
+      .takeWhile(_ != 0)
+      .map(_.toByte)
+      .toArray,
+    StandardCharsets.UTF_8
+  )
+
   def sym(parts: String*): p.Sym                                = p.Sym(parts.toList)
   def named(name: String, tpe: p.Type = p.Type.IntS32): p.Named = p.Named(name, tpe)
   def arg(name: String, tpe: p.Type = p.Type.IntS32): p.Arg     = p.Arg(named(name, tpe))
@@ -19,12 +30,12 @@ object PassTest {
     p.Stmt.Raise(value, p.ExceptionKind(value.tpe, sourceName), cleanup)
 
   def handler(
-      tpe: Option[p.Type],
+      caught: Option[p.Type],
       binder: Option[p.Named],
       body: List[p.Stmt],
       sourceName: Option[String]
   ): p.Handler =
-    p.Handler(tpe.zip(sourceName).map(p.ExceptionKind.apply), binder, body)
+    p.Handler(caught.zip(sourceName).map(p.ExceptionKind.apply), binder, body)
 
   def selectT(n: p.Named): p.Term.Select                                = p.Term.Select(n, Nil, n.tpe)
   def selectT(name: String, tpe: p.Type = p.Type.IntS32): p.Term.Select = selectT(named(name, tpe))
@@ -43,7 +54,6 @@ object PassTest {
       moduleCaptures: List[p.Arg] = Nil,
       termCaptures: List[p.Arg] = Nil,
       visibility: p.Function.Visibility = p.Function.Visibility.Exported,
-      fpMode: p.Function.FpMode = p.Function.FpMode.Relaxed,
       convention: p.CallConvention = p.CallConvention.RegularCall
   ): p.Function =
     p.Function(
@@ -59,7 +69,7 @@ object PassTest {
       ),
       body,
       visibility,
-      fpMode,
+      p.Function.FpMode.Relaxed,
       convention
     )
 

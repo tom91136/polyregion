@@ -3,6 +3,7 @@ package polyregion
 import java.io.File
 import java.lang.management.ManagementFactory
 import java.nio.file.{Files, Path}
+import java.util.concurrent.TimeUnit
 import scala.jdk.CollectionConverters.*
 
 object ChildJvm {
@@ -20,18 +21,20 @@ object ChildJvm {
       .distinct
       .mkString(File.pathSeparator)
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def run(main: String, env: Map[String, String], flags: List[String] = Nil): (Int, String) = {
     val java      = Path.of(System.getProperty("java.home"), "bin", "java").toString
     val jvmFlags  = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala.filterNot(_.startsWith("-agentlib"))
     val errorFile = Files.createTempFile("hs_err", ".log")
     val command = List(java) ++ jvmFlags ++ flags ++
       List(s"-XX:ErrorFile=$errorFile", "-XX:-CreateCoredumpOnCrash", "-cp", classpath, main)
-    val builder = new ProcessBuilder(command.asJava).redirectErrorStream(true)
+    val builder = ProcessBuilder(command.asJava).redirectErrorStream(true)
     builder.environment().remove("POLYRT_PLATFORM")
     env.foreach((k, v) => builder.environment().put(k, v))
     val process = builder.start()
-    val output  = new String(process.getInputStream.readAllBytes())
-    val code    = process.waitFor()
+    val output  = String(process.getInputStream.readAllBytes())
+    require(process.waitFor(5, TimeUnit.MINUTES), "the child JVM did not exit")
+    val code = process.exitValue
     Files.deleteIfExists(errorFile)
     (code, output)
   }

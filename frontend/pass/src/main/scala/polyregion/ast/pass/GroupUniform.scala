@@ -2,7 +2,7 @@ package polyregion.ast.pass
 
 import scala.collection.mutable
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // lowers a barrier kernel whose barriers every lane reaches together to plain lane loops (loop fission): each barrier-free
@@ -20,8 +20,8 @@ import polyregion.ast.Traversal.*
 //   break or continue of a construct holding a barrier  ->  declined
 //   return before the end of the kernel                 ->  declined
 //   a loop with lane-varying exits                      ->  nothing assigned in it agrees
-private[pass] object GroupUniform {
-  import GroupVocabulary.{Lanes, Lid, isBarrier, sel, u32}
+private object GroupUniform {
+  import GroupVocabulary.{Lanes, Lid, isBarrier, u32}
   import GroupState.*
 
   private type Note = (Option[p.SourcePosition], Option[String])
@@ -35,7 +35,7 @@ private[pass] object GroupUniform {
 
   private def escapes(s: p.Stmt): Boolean = s match {
     case p.Stmt.Break | p.Stmt.Cont    => true
-    case p.Stmt.Cond(_, t, f)          => t.exists(escapes) || f.exists(escapes)
+    case p.Stmt.Cond(_, t, f)          => t.exists(escapes(_)) || f.exists(escapes(_))
     case p.Stmt.Annotated(inner, _, _) => escapes(inner)
     case _                             => false
   }
@@ -44,6 +44,7 @@ private[pass] object GroupUniform {
     body.exists(_.collectFirst_[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, _, _), _) if root == i => () }.isDefined)
 
   // symbols of the variables whose value is the same in every lane at every point
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def agreeing(prepared: GroupVocabulary.Prepared, defs: List[p.StructDef]): p.Term => Boolean = {
     val defMap   = defs.map(d => d.name -> d).toMap
     val fix      = fixed(prepared)
@@ -59,8 +60,8 @@ private[pass] object GroupUniform {
     def term(t: p.Term): Boolean = stableTerm(defMap, fix, agree)(t)
     def expr(e: p.Expr): Boolean = e match {
       case p.Expr.Alias(t)       => term(t)
-      case p.Expr.IntrOp(op)     => op.terms.forall(term)
-      case p.Expr.MathOp(op)     => op.terms.forall(term)
+      case p.Expr.IntrOp(op)     => op.terms.forall(term(_))
+      case p.Expr.MathOp(op)     => op.terms.forall(term(_))
       case p.Expr.Cast(t, _)     => term(t)
       case p.Expr.BitCast(t, _)  => term(t)
       case p.Expr.SizeOf(_)      => true
@@ -68,7 +69,7 @@ private[pass] object GroupUniform {
       case p.Expr.SpecOp(
             op @ (_: p.Spec.GpuGroupIdx | _: p.Spec.GpuGroupSize | _: p.Spec.GpuLocalSize | _: p.Spec.GpuGlobalSize)
           ) =>
-        op.terms.forall(term)
+        op.terms.forall(term(_))
       case _ => false
     }
     def divergentExit(stmts: List[p.Stmt], varying: Boolean): Boolean = stmts.exists {
@@ -112,6 +113,7 @@ private[pass] object GroupUniform {
     case other => (Nil, other)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def plan(stmts: List[p.Stmt], agrees: p.Term => Boolean): Option[List[Piece]] = {
     val out  = List.newBuilder[Piece]
     val run  = List.newBuilder[p.Stmt]
@@ -188,14 +190,14 @@ private[pass] object GroupUniform {
         p.Stmt.Annotated(inner, pos, comment)
       }
       def emit(pieces: List[Piece]): List[p.Stmt] = pieces.map {
-        case Piece.Run(stmts) =>
-          val scope = access.scope(stmts)
+        case Piece.Run(runStmts) =>
+          val scope = access.scope(runStmts)
           p.Stmt.ForRange(
             Lid,
             u32(0),
             sel(Lanes),
             u32(1),
-            scope.prelude ::: access.slots(scope) ::: stmts.flatMap(access.statement(_, scope))
+            scope.prelude ::: access.slots(scope) ::: runStmts.flatMap(access.statement(_, scope))
           )
         case Piece.If(c, t, f, notes) => annotate(p.Stmt.Cond(access.control(c), emit(t), emit(f)), notes)
         case Piece.Loop(c, b, notes)  => annotate(p.Stmt.While(access.control(c), emit(b)), notes)

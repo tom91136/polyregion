@@ -7,8 +7,8 @@ class RangeViewSuite extends RangeSuiteBase {
   sameOnHost("map-fold")((1 to 6).map(_ + 1).foldLeft(0)(_ + _))
   sameOnHost("map-length")((0 until 9).map(_ * 2).length)
   sameOnHost("map-apply")((0 until 9).map(_ * 2)(4))
-  sameOnHost("filter-length")((0 to 9).filter(_ % 3 == 0).length)
-  sameOnHost("filter-none")((0 until 10).filter(_ > 100).length)
+  sameOnHost("filter-length")((0 to 9).filter(_ % 3 == 0).length: @SuppressWarnings(Array("bonsai:filter-to-count")))
+  sameOnHost("filter-none")((0 until 10).filter(_ > 100).length: @SuppressWarnings(Array("bonsai:filter-to-count")))
   sameOnHost("map-capture") {
     val k = 5
     (0 until 4).map(_ + k).foldLeft(0)(_ + _)

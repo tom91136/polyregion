@@ -1,6 +1,7 @@
 package polyregion.ast.pass
 
 import polyregion.ast.PolyAST as p
+import polyregion.ast.doUntilNotEq
 import polyregion.ast.PolyAST.Conventions.RuntimeAbi
 
 class MirrorSuite extends munit.FunSuite {
@@ -113,8 +114,8 @@ class MirrorSuite extends munit.FunSuite {
 
     def calls(ss: List[p.Stmt], underCond: Boolean): List[(String, Boolean)] = ss.flatMap {
       case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n -> underCond)
-      case p.Stmt.Cond(_, t, e)                                => calls(t, true) ++ calls(e, true)
-      case _                                                   => Nil
+      case p.Stmt.Cond(_, t, e) => calls(t, underCond = true) ++ calls(e, underCond = true)
+      case _                    => Nil
     }
     def guarded(name: String, c: List[(String, Boolean)]) = c.filter(_._1 == name).map(_._2)
 
@@ -150,7 +151,7 @@ class MirrorSuite extends munit.FunSuite {
     assertEquals(guarded(untagged.body), 0)
 
     for (test <- List(p.UnionTag.Test.Eq, p.UnionTag.Test.Ne, p.UnionTag.Test.Lt, p.UnionTag.Test.Ge)) {
-      val tagged = prelude(Some(p.UnionTag(24, 8, -1L, 16L, test)))
+      val tagged = prelude(Some(p.UnionTag(offsetInBytes = 24, widthInBytes = 8, mask = -1L, value = 16L, test = test)))
       assertEquals(ensures(tagged.body), 1)
       assertEquals(guarded(tagged.body), 1)
     }
@@ -170,7 +171,7 @@ class MirrorSuite extends munit.FunSuite {
       def go(ss: List[p.Stmt]): List[(String, List[p.Term])] = ss.flatMap {
         case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, args, _)), _) => List(n -> args)
         case p.Stmt.Cond(_, t, e)                                   => go(t) ++ go(e)
-        case p.Stmt.ForRange(_, _, _, _, body)                      => go(body)
+        case p.Stmt.ForRange(body = body)                           => go(body)
         case _                                                      => Nil
       }
       go(f.body)
@@ -196,9 +197,9 @@ class MirrorSuite extends munit.FunSuite {
     assertEquals(loop.step, p.Term.IntU64Const(1L))
 
     def allStmts(ss: List[p.Stmt]): List[p.Stmt] = ss.flatMap {
-      case s @ p.Stmt.Cond(_, t, e)              => s :: (allStmts(t) ++ allStmts(e))
-      case s @ p.Stmt.ForRange(_, _, _, _, body) => s :: allStmts(body)
-      case s                                     => List(s)
+      case s @ p.Stmt.Cond(_, t, e)         => s :: (allStmts(t) ++ allStmts(e))
+      case s @ p.Stmt.ForRange(body = body) => s :: allStmts(body)
+      case s                                => List(s)
     }
     def termNames(term: p.Term): Set[p.Named] = term match {
       case p.Term.Select(n, _, _) => Set(n)
@@ -209,20 +210,12 @@ class MirrorSuite extends munit.FunSuite {
       case p.Expr.IntrOp(p.Intr.Mul(a, b, _)) => termNames(a) ++ termNames(b)
       case p.Expr.Alias(t)                    => termNames(t)
       case p.Expr.Cast(t, _)                  => termNames(t)
-      case p.Expr.RefTo(lhs, idx, _, _, _)    => termNames(lhs) ++ idx.toSet.flatMap(termNames)
+      case p.Expr.RefTo(lhs = lhs, idx = idx) => termNames(lhs) ++ idx.toSet.flatMap(termNames(_))
       case _                                  => Set.empty
     }
     val defs = allStmts(prelude.body).collect { case p.Stmt.Var(n, Some(e), _) => n -> e }.toMap
-    def closure(names: Set[p.Named]): Set[p.Named] = {
-      var seen     = names
-      var frontier = names
-      while (frontier.nonEmpty) {
-        val next = frontier.flatMap(n => defs.get(n).toList.flatMap(exprNames)) -- seen
-        seen ++= next
-        frontier = next
-      }
-      seen
-    }
+    def closure(names: Set[p.Named]): Set[p.Named] =
+      doUntilNotEq(names)((_, seen) => seen ++ seen.flatMap(n => defs.get(n).toList.flatMap(exprNames(_))))._2
 
     val patchOffset = m.collectFirst { case (RuntimeAbi.SmaPatch, args) => args(1) }.get
     val stride = allStmts(prelude.body).collectFirst {
@@ -253,7 +246,7 @@ class MirrorSuite extends munit.FunSuite {
       def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
         case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
         case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
-        case p.Stmt.ForRange(_, _, ub, _, body) =>
+        case p.Stmt.ForRange(ubExcl = ub, body = body) =>
           go(body) ::: (ub match {
             case p.Term.IntU64Const(v) => List(s"ub=$v")
             case _                     => Nil
@@ -273,9 +266,9 @@ class MirrorSuite extends munit.FunSuite {
 
     def derefLoads(ss: List[p.Stmt]): List[p.Stmt] = ss.flatMap {
       case s @ p.Stmt.Var(_, Some(p.Expr.Alias(p.Term.Select(_, List(p.PathStep.Deref), _))), _) => List(s)
-      case p.Stmt.Cond(_, t, e)              => derefLoads(t) ++ derefLoads(e)
-      case p.Stmt.ForRange(_, _, _, _, body) => derefLoads(body)
-      case _                                 => Nil
+      case p.Stmt.Cond(_, t, e)         => derefLoads(t) ++ derefLoads(e)
+      case p.Stmt.ForRange(body = body) => derefLoads(body)
+      case _                            => Nil
     }
     assertEquals(derefLoads(out.functions.find(_.name.fqn.last == Mirror.PreludeName).get.body).size, 1)
   }
@@ -298,7 +291,7 @@ class MirrorSuite extends munit.FunSuite {
       def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
         case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
         case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
-        case p.Stmt.ForRange(_, _, _, _, body)                   => go(body)
+        case p.Stmt.ForRange(body = body)                        => go(body)
         case _                                                   => Nil
       }
       go(f.body)
@@ -323,7 +316,7 @@ class MirrorSuite extends munit.FunSuite {
       def go(ss: List[p.Stmt]): List[String] = ss.flatMap {
         case p.Stmt.Var(_, Some(p.Expr.ForeignCall(n, _, _)), _) => List(n)
         case p.Stmt.Cond(_, t, e)                                => go(t) ++ go(e)
-        case p.Stmt.ForRange(_, _, _, _, body)                   => go(body)
+        case p.Stmt.ForRange(body = body)                        => go(body)
         case _                                                   => Nil
       }
       go(f.body)

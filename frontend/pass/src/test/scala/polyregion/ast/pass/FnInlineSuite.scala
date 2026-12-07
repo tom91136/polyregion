@@ -2,7 +2,7 @@ package polyregion.ast.pass
 
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -33,7 +33,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("alpha-renamed locals do not embed callee identities") {
-    val local = named("value", p.Type.IntS32)
+    val local = named("value")
     val helper = fn(
       s"vendor.template.${"component" * 128}",
       rtn = p.Type.IntS32,
@@ -55,9 +55,9 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("catch binder companions follow the renamed binder") {
-    val binder = named("e", p.Type.IntS32)
+    val binder = named("e")
     val what   = named(s"e${p.Conventions.ExceptionWhatSuffix}", p.Type.Ptr(p.Type.IntS8, p.Type.Space.Private))
-    val code   = named(s"e${p.Conventions.ExceptionCodeSuffix}", p.Type.IntS32)
+    val code   = named(s"e${p.Conventions.ExceptionCodeSuffix}")
     val helper = fn(
       "helper",
       body = List(
@@ -277,7 +277,7 @@ class FnInlineSuite extends munit.FunSuite {
     )
     val delegating = fn(
       name.fqcn,
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(
         p.Stmt.Return(
@@ -301,7 +301,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("mutable module captures use a fresh local for each inline") {
-    val capture = arg("capture", p.Type.IntS32)
+    val capture = arg("capture")
     val helper = fn(
       "mutable.capture",
       moduleCaptures = List(capture),
@@ -332,7 +332,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("constant return analysis preserves branch scope") {
-    val local = named("branch.local", p.Type.IntS32)
+    val local = named("branch.local")
     val helper = fn(
       "constant.scope",
       body = List(
@@ -352,7 +352,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("a branch-local return value is rebound inside its scope") {
-    val local = named("branch.result", p.Type.IntS32)
+    val local = named("branch.result")
     val helper = fn(
       "branch.return",
       rtn = p.Type.IntS32,
@@ -571,7 +571,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining alpha-renames a range induction variable with its uses") {
-    val i = named("i", p.Type.IntS32)
+    val i = named("i")
     val helper = fn(
       "helper",
       body = List(
@@ -607,7 +607,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining binds a mutable by-value parameter to a local") {
-    val value = arg("value", p.Type.IntS32)
+    val value = arg("value")
     val helper = fn(
       "helper",
       args = List(value),
@@ -654,11 +654,11 @@ class FnInlineSuite extends munit.FunSuite {
 
     val out = FnInline(in, NoopLog)
     val stores = out.entry.collectWhere[p.Stmt] {
-      case m @ p.Stmt.Mut(sel, _) if sel.steps.exists(_.isInstanceOf[p.PathStep.Field]) => m
+      case m @ p.Stmt.Mut(sel, _) if sel.steps.collectFirst { case p.PathStep.Field(name) => name }.nonEmpty => m
     }
     assert(stores.nonEmpty, s"expected a field store, got ${out.entry.map(_.repr)}")
     val through = stores.collect {
-      case p.Stmt.Mut(sel, _) if sel.steps.exists(_.isInstanceOf[p.PathStep.IndexDyn]) => sel
+      case p.Stmt.Mut(sel, _) if sel.steps.collectFirst { case p.PathStep.IndexDyn(index) => index }.nonEmpty => sel
     }
     assert(
       through.isEmpty,
@@ -716,7 +716,7 @@ class FnInlineSuite extends munit.FunSuite {
 
     def run(prog: p.Program): Long = {
       val vm   = Interpreter.Vm(prog)
-      val cell = vm.allocOf(i32, 1)
+      val cell = vm.allocOf(i32)
       vm.call(p.Conventions.EntryName, List(out.named.tpe -> V.I(cell)))
       vm.load(cell, i32) match { case V.I(value) => value; case _ => Long.MinValue }
     }
@@ -780,7 +780,7 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining alpha-renames locals inside raise cleanup") {
-    val local = named("cleanup", p.Type.IntS32)
+    val local = named("cleanup")
     val helper = fn(
       "helper",
       body = List(

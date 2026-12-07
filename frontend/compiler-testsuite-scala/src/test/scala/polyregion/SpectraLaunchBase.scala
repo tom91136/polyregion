@@ -10,26 +10,30 @@ import scala.compiletime.testing.typeCheckErrors
 
 trait SpectraLaunchBase extends munit.FunSuite {
 
+  private val Unsorted = Array(5, 3, 9, 1, 7, 2, 8, 4, 6, 0)
+  private val SortKeys = Array(4, 8, 1, 9, 3, 0, 7, 2, 6, 5)
+
   protected def device(accept: rt.DeviceInfo => Boolean): Option[rt.DeviceInfo] =
     rt.Context.platforms().flatMap(_.devices).find(accept)
 
-  protected def withContext[A](device: Option[rt.DeviceInfo])(f: rt.Context => A): A = {
+  protected def withContext(device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = {
     assume(device.isDefined, "no matching device")
     val ctx = rt.Context.create(device.get)
     try f(ctx)
     finally ctx.close()
   }
 
-  protected def host[A](f: rt.Context => A): A = withContext(device(d => d.platformKind == 1 && d.moduleFormat == 2))(f)
+  protected def host(f: rt.Context => Unit): Unit =
+    withContext(device(d => d.platformKind == 1 && d.moduleFormat == 2))(f)
 
-  protected def discreteDefault[A](f: rt.Context => A): A = {
+  protected def discreteDefault(f: rt.Context => Unit): Unit = {
     val ctx = rt.Context.current()
     assume(!ctx.sharedAddressSpace(), "the default context is not a discrete device")
     f(ctx)
   }
 
   protected def sortCase(ctx: rt.Context): Unit = {
-    val xs = Array(5, 3, 9, 1, 7, 2, 8, 4, 6, 0)
+    val xs = Unsorted.clone
     spectra.sort(ctx, xs, xs.length, (a: Int, b: Int) => a < b)
     assertEquals(xs.toList, (0 to 9).toList)
   }
@@ -86,14 +90,14 @@ trait SpectraLaunchBase extends munit.FunSuite {
   }
 
   protected def sortDescendingCase(ctx: rt.Context): Unit = {
-    val xs   = Array(5, 3, 9, 1, 7, 2, 8, 4, 6, 0)
+    val xs   = Unsorted.clone
     val sign = -1
     spectra.sort(ctx, xs, xs.length, (a: Int, b: Int) => a * sign < b * sign)
     assertEquals(xs.toList, (0 to 9).reverse.toList)
   }
 
   protected def sortByKeyArrayCase(ctx: rt.Context): Unit = {
-    val keys  = Array(4, 8, 1, 9, 3, 0, 7, 2, 6, 5)
+    val keys  = SortKeys
     val order = Array.tabulate(keys.length)(identity)
     spectra.sort(ctx, order, order.length, (a: Int, b: Int) => keys(a) < keys(b))
     assertEquals(order.toList, keys.indices.sortBy(keys).toList)
@@ -132,36 +136,36 @@ trait SpectraLaunchBase extends munit.FunSuite {
   }
 
   private def zeroReadOp: p.Function = {
-    val (x, xRef)         = select(i32, "x")
-    val (fresh, freshRef) = select(ptrI32, "fresh")
-    val (last, lastRef)   = select(i32, "last")
-    val (v, vRef)         = select(i32, "v")
+    val (x, xRef)         = select(Int32, "x")
+    val (fresh, freshRef) = select(PtrInt32, "fresh")
+    val (last, lastRef)   = select(Int32, "last")
+    val (v, vRef)         = select(Int32, "v")
     callable(
       "rawZeroRead",
       x,
-      i32,
+      Int32,
       List(
-        p.Stmt.Var(fresh, Some(p.Expr.Alloc(i32, xRef, g, p.Region.Opaque))),
-        p.Stmt.Var(last, Some(p.Expr.IntrOp(p.Intr.Sub(xRef, p.Term.IntS32Const(1), i32)))),
-        p.Stmt.Var(v, Some(p.Expr.Index(freshRef, lastRef, i32))),
+        p.Stmt.Var(fresh, Some(p.Expr.Alloc(Int32, xRef, Global, p.Region.Opaque))),
+        p.Stmt.Var(last, Some(p.Expr.IntrOp(p.Intr.Sub(xRef, p.Term.IntS32Const(1), Int32)))),
+        p.Stmt.Var(v, Some(p.Expr.Index(freshRef, lastRef, Int32))),
         p.Stmt.Return(p.Expr.Alias(vRef))
       )
     )
   }
 
   private def escapingOp: p.Function = {
-    val (x, xRef)       = select(i32, "x")
-    val (arr, arrRef)   = select(ptrI32, "arr")
+    val (x, xRef)       = select(Int32, "x")
+    val (arr, arrRef)   = select(PtrInt32, "arr")
     val (addr, addrRef) = select(p.Type.IntS64, "addr")
-    val (r, rRef)       = select(i32, "r")
+    val (r, rRef)       = select(Int32, "r")
     callable(
       "rawEscape",
       x,
-      i32,
+      Int32,
       List(
-        p.Stmt.Var(arr, Some(p.Expr.Alloc(i32, xRef, g, p.Region.Opaque))),
+        p.Stmt.Var(arr, Some(p.Expr.Alloc(Int32, xRef, Global, p.Region.Opaque))),
         p.Stmt.Var(addr, Some(p.Expr.Cast(arrRef, p.Type.IntS64))),
-        p.Stmt.Var(r, Some(p.Expr.Cast(addrRef, i32))),
+        p.Stmt.Var(r, Some(p.Expr.Cast(addrRef, Int32))),
         p.Stmt.Return(p.Expr.Alias(rRef))
       )
     )
@@ -169,13 +173,13 @@ trait SpectraLaunchBase extends munit.FunSuite {
 
   protected def zeroedAllocationCase(ctx: rt.Context): Unit = {
     val out = Array(-1)
-    dirtyHeap(64)
+    dirtyHeap()
     rawLaunch(ctx, zeroReadOp, Array(16), out)
     assertEquals(out.toList, List(0))
   }
 
   protected def refusedEscapeCase(): Unit = {
-    val e = intercept[Exception](compile(escapingOp, hostOnly = false))
+    val e = intercept[Exception](compile(escapingOp, configuredTargets))
     assert(e.getMessage.contains("may not let an allocation escape"), e.getMessage)
     assert(e.getMessage.contains("converted to an integer"), e.getMessage)
   }
@@ -239,6 +243,7 @@ trait SpectraLaunchBase extends munit.FunSuite {
     test("spectra.sort by a captured key array on the selected device")(onSelected(sortByKeyArrayCase(_)))
   }
 
+  @SuppressWarnings(Array("bonsai:constant-argument"))
   protected def deviceTests(kind: String, created: => Option[rt.DeviceInfo]): Unit = {
     test(s"a pointer-bearing capture on the default $kind context")(
       pointerBearingOnDefault(created)(pointerCaptureCase(_))

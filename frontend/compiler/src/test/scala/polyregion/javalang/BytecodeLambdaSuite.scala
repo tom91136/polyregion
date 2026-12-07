@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import net.bytebuddy.jar.asm.Type
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 class BytecodeLambdaSuite extends munit.FunSuite {
 
@@ -39,7 +39,7 @@ class BytecodeLambdaSuite extends munit.FunSuite {
     Type.getMethodDescriptor(loaded.loadClass("Lambdas").getDeclaredMethods.find(_.getName == name).get)
 
   private def lowered(name: String): Result[BytecodeRemapper.Lowered] =
-    BytecodeRemapper.lowerWithCalls(loaded.bytesOf("Lambdas"), name, descOf(name), loaded.classes.get)
+    BytecodeRemapper.lowerWithCalls(loaded.bytesOf("Lambdas"), name, descOf(name), loaded.classes.get(_))
 
   private def ok(name: String): BytecodeRemapper.Lowered =
     lowered(name).fold(e => fail(s"`$name` was refused: ${e.getMessage}"), identity)
@@ -74,7 +74,7 @@ class BytecodeLambdaSuite extends munit.FunSuite {
   }
 
   test("the resolver lowers the body of the lambda") {
-    BytecodeResolver.resolve(List(MethodRef("Lambdas", "local", descOf("local"))), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(MethodRef("Lambdas", "local", descOf("local"))), loaded.classes.get(_)) match {
       case Left(e)  => fail(e.getMessage)
       case Right(r) => assertEquals(r.functions.size, 2)
     }
@@ -96,7 +96,7 @@ class BytecodeLambdaSuite extends munit.FunSuite {
   }
 
   test("a lambda over boxed types is refused when its body is lowered") {
-    BytecodeResolver.resolve(List(MethodRef("Lambdas", "boxed", descOf("boxed"))), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(MethodRef("Lambdas", "boxed", descOf("boxed"))), loaded.classes.get(_)) match {
       case Left(e)  => assert(e.getMessage.contains("java.lang.Integer"), e.getMessage)
       case Right(r) => fail(s"lowered:\n${r.functions.map(_.repr).mkString("\n")}")
     }

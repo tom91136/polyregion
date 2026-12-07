@@ -6,14 +6,15 @@ import scala.collection.mutable
 
 class Emit(val params: List[p.Term.Select]) {
 
-  private var scopes = List(mutable.ListBuffer.empty[p.Stmt])
-  private var next   = 0
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private var scopes      = List(mutable.ListBuffer.empty[p.Stmt])
+  private val temporaries = Iterator.from(1)
 
   def statements: List[p.Stmt] = scopes.head.toList
 
   private def push(s: p.Stmt): Unit = scopes.head += s
 
-  private def fresh(t: p.Type): p.Named = { next += 1; p.Named(s"t$next", t) }
+  private def fresh(t: p.Type): p.Named = p.Named(s"t${temporaries.next()}", t)
 
   def select(n: p.Named): p.Term.Select = p.Term.Select(n, Nil, n.tpe)
 
@@ -130,6 +131,22 @@ class Emit(val params: List[p.Term.Select]) {
         p.Spec.Assert(p.Term.IntU32Const(p.Enums.AssertCode.Arithmetic.value), p.Term.StringConst(message))
       )
     )
+
+  def overflowIf(message: String, cond: p.Term): Unit = when(cond)(raise(message))
+
+  def abs(x: p.Term): p.Term.Select = {
+    val result = variable(p.Expr.Alias(x))
+    when(lt(x, const(x.tpe, 0)))(set(result, p.Expr.Alias(wrapNeg(x))))
+    result
+  }
+
+  def sign(x: p.Term, out: p.Type): p.Term.Select = {
+    val zero   = const(x.tpe, 0)
+    val result = variable(p.Expr.Alias(const(out, 0)))
+    when(gt(x, zero))(set(result, p.Expr.Alias(const(out, 1))))
+    when(lt(x, zero))(set(result, p.Expr.Alias(const(out, -1))))
+    result
+  }
 
   def cast(x: p.Term, as: p.Type): p.Term =
     if (x.tpe == as) x else bind(p.Expr.Cast(x, as))

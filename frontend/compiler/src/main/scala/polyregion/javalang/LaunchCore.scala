@@ -2,9 +2,9 @@ package polyregion.javalang
 
 import cats.syntax.all.*
 import polyregion.ast.generated.PolyPackageWireSchema
-import polyregion.ast.pass.{PluginEntry, WriteSetAnalysis}
+import polyregion.ast.pass.{Devirtualise, PluginEntry, WriteSetAnalysis}
 import polyregion.ast.Traversal.*
-import polyregion.ast.{CodeGen, MsgPack, PolyAST as p, given, *}
+import polyregion.ast.{CodeGen, MsgPack, PolyAST as p, *}
 import polyregion.intrinsic.IntrinsicTable
 import polyregion.jvm.compiler as ct
 import polyregion.jvm.twin.Layout
@@ -83,9 +83,17 @@ object LaunchCore {
 
   case class Split(envFields: List[EnvField], params: List[Param])
 
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
   case class Assembled(descriptor: String, binary: Array[Byte], twins: List[TwinEmitter.Emitted])
 
   case class Environment(definition: p.StructDef, size: Int, fields: List[Field])
+
+  def agreedLayout(definition: p.StructDef, layouts: List[(String, ct.Layout)]): Result[ct.Layout] = {
+    val shape = (layout: ct.Layout) =>
+      (layout.sizeInBytes, layout.alignment, layout.members.map(m => (m.name, m.offsetInBytes, m.sizeInBytes)).toList)
+    if (layouts.map(entry => shape(entry._2)).distinct.size == 1) layouts.head._2.success
+    else s"the layout of `${definition.name.repr}` differs between the targets ${layouts.map(_._1).mkString(", ")}".fail
+  }
 
   private def layoutOf(
       definition: p.StructDef,
@@ -104,16 +112,7 @@ object LaunchCore {
                 .get
           )
         }
-        shape = (layout: ct.Layout) =>
-          (
-            layout.sizeInBytes,
-            layout.alignment,
-            layout.members.map(m => (m.name, m.offsetInBytes, m.sizeInBytes)).toList
-          )
-        agreed <-
-          if (layouts.map(entry => shape(entry._2)).distinct.size == 1) layouts.head._2.success
-          else
-            s"the layout of `${definition.name.repr}` differs between the targets ${layouts.map(_._1).mkString(", ")}".fail
+        agreed <- agreedLayout(definition, layouts)
       } yield agreed
     }
 
@@ -123,7 +122,24 @@ object LaunchCore {
     case _ => named
   }
 
-  def withUniqueNames(functions: List[p.Function]): List[p.Function] = {
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
+  def candidatesOf(resolved: BytecodeResolver.Resolved): (Map[p.Sym, Int], Map[p.Sym, List[Devirtualise.Candidate]]) = {
+    val tags = Devirtualise.tagsOf(resolved.dispatch.values.flatten.map(_.cls))
+    val candidates = resolved.dispatch.view.mapValues { arms =>
+      arms.map(a => Devirtualise.Candidate(p.Type.Struct(a.cls, Nil), a.impl, tags(a.cls), Some(a.args)))
+    }.toMap
+    (tags, candidates)
+  }
+
+  def uniquelyNamed(program: p.Program): p.Program = {
+    val unique = withUniqueNames(program.entry.toList ::: program.functions)
+    program.copy(
+      entry = unique.headOption.filter(_ => program.entry.isDefined),
+      functions = unique.drop(program.entry.toList.size)
+    )
+  }
+
+  private def withUniqueNames(functions: List[p.Function]): List[p.Function] = {
     val overloaded = functions.groupBy(_.name).filter(_._2.map(_.decl).distinct.sizeIs > 1)
     if (overloaded.isEmpty) functions
     else {
@@ -300,7 +316,7 @@ object LaunchCore {
         out.writeUTF(module.moduleName)
         out.writeByte(module.target)
         out.writeInt(module.features.size)
-        module.features.foreach(out.writeUTF)
+        module.features.foreach(out.writeUTF(_))
         out.writeInt(module.image.size)
         out.write(module.image.toArray)
       }

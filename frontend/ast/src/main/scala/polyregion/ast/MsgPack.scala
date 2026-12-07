@@ -13,15 +13,272 @@ object MsgPack {
   trait Encoder[A] {
     def encode(w: Writer, a: A): Unit
     final def encode(a: A): Array[Byte] = {
-      val w = new Writer
+      val w = Writer(ArrayByteOutput())
       encode(w, a)
       w.toByteArray
     }
   }
   trait Decoder[A] { def decode(r: Reader): A }
+  object Codec {
+
+    def apply[A](f: (Writer, A) => Unit, g: Reader => A): Codec[A] = FunctionCodec(f, g)
+
+    private class FunctionCodec[A](f: (Writer, A) => Unit, g: Reader => A) extends Codec[A] {
+      def encode(w: Writer, x: A): Unit = f(w, x)
+      def decode(r: Reader): A          = g(r)
+    }
+
+    private inline def summonOrDerive[A]: Codec[A] = summonFrom {
+      case c: Codec[A]     => c
+      case m: Mirror.Of[A] => derived[A](using m)
+    }
+
+    given Codec[Boolean] = Codec(_.writeBoolean(_), _.readBoolean())
+    given Codec[String]  = Codec(_.writeString(_), _.readString())
+    given Codec[Byte]    = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toByte)
+    given Codec[Char]    = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toChar)
+    given Codec[Short]   = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toShort)
+    given Codec[Int]     = Codec(_.writeInt32(_), _.readInt32())
+    given Codec[Long]    = Codec(_.writeInt64(_), _.readInt64())
+    given Codec[Float]   = Codec(_.writeFloat32(_), _.readFloat32())
+    given Codec[Double]  = Codec(_.writeFloat64(_), _.readFloat64())
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    inline given [A]: Codec[List[A]] = {
+      val C = summonOrDerive[A]
+      Codec(
+        (w, xs) => {
+          w.writeArrayHeader(xs.size)
+          var rest = xs
+          while (rest.nonEmpty) {
+            C.encode(w, rest.head)
+            rest = rest.tail
+          }
+        },
+        r => {
+          val n = r.readArrayHeader()
+          val b = List.newBuilder[A]
+          var i = 0
+          while (i < n) {
+            b += C.decode(r)
+            i += 1
+          }
+          b.result()
+        }
+      )
+    }
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    inline given [A]: Codec[Set[A]] = {
+      val C = summonOrDerive[A]
+      Codec(
+        (w, xs) => {
+          w.writeArrayHeader(xs.size)
+          xs.foreach(C.encode(w, _))
+        },
+        r => {
+          val n = r.readArrayHeader()
+          val b = Set.newBuilder[A]
+          var i = 0
+          while (i < n) {
+            b += C.decode(r)
+            i += 1
+          }
+          b.result()
+        }
+      )
+    }
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    inline given [A: ClassTag]: Codec[ArraySeq[A]] = {
+      val C = summonOrDerive[A]
+      Codec(
+        (w, xs) => {
+          w.writeArrayHeader(xs.length)
+          var i = 0
+          while (i < xs.length) {
+            C.encode(w, xs(i))
+            i += 1
+          }
+        },
+        r => {
+          val n  = r.readArrayHeader()
+          val xs = Array.ofDim[A](n)
+          var i  = 0
+          while (i < n) {
+            xs(i) = C.decode(r)
+            i += 1
+          }
+          ArraySeq.unsafeWrapArray(xs)
+        }
+      )
+    }
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    inline given [A, B]: Codec[Map[A, B]] = {
+      val C = summonOrDerive[(A, B)]
+      Codec(
+        (w, xs) => {
+          w.writeArrayHeader(xs.size)
+          xs.foreach(C.encode(w, _))
+        },
+        r => {
+          val n = r.readArrayHeader()
+          val b = Map.newBuilder[A, B]
+          var i = 0
+          while (i < n) {
+            b += C.decode(r)
+            i += 1
+          }
+          b.result()
+        }
+      )
+    }
+
+    inline given [T0, T1]: Codec[(T0, T1)] = {
+      val C0 = summonOrDerive[T0]
+      val C1 = summonOrDerive[T1]
+      Codec(
+        (w, x) => {
+          w.writeArrayHeader(2)
+          C0.encode(w, x._1)
+          C1.encode(w, x._2)
+        },
+        r => {
+          val n = r.readArrayHeader()
+          if (n != 2) throw MsgPackException(s"Expected tuple array of size 2, got $n")
+          (C0.decode(r), C1.decode(r))
+        }
+      )
+    }
+
+    inline given [A]: Codec[Option[A]] = {
+      val C = summonOrDerive[A]
+      Codec(
+        (w, x) => x.fold(w.writeNil())(C.encode(w, _)),
+        r => if (r.tryReadNil()) None else Some(C.decode(r))
+      )
+    }
+
+    private class SumCase(m: Mirror.Product, codecs: Array[Codec[?]]) {
+      def arity: Int = codecs.length
+      @SuppressWarnings(
+        Array("bonsai:as-instance-of", "scalafix:DisableSyntax.var", "scalafix:BannedSyntax.product-traversal")
+      )
+      def encodeFields(w: Writer, x: Any): Unit = {
+        val p = x.asInstanceOf[Product]
+        var i = 0
+        while (i < codecs.length) {
+          codecs(i).asInstanceOf[Codec[Any]].encode(w, p.productElement(i))
+          i += 1
+        }
+      }
+      @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+      def decodeFields(r: Reader, n: Int): Any = {
+        if (n != codecs.length)
+          throw MsgPackException(s"Expected sum case with ${codecs.length} field(s), got $n")
+        val arr = Array.ofDim[Any](codecs.length)
+        var i   = 0
+        while (i < codecs.length) {
+          arr(i) = codecs(i).decode(r)
+          i += 1
+        }
+        m.fromProduct(Tuple.fromArray(arr))
+      }
+    }
+
+    private def mkSumCase[A](m: Mirror.ProductOf[A], codecs: Array[Codec[?]]): SumCase = SumCase(m, codecs)
+
+    private inline def summonCodecs[T <: Tuple]: Array[Codec[?]] = inline erasedValue[T] match {
+      case _: EmptyTuple => Array.empty
+      case _: (t *: ts) =>
+        val head = summonOrDerive[t]
+        val tail = summonCodecs[ts]
+        val out  = Array.ofDim[Codec[?]](tail.length + 1)
+        out(0) = head
+        Array.copy(tail, 0, out, 1, tail.length)
+        out
+    }
+
+    private inline def sumCase[A]: SumCase = summonFrom { case p: Mirror.ProductOf[A] =>
+      mkSumCase[A](p, summonCodecs[p.MirroredElemTypes])
+    }
+
+    private inline def summonCases[T <: Tuple]: Array[SumCase] = inline erasedValue[T] match {
+      case _: EmptyTuple => Array.empty
+      case _: (t *: ts) =>
+        val head = sumCase[t]
+        val tail = summonCases[ts]
+        val out  = Array.ofDim[SumCase](tail.length + 1)
+        out(0) = head
+        Array.copy(tail, 0, out, 1, tail.length)
+        out
+    }
+
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
+    inline def derived[T](using m: Mirror.Of[T]): Codec[T] = inline m match {
+      case s: Mirror.SumOf[T] =>
+        lazy val cases = summonCases[s.MirroredElemTypes]
+        Codec[T](
+          (w, x) => {
+            val ord = s.ordinal(x)
+            val c   = cases(ord)
+            if (c.arity == 0) w.writeInt32(ord)
+            else {
+              w.writeArrayHeader(c.arity + 1)
+              w.writeInt32(ord)
+              c.encodeFields(w, x)
+            }
+          },
+          r =>
+            if (r.nextIsArray) {
+              val n   = r.readArrayHeader()
+              val ord = r.readInt32()
+              if (ord < 0 || ord >= cases.length) throw MsgPackException(s"Bad sum ordinal: $ord")
+              cases(ord).decodeFields(r, n - 1).asInstanceOf[T]
+            } else {
+              val ord = r.readInt32()
+              if (ord < 0 || ord >= cases.length) throw MsgPackException(s"Bad sum ordinal: $ord")
+              val c = cases(ord)
+              if (c.arity != 0) throw MsgPackException(s"Expected array payload for non-nullary sum ordinal: $ord")
+              c.decodeFields(r, 0).asInstanceOf[T]
+            }
+        )
+      case p: Mirror.ProductOf[T] =>
+        val arity = constValue[Tuple.Size[p.MirroredElemTypes]]
+        Codec[T](
+          (w, x) => {
+            w.writeArrayHeader(arity)
+            writeFields[p.MirroredElemTypes](w, x.asInstanceOf[Product], 0)
+          },
+          r => {
+            val n = r.readArrayHeader()
+            if (n != arity) throw MsgPackException(s"Expected product array of size $arity, got $n")
+            p.fromProduct(readFields[p.MirroredElemTypes](r))
+          }
+        )
+    }
+
+    @SuppressWarnings(Array("bonsai:as-instance-of", "scalafix:BannedSyntax.product-traversal"))
+    private inline def writeFields[T <: Tuple](w: Writer, p: Product, idx: Int): Unit =
+      inline erasedValue[T] match {
+        case _: EmptyTuple => ()
+        case _: (t *: ts) =>
+          summonOrDerive[t].encode(w, p.productElement(idx).asInstanceOf[t])
+          writeFields[ts](w, p, idx + 1)
+      }
+
+    private inline def readFields[T <: Tuple](r: Reader): Tuple =
+      inline erasedValue[T] match {
+        case _: EmptyTuple => EmptyTuple
+        case _: (t *: ts)  => summonOrDerive[t].decode(r) *: readFields[ts](r)
+      }
+
+  }
+
   trait Codec[A] extends Encoder[A], Decoder[A]
 
-  final class MsgPackException(message: String) extends RuntimeException(message)
+  class MsgPackException(message: String) extends RuntimeException(message)
 
   trait ByteInput {
     def length: Int
@@ -42,6 +299,7 @@ object MsgPack {
         (unsignedByteAt(index + 5).toLong << 16) |
         (unsignedByteAt(index + 6).toLong << 8) |
         unsignedByteAt(index + 7).toLong
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def copyToArray(srcPos: Int, dest: Array[Byte], destPos: Int, length: Int): Unit = {
       var i = 0
       while (i < length) {
@@ -50,13 +308,13 @@ object MsgPack {
       }
     }
     def utf8String(srcPos: Int, length: Int): String = {
-      val out = new Array[Byte](length)
+      val out = Array.ofDim[Byte](length)
       copyToArray(srcPos, out, 0, length)
       String(out, StandardCharsets.UTF_8)
     }
   }
 
-  final class ArrayByteInput(private val bytes: Array[Byte]) extends ByteInput {
+  class ArrayByteInput(private val bytes: Array[Byte]) extends ByteInput {
     def length: Int                     = bytes.length
     def unsignedByteAt(index: Int): Int = bytes(index) & 0xff
     override def copyToArray(srcPos: Int, dest: Array[Byte], destPos: Int, length: Int): Unit =
@@ -69,6 +327,7 @@ object MsgPack {
     def size: Int
     def writeByte(x: Int): Unit
     final def writeBytes(xs: Array[Byte]): Unit = writeBytes(xs, 0, xs.length)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def writeBytes(xs: Array[Byte], srcPos: Int, length: Int): Unit = {
       var i = 0
       while (i < length) {
@@ -109,24 +368,27 @@ object MsgPack {
     def toByteArray: Array[Byte]                                             = Array.emptyByteArray
   }
 
-  final class ArrayByteOutput(initialSize: Int = 256) extends ByteOutput {
-    private var bytes  = new Array[Byte](math.max(16, initialSize))
+  class ArrayByteOutput(initialSize: Int = 256) extends ByteOutput {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var bytes = Array.ofDim[Byte](math.max(16, initialSize))
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private var cursor = 0
 
     def size: Int = cursor
 
     def toByteArray: Array[Byte] = {
-      val out = new Array[Byte](cursor)
+      val out = Array.ofDim[Byte](cursor)
       Array.copy(bytes, 0, out, 0, cursor)
       out
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def ensure(extra: Int): Unit = {
       val needed = cursor + extra
       if (needed > bytes.length) {
         var next = bytes.length
         while (next < needed) next = next << 1
-        val resized = new Array[Byte](next)
+        val resized = Array.ofDim[Byte](next)
         Array.copy(bytes, 0, resized, 0, cursor)
         bytes = resized
       }
@@ -174,13 +436,14 @@ object MsgPack {
     }
   }
 
-  final class StringInterner {
+  class StringInterner {
     private val ids            = mutable.LinkedHashMap.empty[String, Int]
     def id(x: String): Int     = ids.getOrElseUpdate(x, ids.size)
-    def entries: Array[String] = ids.keysIterator.toArray
+    def entries: Array[String] = ids.keys.toArray
   }
 
-  final class Writer(output: ByteOutput = ArrayByteOutput(), private var interner: StringInterner | Null = null) {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
+  class Writer(output: ByteOutput, private var interner: StringInterner | Null = null) {
     def size: Int                                  = output.size
     def setStringInterner(x: StringInterner): Unit = interner = x
     def toByteArray: Array[Byte]                   = output.toByteArray
@@ -211,10 +474,7 @@ object MsgPack {
 
     def writeInt64(x: Long): Unit =
       if (x >= Int.MinValue && x <= Int.MaxValue) writeInt32(x.toInt)
-      else {
-        byte(0xd3)
-        raw64(x)
-      }
+      else { byte(0xd3); raw64(x) }
 
     def writeFloat32(x: Float): Unit = {
       byte(0xca)
@@ -260,7 +520,8 @@ object MsgPack {
       }
   }
 
-  final class Reader(private val bytes: ByteInput, private var stringTable: Array[String] | Null = null) {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
+  class Reader(private val bytes: ByteInput, private var stringTable: Array[String] | Null = null) {
     private var cursor = 0
 
     def offset: Int                             = cursor
@@ -382,6 +643,7 @@ object MsgPack {
     def readString(): String =
       if (stringTable == null) readStringLiteral()
       else {
+        @SuppressWarnings(Array("bonsai:as-instance-of"))
         val xs = stringTable.asInstanceOf[Array[String]]
         val id = readInt32()
         if (id < 0 || id >= xs.length) fail(s"Bad string table id: $id")
@@ -417,251 +679,6 @@ object MsgPack {
     }
   }
 
-  object Codec {
-
-    def apply[A](f: (Writer, A) => Unit, g: Reader => A): Codec[A] = new Codec[A] {
-      def encode(w: Writer, x: A): Unit = f(w, x)
-      def decode(r: Reader): A          = g(r)
-    }
-
-    private inline def summonOrDerive[A]: Codec[A] = summonFrom {
-      case c: Codec[A]     => c
-      case m: Mirror.Of[A] => derived[A](using m)
-    }
-
-    given Codec[Boolean] = Codec(_.writeBoolean(_), _.readBoolean())
-    given Codec[String]  = Codec(_.writeString(_), _.readString())
-    given Codec[Byte]    = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toByte)
-    given Codec[Char]    = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toChar)
-    given Codec[Short]   = Codec((w, x) => w.writeInt32(x.toInt), _.readInt32().toShort)
-    given Codec[Int]     = Codec(_.writeInt32(_), _.readInt32())
-    given Codec[Long]    = Codec(_.writeInt64(_), _.readInt64())
-    given Codec[Float]   = Codec(_.writeFloat32(_), _.readFloat32())
-    given Codec[Double]  = Codec(_.writeFloat64(_), _.readFloat64())
-
-    inline given [A]: Codec[List[A]] = {
-      val C = summonOrDerive[A]
-      Codec(
-        (w, xs) => {
-          w.writeArrayHeader(xs.size)
-          var rest = xs
-          while (rest.nonEmpty) {
-            C.encode(w, rest.head)
-            rest = rest.tail
-          }
-        },
-        r => {
-          val n = r.readArrayHeader()
-          val b = List.newBuilder[A]
-          var i = 0
-          while (i < n) {
-            b += C.decode(r)
-            i += 1
-          }
-          b.result()
-        }
-      )
-    }
-
-    inline given [A]: Codec[Set[A]] = {
-      val C = summonOrDerive[A]
-      Codec(
-        (w, xs) => {
-          w.writeArrayHeader(xs.size)
-          xs.foreach(C.encode(w, _))
-        },
-        r => {
-          val n = r.readArrayHeader()
-          val b = Set.newBuilder[A]
-          var i = 0
-          while (i < n) {
-            b += C.decode(r)
-            i += 1
-          }
-          b.result()
-        }
-      )
-    }
-
-    inline given [A: ClassTag]: Codec[ArraySeq[A]] = {
-      val C = summonOrDerive[A]
-      Codec(
-        (w, xs) => {
-          w.writeArrayHeader(xs.length)
-          var i = 0
-          while (i < xs.length) {
-            C.encode(w, xs(i))
-            i += 1
-          }
-        },
-        r => {
-          val n  = r.readArrayHeader()
-          val xs = new Array[A](n)
-          var i  = 0
-          while (i < n) {
-            xs(i) = C.decode(r)
-            i += 1
-          }
-          ArraySeq.unsafeWrapArray(xs)
-        }
-      )
-    }
-
-    inline given [A, B]: Codec[Map[A, B]] = {
-      val C = summonOrDerive[(A, B)]
-      Codec(
-        (w, xs) => {
-          w.writeArrayHeader(xs.size)
-          xs.foreach(C.encode(w, _))
-        },
-        r => {
-          val n = r.readArrayHeader()
-          val b = Map.newBuilder[A, B]
-          var i = 0
-          while (i < n) {
-            b += C.decode(r)
-            i += 1
-          }
-          b.result()
-        }
-      )
-    }
-
-    inline given [T0, T1]: Codec[(T0, T1)] = {
-      val C0 = summonOrDerive[T0]
-      val C1 = summonOrDerive[T1]
-      Codec(
-        (w, x) => {
-          w.writeArrayHeader(2)
-          C0.encode(w, x._1)
-          C1.encode(w, x._2)
-        },
-        r => {
-          val n = r.readArrayHeader()
-          if (n != 2) throw MsgPackException(s"Expected tuple array of size 2, got $n")
-          (C0.decode(r), C1.decode(r))
-        }
-      )
-    }
-
-    inline given [A]: Codec[Option[A]] = {
-      val C = summonOrDerive[A]
-      Codec(
-        (w, x) => x.fold(w.writeNil())(C.encode(w, _)),
-        r => if (r.tryReadNil()) None else Some(C.decode(r))
-      )
-    }
-
-    private final class SumCase(m: Mirror.Product, codecs: Array[Codec[?]]) {
-      def arity: Int = codecs.length
-      def encodeFields(w: Writer, x: Any): Unit = {
-        val p = x.asInstanceOf[Product]
-        var i = 0
-        while (i < codecs.length) {
-          codecs(i).asInstanceOf[Codec[Any]].encode(w, p.productElement(i))
-          i += 1
-        }
-      }
-      def decodeFields(r: Reader, n: Int): Any = {
-        if (n != codecs.length)
-          throw MsgPackException(s"Expected sum case with ${codecs.length} field(s), got $n")
-        val arr = new Array[Any](codecs.length)
-        var i   = 0
-        while (i < codecs.length) {
-          arr(i) = codecs(i).decode(r)
-          i += 1
-        }
-        m.fromProduct(Tuple.fromArray(arr))
-      }
-    }
-
-    private def mkSumCase[A](m: Mirror.ProductOf[A], codecs: Array[Codec[?]]): SumCase = new SumCase(m, codecs)
-
-    private inline def summonCodecs[T <: Tuple]: Array[Codec[?]] = inline erasedValue[T] match {
-      case _: EmptyTuple => Array.empty
-      case _: (t *: ts) =>
-        val head = summonOrDerive[t]
-        val tail = summonCodecs[ts]
-        val out  = new Array[Codec[?]](tail.length + 1)
-        out(0) = head
-        Array.copy(tail, 0, out, 1, tail.length)
-        out
-    }
-
-    private inline def sumCase[A]: SumCase = summonFrom { case p: Mirror.ProductOf[A] =>
-      mkSumCase[A](p, summonCodecs[p.MirroredElemTypes])
-    }
-
-    private inline def summonCases[T <: Tuple]: Array[SumCase] = inline erasedValue[T] match {
-      case _: EmptyTuple => Array.empty
-      case _: (t *: ts) =>
-        val head = sumCase[t]
-        val tail = summonCases[ts]
-        val out  = new Array[SumCase](tail.length + 1)
-        out(0) = head
-        Array.copy(tail, 0, out, 1, tail.length)
-        out
-    }
-
-    inline def derived[T](using m: Mirror.Of[T]): Codec[T] = inline m match {
-      case s: Mirror.SumOf[T] =>
-        lazy val cases = summonCases[s.MirroredElemTypes]
-        Codec[T](
-          (w, x) => {
-            val ord = s.ordinal(x)
-            val c   = cases(ord)
-            if (c.arity == 0) w.writeInt32(ord)
-            else {
-              w.writeArrayHeader(c.arity + 1)
-              w.writeInt32(ord)
-              c.encodeFields(w, x)
-            }
-          },
-          r =>
-            if (r.nextIsArray) {
-              val n   = r.readArrayHeader()
-              val ord = r.readInt32()
-              if (ord < 0 || ord >= cases.length) throw MsgPackException(s"Bad sum ordinal: $ord")
-              cases(ord).decodeFields(r, n - 1).asInstanceOf[T]
-            } else {
-              val ord = r.readInt32()
-              if (ord < 0 || ord >= cases.length) throw MsgPackException(s"Bad sum ordinal: $ord")
-              val c = cases(ord)
-              if (c.arity != 0) throw MsgPackException(s"Expected array payload for non-nullary sum ordinal: $ord")
-              c.decodeFields(r, 0).asInstanceOf[T]
-            }
-        )
-      case p: Mirror.ProductOf[T] =>
-        val arity = constValue[Tuple.Size[p.MirroredElemTypes]]
-        Codec[T](
-          (w, x) => {
-            w.writeArrayHeader(arity)
-            writeFields[p.MirroredElemTypes](w, x.asInstanceOf[Product], 0)
-          },
-          r => {
-            val n = r.readArrayHeader()
-            if (n != arity) throw MsgPackException(s"Expected product array of size $arity, got $n")
-            p.fromProduct(readFields[p.MirroredElemTypes](r))
-          }
-        )
-    }
-
-    private inline def writeFields[T <: Tuple](w: Writer, p: Product, idx: Int): Unit =
-      inline erasedValue[T] match {
-        case _: EmptyTuple => ()
-        case _: (t *: ts) =>
-          summonOrDerive[t].encode(w, p.productElement(idx).asInstanceOf[t])
-          writeFields[ts](w, p, idx + 1)
-      }
-
-    private inline def readFields[T <: Tuple](r: Reader): Tuple =
-      inline erasedValue[T] match {
-        case _: EmptyTuple => EmptyTuple
-        case _: (t *: ts)  => summonOrDerive[t].decode(r) *: readFields[ts](r)
-      }
-
-  }
-
   case class Versioned[T](hash: String, t: T) derives MsgPack.Codec
 
   private val InternedMagic = 0x4d504349 // "MPCI"
@@ -684,9 +701,10 @@ object MsgPack {
     out.toByteArray
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   def encodeInternedTo[A: Encoder](x: A, out: ByteOutput): Unit = {
     val C     = summon[Encoder[A]]
-    val table = new StringInterner
+    val table = StringInterner()
     C.encode(Writer(NullByteOutput, table), x)
 
     val entries = table.entries
@@ -726,24 +744,29 @@ object MsgPack {
   def decodeRaw[A: Decoder](xs: Array[Byte]): Either[Exception, A] =
     decodeRawInput(ArrayByteInput(xs))
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   def decodeInternedInput[A: Decoder](xs: ByteInput): Either[Exception, A] =
     try {
       val r = Reader(xs)
       val n = r.readArrayHeader()
-      if (n != 3) return Left(MsgPackException(s"Expected interned envelope array of size 3, got $n"))
-      val magic = r.readInt32()
-      if (magic != InternedMagic) return Left(MsgPackException(s"Bad interned envelope magic: $magic"))
-      val tableSize = r.readArrayHeader()
-      val table     = new Array[String](tableSize)
-      var i         = 0
-      while (i < tableSize) {
-        table(i) = r.readStringLiteral()
-        i += 1
+      if (n != 3) Left(MsgPackException(s"Expected interned envelope array of size 3, got $n"))
+      else {
+        val magic = r.readInt32()
+        if (magic != InternedMagic) Left(MsgPackException(s"Bad interned envelope magic: $magic"))
+        else {
+          val tableSize = r.readArrayHeader()
+          val table     = Array.ofDim[String](tableSize)
+          var i         = 0
+          while (i < tableSize) {
+            table(i) = r.readStringLiteral()
+            i += 1
+          }
+          r.setStringTable(table)
+          val a = summon[Decoder[A]].decode(r)
+          if (r.isAtEnd) Right(a)
+          else Left(MsgPackException(s"Trailing bytes after MessagePack value at byte ${r.offset}"))
+        }
       }
-      r.setStringTable(table)
-      val a = summon[Decoder[A]].decode(r)
-      if (r.isAtEnd) Right(a)
-      else Left(MsgPackException(s"Trailing bytes after MessagePack value at byte ${r.offset}"))
     } catch {
       case e: Exception => Left(e)
     }

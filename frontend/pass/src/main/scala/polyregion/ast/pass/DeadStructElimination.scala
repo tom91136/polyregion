@@ -1,7 +1,7 @@
 package polyregion.ast.pass
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 import scala.annotation.tailrec
 
@@ -20,7 +20,7 @@ object DeadStructElimination extends ProgramPass {
 
     val roots: Set[p.Sym] =
       (program.entry.toList ::: program.functions)
-        .flatMap(functionStructReferences)
+        .flatMap(functionStructReferences(_))
         .toSet
 
     val byName = program.defs.map(d => d.name -> d).toMap
@@ -37,7 +37,7 @@ object DeadStructElimination extends ProgramPass {
     val live = reach(roots, roots)
     if (log.enabled) {
       log.info("kept", live.toSeq.map(_.repr).sorted*)
-      log.info("dropped", program.defs.map(_.name).filterNot(live.contains).map(_.repr).sorted*)
+      log.info("dropped", program.defs.map(_.name).filterNot(live.contains(_)).map(_.repr).sorted*)
     }
     program.copy(defs = program.defs.filter(d => live.contains(d.name)))
   }

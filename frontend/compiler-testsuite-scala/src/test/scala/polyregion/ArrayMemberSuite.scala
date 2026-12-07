@@ -1,8 +1,10 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
+@SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
 class ArrayMemberSuite extends munit.FunSuite {
 
   case class Ints(xs: Array[Int], n: Int)
@@ -10,7 +12,8 @@ class ArrayMemberSuite extends munit.FunSuite {
   case class Longs(xs: Array[Long])
   case class Bools(xs: Array[Boolean])
   case class Twin(a: Array[Int], b: Array[Int])
-  case class Rows(rows: Array[Array[Int]])
+  case class Rows(cells: Array[Array[Int]])
+  @SuppressWarnings(Array("bonsai:duplicate-shape"))
   case class Point(x: Int, y: Int)
   case class Points(ps: Array[Point])
   class Mutable(var xs: Array[Int])
@@ -23,20 +26,15 @@ class ArrayMemberSuite extends munit.FunSuite {
   private val host    = devices.find(d => d.platformKind == 1 && d.moduleFormat == 2)
   private val nvidia  = devices.find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
   private def withContext(label: String, device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = device match {
-    case None => assume(false, s"no $label device in the catalogue")
+    case None => assume(cond = false, s"no $label device in the catalogue")
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)
       finally ctx.close()
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private inline def cases(label: String, device: Option[rt.DeviceInfo]): Unit = {
 
     test(s"[$label] an int array member is read by the kernel") {
@@ -199,9 +197,9 @@ class ArrayMemberSuite extends munit.FunSuite {
       withContext(label, device) { ctx =>
         val r = Rows(Array(Array(1, 2), Array(3, 4)))
         launch(ctx) {
-          r.rows(1)(0) = r.rows(0)(1) + 10
+          r.cells(1)(0) = r.cells(0)(1) + 10
         }
-        assertEquals(r.rows.map(_.toList).toList, List(List(1, 2), List(12, 4)))
+        assertEquals(r.cells.map(_.toList).toList, List(List(1, 2), List(12, 4)))
       }
     }
   }

@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -25,7 +25,7 @@ class CellCanonicaliseSuite extends munit.FunSuite {
 
   test("cell-pointer receiver becomes a pointer temp before devirtualisation") {
     val recv    = named("recv", p.Type.Ptr(shape, global))
-    val before  = fn(List(p.Stmt.Var(recv, Some(invoke(cellPtr)), false)))
+    val before  = fn(List(p.Stmt.Var(recv, Some(invoke(cellPtr)))))
     val after   = CellCanonicalise.receivers(PassTest.program(before, Nil, defs)).entry.required.body
     val prelude = after.collectFirst { case p.Stmt.Var(n, Some(p.Expr.Alias(t: p.Term.Select)), false) => n -> t }
     assertEquals(
@@ -44,7 +44,7 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val candidates = Map(
       sym("Shape", "area") -> List(Devirtualise.Candidate(shape, sym("Shape", "areaImpl"), 1))
     )
-    val input = PassTest.program(fn(List(p.Stmt.Var(recv, Some(invoke(cellPtr)), false))), Nil, defs)
+    val input = PassTest.program(fn(List(p.Stmt.Var(recv, Some(invoke(cellPtr))))), Nil, defs)
     val out   = Devirtualise(candidates)(input, NoopLog).entry.required.body
     assert(out.exists {
       case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(_, steps, _))), _) =>
@@ -56,7 +56,7 @@ class CellCanonicaliseSuite extends munit.FunSuite {
   test("a receiver without a cell step is left alone") {
     val recv  = named("recv", p.Type.Ptr(shape, global))
     val plain = p.Term.Select(slots, List(p.PathStep.IndexDyn(idx)), p.Type.Ptr(shape, global))
-    val body  = List(p.Stmt.Var(recv, Some(invoke(plain)), false))
+    val body  = List(p.Stmt.Var(recv, Some(invoke(plain))))
     assertEquals(CellCanonicalise.receivers(PassTest.program(fn(body), Nil, defs)).entry.required.body, body)
   }
 
@@ -68,8 +68,8 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val v = named("v", i32)
     val out = pe(
       List(
-        p.Stmt.Var(q, Some(p.Expr.Alias(cellPtr)), false),
-        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32))), false),
+        p.Stmt.Var(q, Some(p.Expr.Alias(cellPtr))),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32)))),
         p.Stmt.Return(p.Expr.Alias(p.Term.Select(v, Nil, i32)))
       )
     )
@@ -97,8 +97,8 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val v = named("v", shape)
     val out = pe(
       List(
-        p.Stmt.Var(q, Some(p.Expr.Alias(cellPtr)), false),
-        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref), shape))), false),
+        p.Stmt.Var(q, Some(p.Expr.Alias(cellPtr))),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref), shape)))),
         p.Stmt.Return(p.Expr.Alias(selectT(v)))
       )
     )
@@ -116,9 +116,9 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val alias = CellPointer(selectT(slots), selectT(i), shape, global)
     val out = pe(
       List(
-        p.Stmt.Var(q, Some(p.Expr.Alias(alias)), false),
+        p.Stmt.Var(q, Some(p.Expr.Alias(alias))),
         p.Stmt.Mut(selectT(i), p.Expr.Alias(p.Term.IntS32Const(1))),
-        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32))), false),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32)))),
         p.Stmt.Return(p.Expr.Alias(selectT(v)))
       )
     )
@@ -143,9 +143,9 @@ class CellCanonicaliseSuite extends munit.FunSuite {
     val write = p.Stmt.Update(slot, p.Term.IntS64Const(0), p.Term.NullPtrConst(shape, global, p.Region.Opaque))
     val out = pe(
       List(
-        p.Stmt.Var(q, Some(p.Expr.Alias(alias)), false),
+        p.Stmt.Var(q, Some(p.Expr.Alias(alias))),
         write,
-        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32))), false),
+        p.Stmt.Var(v, Some(p.Expr.Alias(p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Field("x")), i32)))),
         p.Stmt.Return(p.Expr.Alias(selectT(v)))
       )
     )

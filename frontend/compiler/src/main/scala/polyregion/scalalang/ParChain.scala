@@ -61,6 +61,7 @@ trait ParChain {
     Peeled(base, definitions.toList, out => wrappers.foldLeft(out)((acc, wrap) => wrap(acc)))
   }
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   final def collectArgs(term: Term): (Term, List[TypeTree], List[List[Term]]) = {
     @tailrec def go(cur: Term, tas: List[TypeTree], ass: List[List[Term]]): (Term, List[TypeTree], List[List[Term]]) =
       cur match {

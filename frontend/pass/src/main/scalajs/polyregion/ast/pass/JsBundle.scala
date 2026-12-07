@@ -11,27 +11,29 @@ import scala.scalajs.js.typedarray.Uint8Array
 
 object JsBundle {
 
-  private val plugin: PluginEntry = DefaultPlugin
+  private val Plugin: PluginEntry = DefaultPlugin
 
   @JSExportTopLevel(PolyPassAbi.AbiVersion.Name)
   def abiVersion(): Int = PolyPassAbi.Version
 
   @JSExportTopLevel(PolyPassAbi.PassCount.Name)
-  def passCount(): Int = plugin.passNames.length
+  def passCount(): Int = Plugin.passNames.length
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   @JSExportTopLevel(PolyPassAbi.PassName.Name)
   def passName(i: Int): String =
-    if (i < 0 || i >= plugin.passNames.length) null else plugin.passNames(i)
+    if (i < 0 || i >= Plugin.passNames.length) null else Plugin.passNames(i)
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   @JSExportTopLevel(PolyPassAbi.PassDescr.Name)
   def passDescr(i: Int): String =
-    if (i < 0 || i >= plugin.passNames.length) null
-    else plugin.passDescr(plugin.passNames(i)).orNull
+    if (i < 0 || i >= Plugin.passNames.length) null
+    else Plugin.passDescr(Plugin.passNames(i)).orNull
 
   @JSExportTopLevel(PolyPassAbi.RunPasses.Name)
   def runPasses(steps: js.Array[String], bytes: Uint8Array): Uint8Array = {
     val inBytes  = JsBytes.toArray(bytes)
-    val outBytes = plugin.runStepsMsgpack(steps.toVector, inBytes)
+    val outBytes = Plugin.runStepsMsgpack(steps.toVector, inBytes)
     JsBytes.fromArray(outBytes)
   }
 
@@ -59,19 +61,20 @@ object JsBundle {
 
   @JSExportTopLevel(PolyPackageAbi.LinkPackage.Name)
   def linkPackage(bytes: Uint8Array): Uint8Array =
-    packageOperation[p.Package.LinkRequest, p.Package]("link package", bytes)(PackageLinker.link)
+    packageOperation[p.Package.LinkRequest, p.Package]("link package", bytes)(PackageLinker.link(_))
 
   @JSExportTopLevel(PolyPackageAbi.LinkProgram.Name)
   def linkProgram(bytes: Uint8Array): Uint8Array =
-    packageOperation[p.Program.LinkRequest, p.Program]("link program", bytes)(ProgramLinker.link)
+    packageOperation[p.Program.LinkRequest, p.Program]("link program", bytes)(ProgramLinker.link(_))
 
   @JSExportTopLevel(PolyPackageAbi.SelectImplementations.Name)
   def selectImplementations(bytes: Uint8Array): Uint8Array =
-    packageOperation[p.Program.LinkRequest, p.Program]("select implementations", bytes)(ProgramLinker.select)
+    packageOperation[p.Program.LinkRequest, p.Program]("select implementations", bytes)(ProgramLinker.select(_))
 
   private object JsBytes {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def toArray(bytes: Uint8Array): Array[Byte] = {
-      val out = new Array[Byte](bytes.length)
+      val out = Array.ofDim[Byte](bytes.length)
       var i   = 0
       while (i < bytes.length) {
         out(i) = bytes(i).toByte
@@ -80,6 +83,7 @@ object JsBundle {
       out
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def fromArray(bytes: Array[Byte]): Uint8Array = {
       val out = Uint8Array(bytes.length)
       var i   = 0

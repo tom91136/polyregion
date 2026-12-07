@@ -1,7 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
 // import scala.compiletime.*
 import scala.reflect.ClassTag
 
@@ -13,10 +11,11 @@ class FunctionCallSuite extends BaseSuite {
 
   {
     object A {
-      val x                     = 42d
-      def double(x: Double)     = x * 2.0
-      def double2(y: Double)    = x * y * 2.0
-      def first(a: Int, b: Int) = a
+      @SuppressWarnings(Array("scalafix:FinalValPascalCase.final-val-name"))
+      val x                          = 42d
+      def double(x: Double): Double  = x * 2.0
+      def double2(y: Double): Double = x * y * 2.0
+      def first(a: Int, b: Int)      = a
 
       inline def doubleInline(x: Double)                     = x * 2.0
       inline def doubleInlineAll(inline x: Double)           = x * 2.0
@@ -52,50 +51,51 @@ class FunctionCallSuite extends BaseSuite {
   {
     // Local-scope defs, part of this test class.
     // This mainly tests references w.r.t class initialisers (called local dummy).
-    val x                     = 42d
-    def double(x: Double)     = x * 2.0
-    def double2(y: Double)    = x * y * 2.0
-    def first(a: Int, b: Int) = a
+    @SuppressWarnings(Array("scalafix:PatternShadow.local-shadow"))
+    val x                         = 42d
+    def doubled(x: Double)        = x * 2.0
+    def doubledProduct(y: Double) = x * y * 2.0
+    def firstOf(a: Int, b: Int)   = a
 
-    inline def doubleInline(x: Double)                     = x * 2.0
-    inline def doubleInlineAll(inline x: Double)           = x * 2.0
-    inline def timesInlineMix(inline x: Double, y: Double) = x * y
+    inline def doubledInline(x: Double)                      = x * 2.0
+    inline def doubledInlineAll(inline x: Double)            = x * 2.0
+    inline def timesInlineMixed(inline x: Double, y: Double) = x * y
 
-    testExpr("class-init-inline-all-const")(doubleInlineAll(1f))
-    testExpr("class-init-inline-all")(doubleInlineAll(x))
-    testExpr("class-init-inline-all-nest")(doubleInlineAll(doubleInlineAll(doubleInlineAll(x))))
-    testExpr("class-init-inline-all-nest")(doubleInlineAll(doubleInlineAll(doubleInlineAll(1f))))
+    testExpr("class-init-inline-all-const")(doubledInlineAll(1f))
+    testExpr("class-init-inline-all")(doubledInlineAll(x))
+    testExpr("class-init-inline-all-nest")(doubledInlineAll(doubledInlineAll(doubledInlineAll(x))))
+    testExpr("class-init-inline-all-nest")(doubledInlineAll(doubledInlineAll(doubledInlineAll(1f))))
 
-    testExpr("class-init-inline-const")(doubleInline(1f))
-    testExpr("class-init-inline")(doubleInline(x))
-    testExpr("class-init-inline-nest")(doubleInline(doubleInline(doubleInline(x))))
-    testExpr("class-init-inline-nest")(doubleInline(doubleInline(doubleInline(1f))))
+    testExpr("class-init-inline-const")(doubledInline(1f))
+    testExpr("class-init-inline")(doubledInline(x))
+    testExpr("class-init-inline-nest")(doubledInline(doubledInline(doubledInline(x))))
+    testExpr("class-init-inline-nest")(doubledInline(doubledInline(doubledInline(1f))))
 
-    testExpr("class-init-inlinemix")(timesInlineMix(x, 2f))
-    testExpr("class-init-inlinemix-nest")(timesInlineMix(timesInlineMix(timesInlineMix(x, 2f), 3f), 4f))
+    testExpr("class-init-inlinemix")(timesInlineMixed(x, 2f))
+    testExpr("class-init-inlinemix-nest")(timesInlineMixed(timesInlineMixed(timesInlineMixed(x, 2f), 3f), 4f))
 
-    testExpr("class-init-const-1")(double(1.0))
-    testExpr("class-init-const-2")(double2(1.0))
-    testExpr("class-init")(double(x))
+    testExpr("class-init-const-1")(doubled(1.0))
+    testExpr("class-init-const-2")(doubledProduct(1.0))
+    testExpr("class-init")(doubled(x))
 
-    testExpr("class-init-const-mix")(double(1f) * double(x))
-    testExpr("class-init-nest")(double(double(double(x))))
+    testExpr("class-init-const-mix")(doubled(1f) * doubled(x))
+    testExpr("class-init-nest")(doubled(doubled(doubled(x))))
 
-    testExpr("class-init-named-first")(first(a = 1, b = 2))
-    testExpr("class-init-named-first-partial")(first(a = 1, 2))
-    testExpr("class-init-named-second")(first(b = 1, a = 2))
-    testExpr("class-init-named-second-partial")(first(1, b = 2))
+    testExpr("class-init-named-first")(firstOf(a = 1, b = 2))
+    testExpr("class-init-named-first-partial")(firstOf(a = 1, 2))
+    testExpr("class-init-named-second")(firstOf(b = 1, a = 2))
+    testExpr("class-init-named-second-partial")(firstOf(1, b = 2))
   }
 
   // class-scope defs, part of this test class
-  val x                     = 42d
-  def double(x: Double)     = x * 2.0
-  def double2(y: Double)    = x * y * 2.0
-  def first(a: Int, b: Int) = a
+  val x: Double                  = 42d
+  def double(x: Double): Double  = x * 2.0
+  def double2(y: Double): Double = x * y * 2.0
+  def first(a: Int, b: Int): Int = a
 
-  inline def doubleInline(x: Double)                     = x * 2.0
-  inline def doubleInlineAll(inline x: Double)           = x * 2.0
-  inline def timesInlineMix(inline x: Double, y: Double) = x * y
+  inline def doubleInline(x: Double): Double                     = x * 2.0
+  inline def doubleInlineAll(inline x: Double): Double           = x * 2.0
+  inline def timesInlineMix(inline x: Double, y: Double): Double = x * y
 
   testExpr("class-inline-all-const")(doubleInlineAll(1f))
   testExpr("class-inline-all")(doubleInlineAll(x))
@@ -123,8 +123,8 @@ class FunctionCallSuite extends BaseSuite {
   testExpr("class-named-second-partial")(first(1, b = 2))
 
   // overloading
-  def fn(a: Int)    = a + a
-  def fn(a: Double) = a * a
+  def fn(a: Int): Int       = a + a
+  def fn(a: Double): Double = a * a
   {
     val x = 2
     val y = 5.0
@@ -133,7 +133,7 @@ class FunctionCallSuite extends BaseSuite {
   }
 
   // multiple args
-  def a(a: Int)(b: Int) = a + b
+  def a(a: Int)(b: Int): Int = a + b
   {
     val x = 1
     val y = 2

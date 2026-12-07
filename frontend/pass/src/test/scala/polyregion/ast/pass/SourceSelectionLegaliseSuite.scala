@@ -1,7 +1,7 @@
 package polyregion.ast.pass
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class SourceSelectionLegaliseSuite extends munit.FunSuite {
@@ -60,7 +60,7 @@ class SourceSelectionLegaliseSuite extends munit.FunSuite {
   test("same-width field views become explicit bit casts for reads and writes") {
     val symbol                = sym("Bits")
     val tpe                   = p.Type.Struct(symbol, Nil)
-    val definition            = p.StructDef(symbol, Nil, List(named("value", p.Type.IntS32)), Nil)
+    val definition            = p.StructDef(symbol, Nil, List(named("value")), Nil)
     val bits                  = named("bits", tpe)
     val viewed: p.Term.Select = p.Term.Select(bits, List(p.PathStep.Field("value")), p.Type.Float32)
     val kernel = entry(
@@ -73,7 +73,7 @@ class SourceSelectionLegaliseSuite extends munit.FunSuite {
     )
 
     val out      = SourceSelectionLegalise(program(kernel, defs = List(definition)), NoopLog).entry.required
-    val bitCasts = out.collectAll[p.Expr].count(_.isInstanceOf[p.Expr.BitCast])
+    val bitCasts = out.collectAll[p.Expr].collect { case p.Expr.BitCast(from, _) => from }.size
     assertEquals(bitCasts, 2, clues(out.body))
     val selected = out.collectAll[p.Term].collect { case select: p.Term.Select if select.steps.nonEmpty => select.tpe }
     assert(selected.forall(_ == p.Type.IntS32), clues(selected))
@@ -122,11 +122,19 @@ class SourceSelectionLegaliseSuite extends munit.FunSuite {
 
     val out = SourceSelectionLegalise(program(kernel, defs = List(definition)), NoopLog).entry.required
     assert(
-      !out.collectAll[p.Expr].exists(e => e.isInstanceOf[p.Expr.Cast] || e.isInstanceOf[p.Expr.BitCast]),
+      !out
+        .collectAll[p.Expr]
+        .exists {
+          case p.Expr.Cast(_, _) | p.Expr.BitCast(_, _) => true
+          case _                                        => false
+        },
       clues(out.body)
     )
     val arrays =
-      out.collectAll[p.Stmt].collect { case p.Stmt.Var(name, _, _) if name.tpe.isInstanceOf[p.Type.Arr] => name.symbol }
+      out.collectAll[p.Stmt].collect {
+        case p.Stmt.Var(name, _, _) if name.tpe.isArr =>
+          name.symbol
+      }
     assertEquals(arrays, List("result"), clues(out.body))
   }
 }

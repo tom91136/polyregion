@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import cats.syntax.all.*
 import polyregion.ast.pass.{Devirtualise, PluginEntry}
-import polyregion.ast.{PolyAST as p, given, *}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.intrinsic.IntrinsicTable
 import polyregion.javalang.LaunchCore.{
   Callable,
@@ -21,6 +21,7 @@ import polyregion.scalalang.LaunchConfig
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
 
@@ -63,6 +64,7 @@ object StreamProgram {
     case None
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Terminal {
     case Sum
     case Count
@@ -100,12 +102,20 @@ object StreamProgram {
       case _                        => Nil
     })
 
-    def filtered: Boolean = stages.exists { case Stage.Filter(_, _) => true; case _ => false }
-    def sorted: Boolean   = stages.exists { case Stage.Sorted(_) => true; case _ => false }
+    def filtered: Boolean = stages.exists {
+      case Stage.Filter(_, _) => true
+      case _                  => false
+    }
+
+    def sorted: Boolean = stages.exists {
+      case Stage.Sorted(_) => true
+      case _               => false
+    }
 
     def elem: Char = stages.reverse.collectFirst { case Stage.Map(_, _, to) => to }.getOrElse(source.elem)
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Leaf {
     case Identity
     case Widen
@@ -122,6 +132,7 @@ object StreamProgram {
     case Ordered, Unordered
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Origin {
     case Held(kind: Char)
     case Counted(kind: Char)
@@ -130,12 +141,20 @@ object StreamProgram {
 
   enum Program {
     case Element(kind: Char, stages: List[Stage], leaf: Leaf, ret: Char, neutral: Option[Char] = None)
-    case Index(index: Char, origin: Origin, stages: List[Stage], leaf: Leaf, ret: Char, neutral: Option[Char] = None)
+    case Index(
+        indexKind: Char,
+        origin: Origin,
+        stages: List[Stage],
+        leaf: Leaf,
+        ret: Char,
+        neutral: Option[Char] = None
+    )
     case Binary(lam: Lam, kind: Char, ret: Char, neutral: Option[Char] = None)
     case Blocks(kind: Char, held: Boolean, stages: List[Stage])
     case Extrema(kind: Char, held: Boolean, stages: List[Stage], min: Boolean)
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum Arg {
     case Scalar(kind: Char)
     case Array(kind: Char)
@@ -143,6 +162,7 @@ object StreamProgram {
     case Forward(name: String)
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   enum StepArg {
     case Scalar(prim: Prim)
     case Array(prim: Prim)
@@ -185,23 +205,19 @@ object StreamProgram {
       lams: List[LamBinding],
       ops: Map[String, Callable]
   ) {
-    def offsetOf(lam: Lam): Int = lams.takeWhile(_.desc != lam).map(_.desc.captured).sum
+    def offsetOf(lam: Lam): Int = lams.view.takeWhile(_.desc != lam).map(_.desc.captured).sum
 
     def bindingOf(lam: Lam): Callable = lams.find(_.desc == lam).get.callable
   }
 
-  private final class Counter {
-    private var n   = 0
-    def next(): Int = { val value = n; n += 1; value }
-  }
-
-  private final class Emit(val counter: Counter = new Counter) {
+  private class Emit(val counter: Iterator[Int]) {
     private val names                     = mutable.Set.empty[String]
     val stmts: mutable.ListBuffer[p.Stmt] = mutable.ListBuffer.empty
 
     def fresh(tpe: p.Type): p.Named = p.Named(s"_v${counter.next()}", tpe)
 
     def named(base: String, tpe: p.Type): p.Named = {
+      @tailrec
       def go(candidate: String, i: Int): String =
         if (names.add(candidate)) candidate else go(s"$base$$$i", i + 1)
       p.Named(go(base, 1), tpe)
@@ -224,8 +240,8 @@ object StreamProgram {
     def mutate(target: p.Named, expr: p.Expr): Unit =
       stmts += p.Stmt.Mut(term(target), p.Expr.Alias(bind(expr)))
 
-    def declare(target: p.Named, expr: p.Term, mutableVar: Boolean = true): Unit =
-      stmts += p.Stmt.Var(target, Some(p.Expr.Alias(expr)), isMutable = mutableVar)
+    def declare(target: p.Named, expr: p.Term): Unit =
+      stmts += p.Stmt.Var(target, Some(p.Expr.Alias(expr)), isMutable = true)
   }
 
   private def suffix(kind: Char): String = kind.toString
@@ -313,8 +329,8 @@ object StreamProgram {
         go(tail, target.term(y), n + 1, target)
       case Stage.Filter(lam, _) :: tail =>
         val cond  = target.bind(callLam(frame, lam, g, List(cur)))
-        val inner = new Emit(target.counter)
-        val alt   = new Emit(target.counter)
+        val inner = Emit(target.counter)
+        val alt   = Emit(target.counter)
         go(tail, cur, n + 1, inner)
         fallback(alt)
         target.stmts += p.Stmt.Cond(cond, inner.stmts.toList, alt.stmts.toList)
@@ -519,8 +535,7 @@ object StreamProgram {
           )
         ).success
       case Terminal.ToArray =>
-        val sorted = chain.stages.exists { case Stage.Sorted(_) => true; case _ => false }
-        (materialise(chain) ::: Option.when(sorted)(sortStep(out)).toList).success
+        (materialise(chain) ::: Option.when(chain.sorted)(sortStep(out)).toList).success
       case Terminal.Reduce(lam) => (materialise(chain) :+ tailStep(lam, out)).success
       case Terminal.SortInPlace => List(sortStep(out)).success
       case Terminal.SetAll(lam) =>
@@ -576,40 +591,40 @@ object StreamProgram {
       case Source.Array(k)    => p.Type.Ptr(tpe(k), p.Type.Space.Global)
       case Source.Range(k, _) => tpe(k)
     }
-    val neutralT = tpe(neutral.getOrElse(Streams.NO_NEUTRAL))
-    val captures = frame.lams.flatMap(b => b.callable.function.args.take(b.desc.captured).map(_.named.tpe))
-    val em       = new Emit
-    val origin   = em.named("p0", sourceTpe)
-    val sn       = em.named("p1", neutralT)
-    val g        = captures.zipWithIndex.map((t, i) => em.named(s"p${2 + i}", t))
-    val extra    = extraTypes.zipWithIndex.map((t, i) => em.named(s"p${2 + captures.size + i}", t))
-    val trailing =
-      trailingTypes.zipWithIndex.map((t, i) => em.named(s"p${2 + captures.size + extraTypes.size + i}", t))
-    val all = origin :: sn :: g ::: extra ::: trailing
+    val neutralT    = tpe(neutral.getOrElse(Streams.NO_NEUTRAL))
+    val captures    = frame.lams.flatMap(b => b.callable.function.args.take(b.desc.captured).map(_.named.tpe))
+    val em          = Emit(Iterator.from(0))
+    val origin      = em.named("p0", sourceTpe)
+    val sn          = em.named("p1", neutralT)
+    val g           = captures.zipWithIndex.map((t, i) => em.named(s"p${2 + i}", t))
+    val extraAt     = 2 + captures.size
+    val prefixCount = extraAt + extraTypes.size
+    val extra       = extraTypes.zipWithIndex.map((t, i) => em.named(s"p${extraAt + i}", t))
+    val trailing    = trailingTypes.zipWithIndex.map((t, i) => em.named(s"p${prefixCount + i}", t))
+    val all         = origin :: sn :: g ::: extra ::: trailing
     val lengths = all.zipWithIndex.collect {
-      case (n, i) if n.tpe.isInstanceOf[p.Type.Ptr] =>
+      case (n, i) if n.tpe.isPtr =>
         (em.named(s"#len$i", p.Type.IntS32), i)
     }
     def kindOf(t: p.Type): Char = t match {
       case p.Type.Ptr(_, _) => 'a'
       case other            => PrimOfType.get(other).fold('I')(_.code)
     }
-    val prefixCount = 2 + captures.size + extraTypes.size
     val statics = frame.lams.flatMap(b => staticsOf(b.desc, b.callable).map((n, source) => EnvField(n, 's', source)))
     val env = all.take(prefixCount).zipWithIndex.map((n, i) => EnvField(n, kindOf(n.tpe), i.toString)) :::
       lengths.map((n, i) => EnvField(n, 'l', i.toString)) ::: statics
     val split = Split(env, trailing.zipWithIndex.map((n, i) => Param(p.Arg(n), i)))
     val allArgs: List[p.Arg] =
       all.map(p.Arg(_)) ::: lengths.map((n, _) => p.Arg(n)) ::: statics.map(f => p.Arg(f.named))
-    Layout(List(em.term(origin), em.term(sn)), g.map(em.term), split, extra, trailing, allArgs)
+    Layout(List(em.term(origin), em.term(sn)), g.map(em.term(_)), split, extra, trailing, allArgs)
   }
 
   private def buildEntry(frame: Frame, name: String, spec: Program): (p.Function, Split) = {
-    val em = new Emit
+    val em = Emit(Iterator.from(0))
     val (rtn, lay): (p.Type, Layout) = spec match {
       case Program.Binary(lam, kind, ret, neutral) =>
         val lay = layout(frame, neutral, List(tpe(kind), tpe(kind)), Nil)
-        em.ret(callLam(frame, lam, lay.g, lay.trailing.map(em.term)))
+        em.ret(callLam(frame, lam, lay.g, lay.trailing.map(em.term(_))))
         (tpe(ret), lay)
       case Program.Element(kind, stages, leaf, ret, neutral) =>
         val lay = layout(frame, neutral, List(tpe(kind)), Nil)
@@ -648,8 +663,7 @@ object StreamProgram {
         val simple = em.named("simple", tpe('D'))
         val kept   = em.named("kept", tpe('D'))
         val x      = em.named("x", tpe(kind))
-        em.declare(from, em.bind(callOp(frame, "blockFrom", List(em.term(block)))))
-        em.declare(to, em.bind(callOp(frame, "blockTo", List(lay.sn(1), em.term(block)))))
+        declareBlockRange(em, frame, lay, block, from, to)
         List(high, error, simple, kept).foreach(n => em.declare(n, p.Term.Float64Const(0.0)))
         emitLoop(em, frame, lay, kind, held, x, j, from, to) { loop =>
           body(
@@ -684,8 +698,7 @@ object StreamProgram {
         val best   = em.named("best", tpe(kind))
         val seen   = em.named("seen", tpe('J'))
         val x      = em.named("x", tpe(kind))
-        em.declare(from, em.bind(callOp(frame, "blockFrom", List(em.term(block)))))
-        em.declare(to, em.bind(callOp(frame, "blockTo", List(lay.sn(1), em.term(block)))))
+        declareBlockRange(em, frame, lay, block, from, to)
         em.declare(best, extremum(kind, min))
         em.declare(seen, p.Term.IntS64Const(0L))
         emitLoop(em, frame, lay, kind, held, x, j, from, to) { loop =>
@@ -698,10 +711,11 @@ object StreamProgram {
         em.ret(p.Expr.Alias(p.Term.Unit0Const))
         (p.Type.Unit0, lay)
     }
-    val entryBody =
-      if (rtn == p.Type.Unit0 && !em.stmts.lastOption.exists(_.isInstanceOf[p.Stmt.Return]))
-        em.stmts.toList :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
-      else em.stmts.toList
+    val entryBody = em.stmts.lastOption match {
+      case Some(p.Stmt.Return(_))   => em.stmts.toList
+      case _ if rtn == p.Type.Unit0 => em.stmts.toList :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      case _                        => em.stmts.toList
+    }
     val entry = p.Function(
       p.FunctionDecl(p.Sym(name), Nil, None, Nil, Nil, lay.all, rtn, p.Function.Affinity.Offload),
       entryBody,
@@ -710,6 +724,18 @@ object StreamProgram {
       p.CallConvention.OffloadEntry
     )
     (entry, lay.split)
+  }
+
+  private def declareBlockRange(
+      em: Emit,
+      frame: Frame,
+      lay: Layout,
+      block: p.Named,
+      from: p.Named,
+      to: p.Named
+  ): Unit = {
+    em.declare(from, em.bind(callOp(frame, "blockFrom", List(em.term(block)))))
+    em.declare(to, em.bind(callOp(frame, "blockTo", List(lay.sn(1), em.term(block)))))
   }
 
   private def emitLoop(
@@ -729,7 +755,7 @@ object StreamProgram {
     def reeval(target: Emit): p.Stmt =
       p.Stmt.Mut(target.term(cond), callOp(frame, "ltJ", List(target.term(j), target.term(to))))
     em.stmts += reeval(em)
-    val loop = new Emit(em.counter)
+    val loop = Emit(em.counter)
     val read = if (held) s"get${suffix(kind)}" else s"at${suffix(kind)}J"
     loop.declare(x, loop.bind(callOp(frame, read, List(lay.sn.head, loop.term(j)))))
     inner(loop)
@@ -752,11 +778,11 @@ object StreamProgram {
       case _                 => Nil
     }
     spec match {
-      case Program.Binary(lam, _, _, _)            => List(lam)
-      case Program.Element(_, stages, leaf, _, _)  => stageLams(stages) ::: leafLam(leaf)
-      case Program.Index(_, _, stages, leaf, _, _) => stageLams(stages) ::: leafLam(leaf)
-      case Program.Blocks(_, _, stages)            => stageLams(stages)
-      case Program.Extrema(_, _, stages, _)        => stageLams(stages)
+      case Program.Binary(lam = lam)                     => List(lam)
+      case Program.Element(stages = stages, leaf = leaf) => stageLams(stages) ::: leafLam(leaf)
+      case Program.Index(stages = stages, leaf = leaf)   => stageLams(stages) ::: leafLam(leaf)
+      case Program.Blocks(_, _, stages)                  => stageLams(stages)
+      case Program.Extrema(stages = stages)              => stageLams(stages)
     }
   }
 
@@ -776,9 +802,9 @@ object StreamProgram {
       case Origin.Counted(kind) => List(s"at${suffix(kind)}J")
     }
     spec match {
-      case Program.Binary(_, _, _, _)              => Nil
-      case Program.Element(_, _, leaf, _, _)       => leafOps(leaf)
-      case Program.Index(_, origin, _, leaf, _, _) => originOps(origin) ::: leafOps(leaf)
+      case Program.Binary(_, _, _, _)                  => Nil
+      case Program.Element(leaf = leaf)                => leafOps(leaf)
+      case Program.Index(origin = origin, leaf = leaf) => originOps(origin) ::: leafOps(leaf)
       case Program.Blocks(kind, held, _) =>
         List(
           "blockFrom",
@@ -813,16 +839,16 @@ object StreamProgram {
   }
 
   private def resultCodeOf(spec: Program): Char = spec match {
-    case Program.Element(_, _, _, ret, _)  => ret
-    case Program.Index(_, _, _, _, ret, _) => ret
-    case Program.Binary(_, _, ret, _)      => ret
-    case _                                 => 'V'
+    case Program.Element(ret = ret) => ret
+    case Program.Index(ret = ret)   => ret
+    case Program.Binary(ret = ret)  => ret
+    case _                          => 'V'
   }
 
   def program(frame: Frame, name: String, spec: Program, entryName: String, index: Int): Result[Callable] = {
     val (entry, split) = buildEntry(frame, name, spec)
-    val used           = lamsOf(spec).distinct
-    val usedOps        = opsOf(spec).distinct
+    val used           = lamsOf(spec).toSet
+    val usedOps        = opsOf(spec).toSet
     val selLams        = frame.lams.filter(b => used.contains(b.desc))
     val selOps         = frame.ops.filter((name, _) => usedOps.contains(name)).values.toList
     val deps = selLams.flatMap(b => b.callable.function :: b.callable.dependencies) ++
@@ -912,12 +938,20 @@ object StreamProgram {
       }).mkString("\n")
     )
 
+  trait LamLowering {
+    def apply(lam: Lam, entryName: String, index: Int): Result[Callable]
+  }
+
+  trait HelperLowering {
+    def apply(name: String, entryName: String, index: Int, mode: Mode): Result[Callable]
+  }
+
   def compose(
       chain: Chain,
       config: LaunchConfig,
       key: String,
-      lowerLam: (Lam, String, Int) => Result[Callable],
-      lowerHelper: (String, String, Int, Mode) => Result[Callable]
+      lowerLam: LamLowering,
+      lowerHelper: HelperLowering
   ): Result[List[(Step, List[StepArg])]] = {
     val entryOfStep = (role: String) => normalise(Streams.siteName(key, role).split("\\.").last)
     for {

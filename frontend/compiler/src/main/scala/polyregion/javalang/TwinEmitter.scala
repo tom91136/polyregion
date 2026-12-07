@@ -25,6 +25,7 @@ object TwinEmitter {
       mutator: String = ""
   )
 
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
   case class Emitted(fqcn: String, bytes: Array[Byte])
 
   private class Body(stack: Int)(emit: MethodVisitor => Unit) extends ByteCodeAppender {
@@ -203,7 +204,7 @@ object TwinEmitter {
         mv.visitVarInsn(Opcodes.ALOAD, FirstFreeLocal)
         mv.visitVarInsn(Opcodes.ALOAD, 3)
         mv.visitVarInsn(Opcodes.ILOAD, 4)
-        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, self, "putTag", s"(${ObjectD}${BufDesc}I)V", false)
+        mv.visitMethodInsn(Opcodes.INVOKEVIRTUAL, self, "putTag", s"($ObjectD${BufDesc}I)V", false)
         mv.visitInsn(Opcodes.RETURN)
       }
       val read = Body(8) { mv =>
@@ -222,7 +223,7 @@ object TwinEmitter {
         mv.visitInsn(Opcodes.RETURN)
       }
       val ctor = constructors.find { params =>
-        params.size == layout.fields.size && params.zip(layout.fields).forall { (param, f) =>
+        params.size == layout.fields.length && params.zip(layout.fields).forall { (param, f) =>
           param == f.descriptor ||
           (f.kind == Kind.STRUCT && param.startsWith("L")) ||
           (f.kind == Kind.ARRAY && param.startsWith("["))

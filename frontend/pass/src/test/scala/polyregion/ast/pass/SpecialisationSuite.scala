@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -512,8 +512,8 @@ class SpecialisationSuite extends munit.FunSuite {
   test("a lambda over a callable parameter is specialised with its enclosing function") {
     val i32                                = p.Type.IntS32
     def callable(name: String): p.Type.Var = p.Type.Var(name)
-    def call(callee: p.Type, f: p.Named, x: p.Term, tpeArgs: List[p.Type] = Nil): p.Expr =
-      p.Expr.Invoke(callee, tpeArgs, Some(selectT(f)), List(x), i32)
+    def call(callee: p.Type, f: p.Named, x: p.Term): p.Expr =
+      p.Expr.Invoke(callee, Nil, Some(selectT(f)), List(x), i32)
     def poison(name: p.Sym): p.Term = p.Term.Poison(p.Type.FnRef(name))
 
     val double = fn(
@@ -731,13 +731,13 @@ class SpecialisationSuite extends munit.FunSuite {
   test("callable type arguments become concrete before their invocation is discovered") {
     val callback = fn(
       "callback",
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(p.Stmt.Return(select("value")))
     )
     val generic = fn(
       "apply",
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(
         p.Stmt.Return(
@@ -745,7 +745,7 @@ class SpecialisationSuite extends munit.FunSuite {
             p.Type.Var("Callable"),
             Nil,
             None,
-            List(selectT("value", p.Type.IntS32)),
+            List(selectT("value")),
             p.Type.IntS32
           )
         )
@@ -1118,7 +1118,7 @@ class SpecialisationSuite extends munit.FunSuite {
   }
 
   test("captured generic calls match the pre-capture-patching invocation shape") {
-    val capture = arg("captured", p.Type.IntS32)
+    val capture = arg("captured")
     val generic = fn(
       "captured.generic",
       args = List(arg("value", p.Type.Var("T"))),

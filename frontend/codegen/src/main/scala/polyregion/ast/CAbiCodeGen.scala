@@ -29,18 +29,18 @@ object CAbiCodeGen {
       structs: List[CStruct],
       fns: List[Fn]
   ) {
-    val base      = prefix.stripSuffix("_")
-    val guard     = s"POLYREGION_${base.toUpperCase}_H"
-    val statusTpe = s"${prefix}status"
-    val macroPfx  = prefix.toUpperCase
-    val namespace = s"polyregion::$base::abi"
-    val include   = s"polyregion/$base.h"
-    val banner    = s"// AUTO-GENERATED from PolyAST.$module via polyregion.ast.CodeGen. DO NOT EDIT."
+    private val base = prefix.stripSuffix("_")
+    val guard        = s"POLYREGION_${base.toUpperCase}_H"
+    val statusTpe    = s"${prefix}status"
+    val macroPfx     = prefix.toUpperCase
+    val namespace    = s"polyregion::$base::abi"
+    val include      = s"polyregion/$base.h"
+    val banner       = s"// AUTO-GENERATED from PolyAST.$module via polyregion.ast.CodeGen. DO NOT EDIT."
   }
 
-  def headerImpl(fqn: String)(using Quotes): Expr[String]  = Expr(renderHeader(extractSpec(fqn)))
-  def symbolsImpl(fqn: String)(using Quotes): Expr[String] = Expr(renderSymbols(extractSpec(fqn)))
-  def exportsImpl(fqn: String)(using Quotes): Expr[String] = Expr(renderExports(extractSpec(fqn)))
+  private def headerImpl(fqn: String)(using Quotes): Expr[String]  = Expr(renderHeader(extractSpec(fqn)))
+  private def symbolsImpl(fqn: String)(using Quotes): Expr[String] = Expr(renderSymbols(extractSpec(fqn)))
+  private def exportsImpl(fqn: String)(using Quotes): Expr[String] = Expr(renderExports(extractSpec(fqn)))
 
   private def extractSpec(fqn: String)(using Quotes): Spec = {
     import quotes.reflect.*
@@ -50,8 +50,10 @@ object CAbiCodeGen {
       .declaredField("Status")
       .moduleClass
       .declarations
+      .view
       .filter(_.isValDef)
       .flatMap(f => readConstInt(f).map(f.name -> _))
+      .toList
 
     val prefix = readConstString(abi.declaredField("Prefix"))
       .getOrElse(report.errorAndAbort(s"$fqn.Prefix: not a literal inline val"))
@@ -77,10 +79,10 @@ object CAbiCodeGen {
   private def extractFn(using Quotes)(sym: quotes.reflect.Symbol, fqn: String, prefix: String): ExtractedFn = {
     import quotes.reflect.*
     val name = sym.name
-    val applyDef = sym.moduleClass.tree
-      .asInstanceOf[ClassDef]
-      .body
-      .collectFirst { case dd: DefDef if dd.name == "apply" => dd }
+    val applyDef = (sym.moduleClass.tree match {
+      case cls: ClassDef => cls.body
+      case _             => throw IllegalStateException(s"${sym.fullName} has no class definition")
+    }).collectFirst { case dd: DefDef if dd.name == "apply" => dd }
       .getOrElse(report.errorAndAbort(s"$fqn.$name: no `apply`"))
     val params = applyDef.paramss match {
       case Nil                               => Nil
@@ -113,7 +115,12 @@ object CAbiCodeGen {
     import quotes.reflect.*
     CStruct(
       prefix + AbiMacros.pascalToSnake(sym.name),
-      sym.caseFields.flatMap(f => expandParam(f.name, f.tree.asInstanceOf[ValDef].tpt.tpe, prefix))
+      sym.caseFields.flatMap(f =>
+        f.tree match {
+          case field: ValDef => expandParam(f.name, field.tpt.tpe, prefix)
+          case _             => throw IllegalStateException(s"${f.name} is not a field definition")
+        }
+      )
     )
   }
 
@@ -142,7 +149,7 @@ object CAbiCodeGen {
     }
   }
 
-  private val scalarCTypes = Map(
+  private val ScalarCTypes = Map(
     "Int"    -> "uint32_t",
     "Long"   -> "size_t",
     "String" -> "const char *",
@@ -150,7 +157,7 @@ object CAbiCodeGen {
     "Any"    -> "void *"
   )
 
-  private def mapScalarToC(using Quotes)(tpe: quotes.reflect.TypeRepr): String = scalarCTypes.getOrElse(
+  private def mapScalarToC(using Quotes)(tpe: quotes.reflect.TypeRepr): String = ScalarCTypes.getOrElse(
     tpe.typeSymbol.name,
     quotes.reflect.report.errorAndAbort(s"unmapped Scala type: ${tpe.show}")
   )
@@ -175,12 +182,12 @@ object CAbiCodeGen {
         case None => List(name -> mapScalarToC(tpe))
       }
 
-  private val byteArrayOutParams = List("out" -> "uint8_t **", "outLen" -> "size_t *")
+  private val ByteArrayOutParams = List("out" -> "uint8_t **", "outLen" -> "size_t *")
 
   private def expandReturn(using
       Quotes
   )(tpe: quotes.reflect.TypeRepr, prefix: String): (String, List[(String, String)]) =
-    if (isAppliedTo(tpe, "Array", "Byte")) (s"${prefix}status_t", byteArrayOutParams)
+    if (isAppliedTo(tpe, "Array", "Byte")) (s"${prefix}status_t", ByteArrayOutParams)
     else (mapScalarToC(tpe), Nil)
 
   private def cParams(fn: Fn, withNames: Boolean): String =

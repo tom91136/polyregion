@@ -37,7 +37,7 @@ class SupportSuite extends munit.FunSuite {
     )
     assertEquals(
       Support.splitStatic(0 until 0)(1).list,
-      List()
+      List.empty
     )
     assertEquals(
       Support.splitStatic(0 until 2)(1).list,
@@ -45,7 +45,7 @@ class SupportSuite extends munit.FunSuite {
     )
     assertEquals(
       Support.splitStatic(0 until 0)(2).list,
-      List()
+      List.empty
     )
     assertEquals(
       Support.splitStatic(-5 until 5)(5).list,

@@ -2,8 +2,11 @@ package polyregion
 
 import polyregion.scalalang.*
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class CudaAliasCell(var v: Int)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 class CudaCapturedAliasCell(var v: Int)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 case class CudaResult(x: Int, y: Int)
 
 class CudaAliasSuite extends CudaIntrinsicBase {
@@ -38,14 +41,14 @@ class CudaAliasSuite extends CudaIntrinsicBase {
 
   test("two captured references alias one object") {
     assume(hasCuda)
-    val c = new CudaCapturedAliasCell(1)
+    val c = CudaCapturedAliasCell(1)
     val a = c
     val b = c
     val expected = {
       a.v += 5
       b.v
     }
-    val c2 = new CudaCapturedAliasCell(1)
+    val c2 = CudaCapturedAliasCell(1)
     val a2 = c2
     val b2 = c2
     assertEquals(

@@ -3,18 +3,13 @@ package polyregion.ast
 import polyregion.ast.CppStructGen.*
 import cats.syntax.all.*
 
-private[polyregion] case class CppNlohmannJsonCodecGen(
-    namespace: List[String],
-    decls: List[String],
-    impls: List[String]
-)
-private[polyregion] object CppNlohmannJsonCodecGen {
+private object CppNlohmannJsonCodecGen {
 
-  def fromJsonFn(t: CppType) = t.ref(qualified = false).toLowerCase + "_from_json"
-  def toJsonFn(t: CppType)   = t.ref(qualified = false).toLowerCase + "_to_json"
-  def jsonAt(idx: Int)       = s"j_.at($idx)"
+  private def fromJsonFn(t: CppType) = t.ref(qualified = false).toLowerCase + "_from_json"
+  private def toJsonFn(t: CppType)   = t.ref(qualified = false).toLowerCase + "_to_json"
+  private def jsonAt(idx: Int)       = s"j_.at($idx)"
 
-  def fromJsonBody(s: StructNode) = if (s.tpe.kind == CppType.Kind.Base) {
+  private def fromJsonBody(s: StructNode) = if (s.tpe.kind == CppType.Kind.Base) {
     s"const auto ord_ = ${jsonAt(0)}.get<size_t>();" ::
       s"const auto &t_ = ${jsonAt(1)};" ::
       "switch (ord_) {" ::
@@ -50,7 +45,7 @@ private[polyregion] object CppNlohmannJsonCodecGen {
       Nil
   }
 
-  def toJsonBody(s: StructNode) = if (s.tpe.kind == CppType.Kind.Base) {
+  private def toJsonBody(s: StructNode) = if (s.tpe.kind == CppType.Kind.Base) {
     "return x_.match_total(" ::
       s.variants.zipWithIndex
         .map((c, i) =>
@@ -108,3 +103,10 @@ private[polyregion] object CppNlohmannJsonCodecGen {
   }
 
 }
+
+@SuppressWarnings(Array("bonsai:satellite-type"))
+private case class CppNlohmannJsonCodecGen(
+    namespace: List[String],
+    decls: List[String],
+    impls: List[String]
+)

@@ -1,5 +1,6 @@
 package polyregion
 
+@SuppressWarnings(Array("scalafix:MutableExposure.global-state"))
 object Fixtures {
 
   val Booleans: Array[Boolean] = Array[Boolean](true, false)

@@ -1,9 +1,9 @@
 package polyregion.ast
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
 
-private[polyregion] object PackageLinker {
+private object PackageLinker {
 
   private def symbol(name: p.Sym): String = name.fqn.mkString(".")
 
@@ -22,7 +22,7 @@ private[polyregion] object PackageLinker {
       val args = harvested.args.zipWithIndex.map { case (argument, index) =>
         if (index >= systemArguments && index < systemArguments + publicArgs.size)
           argument.copy(boundary =
-            ProgramLinker.shiftBoundary(publicArgs(index - systemArguments).boundary, systemArguments)
+            LinkRewrites.shiftBoundary(publicArgs(index - systemArguments).boundary, systemArguments)
           )
         else argument
       }.toArray
@@ -193,14 +193,14 @@ private[polyregion] object PackageLinker {
         case definition if !publicDefinitions(definition.name) =>
           definition.name -> localName(fragment.identity, definition.name)
       }.toMap
-      val rewriteType = ProgramLinker.renameTypes(functionNames, definitionNames)
+      val rewriteType = LinkRewrites.renameTypes(functionNames, definitionNames)
       val functions = fragment.program.functions.map { function =>
         val rewritten = function.modifyAll[p.Type](rewriteType)
-        ProgramLinker.renameFunction(functionNames, rewritten)
+        LinkRewrites.renameFunction(functionNames, rewritten)
       }
       val definitions = fragment.program.defs.map { definition =>
-        val rewritten = definition.modifyAll[p.Type](ProgramLinker.renameTypes(Map.empty, definitionNames))
-        ProgramLinker.renameDefinition(definitionNames, rewritten)
+        val rewritten = definition.modifyAll[p.Type](LinkRewrites.renameTypes(Map.empty, definitionNames))
+        LinkRewrites.renameDefinition(definitionNames, rewritten)
       }
       p.Program(None, functions, definitions)
     }

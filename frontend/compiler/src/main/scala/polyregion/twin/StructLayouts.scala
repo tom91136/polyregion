@@ -36,7 +36,7 @@ object StructLayouts {
       sdef: p.StructDef,
       layout: ct.Layout,
       className: String = "",
-      tag: Option[Int] = None,
+      tag: Int = -1,
       nameOf: p.Sym => String = _.fqcn,
       descriptors: String => String = _ => "",
       readOnly: String => Boolean = _ => false,
@@ -61,14 +61,14 @@ object StructLayouts {
           Some(descriptors(named.symbol)).filter(_.nonEmpty).orElse(descriptorOf(named.tpe)).getOrElse("")
         Field(
           named.symbol,
-          descriptor,
-          kind,
-          m.offsetInBytes.toInt,
-          m.sizeInBytes.toInt,
-          element,
-          readOnly(named.symbol),
-          readbackWritable(named.symbol),
-          pointerDepth(named.tpe)
+          descriptor = descriptor,
+          kind = kind,
+          offset = m.offsetInBytes.toInt,
+          size = m.sizeInBytes.toInt,
+          element = element,
+          readOnly = readOnly(named.symbol),
+          readbackWritable = readbackWritable(named.symbol),
+          ptrDepth = pointerDepth(named.tpe)
         )
       }
     }.toArray
@@ -79,7 +79,7 @@ object StructLayouts {
       layout.sizeInBytes.toInt,
       layout.alignment.toInt,
       tagOffset,
-      if (tagOffset >= 0) tag.getOrElse(-1) else -1,
+      if (tagOffset >= 0) tag else -1,
       fields,
       needsCells
     )

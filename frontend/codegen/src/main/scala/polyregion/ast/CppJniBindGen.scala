@@ -1,10 +1,7 @@
 package polyregion.ast
 
 import java.lang.reflect.{Constructor, Field, Method, Modifier}
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths, StandardOpenOption}
 import scala.collection.immutable.Set
-import scala.util.{Failure, Success, Try}
 
 object CppJniBindGen {
 
@@ -74,16 +71,17 @@ object CppJniBindGen {
     case _                             => getter
   }
 
-  def safeCppNames(name: String): String = name match {
+  private def safeCppNames(name: String): String = name match {
     case x @ ("delete" | "new") => s"${x}_" // TODO add more as they show up
     case x                      => x
   }
 
-  def jniClassName(c: Class[?]): String = c.getName.replace('.', '/')
+  private def jniClassName(c: Class[?]): String = c.getName.replace('.', '/')
 
   private final val StringClass                  = classOf[String].getName
   private final val ObjectClassMethodsSignatures = classOf[AnyRef].getDeclaredMethods.map(m => signature(m)).toSet
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def reflectJniSource(
       knownClasses: Set[String],
       cls: Class[?],
@@ -104,21 +102,16 @@ object CppJniBindGen {
         .toList
 
     val publicMethods = cls.getDeclaredMethods
-      .filterNot { m =>
+      .filter { m =>
         val mod = m.getModifiers
-        Modifier.isPrivate(mod) || Modifier.isProtected(mod) || Modifier.isNative(mod) || m.isSynthetic
+        !(Modifier.isPrivate(mod) || Modifier.isProtected(mod) || Modifier.isNative(mod) || m.isSynthetic) &&
+        !ObjectClassMethodsSignatures.contains(signature(m)) && mp(m)
       }
-      .filterNot(m => ObjectClassMethodsSignatures.contains(signature(m)))
-      .filter(mp)
       .sortBy(m => descriptorSafe(m))
       .toList
 
     val ctors = cls.getDeclaredConstructors
-      .filter { m =>
-        //        val mod = m.getModifiers
-        !m.isSynthetic
-      }
-      .filter(cp)
+      .filter(m => !m.isSynthetic && cp(m))
       .sortBy(_.getParameterCount)
       .toList
 
@@ -190,10 +183,7 @@ object CppJniBindGen {
       else {
         val ref = tpe
         if (knownClasses.contains(ref.getName)) Some(tpe.getSimpleName)
-        else {
-          Console.err.println(ref)
-          None
-        }
+        else { Console.err.println(ref); None }
       }
 
     val (instStructFieldGetterFns, instStructFieldGetterFnImpls) =
@@ -202,9 +192,9 @@ object CppJniBindGen {
         val getter  = s"env->Get${jniTypedFunctionName(tpe)}Field(instance, meta.${field}Field)"
 
         delegatedName(tpe) match {
-          case Some(cls) =>
-            s"$cls::Instance $field(JNIEnv *env, const $cls& clazz) const;" ->
-              s"$cls::Instance $clsName::Instance::$field(JNIEnv *env, const $cls& clazz_) const { return {clazz_, $getter}; }"
+          case Some(returnCls) =>
+            s"$returnCls::Instance $field(JNIEnv *env, const $returnCls& clazz) const;" ->
+              s"$returnCls::Instance $clsName::Instance::$field(JNIEnv *env, const $returnCls& clazz_) const { return {clazz_, $getter}; }"
           case None =>
             val value = castJniGetter(tpe, tpeName, getter)
 
@@ -228,10 +218,10 @@ object CppJniBindGen {
           val getter = s"env->Call${rtnMod}Method(instance, meta.${descriptorSafe(m)}Method)"
 
           delegatedName(tpe) match {
-            case Some(cls) =>
-              val argAndCls = (args :+ s"const $cls& clazz_").mkString(", ")
-              s"$cls::Instance $name($argAndCls) const;" ->
-                s"$cls::Instance $clsName::Instance::$name($argAndCls) const { return {clazz_, $getter}; }"
+            case Some(returnCls) =>
+              val argAndCls = (args :+ s"const $returnCls& clazz_").mkString(", ")
+              s"$returnCls::Instance $name($argAndCls) const;" ->
+                s"$returnCls::Instance $clsName::Instance::$name($argAndCls) const { return {clazz_, $getter}; }"
             case None =>
               val tpeName = jniTypeName(tpe)
 
@@ -270,7 +260,7 @@ object CppJniBindGen {
          |${(instStructFieldGetterFnImpls ++ instStructMethodFnImpls).mkString("\n")}
          |$clsName::$clsName(JNIEnv *env, jclass found)
          |    : ${metaStructMemberInits
-          .map { case (m, v, comment) => s"$m($v)" }
+          .map { case (m, v, _) => s"$m($v)" }
           .mkString(",\n      ")} { };
          |thread_local std::vector<std::unique_ptr<$clsName>> $clsName::cached = {};
          |$clsName& $clsName::of(JNIEnv *env) {
@@ -308,7 +298,8 @@ object CppJniBindGen {
     structPrototype -> structImpl
   }
 
-  def generateRegisterNative(cls: Class[?]) = {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null", "scalafix:PublicSignatures.tuple-type"))
+  def generateRegisterNative(cls: Class[?]): (String, String) = {
 
     val nativeMethods = cls.getDeclaredMethods
       .filter(m => Modifier.isNative(m.getModifiers))
@@ -323,8 +314,7 @@ object CppJniBindGen {
 
     val constantDecls = List.newBuilder[String]
     cls.getDeclaredFields
-      .filter(f => Modifier.isStatic(f.getModifiers) && Modifier.isFinal(f.getModifiers))
-      .filter(_.getType.isPrimitive)
+      .filter(f => Modifier.isStatic(f.getModifiers) && Modifier.isFinal(f.getModifiers) && f.getType.isPrimitive)
       .sortBy(_.getName)
       .foreach { f =>
         f.setAccessible(true)

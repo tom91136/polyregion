@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import net.bytebuddy.jar.asm.Type
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 class BytecodeAllocSuite extends munit.FunSuite {
 
@@ -44,7 +44,7 @@ class BytecodeAllocSuite extends munit.FunSuite {
     Type.getMethodDescriptor(loaded.loadClass("Alloc").getDeclaredMethods.find(_.getName == name).get)
 
   private def lowered(klass: String, name: String, desc: String): Result[BytecodeRemapper.Lowered] =
-    BytecodeRemapper.lowerWithCalls(loaded.bytesOf(klass), name, desc, loaded.classes.get)
+    BytecodeRemapper.lowerWithCalls(loaded.bytesOf(klass), name, desc, loaded.classes.get(_))
 
   private def lowered(name: String): BytecodeRemapper.Lowered =
     lowered("Alloc", name, descOf(name)).fold(e => fail(s"`$name` was refused: ${e.getMessage}"), identity)
@@ -107,7 +107,7 @@ class BytecodeAllocSuite extends munit.FunSuite {
 
   test("the resolver lowers a constructor once and returns the struct once") {
     val root = MethodRef("Alloc", "delegating", descOf("delegating"))
-    BytecodeResolver.resolve(List(root), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(root), loaded.classes.get(_)) match {
       case Left(e) => fail(e.getMessage)
       case Right(r) =>
         assertEquals(
@@ -126,7 +126,7 @@ class BytecodeAllocSuite extends munit.FunSuite {
 
   test("a superclass without state runs its constructor on the subclass's storage") {
     val root = MethodRef("Alloc", "plain", descOf("plain"))
-    val r    = BytecodeResolver.resolve(List(root), loaded.classes.get).fold(e => fail(e.getMessage), identity)
+    val r    = BytecodeResolver.resolve(List(root), loaded.classes.get(_)).fold(e => fail(e.getMessage), identity)
     assertEquals(
       r.functions.map(_.name.repr).sorted,
       List("Alloc$Empty.<init>", "Alloc$Plain.<init>", "Alloc.plain").sorted
@@ -160,7 +160,7 @@ class BytecodeAllocSuite extends munit.FunSuite {
   }
 
   test("a stack object handed to a callee that stores it is refused once the callee is lowered") {
-    BytecodeResolver.resolve(List(MethodRef("Alloc", "viaCallee", descOf("viaCallee"))), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(MethodRef("Alloc", "viaCallee", descOf("viaCallee"))), loaded.classes.get(_)) match {
       case Left(e)  => assert(e.getMessage.contains("Unsupported field access `Alloc$Holder.kept`"), e.getMessage)
       case Right(r) => fail(s"lowered:\n${r.functions.map(_.repr).mkString("\n")}")
     }

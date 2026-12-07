@@ -7,6 +7,7 @@ import polyregion.scalalang.Platforms
 
 import java.nio.{ByteBuffer, ByteOrder}
 
+@SuppressWarnings(Array("bonsai:near-duplicate-code"))
 class EscapeRunSuite extends munit.FunSuite {
 
   private val i32    = p.Type.IntS32
@@ -59,8 +60,8 @@ class EscapeRunSuite extends munit.FunSuite {
 
   private def assembly(c: ct.Compilation): String = {
     def go(e: ct.Event): List[String] =
-      (if (e.name == "llvm_to_asm") List(e.data) else Nil) ::: e.items.toList.flatMap(go)
-    c.events.toList.flatMap(go).mkString("\n")
+      (if (e.name == "llvm_to_asm") List(e.data) else Nil) ::: e.items.toList.flatMap(go(_))
+    c.events.toList.flatMap(go(_)).mkString("\n")
   }
 
   private def load(name: String, program: p.Program): ct.Compilation = {
@@ -69,14 +70,14 @@ class EscapeRunSuite extends munit.FunSuite {
     c
   }
 
-  private def direct(bytes: Int): ByteBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
+  private def direct(): ByteBuffer = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder)
 
-  private def call(module: String, fn: String, out: ByteBuffer, n: Int): Unit = {
+  private def call(module: String, fn: String, out: ByteBuffer): Unit = {
     val data = ByteBuffer
       .allocate(12)
       .order(ByteOrder.nativeOrder)
       .putLong(Platforms.pointerOfDirectBuffer(out))
-      .putInt(n)
+      .putInt(16)
       .array
     rt.Context.current().callHost(Array.empty, module, fn, Array(rt.Type.PTR.value, rt.Type.INT.value), data)
   }
@@ -145,18 +146,18 @@ class EscapeRunSuite extends munit.FunSuite {
   test("an unwritten element of a heap array reads zero even on recycled memory") {
     load("dirty@host", dirty)
     load("readUnwritten@host", readUnwritten)
-    val out = direct(4)
-    call("dirty@host", "dirty", out, 16)
+    val out = direct()
+    call("dirty@host", "dirty", out)
     out.putInt(0, Dirt)
-    call("readUnwritten@host", "readUnwritten", out, 16)
+    call("readUnwritten@host", "readUnwritten", out)
     assertEquals(out.getInt(0), 0)
   }
 
   test("a constant-size array with constant indices is replaced and its unwritten cell reads zero") {
     val compiled = load("readCell@host", readCell)
-    val out      = direct(4)
-    call("dirty@host", "dirty", out, 16)
-    call("readCell@host", "readCell", out, 16)
+    val out      = direct()
+    call("dirty@host", "dirty", out)
+    call("readCell@host", "readCell", out)
     assertEquals(out.getInt(0), 1)
     assert(!assembly(compiled).contains("malloc"), assembly(compiled))
   }

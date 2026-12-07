@@ -24,7 +24,10 @@ object RenderedLog {
   def apply(name: String): RenderedLog = RenderedLog(name, mutable.ArrayBuffer.empty)
 }
 
-case class RenderedLog(name: String, lines: mutable.ArrayBuffer[(String, Vector[String]) | RenderedLog]) extends Log {
+case class RenderedLog(name: String, private val lines: mutable.ArrayBuffer[(String, Vector[String]) | RenderedLog])
+    extends Log {
+
+  def size: Int = lines.size
 
   infix def subLog(name: String): RenderedLog = {
     val sub = RenderedLog(name); lines += sub; sub
@@ -34,9 +37,9 @@ case class RenderedLog(name: String, lines: mutable.ArrayBuffer[(String, Vector[
 
 //  def info(message: String, details: String*): Result[Log] = info_(message, details*).success
 
-  def render(nesting: Int = 0): Vector[String] =
+  def render(nesting: Int = 0): Vector[String] = {
+    val colour = RenderedLog.Colours(nesting % RenderedLog.Colours.size)
     Try {
-      val colour = RenderedLog.Colours(nesting % RenderedLog.Colours.size)
       val attr   = colour ++ fansi.Reversed.On ++ fansi.Bold.On
       val indent = colour("┃ ")
 
@@ -56,4 +59,5 @@ case class RenderedLog(name: String, lines: mutable.ArrayBuffer[(String, Vector[
     }.recover { case e: Exception =>
       Vector(s"Cannot render:$e")
     }.get
+  }
 }

@@ -1,10 +1,9 @@
 package polyregion.intrinsic
 
-import scala.collection.mutable
-
 import polyregion.ast.PolyAST as p
 import polyregion.ast.signature
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object IntrinsicTable {
 
   enum Lowering {
@@ -69,14 +68,6 @@ object IntrinsicTable {
   private val DegreesToRadians = 0.017453292519943295
   private val RadiansToDegrees = 57.29577951308232
 
-  private def sign(b: Emit, x: p.Term, out: p.Type): p.Term.Select = {
-    val zero   = b.const(x.tpe, 0)
-    val result = b.variable(p.Expr.Alias(b.const(out, 0)))
-    b.when(b.gt(x, zero))(b.set(result, p.Expr.Alias(b.const(out, 1))))
-    b.when(b.lt(x, zero))(b.set(result, p.Expr.Alias(b.const(out, -1))))
-    result
-  }
-
   private def compare(b: Emit, x: p.Term, y: p.Term): p.Term.Select = {
     val result = b.variable(p.Expr.Alias(b.const(I, 0)))
     b.when(b.lt(x, y))(b.set(result, p.Expr.Alias(b.const(I, -1))))
@@ -104,12 +95,6 @@ object IntrinsicTable {
 
   private def floorMod(b: Emit, x: p.Term, y: p.Term): p.Term.Select = divide(b, x, y, remainder = true)
   private def floorDiv(b: Emit, x: p.Term, y: p.Term): p.Term.Select = divide(b, x, y, remainder = false)
-
-  private def abs(b: Emit, x: p.Term): p.Term.Select = {
-    val result = b.variable(p.Expr.Alias(x))
-    b.when(b.lt(x, b.const(x.tpe, 0)))(b.set(result, p.Expr.Alias(b.wrapNeg(x))))
-    result
-  }
 
   private def round(b: Emit, x: p.Term, to: p.Type): p.Term.Select = {
     val fp      = x.tpe
@@ -194,40 +179,34 @@ object IntrinsicTable {
 
   private def overflowMessage(t: p.Type): String = if (t == J) LongOverflow else IntOverflow
 
-  private def overflowIf(b: Emit, message: String, cond: p.Term): Unit = b.when(cond)(b.raise(message))
-
   private def minValue(t: p.Type): Long = if (t == J) Long.MinValue else Int.MinValue.toLong
 
   private def addExact(b: Emit, x: p.Term, y: p.Term): p.Term = {
     val r = b.wrapAdd(x, y)
-    overflowIf(b, overflowMessage(x.tpe), b.lt(b.and(b.xor(x, r), b.xor(y, r)), b.const(x.tpe, 0)))
+    b.overflowIf(overflowMessage(x.tpe), b.lt(b.and(b.xor(x, r), b.xor(y, r)), b.const(x.tpe, 0)))
     r
   }
 
   private def subtractExact(b: Emit, x: p.Term, y: p.Term): p.Term = {
     val r = b.wrapSub(x, y)
-    overflowIf(b, overflowMessage(x.tpe), b.lt(b.and(b.xor(x, y), b.xor(x, r)), b.const(x.tpe, 0)))
+    b.overflowIf(overflowMessage(x.tpe), b.lt(b.and(b.xor(x, y), b.xor(x, r)), b.const(x.tpe, 0)))
     r
   }
 
   private def stepExact(b: Emit, x: p.Term, limit: Long, delta: Long): p.Term = {
-    overflowIf(b, overflowMessage(x.tpe), b.eq(x, b.const(x.tpe, limit)))
+    b.overflowIf(overflowMessage(x.tpe), b.eq(x, b.const(x.tpe, limit)))
     b.wrapAdd(x, b.const(x.tpe, delta))
   }
 
   private def negateExact(b: Emit, x: p.Term): p.Term = {
-    overflowIf(b, overflowMessage(x.tpe), b.eq(x, b.const(x.tpe, minValue(x.tpe))))
+    b.overflowIf(overflowMessage(x.tpe), b.eq(x, b.const(x.tpe, minValue(x.tpe))))
     b.wrapNeg(x)
   }
 
   private def absExact(b: Emit, x: p.Term): p.Term.Select = {
     val name = if (x.tpe == J) "Long" else "Integer"
-    overflowIf(
-      b,
-      s"Overflow to represent absolute value of $name.MIN_VALUE",
-      b.eq(x, b.const(x.tpe, minValue(x.tpe)))
-    )
-    abs(b, x)
+    b.overflowIf(s"Overflow to represent absolute value of $name.MIN_VALUE", b.eq(x, b.const(x.tpe, minValue(x.tpe))))
+    b.abs(x)
   }
 
   private def multiplyHigh(b: Emit, x: p.Term, y: p.Term): p.Term = {
@@ -247,18 +226,18 @@ object IntrinsicTable {
     if (x.tpe == I) {
       val wide = b.mul(b.cast(x, J), b.cast(y, J))
       val r    = b.cast(wide, I)
-      overflowIf(b, IntOverflow, b.neq(b.cast(r, J), wide))
+      b.overflowIf(IntOverflow, b.neq(b.cast(r, J), wide))
       r
     } else {
       val hi = multiplyHigh(b, x, y)
       val lo = b.wrapMul(x, y)
-      overflowIf(b, LongOverflow, b.neq(hi, b.shr(lo, b.const(J, 63))))
+      b.overflowIf(LongOverflow, b.neq(hi, b.shr(lo, b.const(J, 63))))
       lo
     }
 
   private def toIntExact(b: Emit, x: p.Term): p.Term = {
     val r = b.cast(x, I)
-    overflowIf(b, IntOverflow, b.neq(b.cast(r, J), x))
+    b.overflowIf(IntOverflow, b.neq(b.cast(r, J), x))
     r
   }
 
@@ -388,7 +367,7 @@ object IntrinsicTable {
     }
     val numeric = List(I, J, F, D).flatMap { t =>
       val l = tpeLetter(t)
-      (if (t == I || t == J) List(body(s"$owner.abs($l)$l")((b, _) => p.Expr.Alias(abs(b, b.params.head))))
+      (if (t == I || t == J) List(body(s"$owner.abs($l)$l")((b, _) => p.Expr.Alias(b.abs(b.params.head))))
        else
          List(
            op(s"$owner.abs($l)$l")((as, rtn) => math(p.Math.Abs(as.head, rtn)))
@@ -467,7 +446,7 @@ object IntrinsicTable {
     val l = tpeLetter(t)
     List(
       body(s"$owner.bitCount($l)I")((b, _) => p.Expr.Alias(b.cast(b.popCount(b.params.head), I))),
-      body(s"$owner.signum($l)I")((b, _) => p.Expr.Alias(sign(b, b.params.head, I))),
+      body(s"$owner.signum($l)I")((b, _) => p.Expr.Alias(b.sign(b.params.head, I))),
       body(s"$owner.numberOfLeadingZeros($l)I")((b, _) => p.Expr.Alias(leadingZeros(b, b.params.head))),
       body(s"$owner.numberOfTrailingZeros($l)I")((b, _) => p.Expr.Alias(trailingZeros(b, b.params.head))),
       body(s"$owner.lowestOneBit($l)$l")((b, _) => p.Expr.Alias(b.and(b.params.head, b.wrapNeg(b.params.head)))),
@@ -521,8 +500,14 @@ object IntrinsicTable {
       if (group.distinct.size != 1)
         throw IllegalStateException(s"Intrinsic helpers share the signature ${signature.repr} but differ in body")
     }
-    val seen = mutable.Set.empty[p.Signature]
-    fns.filter(fn => !helperNames.contains(fn.name) || seen.add(fn.signature))
+    fns
+      .foldLeft(List.empty[p.Function] -> Set.empty[p.Signature]) { case ((kept, seen), fn) =>
+        if (!helperNames.contains(fn.name)) (fn :: kept, seen)
+        else if (seen(fn.signature)) (kept, seen)
+        else (fn :: kept, seen + fn.signature)
+      }
+      ._1
+      .reverse
   }
 
   def function(key: Key): Option[p.Function] = for {

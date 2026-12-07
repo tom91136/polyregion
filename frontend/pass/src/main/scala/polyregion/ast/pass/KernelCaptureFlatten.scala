@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // makes global pointer fields embedded in an offload capture explicit kernel arguments, rewriting both the
@@ -23,10 +23,10 @@ object KernelCaptureFlatten extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private final case class Leaf(path: List[p.PathStep], tpe: p.Type.Ptr)
-  private final case class Binding(leaf: Leaf, arg: p.Arg)
-  private final case class Repair(path: List[p.PathStep], tpe: p.Type.Struct, local: p.Named)
-  private final case class Plan(capture: p.Named, bindings: List[Binding], repairs: List[Repair])
+  private case class Leaf(path: List[p.PathStep], tpe: p.Type.Ptr)
+  private case class Binding(leaf: Leaf, arg: p.Arg)
+  private case class Repair(path: List[p.PathStep], tpe: p.Type.Struct, local: p.Named)
+  private case class Plan(capture: p.Named, bindings: List[Binding], repairs: List[Repair])
 
   private def fail(kernel: p.Function, message: String): Nothing =
     throw RuntimeException(s"KernelCaptureFlatten: kernel ${kernel.name.repr}: $message")
@@ -137,8 +137,8 @@ object KernelCaptureFlatten extends ProgramPass {
             typesMatch(parameter.named.tpe, argument.tpe)
           }
         }
-        val exact   = matching(launchTypeMatches)
-        val matches = if exact.nonEmpty then exact else matching(launchTypeCompatible)
+        val exact   = matching(launchTypeMatches(_, _))
+        val matches = if (exact.nonEmpty) exact else matching(launchTypeCompatible(_, _))
         matches match {
           case kernel :: Nil => Some(kernel)
           case Nil if candidates.exists(_.affinity == p.Function.Affinity.Offload) =>
@@ -184,7 +184,7 @@ object KernelCaptureFlatten extends ProgramPass {
           escaped
             .find(_.steps.isEmpty)
             .foreach { _ =>
-              if (!capture.tpe.isInstanceOf[p.Type.Struct])
+              if (!capture.tpe.isStruct)
                 fail(
                   kernel,
                   "the entire capture pointer escapes before a pointer leaf; capture identity is unsupported"
@@ -197,7 +197,7 @@ object KernelCaptureFlatten extends ProgramPass {
             }
             .reverse
           minimalEscapes.foreach { select =>
-            if (!select.tpe.isInstanceOf[p.Type.Struct])
+            if (!select.tpe.isStruct)
               fail(
                 kernel,
                 s"pointer-bearing capture subobject ${pathRepr(select.steps)} has non-struct type ${select.tpe.repr}"
@@ -213,12 +213,12 @@ object KernelCaptureFlatten extends ProgramPass {
             .flatMap(_.collectWhere[p.Expr] {
               case p.Expr.RefTo(p.Term.Select(root, steps, _), None, _, _, _) if root == capture => steps
             })
-            .foreach(rejectSlot("address-taking"))
+            .foreach(rejectSlot("address-taking")(_))
           kernel.body
             .flatMap(_.collectWhere[p.Stmt] {
               case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if root == capture => steps
             })
-            .foreach(rejectSlot("mutation"))
+            .foreach(rejectSlot("mutation")(_))
           val used = leaves.filter(leaf =>
             captureSelects.exists(select => select.steps.startsWith(leaf.path)) ||
               minimalEscapes.exists(select => leaf.path.startsWith(select.steps))
@@ -227,7 +227,10 @@ object KernelCaptureFlatten extends ProgramPass {
             Binding(leaf, p.Arg(p.Named(s"#capture_ptr_$index", leaf.tpe)))
           }
           val repairs = minimalEscapes.zipWithIndex.map { case (select, index) =>
-            val tpe = select.tpe.asInstanceOf[p.Type.Struct]
+            val tpe = select.tpe match {
+              case struct: p.Type.Struct => struct
+              case other                 => throw IllegalStateException(s"capture escape ${other.repr} is not a struct")
+            }
             Repair(select.steps, tpe, p.Named(s"#capture_copy_$index", tpe))
           }
           Option.when(bindings.nonEmpty)(Plan(capture, bindings, repairs))
@@ -246,7 +249,7 @@ object KernelCaptureFlatten extends ProgramPass {
           throw RuntimeException(s"KernelCaptureFlatten: called kernel ${name.repr} has multiple function bodies")
       }
     }
-    val launchTargets = launches.flatMap(launchTarget)
+    val launchTargets = launches.flatMap(launchTarget(_))
     val plans: Map[p.FunctionDecl, Plan] =
       (directlyCalled ++ launchTargets).flatMap(kernel => buildPlan(kernel).map(kernel.decl -> _)).toMap
     val directPlans: Map[p.Sym, (p.Function, Plan)] =
@@ -266,8 +269,8 @@ object KernelCaptureFlatten extends ProgramPass {
         case _ => term
       }
       val rewritten = kernel.body
-        .modifyAll[p.Term](rewriteTerm)
-        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewriteTerm))
+        .modifyAll[p.Term](rewriteTerm(_))
+        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewriteTerm(_))(_))
       val stale = rewritten.flatMap(_.collectWhere[p.Term] {
         case select @ p.Term.Select(root, steps, _)
             if root == plan.capture &&
@@ -321,7 +324,7 @@ object KernelCaptureFlatten extends ProgramPass {
     }
 
     def rewriteCalls(owner: p.Function): p.Function = owner.modifyAll[p.Expr] {
-      case call: p.Expr.Invoke if call.calleeSym.exists(directPlans.contains) =>
+      case call: p.Expr.Invoke if call.calleeSym.exists(directPlans.contains(_)) =>
         val (kernel, plan) = directPlans(call.calleeSym.get)
         val params         = call.receiver.toList ::: call.args
         val parameters     = kernel.decl.invokeParams
@@ -345,7 +348,7 @@ object KernelCaptureFlatten extends ProgramPass {
     )
     if (plans.nonEmpty)
       log.info(
-        s"flattened ${plans.valuesIterator.map(_.bindings.size).sum} capture pointer field(s) across ${plans.size} kernel(s)"
+        s"flattened ${plans.values.view.map(_.bindings.size).sum} capture pointer field(s) across ${plans.size} kernel(s)"
       )
     program.copy(entry = entry, functions = functions)
   }

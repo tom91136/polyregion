@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -9,11 +9,11 @@ class SubgroupLowerSuite extends munit.FunSuite {
   private val u32 = p.Type.IntU32
   private val f32 = p.Type.Float32
 
-  private def run(program: p.Program, width: Int, maxGroupSize: Int): p.Program =
-    SubgroupLower(width, maxGroupSize)(program, NoopLog)
+  private def run(program: p.Program, width: Int): p.Program =
+    SubgroupLower(width, maxGroupSize = 256)(program, NoopLog)
 
   private def specs(program: p.Program): List[p.Spec] =
-    (program.entry.toList ::: program.functions).flatMap(_.collectAll[p.Expr]).collect { case p.Expr.SpecOp(op) => op }
+    (program.entry.toList ::: program.functions).flatMap(_.collectWhere[p.Expr] { case p.Expr.SpecOp(op) => op })
 
   private def localArrays(program: p.Program): List[p.Named] =
     program.entry.collectAll[p.Stmt].collect {
@@ -27,7 +27,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
     )
 
     List(8, 16).foreach { width =>
-      val out = run(program(entry(body = body)), width, 256)
+      val out = run(program(entry(body = body)), width)
       assert(!specs(out).contains(p.Spec.GpuSubgroupSize))
       assert(!specs(out).contains(p.Spec.GpuLaneIdx))
       assert(out.entry.collectAll[p.Term].contains(p.Term.IntU32Const(width)))
@@ -45,11 +45,10 @@ class SubgroupLowerSuite extends munit.FunSuite {
     )
     val out = run(
       program(entry(body = List(p.Stmt.Var(named("result", f32), Some(shuffle), isMutable = true)))),
-      width = 8,
-      maxGroupSize = 256
+      width = 8
     )
 
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuShuffleDown]))
+    assertEquals(specs(out).collect { case p.Spec.GpuShuffleDown(value = shuffled) => shuffled }, Nil)
     val localArray = p.Type.Arr(f32, 256, p.Type.Space.Local)
     assert(out.entry.collectAll[p.Stmt].exists {
       case p.Stmt.Var(name, None, _) => name.tpe == localArray
@@ -60,7 +59,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
   test("is available as a configured pipeline step") {
     val built = PassPipelineParser
       .parseStep("SubgroupLower(width=8,maxGroupSize=256,lowerSubgroups=false,lowerGroups=true)")
-      .flatMap(PassRegistry.build)
+      .flatMap(PassRegistry.build(_))
     assert(built.isRight, built.toString)
   }
 
@@ -72,11 +71,11 @@ class SubgroupLowerSuite extends munit.FunSuite {
   }
 
   test("can lower work-group operations without replacing native subgroup operations") {
-    val value = named("value", p.Type.IntS32)
+    val value = named("value")
     val body = List(
       p.Stmt.Var(named("lane", u32), Some(p.Expr.SpecOp(p.Spec.GpuLaneIdx))),
       p.Stmt.Var(
-        named("reduce", p.Type.IntS32),
+        named("reduce"),
         Some(p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, selectT(value), p.Type.IntS32)))
       )
     )
@@ -86,13 +85,13 @@ class SubgroupLowerSuite extends munit.FunSuite {
     )
 
     assert(specs(out).contains(p.Spec.GpuLaneIdx))
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced }, Nil)
     assertEquals(localArrays(out).size, 1)
   }
 
   test("leaves natively handled work-group collectives and lowers the rest") {
     def collective(name: String, spec: p.Spec, tpe: p.Type) = p.Stmt.Var(named(name, tpe), Some(p.Expr.SpecOp(spec)))
-    val value                                               = named("value", p.Type.IntS32)
+    val value                                               = named("value")
     val body = List(
       collective("sum", p.Spec.GpuGroupReduce(p.AtomicOp.Add, selectT(value), p.Type.IntS32), p.Type.IntS32),
       collective("mask", p.Spec.GpuGroupReduce(p.AtomicOp.Xor, selectT(value), p.Type.IntS32), p.Type.IntS32),
@@ -123,7 +122,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
   test("nativeGroups is a configured pipeline argument") {
     val built = PassPipelineParser
       .parseStep("SubgroupLower(lowerSubgroups=false,lowerGroups=true,nativeGroups=reduce.Add.I32|reduce.Or.Bool1)")
-      .flatMap(PassRegistry.build)
+      .flatMap(PassRegistry.build(_))
     assert(built.isRight, built.toString)
   }
 
@@ -162,8 +161,8 @@ class SubgroupLowerSuite extends munit.FunSuite {
     })
     val conversions = out.entry
       .collectAll[p.Stmt]
-      .collect { case p.Stmt.Var(name, Some(value), _) =>
-        name.symbol -> value
+      .collect { case p.Stmt.Var(name, Some(init), _) =>
+        name.symbol -> init
       }
       .toMap
     assert(conversions.exists {
@@ -179,10 +178,10 @@ class SubgroupLowerSuite extends munit.FunSuite {
   }
 
   test("fences a materialised reduction result before reusing its scratch") {
-    val value = named("value", p.Type.IntS32)
+    val value = named("value")
     val reduce = (name: String) =>
       p.Stmt.Var(
-        named(name, p.Type.IntS32),
+        named(name),
         Some(p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, selectT(value), p.Type.IntS32)))
       )
     val out = SubgroupLower(width = 8, maxGroupSize = 32, lowerGroups = true)(
@@ -205,10 +204,10 @@ class SubgroupLowerSuite extends munit.FunSuite {
   }
 
   test("fences materialised scan results before reusing their scratch") {
-    val value = named("value", p.Type.IntS32)
+    val value = named("value")
     val scan = (name: String) =>
       p.Stmt.Var(
-        named(name, p.Type.IntS32),
+        named(name),
         Some(p.Expr.SpecOp(p.Spec.GpuGroupExclusiveScan(p.AtomicOp.Add, selectT(value), p.Type.IntS32)))
       )
     val out = SubgroupLower(width = 8, maxGroupSize = 32, lowerGroups = true)(
@@ -246,7 +245,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       p.Stmt.Var(named("barrier", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuSubgroupBarrier(mask)))),
       p.Stmt.Var(named("fence", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuFenceLocal)))
     )
-    val remaining = specs(run(program(entry(body = body)), width = 8, maxGroupSize = 256))
+    val remaining = specs(run(program(entry(body = body)), width = 8))
 
     assert(!remaining.exists {
       case p.Spec.GpuShuffleDown(_, _, _, _, _) | p.Spec.GpuShuffleUp(_, _, _, _, _) |
@@ -254,7 +253,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
         true
       case _ => false
     })
-    assert(!remaining.exists(_.isInstanceOf[p.Spec.GpuSubgroupBarrier]))
+    assertEquals(remaining.collect { case p.Spec.GpuSubgroupBarrier(scope) => scope }, Nil)
     assert(remaining.contains(p.Spec.GpuBarrierLocal))
     assert(remaining.contains(p.Spec.GpuFenceLocal))
   }
@@ -278,7 +277,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       p.Stmt.Var(named("first", pairTpe), Some(shuffle(1))),
       p.Stmt.Var(named("second", pairTpe), Some(shuffle(2)))
     )
-    val arrays = localArrays(run(program(entry(body = body), defs = List(pairDef)), 8, 256))
+    val arrays = localArrays(run(program(entry(body = body), defs = List(pairDef)), 8))
 
     assertEquals(arrays.size, 2)
     val localArray = p.Type.Arr(f32, 256, p.Type.Space.Local)
@@ -291,7 +290,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       Some(p.Expr.SpecOp(p.Spec.GpuSubgroupBarrier(p.Term.IntU32Const(0xffff))))
     )
     val error = intercept[IllegalArgumentException](
-      run(program(entry(body = List(barrier))), width = 8, maxGroupSize = 256)
+      run(program(entry(body = List(barrier))), width = 8)
     )
     assert(error.getMessage.contains("Masked subgroup barriers"))
   }
@@ -312,8 +311,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
     )
     val out = run(
       program(entry(body = List(p.Stmt.Var(named("result", pairTpe), Some(shuffle)))), defs = List(pairDef)),
-      width = 8,
-      maxGroupSize = 256
+      width = 8
     )
 
     assert(out.entry.collectAll[p.Expr].exists {
@@ -336,7 +334,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       List(p.Stmt.Var(named("result", f32), Some(shuffle), isMutable = true))
     )
     val error = intercept[IllegalArgumentException](
-      run(program(entry(body = List(loop))), width = 8, maxGroupSize = 256)
+      run(program(entry(body = List(loop))), width = 8)
     )
     assert(error.getMessage.contains("whole-workgroup-uniform participation"), error.getMessage)
   }
@@ -370,7 +368,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       Nil
     )
 
-    val out = run(program(entry(body = List(divergent))), width = 1, maxGroupSize = 256)
+    val out = run(program(entry(body = List(divergent))), width = 1)
 
     assert(localArrays(out).isEmpty)
     assert(!specs(out).exists {
@@ -400,8 +398,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
           )
         )
       ),
-      width = 1,
-      maxGroupSize = 256
+      width = 1
     )
 
     assert(out.entry.collectAll[p.Expr].exists {
@@ -443,14 +440,14 @@ class SubgroupLowerSuite extends munit.FunSuite {
       Nil
     )
     val error = intercept[IllegalArgumentException](
-      run(program(entry(body = List(conditional)), List(helper)), width = 8, maxGroupSize = 256)
+      run(program(entry(body = List(conditional)), List(helper)), width = 8)
     )
     assert(error.getMessage.contains("conditional control flow"), error.getMessage)
   }
 
   test("accepts work-group collectives under loop control flow") {
     val reduce = p.Stmt.Var(
-      named("result", p.Type.IntS32),
+      named("result"),
       Some(p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, p.Term.IntS32Const(1), p.Type.IntS32)))
     )
     val loop = p.Stmt.While(p.Term.Bool1Const(true), List(reduce))
@@ -459,7 +456,11 @@ class SubgroupLowerSuite extends munit.FunSuite {
         program(entry(body = List(loop))),
         NoopLog
       )
-      assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]), s"lowerSubgroups=$lowerSubgroups")
+      assertEquals(
+        specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced },
+        Nil,
+        s"lowerSubgroups=$lowerSubgroups"
+      )
     }
   }
 
@@ -467,14 +468,14 @@ class SubgroupLowerSuite extends munit.FunSuite {
     val reduce = p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, p.Term.IntS32Const(1), p.Type.IntS32))
     val conditional = p.Stmt.Cond(
       p.Term.Bool1Const(true),
-      List(p.Stmt.Var(named("result", p.Type.IntS32), Some(reduce))),
+      List(p.Stmt.Var(named("result"), Some(reduce))),
       Nil
     )
     val out = SubgroupLower(width = 8, maxGroupSize = 256, lowerSubgroups = false, lowerGroups = true)(
       program(entry(body = List(conditional))),
       NoopLog
     )
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced }, Nil)
   }
 
   test("accepts conditional calls whose closure runs a work-group collective in group-only mode") {
@@ -490,21 +491,21 @@ class SubgroupLowerSuite extends munit.FunSuite {
     val call = p.Expr.Invoke(p.Type.FnRef(helper.decl.name), Nil, None, Nil, p.Type.IntS32)
     val conditional = p.Stmt.Cond(
       p.Term.Bool1Const(true),
-      List(p.Stmt.Var(named("result", p.Type.IntS32), Some(call))),
+      List(p.Stmt.Var(named("result"), Some(call))),
       Nil
     )
     val out = SubgroupLower(width = 8, maxGroupSize = 256, lowerSubgroups = false, lowerGroups = true)(
       program(entry(body = List(conditional)), List(helper)),
       NoopLog
     )
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced }, Nil)
   }
 
   test("accepts conditional exits before a work-group collective in group-only mode") {
     val body = List(
       p.Stmt.Cond(p.Term.Bool1Const(true), List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))), Nil),
       p.Stmt.Var(
-        named("result", p.Type.IntS32),
+        named("result"),
         Some(p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, p.Term.IntS32Const(1), p.Type.IntS32)))
       )
     )
@@ -512,7 +513,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       program(entry(body = body)),
       NoopLog
     )
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced }, Nil)
   }
 
   test("allows a barrier-free loop break before a later work-group collective") {
@@ -521,7 +522,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       List(p.Stmt.Cond(p.Term.Bool1Const(true), List(p.Stmt.Break), Nil))
     )
     val reduce = p.Stmt.Var(
-      named("result", p.Type.IntS32),
+      named("result"),
       Some(p.Expr.SpecOp(p.Spec.GpuGroupReduce(p.AtomicOp.Add, p.Term.IntS32Const(1), p.Type.IntS32)))
     )
     val out = SubgroupLower(width = 1, maxGroupSize = 256, lowerGroups = true)(
@@ -530,7 +531,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
     )
 
     assert(out.entry.collectAll[p.Stmt].contains(p.Stmt.Break))
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGroupReduce]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGroupReduce(reduced, _, _) => reduced }, Nil)
   }
 
   test("rejects conditional exits before a synchronising subgroup operation") {
@@ -547,7 +548,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
         )
       )
     )
-    val error = intercept[IllegalArgumentException](run(program(entry(body = body)), width = 8, maxGroupSize = 256))
+    val error = intercept[IllegalArgumentException](run(program(entry(body = body)), width = 8))
     assert(error.getMessage.contains("early exit"), error.getMessage)
   }
 
@@ -559,7 +560,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       p.Stmt.Var(named("all", p.Type.Bool1), Some(p.Expr.SpecOp(p.Spec.GpuVoteAll(mask, selectT(predicate))))),
       p.Stmt.Var(named("ballot", u32), Some(p.Expr.SpecOp(p.Spec.GpuBallot(mask, selectT(predicate)))))
     )
-    val out   = run(program(entry(body = body)), width = 8, maxGroupSize = 256)
+    val out   = run(program(entry(body = body)), width = 8)
     val types = localArrays(out).map(_.tpe).toSet
 
     assertEquals(localArrays(out).size, 1)
@@ -568,7 +569,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       case p.Spec.GpuVoteAny(_, _) | p.Spec.GpuVoteAll(_, _) | p.Spec.GpuBallot(_, _) => true
       case _                                                                          => false
     })
-    assertEquals(out.entry.collectAll[p.Stmt].count(_.isInstanceOf[p.Stmt.ForRange]), 3)
+    assertEquals(out.entry.collectAll[p.Stmt].collect { case p.Stmt.ForRange(induction = index) => index }.size, 3)
   }
 
   test("preserves shuffle clamps and masks while guarding partial ballots") {
@@ -587,7 +588,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       ),
       p.Stmt.Var(named("ballot", u32), Some(p.Expr.SpecOp(p.Spec.GpuBallot(selectT(mask), selectT(predicate)))))
     )
-    val out        = run(program(entry(body = body)), width = 8, maxGroupSize = 256)
+    val out        = run(program(entry(body = body)), width = 8)
     val intrinsics = out.entry.collectAll[p.Expr].collect { case p.Expr.IntrOp(op) => op }
 
     assert(intrinsics.exists {
@@ -602,7 +603,7 @@ class SubgroupLowerSuite extends munit.FunSuite {
       specs(out).collect { case p.Spec.GpuLocalSize(p.Term.IntU32Const(dimension)) => dimension }.toSet,
       Set(0, 1, 2)
     )
-    assert(!specs(out).exists(_.isInstanceOf[p.Spec.GpuGlobalSize]))
+    assertEquals(specs(out).collect { case p.Spec.GpuGlobalSize(dim) => dim }, Nil)
     assert(out.entry.collectAll[p.Stmt].exists {
       case p.Stmt.Cond(_, List(p.Stmt.Mut(_, p.Expr.Index(_, _, p.Type.IntU32))), Nil) => true
       case _                                                                           => false
@@ -639,6 +640,6 @@ class SubgroupLowerSuite extends munit.FunSuite {
       )
     )
 
-    assertEquals(run(input, width = 8, maxGroupSize = 256), run(input, width = 8, maxGroupSize = 256))
+    assertEquals(run(input, width = 8), run(input, width = 8))
   }
 }

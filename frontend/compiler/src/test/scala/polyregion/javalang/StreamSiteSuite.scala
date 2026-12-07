@@ -53,13 +53,12 @@ class StreamSiteSuite extends munit.FunSuite {
       if (Files.isDirectory(root)) {
         Files
           .walk(root)
-          .iterator()
-          .asScala
           .toList
+          .asScala
           .filter(Files.isRegularFile(_))
           .foreach(file => place(root.relativize(file).toString, copy => Files.copy(file, copy)))
       } else {
-        val jar = new java.util.jar.JarFile(root.toFile)
+        val jar = java.util.jar.JarFile(root.toFile)
         try
           jar.entries().asScala.toList.filterNot(_.isDirectory).foreach { entry =>
             place(entry.getName, copy => Files.write(copy, jar.getInputStream(entry).readAllBytes()))

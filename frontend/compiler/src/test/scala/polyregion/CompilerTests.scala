@@ -8,7 +8,9 @@ import scala.quoted.*
 
 object CompilerTests {
 
+  @SuppressWarnings(Array("scalafix:GivenPlacement.orphan-given"))
   given ToExpr[Throwable] with {
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
     def apply(e: Throwable)(using q: Quotes): Expr[Throwable] = {
       val os = ByteArrayOutputStream()
       ObjectOutputStream(os).writeObject(e)
@@ -35,14 +37,15 @@ object CompilerTests {
     }
   }
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   inline def compilerAssert(inline f: Any): Unit = ${ compilerAssert('f) }
   private def compilerAssert(using q: Quotes)(expr: Expr[Any]): Expr[Unit] = {
     println("In!")
     val l = RenderedLog("")
 
     def failed(e: Throwable): Expr[Unit] = {
-      println(s"Log=${l.lines.size}")
-      println(l.render(0).mkString("\n"))
+      println(s"Log=${l.size}")
+      println(l.render().mkString("\n"))
       '{
         val exception: Throwable = ${ Expr(e) }
         exception.setStackTrace(
@@ -69,8 +72,8 @@ object CompilerTests {
     compiled.fold(
       failed(_),
       v => {
-        println(s"Log=${l.lines.size}")
-        println(l.render(0).mkString("\n"))
+        println(s"Log=${l.size}")
+        println(l.render().mkString("\n"))
         v
       }
     )

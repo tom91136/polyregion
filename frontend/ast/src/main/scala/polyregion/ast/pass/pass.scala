@@ -6,13 +6,7 @@ import scala.collection.mutable
 import scala.compiletime.{constValue, erasedValue, summonInline}
 import scala.deriving.Mirror
 
-final case class PassArgs(values: Map[String, String]) {
-  def expectKnown(keys: Set[String]): Either[String, Unit] = {
-    val unknown = values.keySet.diff(keys)
-    if (unknown.isEmpty) Right(()) else Left(s"unexpected argument(s): ${unknown.toVector.sorted.mkString(", ")}")
-  }
-}
-
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassArgs {
   def from(spec: p.Pass.Spec): Either[String, PassArgs] = {
     val duplicates = spec.args.groupBy(_.name).collect { case (k, xs) if xs.size > 1 => k }.toVector.sorted
@@ -21,10 +15,15 @@ object PassArgs {
   }
 }
 
-trait PassArgValue[A] {
-  def parse(key: String, value: String): Either[String, A]
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+case class PassArgs(values: Map[String, String]) {
+  def expectKnown(keys: Set[String]): Either[String, Unit] = {
+    val unknown = values.keySet.diff(keys)
+    if (unknown.isEmpty) Right(()) else Left(s"unexpected argument(s): ${unknown.toVector.sorted.mkString(", ")}")
+  }
 }
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassArgValue {
   given PassArgValue[String] = (_, value) => Right(value)
   given PassArgValue[Int]    = (key, value) => value.toIntOption.toRight(s"$key: expected Int")
@@ -38,10 +37,12 @@ object PassArgValue {
     }
 }
 
-trait PassArgCodec[A] {
-  def parse(args: PassArgs, default: A): Either[String, A]
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+trait PassArgValue[A] {
+  def parse(key: String, value: String): Either[String, A]
 }
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassArgCodec {
 
   inline def derived[A <: Product](using m: Mirror.ProductOf[A]): PassArgCodec[A] =
@@ -51,33 +52,36 @@ object PassArgCodec {
       m: Mirror.ProductOf[A],
       fieldNames: List[String],
       argValues: Array[PassArgValue[?]]
-  ): PassArgCodec[A] = new PassArgCodec[A] {
+  ): PassArgCodec[A] = ProductArgCodec(m, fieldNames, argValues)
+
+  private class ProductArgCodec[A](
+      m: Mirror.ProductOf[A],
+      fieldNames: List[String],
+      argValues: Array[PassArgValue[?]]
+  ) extends PassArgCodec[A] {
     private val fieldNamesArr = fieldNames.toArray
     private val fieldSet      = fieldNames.toSet
+    @SuppressWarnings(Array("bonsai:as-instance-of", "scalafix:BannedSyntax.product-traversal"))
     def parse(args: PassArgs, default: A): Either[String, A] =
       args.expectKnown(fieldSet).flatMap { _ =>
-        val defProd     = default.asInstanceOf[Product]
-        val n           = argValues.length
-        val arr         = new Array[Any](n)
-        var i           = 0
-        var err: String = null
-        while (i < n && err == null) {
-          val key = fieldNamesArr(i)
-          val head: Either[String, Any] = args.values.get(key) match {
-            case Some(value) => argValues(i).asInstanceOf[PassArgValue[Any]].parse(key, value)
-            case None        => Right(defProd.productElement(i))
+        val defProd = default.asInstanceOf[Product]
+        val arr     = Array.ofDim[Any](argValues.length)
+        argValues.indices
+          .foldLeft[Either[String, Unit]](Right(())) { (parsed, i) =>
+            parsed.flatMap { _ =>
+              val key = fieldNamesArr(i)
+              val head: Either[String, Any] = args.values.get(key) match {
+                case Some(value) => argValues(i).asInstanceOf[PassArgValue[Any]].parse(key, value)
+                case None        => Right(defProd.productElement(i))
+              }
+              head.map(arr(i) = _)
+            }
           }
-          head match {
-            case Right(v) => arr(i) = v
-            case Left(e)  => err = e
-          }
-          i += 1
-        }
-        if (err == null) Right(m.fromProduct(Tuple.fromArray(arr)))
-        else Left(err)
+          .map(_ => m.fromProduct(Tuple.fromArray(arr)))
       }
   }
 
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
   private inline def labels[T <: Tuple]: List[String] =
     inline erasedValue[T] match {
       case _: EmptyTuple => Nil
@@ -90,13 +94,19 @@ object PassArgCodec {
       case _: (h *: t) =>
         val head = summonInline[PassArgValue[h]]
         val tail = summonArgValues[t]
-        val out  = new Array[PassArgValue[?]](tail.length + 1)
+        val out  = Array.ofDim[PassArgValue[?]](tail.length + 1)
         out(0) = head
         Array.copy(tail, 0, out, 1, tail.length)
         out
     }
 }
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+trait PassArgCodec[A] {
+  def parse(args: PassArgs, default: A): Either[String, A]
+}
+
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassName {
   def derive(cls: Class[?]): String = {
     // getSimpleName returns "" for anonymous classes
@@ -112,42 +122,52 @@ object PassName {
       .stripSuffix("_")
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 trait ProgramPass extends ((p.Program, Log) => p.Program) {
   def name: String                                         = PassName.derive(getClass)
   def phase: p.Pass.Phase                                  = p.Pass.Phase.Initial
   def run(program: p.Program, ctx: PassContext): p.Program = apply(program, ctx.log)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 trait BoundaryPass[A] extends ((p.Program, Log) => (A, p.Program)) {
-  def name: String                                              = PassName.derive(getClass)
-  def phase: p.Pass.Phase                                       = p.Pass.Phase.Initial
+  def name: String        = PassName.derive(getClass)
+  def phase: p.Pass.Phase = p.Pass.Phase.Initial
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def run(program: p.Program, ctx: PassContext): (A, p.Program) = apply(program, ctx.log)
 }
 
-final case class PassContext(log: Log, runner: PassRunner) {
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+case class PassContext(log: Log, runner: PassRunner) {
   def run(pass: ProgramPass, program: p.Program): p.Program =
     runner.run(pass, program, this)
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def run[A](pass: BoundaryPass[A], program: p.Program): (A, p.Program) =
     runner.run(pass, program, this)
 }
 
-trait PassClock {
-  def epochMillis(): Long
-  def nanoTime(): Long
-}
-
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassClock {
-  val system: PassClock = new PassClock {
+  object system extends PassClock {
     def epochMillis(): Long = System.currentTimeMillis()
     def nanoTime(): Long    = System.nanoTime()
   }
 }
 
-final class PassRunner(clock: PassClock = PassClock.system) {
-  private val eventStack = mutable.ArrayBuffer.empty[mutable.ArrayBuffer[p.Compile.Event]]
-  private var carried    = Option.empty[(p.Program, Any)]
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+trait PassClock {
+  def epochMillis(): Long
+  def nanoTime(): Long
+}
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+class PassRunner(clock: PassClock = PassClock.system) {
+  private val eventStack = mutable.ArrayBuffer.empty[mutable.ArrayBuffer[p.Compile.Event]]
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private var carried = Option.empty[(p.Program, Any)]
+
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   def carry(program: p.Program, value: Any): Unit = carried = Some(program -> value)
 
   def claim(program: p.Program): Option[Any] = carried match {
@@ -162,6 +182,7 @@ final class PassRunner(clock: PassClock = PassClock.system) {
     }
   }
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def run[A](pass: BoundaryPass[A], program: p.Program, parent: PassContext): (A, p.Program) = {
     val log = parent.log.subLog(pass.name)
     timed(pass.name) {
@@ -213,12 +234,7 @@ final class PassRunner(clock: PassClock = PassClock.system) {
   }
 }
 
-final case class PassDef(
-    name: String,
-    phase: p.Pass.Phase,
-    build: PassArgs => Either[String, ProgramPass | BoundaryPass[?]]
-)
-
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassDef {
   private type AnyPass = ProgramPass | BoundaryPass[?]
 
@@ -238,6 +254,14 @@ object PassDef {
   }
 }
 
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+case class PassDef(
+    name: String,
+    phase: p.Pass.Phase,
+    build: PassArgs => Either[String, ProgramPass | BoundaryPass[?]]
+)
+
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
 object PassPipelineParser {
   def parseStep(step: String): Either[String, p.Pass.Spec] = step match {
     case "" => Left("empty step")
@@ -265,7 +289,7 @@ object PassPipelineParser {
   private def parseArg(arg: String): Either[String, p.Pass.Arg] = arg match {
     case s"$key=$value" =>
       val v = value.trim
-      v.find(ReservedArgChars.contains) match {
+      v.find(ReservedArgChars.contains(_)) match {
         case Some(c) => Left(s"reserved character '$c' in arg value '$v'")
         case None    => validateName(key.trim).map(k => p.Pass.Arg(k, v))
       }
@@ -276,7 +300,11 @@ object PassPipelineParser {
     if (name.matches("[A-Za-z_][A-Za-z0-9_]*")) Right(name) else Left(s"invalid identifier '$name'")
 }
 
-def printPass(pass: ProgramPass): ProgramPass = new ProgramPass {
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+def printPass(pass: ProgramPass): ProgramPass = PrintedPass(pass)
+
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private class PrintedPass(pass: ProgramPass) extends ProgramPass {
   override def name  = pass.name
   override def phase = pass.phase
   // XXX `apply` is the Function2 contract; the active path is `run` (called via PassContext) which

@@ -1,10 +1,5 @@
 package polyregion
 
-import polyregion.ast.*
-import polyregion.scalalang.{Compiler, Quoted}
-
-import scala.quoted.{Expr, Quotes}
-
 class CompilerSpec extends munit.FunSuite {
 
 //  test("empty") {

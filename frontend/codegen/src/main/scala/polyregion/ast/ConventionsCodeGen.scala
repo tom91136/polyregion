@@ -10,38 +10,44 @@ object ConventionsCodeGen {
   private enum Kind { case Const, Macro, Abi, HostAbi, Reflect }
   private case class Entry(name: String, value: String, kind: Kind)
 
-  def headerImpl(using Quotes): Expr[String] = Expr(render(extract))
+  private def headerImpl(using Quotes): Expr[String] = Expr(render(extract))
 
-  def hostAbiCmakeImpl(using Quotes): Expr[String] = Expr(renderCmake(extract))
+  private def hostAbiCmakeImpl(using Quotes): Expr[String] = Expr(renderCmake(extract))
 
   private def constStrings(using Quotes)(mod: quotes.reflect.Symbol): List[(String, String)] = {
     import quotes.reflect.*
-    mod.declarations.filter(_.isValDef).flatMap { f =>
-      f.tree match {
-        case v: ValDef =>
-          v.tpt.tpe match {
-            case ConstantType(StringConstant(s)) => Some(f.name -> s)
-            case _                               => None
-          }
-        case _ => None
+    mod.declarations.view
+      .filter(_.isValDef)
+      .flatMap { f =>
+        f.tree match {
+          case v: ValDef =>
+            v.tpt.tpe match {
+              case ConstantType(StringConstant(s)) => Some(f.name -> s)
+              case _                               => None
+            }
+          case _ => None
+        }
       }
-    }
+      .toList
   }
 
   private def constLiterals(using Quotes)(mod: quotes.reflect.Symbol): List[(String, String)] = {
     import quotes.reflect.*
-    mod.declarations.filter(_.isValDef).flatMap { f =>
-      f.tree match {
-        case v: ValDef =>
-          v.tpt.tpe match {
-            case ConstantType(StringConstant(s)) => Some(f.name -> s"\"$s\"")
-            case ConstantType(LongConstant(l))   => Some(f.name -> s"${l}LL")
-            case ConstantType(IntConstant(i))    => Some(f.name -> i.toString)
-            case _                               => None
-          }
-        case _ => None
+    mod.declarations.view
+      .filter(_.isValDef)
+      .flatMap { f =>
+        f.tree match {
+          case v: ValDef =>
+            v.tpt.tpe match {
+              case ConstantType(StringConstant(s)) => Some(f.name -> s"\"$s\"")
+              case ConstantType(LongConstant(l))   => Some(f.name -> s"${l}LL")
+              case ConstantType(IntConstant(i))    => Some(f.name -> i.toString)
+              case _                               => None
+            }
+          case _ => None
+        }
       }
-    }
+      .toList
   }
 
   private def extract(using Quotes): List[Entry] = {

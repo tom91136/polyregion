@@ -1,7 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
 import scala.compiletime.*
 import scala.reflect.ClassTag
 
@@ -14,10 +12,8 @@ class IntrinsicSuite extends BaseSuite {
   // For intrinsics where libm (host) and StrictMath (JDK reference) are both correctly rounded
   // but differ by up to `maxUlps` ULPs in the last place, e.g. `hypot`. Bit-exact comparison
   // is still the default elsewhere; only opt in on a per-case basis.
-  private inline def testExprUlps[A <: AnyVal](inline r: A, inline maxUlps: Int)(using
-      C: ClassTag[A]
-  ) = if (Toggles.IntrinsicSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=$r~${maxUlps}ulp")(
+  private inline def testExprUlps(inline r: Double, inline maxUlps: Int) = if (Toggles.IntrinsicSuite) {
+    test(s"${classOf[Double]}=${codeOf(r)}=$r~${maxUlps}ulp")(
       assertOffloadValueUlps(offload1(r), maxUlps)
     )
   }
@@ -39,21 +35,21 @@ class IntrinsicSuite extends BaseSuite {
     testExpr[Double](math.floor(a)) // D
     testExpr[Double](math.rint(a))  // D
 
-    testExpr[Double](math.sqrt(a))                   // D
-    testExpr[Double](math.cbrt(a))                   // D
-    testExpr[Double](math.exp(a))                    // D
-    testExpr[Double](math.expm1(a))                  // D
-    testExprUlps[Double](math.log(a), maxUlps = 1)   // D
-    testExpr[Double](math.log1p(a))                  // D
-    testExprUlps[Double](math.log10(a), maxUlps = 1) // D
+    testExpr[Double](math.sqrt(a))           // D
+    testExpr[Double](math.cbrt(a))           // D
+    testExpr[Double](math.exp(a))            // D
+    testExpr[Double](math.expm1(a))          // D
+    testExprUlps(math.log(a), maxUlps = 1)   // D
+    testExpr[Double](math.log1p(a))          // D
+    testExprUlps(math.log10(a), maxUlps = 1) // D
 
     testExpr[Double](math.atan2(a, b)) // D
     // JDK StrictMath.hypot (Kahan) vs platform libm's hypot are both correctly rounded but
     // can disagree on the last bit; allow a tiny ULP slack.
-    testExprUlps[Double](math.hypot(a, b), maxUlps = 2) // D
-    testExpr[Double](math.pow(a, b))                    // D
-    testExpr[Double](math.toDegrees(a))                 // D
-    testExpr[Double](math.toRadians(a))                 // D
+    testExprUlps(math.hypot(a, b), maxUlps = 2) // D
+    testExpr[Double](math.pow(a, b))            // D
+    testExpr[Double](math.toDegrees(a))         // D
+    testExpr[Double](math.toRadians(a))         // D
 
     // TODO parameterise these
 

@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *}
+import polyregion.ast.PolyAST as p
 import PassTest.*
 
 class CellEligibilitySuite extends munit.FunSuite {

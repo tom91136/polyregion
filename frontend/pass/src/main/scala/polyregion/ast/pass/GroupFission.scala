@@ -2,7 +2,7 @@ package polyregion.ast.pass
 
 import scala.collection.mutable
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // picks the host launch ABI of an offload entry and lowers work-group kernels to one call per group.
@@ -42,8 +42,6 @@ object GroupFission extends ProgramPass {
     ownStorage,
     params,
     renameRoots,
-    sel,
-    spec,
     u32
   }
 
@@ -55,9 +53,12 @@ object GroupFission extends ProgramPass {
     case Group extends Abi(2)
   }
 
+  private def spec(op: p.Spec): p.Expr = p.Expr.SpecOp(op)
+
   private val Exit     = p.Named("#gf_exit", p.Type.Bool1)
   private val Reserved = List(Lanes, GroupId, Base, Groups, Global, Lid, Exit)
 
+  @SuppressWarnings(Array("scalafix:BannedSyntax.product-traversal"))
   private def constructName(x: Any): String = x match {
     case product: Product => product.productPrefix
     case other            => other.toString
@@ -65,7 +66,7 @@ object GroupFission extends ProgramPass {
 
   private def checkInvariants(entry: p.Function): Unit = {
     def fail(construct: String): Nothing =
-      throw IllegalStateException(s"GroupFission: ${entry.name.repr}: ${construct} must be lowered before this pass")
+      throw IllegalStateException(s"GroupFission: ${entry.name.repr}: $construct must be lowered before this pass")
     entry.collectAll[p.Stmt].foreach {
       case s @ (_: p.Stmt.Try | _: p.Stmt.Raise | p.Stmt.Rethrow) => fail(s"Stmt.${constructName(s)}")
       case _                                                      => ()
@@ -98,7 +99,7 @@ object GroupFission extends ProgramPass {
       case _                 => false
     }
 
-  private[pass] def isLocalArray(tpe: p.Type): Boolean = tpe match {
+  private def isLocalArray(tpe: p.Type): Boolean = tpe match {
     case p.Type.Arr(_, _, p.Type.Space.Local) => true
     case _                                    => false
   }
@@ -130,19 +131,18 @@ object GroupFission extends ProgramPass {
   private def uniquify(entry: p.Function): List[p.Stmt] = {
     val taken = mutable.Set.from(entry.decl.flatParams.map(_.named.symbol))
     taken ++= Reserved.map(_.symbol)
-    var counter = 0L
+    val suffixes = Iterator.from(0)
 
     type Env = Map[p.Named, p.Named]
 
     def declare(n: p.Named, env: Env): (p.Named, Env) =
       if (taken.add(n.symbol)) (n, env - n)
       else {
-        var fresh = n.copy(symbol = s"${n.symbol}#gf_$counter")
-        counter += 1
-        while (!taken.add(fresh.symbol)) {
-          fresh = n.copy(symbol = s"${n.symbol}#gf_$counter")
-          counter += 1
-        }
+        val fresh = Iterator
+          .continually(n.copy(symbol = s"${n.symbol}#gf_${suffixes.next()}"))
+          .dropWhile(candidate => taken(candidate.symbol))
+          .next()
+        taken += fresh.symbol
         (fresh, env + (n -> fresh))
       }
 
@@ -165,16 +165,14 @@ object GroupFission extends ProgramPass {
           case other                                       => other
         }
 
-    def block(stmts: List[p.Stmt], env: Env): List[p.Stmt] = {
-      var scope   = env
-      val renamed = List.newBuilder[p.Stmt]
-      stmts.foreach { s =>
-        val (out, next) = stmt(s, scope)
-        scope = next
-        renamed += out
-      }
-      renamed.result()
-    }
+    def block(stmts: List[p.Stmt], env: Env): List[p.Stmt] =
+      stmts
+        .foldLeft((List.empty[p.Stmt], env)) { case ((done, scope), s) =>
+          val (out, next) = stmt(s, scope)
+          (out :: done, next)
+        }
+        ._1
+        .reverse
 
     def stmt(s: p.Stmt, env: Env): (p.Stmt, Env) = s match {
       case p.Stmt.Var(n, init, mut) =>
@@ -248,7 +246,10 @@ object GroupFission extends ProgramPass {
     val reads = mutable.LinkedHashMap.empty[(p.Named, List[p.PathStep]), p.Named]
     val out = body.modifyAll[p.Term] {
       case p.Term.Select(root, steps, tpe)
-          if roots(root.symbol) && steps.nonEmpty && steps.forall(_.isInstanceOf[p.PathStep.Field]) &&
+          if roots(root.symbol) && steps.nonEmpty && steps.forall {
+            case p.PathStep.Field(_) => true
+            case _                   => false
+          } &&
             GroupState.scalar(tpe) =>
         p.Term.Select(reads.getOrElseUpdate((root, steps), fresh("#gf_field", tpe)), Nil, tpe)
       case other => other
@@ -259,6 +260,7 @@ object GroupFission extends ProgramPass {
     (decls, out)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def laneBody(body: List[p.Stmt]): List[p.Stmt] = {
     var discards = 0L
     def onReturn(e: p.Expr): List[p.Stmt] = e match {
@@ -271,12 +273,12 @@ object GroupFission extends ProgramPass {
       case Some(p.Stmt.Return(e)) => (body.init, onReturn(e))
       case _                      => (body, Nil)
     }
-    if (!stmts.exists(ReturnUnwind.containsReturn)) stmts ::: last
+    if (!stmts.exists(ReturnUnwind.containsReturn(_))) stmts ::: last
     else {
       val exit = sel(Exit)
       val tail = if (last.isEmpty) Nil else List(p.Stmt.Cond(exit, Nil, last))
       p.Stmt.Var(Exit, Some(p.Expr.Alias(p.Term.Bool1Const(false))), isMutable = true) ::
-        ReturnUnwind(stmts, exit, onReturn, () => p.Named(s"#gf_pending_${discards}", p.Type.Bool1)) ::: tail
+        ReturnUnwind(stmts, exit, onReturn(_), () => p.Named(s"#gf_pending_$discards", p.Type.Bool1)) ::: tail
     }
   }
 
@@ -284,13 +286,13 @@ object GroupFission extends ProgramPass {
   private def privatise(entry: p.Function, body: List[p.Stmt], fresh: Fresh): Either[String, List[p.Stmt]] = {
     val written = body.flatMap(_.collectWhere[p.Stmt] {
       case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if ownStorage(root, steps) => root.symbol
-      case p.Stmt.Update(p.Term.Select(root, steps, tpe), _, _)
-          if !tpe.isInstanceOf[p.Type.Ptr] && !steps.contains(p.PathStep.Deref) =>
+      case p.Stmt.Update(p.Term.Select(root, steps, tpe), _, _) if !tpe.isPtr && !steps.contains(p.PathStep.Deref) =>
         root.symbol
     }) ::: body.flatMap(_.collectWhere[p.Expr] { case r: p.Expr.RefTo => addressOfOwn(r).map(_.symbol) }).flatten
     val writtenSet = written.toSet
     val copies     = params(entry).filter(n => writtenSet(n.symbol))
-    if (copies.exists(_.tpe.isInstanceOf[p.Type.Arr])) Left("a lane writes a by-value array parameter")
+    if (copies.exists(_.tpe.isArr))
+      Left("a lane writes a by-value array parameter")
     else if (copies.isEmpty) Right(body)
     else {
       val env  = copies.map(n => n.symbol -> fresh(s"${n.symbol}#gf_lane", n.tpe)).toMap
@@ -327,7 +329,7 @@ object GroupFission extends ProgramPass {
     }
   }
 
-  private[pass] def checkHoisted(entry: p.Function, driver: List[p.Stmt]): Unit =
+  private def checkHoisted(entry: p.Function, driver: List[p.Stmt]): Unit =
     driver
       .flatMap(_.collectAll[p.Stmt])
       .collectFirst { case v @ p.Stmt.Var(n, _, _) if isLocalArray(n.tpe) => v }
@@ -346,7 +348,7 @@ object GroupFission extends ProgramPass {
 
   override def apply(program: p.Program, log: Log): p.Program = lower(program, log, uniform = true)
 
-  private[pass] def lower(program: p.Program, log: Log, uniform: Boolean): p.Program = program.entry match {
+  def lower(program: p.Program, log: Log, uniform: Boolean): p.Program = program.entry match {
     case Some(entry)
         if entry.convention == p.CallConvention.OffloadEntry &&
           !program.metadata.exists(_.key == p.Conventions.HostAbiMeta + entry.name.fqcn) =>
@@ -401,137 +403,5 @@ object GroupFission extends ProgramPass {
           }
       }
     case _ => program
-  }
-}
-
-private[pass] object IntLiteral {
-  def isZero(t: p.Term): Option[Boolean] = t match {
-    case p.Term.IntU8Const(v)  => Some(v == 0)
-    case p.Term.IntU16Const(v) => Some(v == 0)
-    case p.Term.IntU32Const(v) => Some(v == 0)
-    case p.Term.IntU64Const(v) => Some(v == 0)
-    case p.Term.IntS8Const(v)  => Some(v == 0)
-    case p.Term.IntS16Const(v) => Some(v == 0)
-    case p.Term.IntS32Const(v) => Some(v == 0)
-    case p.Term.IntS64Const(v) => Some(v == 0)
-    case _                     => None
-  }
-}
-
-// structural detector for work-items that wait on each other without a barrier. values read through volatile loads
-// and atomics are tainted, transitively through assignments, memory stores and the conditions they control. a loop
-// waits when its condition or one of its exits (a conditional break or return) depends on a tainted value
-// exempt, since sequential lanes always make progress through them:
-//   counters      atomic add or sub of a non-zero literal
-//   retry loops   a compare-and-swap whose expected value is re-read from memory on every iteration
-// examples:
-//   while (volatile_load(flag) == 0) {}         ->  wait
-//   while (cas(lock, 0, 1) != 0) {}             ->  wait
-//   loop { old = *p; if cas(p, old, f(old)) == old { break } }  ->  no wait
-//   i = atomic_add(next, 1); while i < n { ... }                ->  no wait
-private[pass] object WaitLoops {
-
-  private def counter(op: p.AtomicOp, value: p.Term): Boolean = op match {
-    case p.AtomicOp.Add | p.AtomicOp.Sub => IntLiteral.isZero(value).contains(false)
-    case _                               => false
-  }
-
-  private def definitions(root: p.Named, body: List[p.Stmt]): List[p.Expr] =
-    body.flatMap(_.collectWhere[p.Stmt] {
-      case p.Stmt.Var(n, Some(e), _) if n == root => e
-      case p.Stmt.Mut(lhs, e) if lhs.root == root => e
-    })
-
-  private def freshIn(root: p.Named, body: List[p.Stmt], seen: Set[p.Named]): Boolean = {
-    val defs = definitions(root, body)
-    defs.nonEmpty && defs.forall(readsMemory(_, body, seen + root))
-  }
-
-  private def readsMemory(e: p.Expr, body: List[p.Stmt], seen: Set[p.Named]): Boolean = e match {
-    case p.Expr.Index(_, _, _) => true
-    case p.Expr.SpecOp(
-          p.Spec.GpuVolatileLoad(_, _) | p.Spec.GpuAtomicRMW(_, _, _, _, _, _) | p.Spec.GpuAtomicCAS(_, _, _, _, _, _)
-        ) =>
-      true
-    case _ =>
-      e.collectWhere[p.Term] { case p.Term.Select(root, steps, _) => (root, steps) }
-        .exists((root, steps) => steps.contains(p.PathStep.Deref) || (!seen(root) && freshIn(root, body, seen)))
-  }
-
-  private def retry(expected: p.Term, loop: Option[List[p.Stmt]]): Boolean = (expected, loop) match {
-    case (p.Term.Select(root, _, _), Some(body)) => freshIn(root, body, Set.empty)
-    case _                                       => false
-  }
-
-  private def source(e: p.Expr, loop: Option[List[p.Stmt]]): Boolean = e match {
-    case p.Expr.SpecOp(p.Spec.GpuVolatileLoad(_, _))                => true
-    case p.Expr.SpecOp(p.Spec.GpuAtomicRMW(op = op, value = value)) => !counter(op, value)
-    case p.Expr.SpecOp(p.Spec.GpuAtomicCAS(expected = expected))    => !retry(expected, loop)
-    case _                                                          => false
-  }
-
-  private def returns(body: List[p.Stmt]): Boolean = body.exists(ReturnUnwind.containsReturn)
-
-  private def leaves(body: List[p.Stmt]): Boolean = body.exists {
-    case p.Stmt.Break | p.Stmt.Return(_) => true
-    case p.Stmt.Cond(_, t, f)            => leaves(t) || leaves(f)
-    case p.Stmt.While(_, b)              => returns(b)
-    case p.Stmt.ForRange(body = b)       => returns(b)
-    case p.Stmt.Annotated(inner, _, _)   => leaves(List(inner))
-    case _                               => false
-  }
-
-  def find(entry: p.Function): Option[Option[p.SourcePosition]] = {
-    val tainted = mutable.Set.empty[p.Named]
-    var changed = false
-
-    def taint(n: p.Named): Unit = if (tainted.add(n)) changed = true
-
-    val tainting: PartialFunction[p.Term, Unit] = { case p.Term.Select(root, _, _) if tainted(root) => () }
-    def reads(t: p.Term): Boolean               = t.collectFirst_[p.Term](tainting).isDefined
-    def readsExpr(e: p.Expr): Boolean           = e.collectFirst_[p.Term](tainting).isDefined
-
-    def walk(stmts: List[p.Stmt], ctrl: Boolean, loop: Option[List[p.Stmt]]): Unit = stmts.foreach {
-      case p.Stmt.Var(n, Some(e), _) => if (ctrl || source(e, loop) || readsExpr(e)) taint(n)
-      case p.Stmt.Mut(lhs, e)        => if (ctrl || source(e, loop) || readsExpr(e)) taint(lhs.root)
-      case p.Stmt.Update(lhs, idx, value) =>
-        if (ctrl || reads(value)) taint(lhs.root)
-      case p.Stmt.Cond(c, t, f) =>
-        val next = ctrl || reads(c)
-        walk(t, next, loop)
-        walk(f, next, loop)
-      case p.Stmt.While(c, b) => walk(b, ctrl || reads(c), Some(b))
-      case p.Stmt.ForRange(i, lb, ub, st, b) =>
-        val next = ctrl || reads(lb) || reads(ub) || reads(st)
-        if (next) taint(i)
-        walk(b, next, Some(b))
-      case p.Stmt.Annotated(inner, _, _) => walk(List(inner), ctrl, loop)
-      case _                             => ()
-    }
-
-    while ({
-      changed = false
-      walk(entry.body, ctrl = false, loop = None)
-      changed
-    }) ()
-
-    def exits(body: List[p.Stmt]): Boolean = body.exists {
-      case p.Stmt.Cond(c, t, f)          => (reads(c) && (leaves(t) || leaves(f))) || exits(t) || exits(f)
-      case p.Stmt.Annotated(inner, _, _) => exits(List(inner))
-      case _                             => false
-    }
-
-    def search(stmts: List[p.Stmt], pos: Option[p.SourcePosition]): Option[Option[p.SourcePosition]] =
-      stmts.iterator.flatMap(visit(_, pos)).nextOption()
-
-    def visit(s: p.Stmt, pos: Option[p.SourcePosition]): Option[Option[p.SourcePosition]] = s match {
-      case p.Stmt.Annotated(inner, at, _) => visit(inner, at.orElse(pos))
-      case p.Stmt.While(c, b)             => if (reads(c) || exits(b)) Some(pos) else search(b, pos)
-      case p.Stmt.ForRange(body = b)      => if (exits(b)) Some(pos) else search(b, pos)
-      case p.Stmt.Cond(_, t, f)           => search(t, pos).orElse(search(f, pos))
-      case _                              => None
-    }
-
-    search(entry.body, None)
   }
 }

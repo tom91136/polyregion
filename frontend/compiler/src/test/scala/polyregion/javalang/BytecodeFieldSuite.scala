@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import net.bytebuddy.jar.asm.Type
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 class BytecodeFieldSuite extends munit.FunSuite {
 
@@ -45,11 +45,11 @@ class BytecodeFieldSuite extends munit.FunSuite {
 
   private def lowered(name: String): BytecodeRemapper.Lowered =
     BytecodeRemapper
-      .lowerWithCalls(loaded.bytesOf("Fields"), name, descOf(name), loaded.classes.get)
+      .lowerWithCalls(loaded.bytesOf("Fields"), name, descOf(name), loaded.classes.get(_))
       .fold(e => fail(s"`$name` was refused: ${e.getMessage}"), identity)
 
   private def refusal(name: String): String =
-    BytecodeRemapper.lowerWithCalls(loaded.bytesOf("Fields"), name, descOf(name), loaded.classes.get) match {
+    BytecodeRemapper.lowerWithCalls(loaded.bytesOf("Fields"), name, descOf(name), loaded.classes.get(_)) match {
       case Left(e)   => e.getMessage
       case Right(fn) => fail(s"`$name` was expected to be refused but lowered to:\n${fn.fn.repr}")
     }
@@ -114,7 +114,7 @@ class BytecodeFieldSuite extends munit.FunSuite {
 
   test("the resolver returns each struct once and lowers the callee") {
     val root = MethodRef("Fields", "viaCallee", descOf("viaCallee"))
-    BytecodeResolver.resolve(List(root), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(root), loaded.classes.get(_)) match {
       case Left(e) => fail(e.getMessage)
       case Right(resolved) =>
         assertEquals(resolved.functions.size, 2)

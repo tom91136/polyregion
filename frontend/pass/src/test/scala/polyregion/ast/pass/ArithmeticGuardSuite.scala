@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
@@ -36,7 +36,7 @@ class ArithmeticGuardSuite extends munit.FunSuite {
   private def lowered(tpe: p.Type, op: (p.Term, p.Term, p.Type) => p.Intr): p.Program = {
     val x = named("x", tpe)
     val y = named("y", tpe)
-    StructuredExit(ArithmeticGuard(program(tpe, intr(op), List(p.Arg(x), p.Arg(y))), NoopLog), NoopLog)
+    StructuredExit(ArithmeticGuard(program(tpe, intr(op)(_, _), List(p.Arg(x), p.Arg(y))), NoopLog), NoopLog)
   }
 
   private def run(tpe: p.Type, op: (p.Term, p.Term, p.Type) => p.Intr, x: Long, y: Long): (Long, Int, String) = {
@@ -55,17 +55,9 @@ class ArithmeticGuardSuite extends munit.FunSuite {
       }
     }
     vm.call(p.Conventions.EntryName, args)
-    val code = vm.load(err, p.Type.IntS32) match { case V.I(v) => v.toInt; case _ => 0 }
-    val message = String(
-      Iterator
-        .from(4)
-        .map(o => vm.load(err + o, p.Type.IntU8) match { case V.I(v) => v.toInt; case _ => 0 })
-        .takeWhile(_ != 0)
-        .map(_.toByte)
-        .toArray,
-      java.nio.charset.StandardCharsets.UTF_8
-    )
-    val value = vm.load(dst, tpe) match { case V.I(v) => v; case _ => fail("non-integral result") }
+    val code    = vm.load(err, p.Type.IntS32) match { case V.I(v) => v.toInt; case _ => 0 }
+    val message = errorMessage(vm, err)
+    val value   = vm.load(dst, tpe) match { case V.I(v) => v; case _ => fail("non-integral result") }
     (value, code, message)
   }
 

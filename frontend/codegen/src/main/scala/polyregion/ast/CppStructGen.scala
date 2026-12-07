@@ -1,23 +1,18 @@
 package polyregion.ast
 
-import cats.conversions.variance
-import cats.syntax.all.*
-import fansi.Str
-import polyregion.ast.CppStructGen.{StructSource, ToCppType}
 import polyregion.ast.compiletime
 
 import polyregion.ast.CppStructGen.ToCppTerm.Value
 
-import java.nio.file.{Files, Paths, StandardOpenOption}
-import scala.annotation.{tailrec, targetName}
-import scala.collection.immutable.LazyList.cons
+import scala.annotation.targetName
+import scala.collection.Set
 import scala.compiletime.{constValue, erasedValue, error, summonFrom, summonInline}
 import scala.deriving.*
 import polyregion.ast.CppStructGen.CppType.Kind
 
-private[polyregion] object CppStructGen {
+private object CppStructGen {
 
-  def hashCombine(value: String): String = s"seed ^= $value + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);"
+  private def hashCombine(value: String): String = s"seed ^= $value + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);"
 
   def declare(tpe: CppType, name: String, init: String): String =
     s"${if (tpe.movable) "auto" else "const auto"} $name = $init;"
@@ -25,37 +20,23 @@ private[polyregion] object CppStructGen {
   def consume(tpe: CppType, name: String): String = if (tpe.movable) s"std::move($name)" else name
 
   extension (xs: Seq[String]) {
-    def csv: String = xs.mkString(", ")
+    private def csv: String = xs.mkString(", ")
     def sym(prefix: String = "", delim: String = "", suffix: String): String =
       if (xs.isEmpty) "" else xs.mkString(prefix, delim, suffix)
   }
 
-  enum CppAttrs(val spelling: String) {
+  private enum CppAttrs(val spelling: String) {
     case Constexpr extends CppAttrs("constexpr")
     case Explicit  extends CppAttrs("explicit")
     case Const     extends CppAttrs("const")
-    def cond(p: Boolean) = if (p) Some(this) else None
+    def cond(p: Boolean): Option[CppAttrs] = if (p) Some(this) else None
   }
-
-  case class StructSource(
-      namespaces: List[String],
-      name: String,
-      parent: Option[String],
-      stmts: List[String],
-      implStmts: List[String],
-      includes: List[String],
-      forwardDeclStmts: List[String],
-      nsDeclStmts: List[String],
-      stdSpecialisationsDeclStmts: List[String => List[String]],
-      stdSpecialisationsStmts: List[String => List[String]],
-      headerImplStmts: String => List[String]
-  )
 
   object StructSource {
 
-    val RequiredIncludes =
+    private val RequiredIncludes =
       List("memory", "variant", "iterator", "optional", "algorithm", "functional", "set", "vector", "cstdlib")
-    def emitHeader(namespace: String, xs: List[StructSource]) = {
+    def emitHeader(namespace: String, xs: List[StructSource]): String = {
 
       def nsStart(n: String) = if (n.isEmpty) "" else s"namespace $n { "
       def nsEnd(n: String)   = if (n.isEmpty) "" else s"} // namespace $n"
@@ -184,20 +165,21 @@ private[polyregion] object CppStructGen {
           |#endif
           |""".stripMargin
     }
-    def emitImpl(namespace: String, headerName: String, xs: List[StructSource]) =
-      s"""|#include "$headerName.h"
-          |
-          |namespace $namespace {
-          |
-          |${xs.map(_.implStmts.mkString("\n")).mkString("\n\n")}
-          |
-          |} // namespace $namespace
-          |
-          |${xs.flatMap(_.stdSpecialisationsStmts.flatMap(_(namespace))).sym("\n", "\n", "\n")}
-          |
-          |""".stripMargin
-
   }
+
+  case class StructSource(
+      namespaces: List[String],
+      name: String,
+      parent: Option[String],
+      stmts: List[String],
+      implStmts: List[String],
+      includes: List[String],
+      forwardDeclStmts: List[String],
+      nsDeclStmts: List[String],
+      stdSpecialisationsDeclStmts: List[String => List[String]],
+      stdSpecialisationsStmts: List[String => List[String]],
+      headerImplStmts: String => List[String]
+  )
 
   case class StructNode(
       tpe: CppType,
@@ -206,7 +188,7 @@ private[polyregion] object CppStructGen {
       variants: List[StructNode] = Nil
   ) {
 
-    def clsName(qualified: Boolean) = {
+    private def clsName(qualified: Boolean) = {
       val name = if (tpe.kind == CppType.Kind.Base) "Base" else tpe.name
       if (qualified) tpe.namespace.sym("", "::", "::") + name else name
     }
@@ -239,11 +221,6 @@ private[polyregion] object CppStructGen {
       import CppAttrs.*
       // TODO re-enable constexpr later
       val ctorAttrs = List(Constexpr.cond(tpe.constexpr && false), Explicit.cond(ctorArgs.sizeIs == 1)).flatten
-
-      val ctorChainExpr = ctorChain match {
-        case Nil => " = default;"
-        case xs  => s" noexcept : ${xs.csv} {}"
-      }
 
       def ctorArg(n: String, t: CppType, default: Boolean) =
         s"${t.ref()} $n${if (default) " = {}" else ""}"
@@ -355,7 +332,7 @@ private[polyregion] object CppStructGen {
                 "  if(rhs_.id() != variant_id) return false;" ::
                 (members match {
                   case Nil => "  return true;" :: Nil
-                  case xs =>
+                  case _ =>
                     s"  return this->operator==(static_cast<const $name&>(rhs_)); // NOLINT(*-pro-type-static-cast-downcast)" :: Nil
                 }) ::: "}" :: //
                 (if (!pureEnum) Nil
@@ -397,16 +374,19 @@ private[polyregion] object CppStructGen {
         case (_, _) => (Nil, Nil)
       }
 
+      def hashUpdates = members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+      def hashImpl(seed: String, updates: List[String]) =
+        s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
+          (if (updates.isEmpty) s"  return $seed;" :: Nil
+           else s"  size_t seed = $seed;" :: updates ::: "  return seed;" :: Nil) :::
+          "}" :: Nil
+
       val (hashCodeSig, hashCodeImpl) = (tpe.kind, parent) match {
 
-        case (CppType.Kind.Variant, Some(p)) =>
-          val updates = members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+        case (CppType.Kind.Variant, Some(_)) =>
           (
             "[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;" :: Nil,
-            s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
-              (if (updates.isEmpty) "  return variant_id;" :: Nil
-               else "  size_t seed = variant_id;" :: updates ::: "  return seed;" :: Nil) :::
-              "}" :: Nil
+            hashImpl("variant_id", hashUpdates)
           )
         case (CppType.Kind.Base, _) =>
           (
@@ -414,24 +394,15 @@ private[polyregion] object CppStructGen {
             Nil
           )
         case (CppType.Kind.Data, _) =>
-          val updates =
-            if (tpe.noIdentity) Nil
-            else members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+          val updates = if (tpe.noIdentity) Nil else hashUpdates
           (
             "[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;" :: Nil,
             (if (updates.isEmpty) "// NOLINTNEXTLINE(readability-convert-member-functions-to-static)" :: Nil
              else Nil) :::
-              s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
-              (if (updates.isEmpty) "  return 0;" :: Nil
-               else "  size_t seed = 0;" :: updates ::: "  return seed;" :: Nil) :::
-              "}" :: Nil
+              hashImpl("0", updates)
           )
         case (_, _) => (Nil, Nil)
       }
-
-      def foldVariants(xs: List[StructNode]): List[String] = xs.flatMap(s =>
-        if (s.tpe.kind == CppType.Kind.Variant) s.tpe.name :: foldVariants(s.variants) else foldVariants(s.variants)
-      )
 
       val (conversionSig, conversionImpl) = if (tpe.kind == CppType.Kind.Variant) {
         (
@@ -449,7 +420,6 @@ private[polyregion] object CppStructGen {
 
       val variantStmt =
         if (tpe.kind == CppType.Kind.Base) {
-          val allVariants = foldVariants(variants)
           // val memberGetters = members.map((n, t) => s"std::shared_ptr<${t.ref(qualified = true)}> $n(const Any &x);")
           // allVariants.map(v => s"struct $v;") ::: //
           //   s"using Any = Alternative<${allVariants.csv}>;" :: Nil
@@ -515,19 +485,6 @@ private[polyregion] object CppStructGen {
       } else (Nil, Nil)
 
       val headerImpl = { (ns: String) =>
-
-        def selectChain(xs: List[(String, String)], catchAll: String): List[String] = {
-          def fmtOne(cond: String, stmt: String) = s"if($cond) { $stmt }"
-          xs match {
-            case (cond, stmt) :: Nil => fmtOne(cond, stmt) :: Nil
-            case (cond, stmt) :: xs =>
-              (fmtOne(cond, stmt) :: xs.map("else " + fmtOne(_, _))) ::: s"else { $catchAll }" :: Nil
-            case Nil => catchAll :: Nil
-          }
-        }
-
-        val sel = selectChain(variants.map(s => s.tpe.applied(true) -> "/*?*/"), "/*???*/")
-
         if (tpe.kind == CppType.Kind.Base) {
           val qualifiedNs = (ns :: tpe.namespace).mkString("::")
           s"namespace $qualifiedNs{ using All = alternatives<${variants.map(_.tpe.applied(true)).mkString(", ")}>; }" ::
@@ -623,13 +580,13 @@ private[polyregion] object CppStructGen {
       val (traverseSigs, traverseImpls) = if (tpe.kind == CppType.Kind.Variant || tpe.kind == CppType.Kind.Data) {
 
         val modifyAllCtorExprs = members.map {
-          case (name, tpe) if tpe.kind != CppType.Kind.StdLib => s"$name.modify_all<T>(f)"
-          case (name, tpe) if tpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
-            tpe.mapOp match {
+          case (name, memberTpe) if memberTpe.kind != CppType.Kind.StdLib => s"$name.modify_all<T>(f)"
+          case (name, memberTpe) if memberTpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
+            memberTpe.mapOp match {
               case Some(op) => op(name, s"${name}__", x => s"$x.modify_all<T>(f)") -> s"${name}__"
               case None     => name
             }
-          case (name, tpe) => name
+          case (name, _) => name
         }
 
         (
@@ -639,12 +596,11 @@ private[polyregion] object CppStructGen {
             "    if(auto x_ = f(*this)) { results_.emplace_back(*x_); }" ::
             "  }" ::
             (members.flatMap {
-              case (name, tpe) if tpe.kind != CppType.Kind.StdLib =>
+              case (name, memberTpe) if memberTpe.kind != CppType.Kind.StdLib =>
                 s"  $name.collect_where<T, U>(results_, f);" :: Nil
-              case (name, tpe) if tpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
-                tpe.eachOp.toList
-                  .flatMap(_(name, x => s"$x.collect_where<T, U>(results_, f);" :: Nil))
-                  .map(x => s"  $x")
+              case (name, memberTpe) if memberTpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
+                memberTpe.eachOp.toList
+                  .flatMap(_(name, x => s"$x.collect_where<T, U>(results_, f);" :: Nil).map(x => s"  $x"))
               case _ => Nil
             }) :::
             "}" ::
@@ -708,14 +664,15 @@ private[polyregion] object CppStructGen {
   }
 
   object CppType {
-    enum Kind { case StdLib, Data, Base, Variant }
     object Kind {
-      def apply(c: compiletime.MirrorKind) = c match {
+      def apply(c: compiletime.MirrorKind): Kind = c match {
         case compiletime.MirrorKind.CaseClass   => Data
         case compiletime.MirrorKind.CaseProduct => Variant
         case compiletime.MirrorKind.CaseSum     => Base
       }
     }
+
+    enum Kind { case StdLib, Data, Base, Variant }
   }
   case class CppType(
       namespace: List[String] = Nil,
@@ -732,15 +689,15 @@ private[polyregion] object CppStructGen {
       noIdentity: Boolean = false,
       defaultable: Boolean = false
   ) {
-    def ns(name: String) = s"${namespace.sym("", "::", "::")}$name"
-    def isOptional       = namespace == List("std") && name == "optional"
+    def ns(name: String): String = s"${namespace.sym("", "::", "::")}$name"
+    def isOptional: Boolean      = namespace == List("std") && name == "optional"
     // both carry an empty value and neither contributes to identity, so a trailing run of them can default
-    def isDefaultable = isOptional || noIdentity || defaultable
+    def isDefaultable: Boolean = isOptional || noIdentity || defaultable
     // def qualified        = ns(name)
 
     def applied(qualified: Boolean): String = ctors match {
       case Nil => name
-      case xs  => s"$name<${ctors.map(_.ref(qualified)).csv}>"
+      case _   => s"$name<${ctors.map(_.ref(qualified)).csv}>"
     }
 
     def ref(qualified: Boolean = true): String = kind match {
@@ -751,7 +708,6 @@ private[polyregion] object CppStructGen {
     }
   }
 
-  trait ToCppTerm[A] extends (Option[A] => ToCppTerm.Value)
   object ToCppTerm {
 
     type Value = compiletime.Value[CppType]
@@ -759,10 +715,10 @@ private[polyregion] object CppStructGen {
     given ToCppTerm[Value] = { x => x.getOrElse(compiletime.Value.Const("")) }
 
     class ToCppTermImpl[A](f: Option[A] => ToCppTerm.Value) extends ToCppTerm[A] {
-      def apply(x: Option[A]) = f(x)
+      def apply(x: Option[A]): ToCppTerm.Value = f(x)
     }
 
-    inline given derived[T](using m: Mirror.Of[T]): ToCppTerm[T] = ToCppTermImpl(x =>
+    inline given derived[T](using m: Mirror.Of[T]): ToCppTerm[T] = ToCppTermImpl(_ =>
       inline m match {
         case s: Mirror.SumOf[T]     => compiletime.Value.CtorAp(summonInline[ToCppType[s.MirroredMonoType]](), Nil)
         case p: Mirror.ProductOf[T] => compiletime.Value.CtorAp(summonInline[ToCppType[p.MirroredMonoType]](), Nil)
@@ -771,7 +727,8 @@ private[polyregion] object CppStructGen {
     )
   }
 
-  trait ToCppType[A] extends (() => CppType)
+  trait ToCppTerm[A] extends (Option[A] => ToCppTerm.Value)
+
   object ToCppType {
     given ToCppType[Int]     = () => CppType(Nil, "int32_t", include = List("cstdint"))
     given ToCppType[Long]    = () => CppType(Nil, "int64_t", include = List("cstdint"))
@@ -829,7 +786,7 @@ private[polyregion] object CppStructGen {
       collectionType("vector", summon[ToCppType[A]](), "emplace_back", defaultable = true)
     }
 
-    @targetName("set") given [A: ToCppType, C[_] <: scala.collection.Set[?]]: ToCppType[C[A]] = { () =>
+    @targetName("set") given [A: ToCppType, C[_] <: Set[?]]: ToCppType[C[A]] = { () =>
       collectionType("set", summon[ToCppType[A]](), "emplace")
     }
 
@@ -865,14 +822,14 @@ private[polyregion] object CppStructGen {
         movable = true,
         constexpr = false,
         initialiser = true,
-        streamOp = { (s, v) => List(s"$s << '{}';") },
-        eachOp = Some((v, f) => Nil),
+        streamOp = { (s, _) => List(s"$s << '{}';") },
+        eachOp = Some((_, _) => Nil),
         include = List("optional")
       )
     }
 
     class ToCppTypeImpl[A](f: () => CppType) extends ToCppType[A] {
-      def apply() = f()
+      def apply(): CppType = f()
     }
 
     inline given derived[T](using m: Mirror.Of[T]): ToCppType[T] = ToCppTypeImpl { () =>
@@ -901,6 +858,8 @@ private[polyregion] object CppStructGen {
     }
   }
 
+  trait ToCppType[A] extends (() => CppType)
+
   inline def deriveSum[N <: Tuple, T <: Tuple](parent: Option[(CppType, List[String])]): List[StructNode] =
     inline (erasedValue[N], erasedValue[T]) match {
       case (_: EmptyTuple, _: EmptyTuple) => Nil
@@ -918,19 +877,19 @@ private[polyregion] object CppStructGen {
       case (_: EmptyTuple, _: EmptyTuple) => Nil
       case (_: (l *: ls), _: (t *: ts)) => (s"${constValue[l]}", summonInline[ToCppType[t]]()) :: deriveProduct[ls, ts]
     }
-  inline def deriveStruct[T: ToCppType: ToCppTerm](parent: Option[(CppType, List[String])] = None)(using
+  inline def deriveStruct[T: {ToCppType, ToCppTerm}](parent: Option[(CppType, List[String])] = None)(using
       m: Mirror.Of[T]
   ): StructNode = {
 
     def write(x: ToCppTerm.Value): String =
       x match {
-        case compiletime.Value.Const(value)            => value
-        case compiletime.Value.TermSelect((x, _), Nil) => x
-        case compiletime.Value.TermSelect((x, xt), (y, yt) :: Nil) =>
-          if (xt.kind == CppType.Kind.Base) s"$x.$y()"
-          else s"$x.$y"
-        case compiletime.Value.TermSelect(x, xs) =>
-          throw RuntimeException(s"multiple path ${x :: xs} is not supported")
+        case compiletime.Value.Const(value)               => value
+        case compiletime.Value.TermSelect((root, _), Nil) => root
+        case compiletime.Value.TermSelect((root, xt), (y, _) :: Nil) =>
+          if (xt.kind == CppType.Kind.Base) s"$root.$y()"
+          else s"$root.$y"
+        case compiletime.Value.TermSelect(root, xs) =>
+          throw RuntimeException(s"multiple path ${root :: xs} is not supported")
         case compiletime.Value.CtorAp(tpe, args) =>
           if (!tpe.initialiser) tpe.ref() + s"(${args.map(write(_)).mkString(",")})"
           else s"{${args.map(write(_)).mkString(",")}}"

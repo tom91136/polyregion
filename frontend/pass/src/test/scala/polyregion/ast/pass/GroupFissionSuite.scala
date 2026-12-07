@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.Traversal.*
@@ -38,7 +38,7 @@ class GroupFissionSuite extends munit.FunSuite {
     spec(p.Spec.GpuAtomicRMW(op, selectT(flag), v, p.MemScope.Device, p.MemOrder.SeqCst, i32))
   private def update(idx: p.Term, v: p.Term)       = p.Stmt.Update(outT, idx, v)
   private def localArray(n: String, len: Int = 16) = named(n, p.Type.Arr(i32, len, local))
-  private def localDecl(n: String)                 = p.Stmt.Var(localArray(n), None)
+  private val localDecl                            = p.Stmt.Var(localArray("s"), None)
 
   private val ptrArgs = List(p.Arg(out), p.Arg(flag))
 
@@ -78,7 +78,7 @@ class GroupFissionSuite extends munit.FunSuite {
     assertEquals(l.lbIncl, u(0))
     assertEquals(l.ubExcl, selectT("#gf_lanes", u32))
     assertEquals(l.step, u(1))
-    assert(!specs(res).exists(_.isInstanceOf[p.Spec.GpuLocalIdx]))
+    assertEquals(specs(res).collect { case p.Spec.GpuLocalIdx(dim) => dim }, Nil)
     assertEquals(body.last, ret)
   }
 
@@ -104,18 +104,18 @@ class GroupFissionSuite extends munit.FunSuite {
       val res    = run(b)
       val inLoop = res.entry.required.body.flatMap(_.collectWhere[p.Stmt] { case l: p.Stmt.ForRange => l })
       val inside = inLoop.flatMap(_.collectWhere[p.Expr] { case p.Expr.SpecOp(op) => op })
-      assert(!inside.exists(_.isInstanceOf[p.Spec.GpuGroupIdx]), inside.toString)
-      assert(!inside.exists(_.isInstanceOf[p.Spec.GpuGroupSize]), inside.toString)
-      assert(!inside.exists(_.isInstanceOf[p.Spec.GpuLocalSize]), inside.toString)
-      assert(!inside.exists(_.isInstanceOf[p.Spec.GpuGlobalSize]), inside.toString)
+      assertEquals(inside.collect { case p.Spec.GpuGroupIdx(dim) => dim }, Nil, inside.toString)
+      assertEquals(inside.collect { case p.Spec.GpuGroupSize(dim) => dim }, Nil, inside.toString)
+      assertEquals(inside.collect { case p.Spec.GpuLocalSize(dim) => dim }, Nil, inside.toString)
+      assertEquals(inside.collect { case p.Spec.GpuGlobalSize(dim) => dim }, Nil, inside.toString)
       val outside = res.entry.required.body.flatMap {
         case p.Stmt.Var(_, Some(p.Expr.SpecOp(op)), _) => List(op)
         case _                                         => Nil
       }
-      assertEquals(outside.count(_.isInstanceOf[p.Spec.GpuGroupIdx]), 1)
-      assertEquals(outside.count(_.isInstanceOf[p.Spec.GpuGroupSize]), 1)
-      assertEquals(outside.count(_.isInstanceOf[p.Spec.GpuLocalSize]), 1)
-      assertEquals(outside.count(_.isInstanceOf[p.Spec.GpuGlobalSize]), 1)
+      assertEquals(outside.collect { case p.Spec.GpuGroupIdx(dim) => dim }.size, 1)
+      assertEquals(outside.collect { case p.Spec.GpuGroupSize(dim) => dim }.size, 1)
+      assertEquals(outside.collect { case p.Spec.GpuLocalSize(dim) => dim }.size, 1)
+      assertEquals(outside.collect { case p.Spec.GpuGlobalSize(dim) => dim }.size, 1)
     }
   }
 
@@ -166,9 +166,9 @@ class GroupFissionSuite extends munit.FunSuite {
   }
 
   test("barrier kernels are split into regions with no barrier left") {
-    val res = run(List(localDecl("s"), let("l", lid, u32), barrier))
+    val res = run(List(localDecl, let("l", lid, u32), barrier))
     assertEquals(abi(res), Some("2"))
-    assert(!specs(res).exists(GroupVocabulary.isBarrier), specs(res).toString)
+    assert(!specs(res).exists(GroupVocabulary.isBarrier(_)), specs(res).toString)
     assertEquals(localVars(res).map(_.symbol), List("s"))
     assertEquals(Verify(res, NoopLog, verifyFunction = true).flatMap(_._2), Nil)
   }
@@ -176,7 +176,7 @@ class GroupFissionSuite extends munit.FunSuite {
   test("local arrays are declared once above the lane loop") {
     val s = localArray("s")
     val body = List(
-      localDecl("s"),
+      localDecl,
       p.Stmt.ForRange(
         named("k"),
         i(0),
@@ -192,17 +192,20 @@ class GroupFissionSuite extends munit.FunSuite {
     assertEquals(abi(res), Some("2"))
     val top = res.entry.required.body
     assertEquals(localVars(res).map(_.symbol), List("s", "t", "u"))
-    val firstLoop = top.indexWhere(_.isInstanceOf[p.Stmt.ForRange])
+    val firstLoop = top.indexWhere {
+      case p.Stmt.ForRange(_, _, _, _, _) => true
+      case _                              => false
+    }
     assertEquals(
       top.take(firstLoop).count {
-        case p.Stmt.Var(n, None, _) => n.tpe.isInstanceOf[p.Type.Arr]
+        case p.Stmt.Var(n, None, _) => n.tpe.isArr
         case _                      => false
       },
       3
     )
     val inner = loop(res).body.flatMap(_.collectAll[p.Stmt])
     assert(inner.forall {
-      case p.Stmt.Var(n, _, _) => !n.tpe.isInstanceOf[p.Type.Arr]
+      case p.Stmt.Var(n, _, _) => !n.tpe.isArr
       case _                   => true
     })
     assert(inner.exists {
@@ -214,7 +217,7 @@ class GroupFissionSuite extends munit.FunSuite {
   test("lowered entries verify") {
     val k = named("k")
     val bodies = List(
-      List(localDecl("s"), let("l", lid, u32), let("g", gid, u32), p.Stmt.Update(selectT(localArray("s")), i(0), i(1))),
+      List(localDecl, let("l", lid, u32), let("g", gid, u32), p.Stmt.Update(selectT(localArray("s")), i(0), i(1))),
       List(
         let("l", lid, u32),
         p.Stmt.ForRange(
@@ -236,8 +239,8 @@ class GroupFissionSuite extends munit.FunSuite {
 
   test("names declared more than once are made unique before hoisting") {
     val body = List(
-      p.Stmt.Cond(p.Term.Bool1Const(true), List(localDecl("s"), let("x", alias(i(1)))), Nil),
-      p.Stmt.Cond(p.Term.Bool1Const(false), List(localDecl("s"), let("x", alias(i(2)))), Nil),
+      p.Stmt.Cond(p.Term.Bool1Const(true), List(localDecl, let("x", alias(i(1)))), Nil),
+      p.Stmt.Cond(p.Term.Bool1Const(false), List(localDecl, let("x", alias(i(2)))), Nil),
       let("l", lid, u32)
     )
     val res    = run(body)
@@ -309,7 +312,10 @@ class GroupFissionSuite extends munit.FunSuite {
     assertEquals(grouped, plain)
     assertEquals(plain, List(V.I(1), V.I(2), V.I(-1), V.I(-1)))
     val res = GroupFission(program(entry(args = ptrArgs, body = (let("l", lid, u32) :: body) :+ ret)), NoopLog)
-    assertEquals(loop(res).body.flatMap(_.collectAll[p.Stmt]).count(_.isInstanceOf[p.Stmt.Return]), 0)
+    assertEquals(
+      loop(res).body.flatMap(_.collectAll[p.Stmt]).collect { case p.Stmt.Return(value) => value },
+      Nil
+    )
     assert(loop(res).body.exists {
       case p.Stmt.Var(n, _, true) => n.symbol == "#gf_exit"
       case _                      => false
@@ -398,7 +404,7 @@ class GroupFissionSuite extends munit.FunSuite {
 
   test("output is deterministic") {
     val body = List(
-      localDecl("s"),
+      localDecl,
       let("l", lid, u32),
       let("g", gid, u32),
       p.Stmt.Cond(p.Term.Bool1Const(true), List(update(i(0), i(1)), ret), Nil),
@@ -413,7 +419,7 @@ class GroupFissionSuite extends munit.FunSuite {
   }
 
   test("is a configured pipeline step") {
-    val built = PassPipelineParser.parseStep("GroupFission").flatMap(PassRegistry.build)
+    val built = PassPipelineParser.parseStep("GroupFission").flatMap(PassRegistry.build(_))
     assert(built.isRight, built.toString)
     assertEquals(GroupFission.phase, p.Pass.Phase.PostMono)
   }
@@ -619,11 +625,13 @@ class GroupFissionSuite extends munit.FunSuite {
     })
   })
 
+  private val Slots = 64
+
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def runGroups(
       prog: p.Program,
       lanes: Int,
       groups: Int = 1,
-      slots: Int = 64,
       init: Int => Int = _ => -1,
       extra: List[(p.Type, V)] = Nil
   ): (List[V], Long) = {
@@ -642,17 +650,17 @@ class GroupFissionSuite extends munit.FunSuite {
           V.U
         case other => sys.error(s"unexpected foreign call $other")
       }
-    val ptr = vm.alloc(4L * slots)
-    (0 until slots).foreach(k => vm.store(ptr + 4L * k, V.I(init(k).toLong), i32))
+    val ptr = vm.alloc(4L * Slots)
+    (0 until Slots).foreach(k => vm.store(ptr + 4L * k, V.I(init(k).toLong), i32))
     (0 until groups).foreach { g =>
       vm.groupIdx = g
       vm.call(p.Conventions.EntryName, List(out.tpe -> V.I(ptr), flag.tpe -> V.I(0)) ::: extra)
     }
-    ((0 until slots).map(k => vm.load(ptr + 4L * k, i32)).toList, sweeps)
+    ((0 until Slots).map(k => vm.load(ptr + 4L * k, i32)).toList, sweeps)
   }
 
-  private def expect(slots: Int = 64, init: Int => Int = _ => -1)(f: PartialFunction[Int, Int]): List[V] =
-    (0 until slots).map(k => V.I(f.applyOrElse(k, init).toLong)).toList
+  private def expect(init: Int => Int = _ => -1)(f: PartialFunction[Int, Int]): List[V] =
+    (0 until Slots).map(k => V.I(f.applyOrElse(k, init).toLong)).toList
 
   // pc stores of region `k`, the values of `pc[lid] = v` inside its guarded lane loop
   private def transitions(prog: p.Program): Map[Int, List[Int]] = {
@@ -710,7 +718,7 @@ class GroupFissionSuite extends munit.FunSuite {
   private def listing3Expected(lanes: Int, groups: Int, trailing: Boolean): List[V] = {
     def tri(l: Int)  = (1 + l) * (2 + l) / 2
     def init(k: Int) = k
-    expect(init = init) {
+    expect(init = init(_)) {
       case k if k < lanes * groups =>
         val (g, l) = (k / lanes, k % lanes)
         val nb     = if (trailing) (l + 1) % lanes else l
@@ -759,7 +767,7 @@ class GroupFissionSuite extends munit.FunSuite {
     val prog = grouped(let("lanes", lanesE, u32) :: body)
     List(1, 2, 8, 64).foreach { lanes =>
       val (got, _) = runGroups(prog, lanes, groups = 3)
-      assertEquals(got, expect() { case g if g < 3 => lanes * (lanes + 1) / 2 }, s"lanes=$lanes")
+      assertEquals(got, expect() { case group if group < 3 => lanes * (lanes + 1) / 2 }, s"lanes=$lanes")
     }
   }
 
@@ -1146,8 +1154,12 @@ class GroupFissionSuite extends munit.FunSuite {
       let("b2", spec(p.Spec.GpuBarrierLocal), p.Type.Unit0),
       let("x", p.Expr.Index(selectT(dyn), u(0), u32), u32)
     ) ::: emit(sel("l"), sel("x"))
-    val prog     = grouped(body)
-    val prologue = prog.entry.required.body.takeWhile(!_.isInstanceOf[p.Stmt.ForRange])
+    val prog = grouped(body)
+    val prologue =
+      prog.entry.required.body.takeWhile {
+        case p.Stmt.ForRange(_, _, _, _, _) => false
+        case _                              => true
+      }
     assertEquals(localVars(prog).map(_.symbol), List("s", "d"))
     assert(prologue.exists {
       case p.Stmt.Var(n, None, _) => n.symbol == "d"
@@ -1221,7 +1233,7 @@ class GroupFissionSuite extends munit.FunSuite {
     val fast = agrees(
       body,
       List(1 -> 1, 2 -> 3, 7 -> 2, 64 -> 1),
-      (lanes, groups) => expect() { case l if l < lanes => lanes - 1 - l }
+      (lanes, _) => expect() { case l if l < lanes => lanes - 1 - l }
     )
     assertEquals(topLevelLaneLoops(fast), 2)
     val names = fast.entry.required.body.flatMap(_.collectWhere[p.Stmt] { case p.Stmt.Var(n, _, _) => n.symbol })
@@ -1263,12 +1275,12 @@ class GroupFissionSuite extends munit.FunSuite {
     val fast = agrees(
       body,
       List(1 -> 1, 2 -> 3, 8 -> 2, 64 -> 3),
-      (lanes, groups) => expect() { case g if g < groups => lanes * (lanes + 1) / 2 }
+      (lanes, groups) => expect() { case group if group < groups => lanes * (lanes + 1) / 2 }
     )
     val loops = fast.entry.required.body.collect { case w: p.Stmt.While => w }
     assertEquals(loops.size, 1)
     assert(laneLoops(loops.head.body).nonEmpty)
-    assert(laneLoops(List(loops.head)).forall(l => !l.body.exists(_.isInstanceOf[p.Stmt.While])))
+    assertEquals(laneLoops(List(loops.head)).flatMap(_.body).collect { case p.Stmt.While(cond, _) => cond }, Nil)
   }
 
   test("uniform conditionals and counted loops around barriers keep per-lane state across lane loops") {
@@ -1297,7 +1309,7 @@ class GroupFissionSuite extends munit.FunSuite {
     val fast = agrees(
       body,
       List(1 -> 1, 2 -> 2, 5 -> 3, 16 -> 1),
-      (lanes, groups) => expect() { case l if l < lanes => (0 until 3).map(k => (l + 1) % lanes + k).sum }
+      (lanes, _) => expect() { case l if l < lanes => (0 until 3).map(k => (l + 1) % lanes + k).sum }
     )
     assertEquals(laneLoops(fast.entry.required.body).size, 4)
   }

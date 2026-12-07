@@ -1,8 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
 import scala.compiletime.*
 import scala.reflect.ClassTag
 

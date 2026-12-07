@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.sys.process.{Process, ProcessLogger}
 
 import upickle.default.*
@@ -54,7 +55,9 @@ object Clang {
       inner: Option[Vector[Node]] = None
   ) derives ReadWriter
 
-  private case class SourceView(text: String, lines: Vector[String])
+  private case class SourceView(text: String) {
+    val lines: Vector[String] = text.linesIterator.toVector
+  }
 
   private val DefineRe = """^#define\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$""".r
   private val OpenClSuffixRe =
@@ -68,8 +71,8 @@ object Clang {
   }
 
   private def runProc(command: Vector[String]): String = {
-    val out  = new StringBuilder
-    val err  = new StringBuilder
+    val out  = mutable.StringBuilder()
+    val err  = mutable.StringBuilder()
     val code = Process(command) ! ProcessLogger(out.append(_).append('\n'), err.append(_).append('\n'))
     if (code != 0) sys.error(s"${command.head} failed (rc=$code): $err")
     out.toString
@@ -92,7 +95,7 @@ object Clang {
     withTempFile("ewgen-ast-blob-") { astBlob =>
       Files.writeString(astBlob, stripCommentsPreserveLines(sourceText), StandardCharsets.UTF_8)
       val (rawFns, tys) = dumpAst(astBlob, flags, group.symPrefixes)
-      val view          = SourceView(sourceText, sourceText.linesIterator.toVector)
+      val view          = SourceView(sourceText)
       val fns = rawFns.map(fn =>
         fn.copy(
           signature = sliceDeclaration(view, fn.span),
@@ -191,7 +194,7 @@ object Clang {
   private def functionVersionTags(group: Config.Group, sourceRoot: Path): Map[String, String] = group.versioning match {
     case None => Map.empty
     case Some(Config.VersioningStrategy.opencl) =>
-      val tags = group.headers.iterator
+      val tags = group.headers.view
         .map(h => sourceRoot.resolve(Path.of(h)))
         .filter(Files.exists(_))
         .flatMap(h => OpenClSuffixRe.findAllMatchIn(Files.readString(h, StandardCharsets.UTF_8)))
@@ -264,7 +267,7 @@ object Clang {
 
       val kind        = node.kind.getOrElse("")
       val name        = node.name.getOrElse("")
-      val matched     = prefixes.exists(name.startsWith)
+      val matched     = prefixes.exists(name.startsWith(_))
       val inSourceSet = newFile.nonEmpty && newFile.startsWith(sourceRoot)
       val span = SourceSpan(
         begin,

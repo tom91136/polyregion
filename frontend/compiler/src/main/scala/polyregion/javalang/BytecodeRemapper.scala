@@ -74,6 +74,7 @@ object BytecodeRemapper {
     case other          => s"No unit constant for ${other.repr}".fail
   }
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   private enum Wrap { case Loop(node: Int); case Blk(node: Int) }
 
   private def blkId(n: Int): Int  = 2 * n + 1
@@ -152,7 +153,7 @@ object BytecodeRemapper {
   private class Classes(own: String, ownBytes: Array[Byte], others: ClassLayouts.ClassBytes) {
     private val seen = mutable.LinkedHashMap.empty[String, p.StructDef]
 
-    val bytesOf: ClassLayouts.ClassBytes = name => if (name == own) Some(ownBytes) else others(name)
+    private val bytesOf: ClassLayouts.ClassBytes = name => if (name == own) Some(ownBytes) else others(name)
 
     def structs: List[p.StructDef] = seen.values.toList
 
@@ -218,7 +219,7 @@ object BytecodeRemapper {
 
     private val jmp: p.Term.Select = p.Term.Select(p.Named("#jmp", p.Type.IntS32), Nil, p.Type.IntS32)
 
-    def fresh(t: p.Type): p.Named = p.Named(s"#v${ids.next()}", t)
+    private def fresh(t: p.Type): p.Named = p.Named(s"#v${ids.next()}", t)
 
     private def declare(symbol: String, t: p.Type): p.Named = declared.getOrElseUpdate(symbol, p.Named(symbol, t))
 
@@ -227,7 +228,7 @@ object BytecodeRemapper {
       p.Term.Select(n, Nil, t)
     }
 
-    def bind(buf: mutable.ListBuffer[p.Stmt], e: p.Expr): p.Term = e match {
+    private def bind(buf: mutable.ListBuffer[p.Stmt], e: p.Expr): p.Term = e match {
       case p.Expr.Alias(t) => t
       case other =>
         val n = fresh(other.tpe)
@@ -235,7 +236,7 @@ object BytecodeRemapper {
         p.Term.Select(n, Nil, n.tpe)
     }
 
-    def coerce(buf: mutable.ListBuffer[p.Stmt], t: p.Term, target: p.Type): p.Term =
+    private def coerce(buf: mutable.ListBuffer[p.Stmt], t: p.Term, target: p.Type): p.Term =
       if (t.tpe == target) t else bind(buf, p.Expr.Cast(t, target))
 
     // bind folds an alias away, which is wrong for a value read out of a slot about to be written
@@ -826,7 +827,7 @@ object BytecodeRemapper {
       case _                       => binary(f, buf)
     }
 
-    def expr(e: Exprent, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] = e match {
+    private def expr(e: Exprent, buf: mutable.ListBuffer[p.Stmt]): Result[p.Term] = e match {
       case v: VarExprent      => varOf(v)
       case c: ConstExprent    => constOf(c)
       case f: FunctionExprent => function(f, buf)
@@ -876,7 +877,7 @@ object BytecodeRemapper {
       }
     }
 
-    def effect(e: Exprent, buf: mutable.ListBuffer[p.Stmt]): Result[Unit] = e match {
+    private def effect(e: Exprent, buf: mutable.ListBuffer[p.Stmt]): Result[Unit] = e match {
       case a: AssignmentExprent                       => assign(a, buf).map(_ => ())
       case f: FunctionExprent if f.getFuncType.isPPMM => step(f, buf, wantValue = false).map(_ => ())
       case _: VarExprent                              => ().success
@@ -1013,7 +1014,7 @@ object BytecodeRemapper {
     for {
       s <- descend(root)
       e <- s.getVarDefinitions.asScala.toList ::: Option(s.getStatExprents).toList.flatMap(_.asScala)
-      v <- (e :: e.getAllExprents(true).asScala.toList).collect { case v: VarExprent => v }
+      case v: VarExprent <- e :: e.getAllExprents(true).asScala.toList
     } yield v
 
   def lower(

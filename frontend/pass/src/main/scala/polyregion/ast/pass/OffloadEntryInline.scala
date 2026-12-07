@@ -2,7 +2,7 @@ package polyregion.ast.pass
 
 import polyregion.ast.{Log, PolyAST as p}
 
-final case class OffloadEntryInline(maxDepth: Int = 1024) extends ProgramPass derives PassArgCodec {
+case class OffloadEntryInline(maxDepth: Int = 1024) extends ProgramPass derives PassArgCodec {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
@@ -31,7 +31,7 @@ final case class OffloadEntryInline(maxDepth: Int = 1024) extends ProgramPass de
         inlineEntry(function)
       else function
 
-    val out = program.copy(entry = program.entry.map(transform), functions = program.functions.map(transform))
+    val out = program.copy(entry = program.entry.map(transform(_)), functions = program.functions.map(transform(_)))
     frames.result() match {
       case Nil   => out
       case added => out.copy(defs = (out.defs ::: added).distinct)

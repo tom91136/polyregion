@@ -2,15 +2,16 @@ package polyregion.ast
 
 import cats.syntax.all.*
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
 import polyregion.ast.pass.*
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.util.Try
 
-private[polyregion] object ProgramLinker {
+object ProgramLinker {
 
-  final case class CallSignature(
+  case class CallSignature(
       name: p.Sym,
       tpeArgs: List[p.Type],
       receiver: Option[p.Type],
@@ -18,7 +19,7 @@ private[polyregion] object ProgramLinker {
       rtn: p.Type
   )
 
-  final case class CallMatch(
+  case class CallMatch(
       types: Map[String, p.Type],
       callables: Map[Int, p.Sym],
       environments: Map[Int, p.Type] = Map.empty
@@ -29,54 +30,21 @@ private[polyregion] object ProgramLinker {
     case TrailingOutput(index: Int)
   }
 
-  final case class ImplementationMatch(
+  case class ImplementationMatch(
       types: Map[String, p.Type],
       callables: Map[String, Int],
       result: ImplementationResult,
       systemArguments: Int
   )
 
-  final case class ImplementationResolution(
+  case class ImplementationResolution(
       publicDeclaration: p.FunctionDecl,
       call: CallMatch,
       implementation: p.Function,
       abi: ImplementationMatch
   )
 
-  private def shiftSize(size: p.Arg.SizeExpr, by: Int): p.Arg.SizeExpr = size match {
-    case p.Arg.SizeExpr.Param(index)  => p.Arg.SizeExpr.Param(index + by)
-    case value: p.Arg.SizeExpr.Const  => value
-    case p.Arg.SizeExpr.Add(lhs, rhs) => p.Arg.SizeExpr.Add(shiftSize(lhs, by), shiftSize(rhs, by))
-    case p.Arg.SizeExpr.Mul(lhs, rhs) => p.Arg.SizeExpr.Mul(shiftSize(lhs, by), shiftSize(rhs, by))
-    case p.Arg.SizeExpr.Min(lhs, rhs) => p.Arg.SizeExpr.Min(shiftSize(lhs, by), shiftSize(rhs, by))
-    case p.Arg.SizeExpr.Result(bound) => p.Arg.SizeExpr.Result(shiftSize(bound, by))
-  }
-
-  private[ast] def shiftBoundary(boundary: Option[p.Arg.Boundary], by: Int): Option[p.Arg.Boundary] =
-    boundary.map { value =>
-      val extent = value.extent match {
-        case p.Arg.Extent.Elements(size) => p.Arg.Extent.Elements(shiftSize(size, by))
-        case p.Arg.Extent.Bytes(size)    => p.Arg.Extent.Bytes(shiftSize(size, by))
-      }
-      value.copy(extent = extent)
-    }
-
-  private[ast] def renameTypes(
-      functionNames: Map[p.Sym, p.Sym],
-      definitionNames: Map[p.Sym, p.Sym]
-  ): p.Type => p.Type = {
-    case value @ p.Type.FnRef(name)        => functionNames.get(name).fold(value)(p.Type.FnRef(_))
-    case value @ p.Type.Struct(name, args) => definitionNames.get(name).fold(value)(p.Type.Struct(_, args))
-    case value                             => value
-  }
-
-  private[ast] def renameFunction(names: Map[p.Sym, p.Sym], function: p.Function): p.Function =
-    names.get(function.name).fold(function)(name => function.copy(decl = function.decl.copy(name = name)))
-
-  private[ast] def renameDefinition(names: Map[p.Sym, p.Sym], definition: p.StructDef): p.StructDef =
-    names.get(definition.name).fold(definition)(name => definition.copy(name = name))
-
-  private[ast] def collisionClosure(
+  private def collisionClosure(
       functionGroups: Map[p.Sym, List[p.Function]],
       definitionGroups: Map[p.Sym, List[p.StructDef]],
       stableFunctions: Set[p.Sym],
@@ -115,13 +83,14 @@ private[polyregion] object ProgramLinker {
       })
     }
 
+    @SuppressWarnings(Array("bonsai:identical-cases"))
     enum Collision {
       case Function(name: p.Sym)
       case Definition(name: p.Sym)
     }
     val pending = mutable.Queue.empty[Collision]
-    pending ++= localFunctions.iterator.map(Collision.Function(_))
-    pending ++= localDefinitions.iterator.map(Collision.Definition(_))
+    pending ++= localFunctions.view.map(Collision.Function(_))
+    pending ++= localDefinitions.view.map(Collision.Definition(_))
     while (pending.nonEmpty)
       pending.dequeue() match {
         case Collision.Function(name) =>
@@ -156,8 +125,10 @@ private[polyregion] object ProgramLinker {
     case _ => false
   }
 
-  private final class TypeMatcher(bindable: Set[String], reconcileAliases: Boolean = false) {
-    private var env                           = Map.empty[String, p.Type]
+  private class TypeMatcher(bindable: Set[String], reconcileAliases: Boolean = false) {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var env = Map.empty[String, p.Type]
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private var binding                       = Set.empty[String]
     private val diagnostics                   = List.newBuilder[String]
     private val defaultReport: String => Unit = diagnostics += _
@@ -208,10 +179,10 @@ private[polyregion] object ProgramLinker {
             report(s"$path callable type variable differs: expected `$expectedName`, got `$actualName`")
         case (p.Type.Var(name, _), _) if localVariables.contains(name) =>
           report(s"$path callable type variable `${localVariables(name)}` is not preserved by $actual")
-        case (p.Type.Var(name, _), actual) if bindable(name) =>
-          if (containsType(actual, actualBoundVariables))
+        case (p.Type.Var(name, _), candidate) if bindable(name) =>
+          if (containsType(candidate, actualBoundVariables))
             report(s"$path cannot bind `$name` to a type containing a callable-local type variable")
-          else bind(name, actual, path, report)
+          else bind(name, candidate, path, report)
         case (p.Type.Ptr(ec, es), p.Type.Ptr(ac, as)) =>
           if (es != as) report(s"$path pointer space differs: expected $es, got $as")
           unify(ec, ac, s"$path pointee", localVariables, actualBoundVariables, report)
@@ -276,6 +247,7 @@ private[polyregion] object ProgramLinker {
       } yield head :: tail
     }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   def matchCall(
       decl: p.FunctionDecl,
       signature: ProgramLinker.CallSignature,
@@ -478,7 +450,7 @@ private[polyregion] object ProgramLinker {
     val paired = ordinary.zip(publicDecl.args).zipWithIndex
     paired.foreach { case ((implementationArg, publicArg), index) =>
       matcher.unify(implementationArg.named.tpe, publicArg.named.tpe, s"argument $index")
-      val expectedBoundary = shiftBoundary(publicArg.boundary, systemArguments)
+      val expectedBoundary = LinkRewrites.shiftBoundary(publicArg.boundary, systemArguments)
       if (implementationArg.boundary != expectedBoundary)
         errors += s"argument $index boundary differs: expected $expectedBoundary, got ${implementationArg.boundary}"
     }
@@ -502,7 +474,7 @@ private[polyregion] object ProgramLinker {
     else Left(distinct)
   }
 
-  final case class Rejection(errors: List[String], unfit: Option[String] = None)
+  case class Rejection(errors: List[String], unfit: Option[String] = None)
 
   def resolve(
       pkg: p.Package,
@@ -513,7 +485,6 @@ private[polyregion] object ProgramLinker {
   ): Either[List[String], ImplementationResolution] =
     resolution(pkg, signature, callerDecls, capabilities, typeSizes).left.map(_.errors)
 
-  @SuppressWarnings(Array("bonsai:complexity"))
   def resolution(
       pkg: p.Package,
       signature: ProgramLinker.CallSignature,
@@ -521,16 +492,26 @@ private[polyregion] object ProgramLinker {
       capabilities: Set[String],
       typeSizes: Map[p.Type, Int],
       matchResult: Boolean = true
-  ): Either[Rejection, ImplementationResolution] = {
-    val decls = pkg.interface.declarations.filter(_.name == signature.name)
-    if (decls.isEmpty)
-      return Left(Rejection(List(s"no public declaration `${signature.name.fqn.mkString(".")}`")))
+  ): Either[Rejection, ImplementationResolution] =
+    matchDeclaration(pkg, signature, callerDecls, matchResult).flatMap { (decl, callMatch) =>
+      selectImplementation(pkg, decl, callMatch, capabilities, typeSizes)
+    }
+
+  @SuppressWarnings(Array("bonsai:complexity"))
+  private def matchDeclaration(
+      pkg: p.Package,
+      signature: ProgramLinker.CallSignature,
+      callerDecls: List[p.FunctionDecl],
+      matchResult: Boolean
+  ): Either[Rejection, (p.FunctionDecl, CallMatch)] = {
+    val decls              = pkg.interface.declarations.filter(_.name == signature.name)
     val declarationMatches = decls.map(decl => decl -> matchCall(decl, signature, callerDecls, matchResult))
-    val matchingDecls      = declarationMatches.collect { case (decl, Right(result)) => decl -> result }
-    val (decl, callMatch) = matchingDecls match {
-      case List(result) => result
+    declarationMatches.collect { case (decl, Right(result)) => decl -> result } match {
+      case _ if decls.isEmpty =>
+        Left(Rejection(List(s"no public declaration `${signature.name.fqn.mkString(".")}`")))
+      case List(result) => Right(result)
       case Nil =>
-        return Left(
+        Left(
           Rejection(
             "no matching public declaration" :: declarationMatches.flatMap { case (candidate, result) =>
               result.left.toOption.toList.flatten.map(error => s"`${candidate.toString}`: $error")
@@ -538,109 +519,120 @@ private[polyregion] object ProgramLinker {
           )
         )
       case matches =>
-        return Left(
+        Left(
           Rejection(
             List(s"ambiguous public declaration `${signature.name.fqn.mkString(".")}`: ${matches.size} matches")
           )
         )
     }
+  }
+
+  @SuppressWarnings(Array("bonsai:complexity", "scalafix:DisableSyntax.var"))
+  private def selectImplementation(
+      pkg: p.Package,
+      decl: p.FunctionDecl,
+      callMatch: CallMatch,
+      capabilities: Set[String],
+      typeSizes: Map[p.Type, Int]
+  ): Either[Rejection, ImplementationResolution] = {
     def implementationKey(function: p.Function) = (
       function.signatureKey,
       function.requiredCapabilities.sorted.mkString("\u0000")
     )
-    val implementations = pkg.program.functions.filter(_.implements.contains(decl.name)).sortBy(implementationKey)
+    val implementations = pkg.program.functions.filter(_.implements.contains(decl.name)).sortBy(implementationKey(_))
     if (implementations.isEmpty)
-      return Left(Rejection(List(s"no implementations for `${decl.name.fqn.mkString(".")}`")))
-
-    val compatible = List.newBuilder[(p.Function, ImplementationMatch)]
-    val rejected   = List.newBuilder[String]
-    val sizeMisses = List.newBuilder[(p.Type, Int, Int)]
-    var structural = false
-    implementations.foreach { implementation =>
-      val label  = implementation.name.fqn.mkString(".")
-      val errors = List.newBuilder[String]
-      val misses = List.newBuilder[(p.Type, Int, Int)]
-      var fits   = true
-      def reject(error: String): Unit = {
-        errors += error
-        fits = false
-      }
-      implementation.requiredCapabilities.distinct.sorted.filterNot(capabilities).foreach { capability =>
-        errors += s"requires capability `$capability`"
-      }
-      val implementationMatch = matchImplementation(implementation.decl, decl)
-      implementationMatch.left.foreach(_.foreach(reject))
-      implementationMatch.foreach { result =>
-        val constraints = implementation.tpeVars.flatMap(variable => variable.exactSizeInBytes.map(variable -> _))
-        val constrained = constraints.map(_._1.name)
-        val sizeable    = result.types.keySet -- result.callables.keySet
-        if (constrained.distinct.size != constrained.size)
-          reject("type-size constraints must be distinct")
-        if (constrained.nonEmpty && constrained.toSet != sizeable)
-          reject(s"type-size constraints must cover `${sizeable.toList.sorted.mkString(", ")}`")
-        constraints.sortBy(_._1.name).foreach { case (variable, requiredSize) =>
-          if (requiredSize <= 0)
-            reject(s"type-size constraint for `${variable.name}` must be positive")
-          result.types.get(variable.name) match {
-            case None => reject(s"type-size constraint references unbound variable `${variable.name}`")
-            case Some(bound) =>
-              substituteType(bound, callMatch.types) match {
-                case Left(reason) => reject(s"cannot resolve `${variable.name}`: $reason")
-                case Right(tpe) =>
-                  typeSizes.get(tpe) match {
-                    case None => reject(s"has no layout for `${tpe.repr}`")
-                    case Some(actual) if actual != requiredSize =>
-                      errors += s"requires `${variable.name}` size $requiredSize, got $actual for `${tpe.repr}`"
-                      misses += ((tpe, actual, requiredSize))
-                    case _ => ()
-                  }
-              }
+      Left(Rejection(List(s"no implementations for `${decl.name.fqn.mkString(".")}`")))
+    else {
+      val compatible = List.newBuilder[(p.Function, ImplementationMatch)]
+      val rejected   = List.newBuilder[String]
+      val sizeMisses = List.newBuilder[(p.Type, Int, Int)]
+      var structural = false
+      implementations.foreach { implementation =>
+        val label  = implementation.name.fqn.mkString(".")
+        val errors = List.newBuilder[String]
+        val misses = List.newBuilder[(p.Type, Int, Int)]
+        var fits   = true
+        def reject(error: String): Unit = {
+          errors += error
+          fits = false
+        }
+        implementation.requiredCapabilities.distinct.sorted.filterNot(capabilities).foreach { capability =>
+          errors += s"requires capability `$capability`"
+        }
+        val implementationMatch = matchImplementation(implementation.decl, decl)
+        implementationMatch.left.foreach(_.foreach(reject(_)))
+        implementationMatch.foreach { result =>
+          val constraints = implementation.tpeVars.flatMap(variable => variable.exactSizeInBytes.map(variable -> _))
+          val constrained = constraints.map(_._1.name)
+          val sizeable    = result.types.keySet -- result.callables.keySet
+          if (constrained.distinct.size != constrained.size)
+            reject("type-size constraints must be distinct")
+          if (constrained.nonEmpty && constrained.toSet != sizeable)
+            reject(s"type-size constraints must cover `${sizeable.toList.sorted.mkString(", ")}`")
+          constraints.sortBy(_._1.name).foreach { case (variable, requiredSize) =>
+            if (requiredSize <= 0)
+              reject(s"type-size constraint for `${variable.name}` must be positive")
+            result.types.get(variable.name) match {
+              case None => reject(s"type-size constraint references unbound variable `${variable.name}`")
+              case Some(bound) =>
+                substituteType(bound, callMatch.types) match {
+                  case Left(reason) => reject(s"cannot resolve `${variable.name}`: $reason")
+                  case Right(tpe) =>
+                    typeSizes.get(tpe) match {
+                      case None => reject(s"has no layout for `${tpe.repr}`")
+                      case Some(actual) if actual != requiredSize =>
+                        errors += s"requires `${variable.name}` size $requiredSize, got $actual for `${tpe.repr}`"
+                        misses += ((tpe, actual, requiredSize))
+                      case _ => ()
+                    }
+                }
+            }
           }
         }
+        val distinct = errors.result().distinct
+        implementationMatch match {
+          case Right(result) if distinct.isEmpty => compatible += implementation -> result
+          case _ =>
+            val capable = implementation.requiredCapabilities.forall(capabilities)
+            distinct.foreach(error => rejected += s"`$label`: $error")
+            if (!fits) structural = true
+            if (capable) sizeMisses ++= misses.result()
+        }
       }
-      val distinct = errors.result().distinct
-      implementationMatch match {
-        case Right(result) if distinct.isEmpty => compatible += implementation -> result
-        case _ =>
-          val capable = implementation.requiredCapabilities.forall(capabilities)
-          distinct.foreach(error => rejected += s"`$label`: $error")
-          if (!fits) structural = true
-          if (capable) sizeMisses ++= misses.result()
-      }
-    }
 
-    val matches     = compatible.result()
-    val specialised = matches.filter(_._1.tpeVars.exists(_.exactSizeInBytes.nonEmpty))
-    val candidates  = if (specialised.nonEmpty) specialised else matches
-    candidates match {
-      case List((implementation, abi)) =>
-        Right(ImplementationResolution(decl, callMatch, implementation, abi))
-      case Nil =>
-        val unfit = Option.when(!structural)(sizeMisses.result() match {
-          case Nil => "capability not satisfied"
-          case misses =>
-            misses
-              .groupBy((tpe, actual, _) => (tpe, actual))
-              .toList
-              .sortBy { case ((tpe, actual), _) => (tpe.repr, actual) }
-              .map { case ((tpe, actual), required) =>
-                s"no implementation fits `${tpe.repr}` of $actual bytes (sizes: ${required.map(_._3).distinct.sorted.mkString(", ")})"
-              }
-              .mkString("; ")
-        })
-        Left(
-          Rejection(s"no compatible implementation for `${decl.name.fqn.mkString(".")}`" :: rejected.result(), unfit)
-        )
-      case values =>
-        Left(
-          Rejection(
-            List(
-              s"ambiguous implementations for `${decl.name.fqn.mkString(".")}`: ${values
-                  .map(_._1.name.fqn.mkString("."))
-                  .mkString(", ")}"
+      val matches     = compatible.result()
+      val specialised = matches.filter(_._1.tpeVars.exists(_.exactSizeInBytes.nonEmpty))
+      val candidates  = if (specialised.nonEmpty) specialised else matches
+      candidates match {
+        case List((implementation, abi)) =>
+          Right(ImplementationResolution(decl, callMatch, implementation, abi))
+        case Nil =>
+          val unfit = Option.when(!structural)(sizeMisses.result() match {
+            case Nil => "capability not satisfied"
+            case misses =>
+              misses
+                .groupBy((tpe, actual, _) => (tpe, actual))
+                .toList
+                .sortBy { case ((tpe, actual), _) => (tpe.repr, actual) }
+                .map { case ((tpe, actual), required) =>
+                  s"no implementation fits `${tpe.repr}` of $actual bytes (sizes: ${required.map(_._3).distinct.sorted.mkString(", ")})"
+                }
+                .mkString("; ")
+          })
+          Left(
+            Rejection(s"no compatible implementation for `${decl.name.fqn.mkString(".")}`" :: rejected.result(), unfit)
+          )
+        case values =>
+          Left(
+            Rejection(
+              List(
+                s"ambiguous implementations for `${decl.name.fqn.mkString(".")}`: ${values
+                    .map(_._1.name.fqn.mkString("."))
+                    .mkString(", ")}"
+              )
             )
           )
-        )
+      }
     }
   }
 
@@ -834,7 +826,7 @@ private[polyregion] object ProgramLinker {
     def spec(op: p.Spec): p.Expr              = p.Expr.SpecOp(op)
     def intr(op: p.Intr): p.Expr              = p.Expr.IntrOp(op)
     def immutable(named: p.Named, expr: p.Expr): Unit = body += p.Stmt.Var(named, Some(expr))
-    def let(named: p.Named, expr: p.Expr): p.Stmt     = p.Stmt.Var(named, Some(expr), isMutable = false)
+    def let(named: p.Named, expr: p.Expr): p.Stmt     = p.Stmt.Var(named, Some(expr))
     def effect(name: String, op: p.Spec): p.Stmt =
       p.Stmt.Var(p.Named(name, p.Type.Unit0), Some(spec(op)), isMutable = true)
     def temporary(prefix: String, tpe: p.Type): p.Named = p.Named(s"$prefix${body.size}", tpe)
@@ -861,7 +853,7 @@ private[polyregion] object ProgramLinker {
       }
     }
     publicDecl.args.indices.foreach { index =>
-      if (!omitted.contains(index) && !concreteTypes(index).isInstanceOf[p.Type.Ptr]) {
+      if (!omitted.contains(index) && !concreteTypes(index).isPtr) {
         val concrete = concreteTypes(index)
         val named    = p.Named(s"v$index", concrete)
         val load     = p.Expr.Index(select(sourceArgs(index)), p.Term.IntS32Const(0), concrete)
@@ -926,9 +918,9 @@ private[polyregion] object ProgramLinker {
                 }
                 def scaled(name: String, term: p.Term, sink: p.Stmt => Unit): p.Term = width match {
                   case None => term
-                  case Some(width) =>
+                  case Some(bytes) =>
                     val named = p.Named(name, p.Type.IntU64)
-                    sink(let(named, intr(p.Intr.Mul(term, p.Term.IntU64Const(width), p.Type.IntU64))))
+                    sink(let(named, intr(p.Intr.Mul(term, p.Term.IntU64Const(bytes), p.Type.IntU64))))
                     select(named)
                 }
                 val bound = extent(size)
@@ -1000,7 +992,7 @@ private[polyregion] object ProgramLinker {
                 symbol <- resolution.call.callables.get(index)
               } yield resolution.call.environments.getOrElse(index, p.Type.FnRef(symbol))
               callable match {
-                case Some(bound) => tpeArgs += bound
+                case Some(tpeArg) => tpeArgs += tpeArg
                 case None =>
                   errors += s"callable type variable `${variable.name}` has no resolved function"
               }
@@ -1065,7 +1057,7 @@ private[polyregion] object ProgramLinker {
     case Unfit(root: p.Sym, reason: String)
   }
 
-  private final case class RootScope(
+  private case class RootScope(
       pkg: p.Package,
       callerFns: List[p.Function],
       callerDefs: List[p.StructDef],
@@ -1151,18 +1143,15 @@ private[polyregion] object ProgramLinker {
         definitions <- resolvedStructClosure(scope.pkg, closure, scope.callerDefs)
       } yield {
         val implementationName = resolution.implementation.name
-        val renamed = closure
-          .map(
-            _.modifyAll[p.Type] {
-              case p.Type.FnRef(name) if name == implementationName => p.Type.FnRef(root.name)
-              case tpe                                              => tpe
-            }
-          )
-          .map { function =>
-            if (function.name != implementationName) function
-            else
-              function.copy(decl = function.decl.copy(name = root.name, tpeVars = Nil, receiver = root.receiver))
+        val renamed = closure.map { original =>
+          val function = original.modifyAll[p.Type] {
+            case p.Type.FnRef(name) if name == implementationName => p.Type.FnRef(root.name)
+            case tpe                                              => tpe
           }
+          if (function.name != implementationName) function
+          else
+            function.copy(decl = function.decl.copy(name = root.name, tpeVars = Nil, receiver = root.receiver))
+        }
         p.Program(None, renamed, definitions)
       }
     }
@@ -1188,7 +1177,7 @@ private[polyregion] object ProgramLinker {
     val functions = program.entry.toList ::: program.functions
     val dynamic = functions.flatMap { function =>
       function.collectWhere[p.Expr] {
-        case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) if !launch.kernel.tpe.isInstanceOf[p.Type.FnRef] =>
+        case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) if !launch.kernel.tpe.isFnRef =>
           val origin = launch.kernel match {
             case p.Term.Select(root, Nil, _) =>
               function
@@ -1232,7 +1221,7 @@ private[polyregion] object ProgramLinker {
       case name :: rest if reached(name) => loop(rest, reached)
       case name :: rest                  => loop(callers.getOrElse(name, Nil) ::: rest, reached + name)
     }
-    loop(functions.filter(needsHost).map(_.name), Set.empty)
+    loop(functions.filter(needsHost(_)).map(_.name), Set.empty)
   }
 
   private def validateOffloadHostCalls(program: p.Program): Either[List[String], p.Program] = {
@@ -1271,7 +1260,7 @@ private[polyregion] object ProgramLinker {
       if (host(function.name) && function.convention == p.CallConvention.RegularCall)
         function.copy(decl = function.decl.copy(affinity = p.Function.Affinity.Host))
       else function
-    program.copy(entry = program.entry.map(promote), functions = program.functions.map(promote))
+    program.copy(entry = program.entry.map(promote(_)), functions = program.functions.map(promote(_)))
   }
 
   private def prepareLinkedProgram(
@@ -1283,6 +1272,7 @@ private[polyregion] object ProgramLinker {
     val monomorphic = MonoStruct(specialised, PluginEntry.defaultLog)._2
     val candidates  = program.functions.groupBy(_.name)
 
+    @tailrec
     def closeRemoteTargets(current: p.Program, restored: Set[p.Sym]): Either[List[String], p.Program] = {
       val missing = missingRemoteLaunchTargets(current)
       if (missing.isEmpty) Right(current)
@@ -1320,7 +1310,7 @@ private[polyregion] object ProgramLinker {
         val reachable = DeadFunctionElimination(program, PluginEntry.defaultLog)
         propagateHostAffinity(reachable)
       }
-      .flatMap(validateOffloadHostCalls)
+      .flatMap(validateOffloadHostCalls(_))
       .map { program =>
         val inlined = stackDepth.fold(OffloadEntryInline())(OffloadEntryInline(_))(program, PluginEntry.defaultLog)
         val flattened =
@@ -1328,7 +1318,7 @@ private[polyregion] object ProgramLinker {
         val functions = DeadFunctionElimination(flattened, PluginEntry.defaultLog)
         DeadStructElimination(functions, PluginEntry.defaultLog)
       }
-      .flatMap(validateRemoteLaunchTargets)
+      .flatMap(validateRemoteLaunchTargets(_))
   }
 
   private def consistentGroups[A](kind: String, items: List[A])(name: A => p.Sym): (List[A], List[String]) = {
@@ -1340,66 +1330,68 @@ private[polyregion] object ProgramLinker {
     )
   }
 
-  private def mergeLinkedPrograms(programs: List[p.Program]): Either[List[String], p.Program] = {
-    if (programs.isEmpty) return Left(List("consumer program has no package roots"))
-    val errors           = List.newBuilder[String]
-    val entryNames       = programs.flatMap(_.entry.map(_.name)).toSet
-    val functionGroups   = programs.flatMap(program => program.entry.toList ++ program.functions).groupBy(_.name)
-    val definitionGroups = programs.flatMap(_.defs).groupBy(_.name)
-    val entryStructs = programs
-      .flatMap(_.entry.map(_.decl))
-      .collectWhere[p.Type] { case value: p.Type.Struct => value.name }
-      .toSet
-    val (localFunctions, localDefinitions) =
-      collisionClosure(functionGroups, definitionGroups, entryNames, entryStructs)
+  private def mergeLinkedPrograms(programs: List[p.Program]): Either[List[String], p.Program] =
+    if (programs.isEmpty) Left(List("consumer program has no package roots"))
+    else {
+      val errors           = List.newBuilder[String]
+      val entryNames       = programs.flatMap(_.entry.map(_.name)).toSet
+      val functionGroups   = programs.flatMap(program => program.entry.toList ++ program.functions).groupBy(_.name)
+      val definitionGroups = programs.flatMap(_.defs).groupBy(_.name)
+      val entryStructs = programs
+        .flatMap(_.entry.map(_.decl))
+        .collectWhere[p.Type] { case value: p.Type.Struct => value.name }
+        .toSet
+      val (localFunctions, localDefinitions) =
+        collisionClosure(functionGroups, definitionGroups, entryNames, entryStructs)
 
-    entryNames.intersect(localFunctions.toSet).foreach(name => errors += s"consumer entry `${name.repr}` conflicts")
-    entryStructs
-      .intersect(localDefinitions.toSet)
-      .foreach(name => errors += s"consumer ABI struct `${name.repr}` conflicts")
-    localFunctions --= entryNames
-    localDefinitions --= entryStructs
+      entryNames.intersect(localFunctions.toSet).foreach(name => errors += s"consumer entry `${name.repr}` conflicts")
+      entryStructs
+        .intersect(localDefinitions.toSet)
+        .foreach(name => errors += s"consumer ABI struct `${name.repr}` conflicts")
+      localFunctions --= entryNames
+      localDefinitions --= entryStructs
 
-    def localName(index: Int, name: p.Sym): p.Sym = p.Sym("#consumer" :: index.toString :: name.fqn)
-    val isolated = programs.zipWithIndex.map { case (program, index) =>
-      val allFunctions = program.entry.toList ++ program.functions
-      val functionNames = allFunctions.collect {
-        case function if localFunctions(function.name) => function.name -> localName(index, function.name)
-      }.toMap
-      val definitionNames = program.defs.collect {
-        case definition if localDefinitions(definition.name) => definition.name -> localName(index, definition.name)
-      }.toMap
-      val rewriteType = renameTypes(functionNames, definitionNames)
-      val renames     = functionNames.nonEmpty || definitionNames.nonEmpty
-      val functions = allFunctions.map { function =>
-        val rewritten = if (renames) function.modifyAll[p.Type](rewriteType) else function
-        renameFunction(functionNames, rewritten)
+      def localName(index: Int, name: p.Sym): p.Sym = p.Sym("#consumer" :: index.toString :: name.fqn)
+      val isolated = programs.zipWithIndex.map { case (program, index) =>
+        val allFunctions = program.entry.toList ++ program.functions
+        val functionNames = allFunctions.collect {
+          case function if localFunctions(function.name) => function.name -> localName(index, function.name)
+        }.toMap
+        val definitionNames = program.defs.collect {
+          case definition if localDefinitions(definition.name) => definition.name -> localName(index, definition.name)
+        }.toMap
+        val rewriteType = LinkRewrites.renameTypes(functionNames, definitionNames)
+        val renames     = functionNames.nonEmpty || definitionNames.nonEmpty
+        val functions = allFunctions.map { function =>
+          val rewritten = if (renames) function.modifyAll[p.Type](rewriteType) else function
+          LinkRewrites.renameFunction(functionNames, rewritten)
+        }
+        val definitions = program.defs.map { definition =>
+          val rewritten = if (renames) definition.modifyAll[p.Type](rewriteType) else definition
+          LinkRewrites.renameDefinition(definitionNames, rewritten)
+        }
+        val callableKeys = functionNames.map { (from, to) =>
+          (p.Conventions.LinkCallableMeta + from.fqcn) -> (p.Conventions.LinkCallableMeta + to.fqcn)
+        }
+        val metadata =
+          program.metadata.map(entry => callableKeys.get(entry.key).fold(entry)(key => entry.copy(key = key)))
+        p.Program(None, functions, definitions, metadata = metadata)
       }
-      val definitions = program.defs.map { definition =>
-        val rewritten = if (renames) definition.modifyAll[p.Type](rewriteType) else definition
-        renameDefinition(definitionNames, rewritten)
+
+      val (functions, functionConflicts)     = consistentGroups("function", isolated.flatMap(_.functions))(_.name)
+      val (definitions, definitionConflicts) = consistentGroups("struct", isolated.flatMap(_.defs))(_.name)
+      errors ++= functionConflicts ++ definitionConflicts
+      val metadata = isolated.flatMap(_.metadata).distinctBy(_.key)
+      val distinct = errors.result().distinct
+      val primaryEntry =
+        programs.flatMap(_.entry.map(_.name)).headOption.flatMap(name => functions.find(_.name == name))
+      val linked = primaryEntry match {
+        case Some(entry) =>
+          p.Program(Some(entry), functions.filterNot(_.name == entry.name), definitions, metadata = metadata)
+        case None => p.Program(None, functions, definitions, metadata = metadata)
       }
-      val callableKeys = functionNames.map { (from, to) =>
-        (p.Conventions.LinkCallableMeta + from.fqcn) -> (p.Conventions.LinkCallableMeta + to.fqcn)
-      }
-      val metadata =
-        program.metadata.map(entry => callableKeys.get(entry.key).fold(entry)(key => entry.copy(key = key)))
-      p.Program(None, functions, definitions, metadata = metadata)
+      Either.cond(distinct.isEmpty, linked, distinct)
     }
-
-    val (functions, functionConflicts)     = consistentGroups("function", isolated.flatMap(_.functions))(_.name)
-    val (definitions, definitionConflicts) = consistentGroups("struct", isolated.flatMap(_.defs))(_.name)
-    errors ++= functionConflicts ++ definitionConflicts
-    val metadata     = isolated.flatMap(_.metadata).distinctBy(_.key)
-    val distinct     = errors.result().distinct
-    val primaryEntry = programs.flatMap(_.entry.map(_.name)).headOption.flatMap(name => functions.find(_.name == name))
-    val linked = primaryEntry match {
-      case Some(entry) =>
-        p.Program(Some(entry), functions.filterNot(_.name == entry.name), definitions, metadata = metadata)
-      case None => p.Program(None, functions, definitions, metadata = metadata)
-    }
-    Either.cond(distinct.isEmpty, linked, distinct)
-  }
 
   private def consumerRoots(request: p.Program.LinkRequest): List[p.Function] =
     request.consumer.functions.filter(function =>
@@ -1478,7 +1470,7 @@ private[polyregion] object ProgramLinker {
       // the prepared programs stay live until the merge.
       val linked =
         if (bound.isEmpty && roots.nonEmpty) Right(p.Program(None, Nil, Nil))
-        else bound.traverse(_.get).flatMap(mergeLinkedPrograms)
+        else bound.traverse(_.get).flatMap(mergeLinkedPrograms(_))
       linked.map(program => program.copy(metadata = metadata ::: program.metadata))
     }
   }
@@ -1509,6 +1501,6 @@ private[polyregion] object ProgramLinker {
           .get(root.name)
           .toRight(List(s"consumer root `${root.name.repr}` has no logical call signature"))
           .flatMap(signature => importRoot(root, signature, scope))
-    ).flatMap(mergeLinkedPrograms).flatMap(validateImportedHostCalls(_, callers))
+    ).flatMap(mergeLinkedPrograms(_)).flatMap(validateImportedHostCalls(_, callers))
   }
 }

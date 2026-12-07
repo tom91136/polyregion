@@ -2,7 +2,6 @@ package polyregion.scalalang
 
 import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *}
-import polyregion.scalalang.Retyper.*
 
 import scala.annotation.tailrec
 import scala.util.Try
@@ -69,7 +68,7 @@ object RefOutliner {
     sharedValRefs = normalisedForeignValRefs
       .foldLeft(Vector.empty[(q.Ident, Vector[String], q.Ref)]) {
         case (acc, x @ (_, _, q.Ident(_))) => acc :+ x
-        case (acc, x @ (root, path, s @ q.Select(i, _))) =>
+        case (acc, x @ (root, path, s @ q.Select(_, _))) =>
           if (s.symbol.flags.is(q.Flags.Mutable)) acc
           else {
             if (acc.exists((root0, path0, _) => root.symbol == root0.symbol && path.startsWith(path0))) acc

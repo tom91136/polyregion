@@ -5,11 +5,12 @@ import polyregion.ast.{Interpreter, PolyAST as p, *}
 import java.lang.reflect.Method
 
 object Differential {
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
   case class Subject(bytes: Array[Byte], clazz: Class[?], receiver: Option[Object])
 
   case class Invocation(result: Any, args: List[Any])
 
-  val NoReceiver = "an instance method of a class with no singleton receiver"
+  val NoReceiver: String = "an instance method of a class with no singleton receiver"
 
   def receiverOf(cls: Class[?]): Either[String, Object] =
     try Right(Steps.within(Steps.Budget)(cls.getField("MODULE$").get(cls)))
@@ -20,19 +21,21 @@ object Differential {
 
   def moduleOf(loaded: JavaInMemory.Loaded, name: String): Subject = {
     val cls = loaded.loadClass(s"$name$$")
-    Subject(loaded.bytesOf(s"$name$$"), cls, Some(receiverOf(cls).fold(sys.error, identity)))
+    Subject(loaded.bytesOf(s"$name$$"), cls, Some(receiverOf(cls).fold(sys.error(_), identity)))
   }
 
   def invoke(m: Method, receiver: Option[Object], args: List[Any]): Invocation = {
     m.setAccessible(true)
-    val fresh = args.map {
+    val copies = List.newBuilder[Any]
+    args.foreach {
       case a if a.getClass.isArray =>
         val length = java.lang.reflect.Array.getLength(a)
         val copy   = java.lang.reflect.Array.newInstance(a.getClass.getComponentType, length)
         System.arraycopy(a, 0, copy, 0, length)
-        copy
-      case other => other
+        copies += copy
+      case other => copies += other
     }
+    val fresh = copies.result()
     Invocation(m.invoke(receiver.orNull, fresh*), fresh)
   }
 
@@ -99,7 +102,8 @@ object Differential {
     Invocation(decoded, bound.map((_, _, read) => read()))
   }
 
-  def render[A](a: A): String = (a: Any) match {
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  def render(a: Any): String = a match {
     case x: Array[Int]    => x.mkString("[", ",", "]")
     case x: Array[Long]   => x.mkString("[", ",", "]")
     case x: Array[Double] => x.mkString("[", ",", "]")

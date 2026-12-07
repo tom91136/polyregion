@@ -5,21 +5,23 @@ import polyregion.jvm.compiler.{Compiler, Options, Target}
 import polyregion.jvm.runtime.Context
 
 import java.nio.file.{Files, Path}
-import java.util.Comparator
+import java.util.concurrent.TimeUnit
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object NullChecks {
 
-  private final class Box(val value: Int)
+  private class Box(val value: Int)
 
   private def read(box: Box): Int =
     try box.value
     catch case _: NullPointerException => -1
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
   def survive(): Boolean = {
-    val box = new Box(1)
+    val box = Box(1)
     var sum = 0L
     var i   = 0
     while (i < 1_000_000) {
@@ -37,6 +39,7 @@ object NullChecks {
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object SignalProbe {
   def main(args: Array[String]): Unit = {
     val platforms = Context.platforms()
@@ -48,16 +51,17 @@ object SignalProbe {
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object LinkerProbe {
   def main(args: Array[String]): Unit = {
     System.load(sys.env("SIGNAL_PROBE_LIB"))
     val program = Files.readAllBytes(Path.of(sys.env("LINKER_PROBE_PROGRAM")))
     SignalNatives.snapshot()
-    Compiler.create().compile(program, false, Options.of(Target.LLVM_AMDGCN, "gfx1036"), 12)
+    Compiler.create().compile(program, emitAssembly = false, Options.of(Target.LLVM_AMDGCN, "gfx1036"), 12)
     val gcRestartSignal = 24
     val linux           = System.getProperty("os.name") == "Linux"
     val changed =
-      SignalNatives.changed().split(",").filter(_.nonEmpty).filterNot(linux && _ == gcRestartSignal.toString)
+      SignalNatives.changed().split(",").filter(s => s.nonEmpty && !(linux && s == gcRestartSignal.toString))
     println(s"changed=${changed.mkString(",")}")
     val restartHandled = !linux || SignalNatives.handled(gcRestartSignal)
     println(s"restartHandled=$restartHandled")
@@ -65,6 +69,7 @@ object LinkerProbe {
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object NestedGuardProbe {
   def main(args: Array[String]): Unit = {
     System.load(sys.env("SIGNAL_PROBE_LIB"))
@@ -74,6 +79,7 @@ object NestedGuardProbe {
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object GuardProbe {
 
   def main(args: Array[String]): Unit = {
@@ -158,10 +164,11 @@ class SignalSuite extends munit.FunSuite {
     assert(output.contains("during=;after=") && output.contains("survived"), output)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private var probeDir: Option[Path] = None
 
   override def afterAll(): Unit = probeDir.foreach { dir =>
-    Using.resource(Files.walk(dir))(_.sorted(Comparator.reverseOrder).forEach(Files.delete(_)))
+    Using.resource(Files.walk(dir))(_.sorted(java.util.Comparator.reverseOrder).forEach(Files.delete(_)))
   }
 
   private lazy val probeLibrary: Path = {
@@ -196,10 +203,11 @@ class SignalSuite extends munit.FunSuite {
       library.toString,
       source.toString
     )
-    val process = Try(new ProcessBuilder(command.asJava).redirectErrorStream(true).start()).toOption
+    val process = Try(ProcessBuilder(command.asJava).redirectErrorStream(true).start()).toOption
     assume(process.isDefined, s"no C++ compiler `$compiler`")
-    val output = new String(process.get.getInputStream.readAllBytes())
-    assertEquals(process.get.waitFor(), 0, s"cannot build the probe library:\n$output")
+    val output = String(process.get.getInputStream.readAllBytes())
+    assert(process.get.waitFor(5, TimeUnit.MINUTES), "the probe library build did not finish")
+    assertEquals(process.get.exitValue, 0, s"cannot build the probe library:\n$output")
     library
   }
 

@@ -3,17 +3,12 @@ package polyregion.ast
 import polyregion.ast.CppStructGen.*
 import polyregion.ast.{MsgPack, PolyAST}
 
-import java.lang.annotation.Target
 import java.math.BigInteger
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths, StandardOpenOption}
-import java.nio.{ByteBuffer, ByteOrder}
 import java.security.MessageDigest
-import scala.collection.mutable.ArrayBuffer
-import scala.runtime.RichInt
-import cats.syntax.all.*
 
-private[polyregion] object CodeGen {
+object CodeGen {
 
   import PolyAST.*
 
@@ -41,7 +36,7 @@ private[polyregion] object CodeGen {
     nodes.map(go(_)).mkString("\n")
   }
 
-  private[ast] def generatedNameCollisions(
+  def generatedNameCollisions(
       nodes: List[StructNode],
       roots: List[CppMsgPackCodecGen.Root]
   ): List[String] = {
@@ -68,6 +63,19 @@ private[polyregion] object CodeGen {
     (typeCollisions ::: codecCollisions ::: rootCollisions).sorted
   }
 
+  private def emitStructImpl(namespace: String, headerName: String, xs: List[StructSource]) =
+    s"""|#include "$headerName.h"
+        |
+        |namespace $namespace {
+        |
+        |${xs.map(_.implStmts.mkString("\n")).mkString("\n\n")}
+        |
+        |} // namespace $namespace
+        |
+        |${xs.flatMap(_.stdSpecialisationsStmts.flatMap(_(namespace))).sym("\n", "\n", "\n")}
+        |
+        |""".stripMargin
+
   private def validateGeneratedNames(nodes: List[StructNode], roots: List[CppMsgPackCodecGen.Root]): Unit = {
     val collisions = generatedNameCollisions(nodes, roots)
     require(collisions.isEmpty, s"Generated C++ symbol collisions: ${collisions.mkString(", ")}")
@@ -88,7 +96,7 @@ private[polyregion] object CodeGen {
   }
 
   private def generateJniBindings(): Unit = {
-    import java.lang.reflect.{Constructor, Field, Method, Modifier}
+    import java.lang.reflect.{Constructor, Field, Method}
 
     val classes: List[(Class[?], Field => Boolean, Constructor[?] => Boolean, Method => Boolean)] =
       List(
@@ -252,11 +260,11 @@ private[polyregion] object CodeGen {
 
     println("Generating C++ mirror for PolyAST...")
 
-    val programStructs     = astCoreStructs ::: astProgramStructs
-    val packageStructs     = programStructs ::: astPackageStructs
-    val wireStructs        = packageWireStructs
-    val compileWireStructs = CodeGen.compileWireStructs
-    val structs            = packageStructs ::: wireStructs ::: compileWireStructs
+    val programStructs = astCoreStructs ::: astProgramStructs
+    val packageStructs = programStructs ::: astPackageStructs
+    val wireStructs    = packageWireStructs
+    val compileStructs = CodeGen.compileWireStructs
+    val structs        = packageStructs ::: wireStructs ::: compileStructs
 
     val (reprProtos, reprImpls): (String, String) = compiletime.generateReprSource[PolyAST.type]
 
@@ -265,61 +273,32 @@ private[polyregion] object CodeGen {
     val jsonCodecFileName = "polyast_codec"
 
     val adtSources       = structs.flatMap(_.emit())
-    val jsonCodecSources = structs.flatMap(CppNlohmannJsonCodecGen.emit)
+    val jsonCodecSources = structs.flatMap(CppNlohmannJsonCodecGen.emit(_))
     val msgpackRoots = {
       import CppMsgPackCodecGen.{Root, Schema}
       List(
         Root.raw[Program]("program"),
-        Root.versioned[Program]("hashed_program", Schema.Program, "Program", "Program"),
-        Root.versioned[Interface]("interface", Schema.Package, "Interface", "Interface"),
-        Root.versioned[Package]("package", Schema.Package, "Package", "Package"),
-        Root.versioned[Package](
-          "package_service_result",
-          Schema.PackageWire,
-          "package-service Package",
-          "package-service wire"
-        ),
-        Root.versioned[Program](
-          "program_service_result",
-          Schema.PackageWire,
-          "package-service Program",
-          "package-service wire"
-        ),
-        Root.versioned[Package.LinkRequest](
-          "packagelinkrequest",
-          Schema.PackageWire,
-          "PackageLinkRequest",
-          "package-service wire"
-        ),
-        Root.versioned[Program.LinkRequest](
-          "programlinkrequest",
-          Schema.PackageWire,
-          "ProgramLinkRequest",
-          "package-service wire"
-        ),
-        Root.versioned[Compile.Bundle](
-          "compilebundle",
-          Schema.CompileWire,
-          "CompileBundle",
-          "native compile wire"
-        ),
+        Root.versioned[Program]("hashed_program", Schema.Program, "Program"),
+        Root.versioned[Interface]("interface", Schema.Interface, "Interface"),
+        Root.versioned[Package]("package", Schema.Package, "Package"),
+        Root.versioned[Package]("package_service_result", Schema.PackageWire, "package-service Package"),
+        Root.versioned[Program]("program_service_result", Schema.PackageWire, "package-service Program"),
+        Root.versioned[Package.LinkRequest]("packagelinkrequest", Schema.PackageWire, "PackageLinkRequest"),
+        Root.versioned[Program.LinkRequest]("programlinkrequest", Schema.PackageWire, "ProgramLinkRequest"),
+        Root.versioned[Compile.Bundle]("compilebundle", Schema.CompileWire, "CompileBundle"),
         Root.raw[List[StructDef]]("structdefs"),
-        Root.versioned[List[StructDef]](
-          "hashed_structdefs",
-          Schema.Program,
-          "StructDef list",
-          "Program"
-        ),
+        Root.versioned[List[StructDef]]("hashed_structdefs", Schema.Program, "StructDef list"),
         Root.raw[Compile.Result]("compileresult"),
         Root.raw[Pass.RunResult]("passrunresult")
       )
     }
+    val msgpackReachable = CppMsgPackCodecGen.reachable(structs, msgpackRoots)
     val msgpackCodecSources =
-      structs.flatMap(CppMsgPackCodecGen.emit(CppMsgPackCodecGen.reachable(structs, msgpackRoots)))
+      structs.flatMap(CppMsgPackCodecGen.emit(msgpackReachable)(_))
     validateGeneratedNames(structs, msgpackRoots)
 
     val adtHeader = StructSource.emitHeader(namespace, adtSources)
-    val adtImpl   = StructSource.emitImpl(namespace, adtFileName, adtSources)
+    val adtImpl   = emitStructImpl(namespace, adtFileName, adtSources)
 
     val reprHeader = s"""|#pragma once
                          |
@@ -382,18 +361,18 @@ private[polyregion] object CodeGen {
                         |""".stripMargin
 
     val adtHash         = md5(adtFingerprint(structs))
-    val programHash     = md5(adtFingerprint(programStructs))
-    val packageHash     = md5(adtFingerprint(packageStructs))
-    val packageWireHash = md5(packageHash + "\n" + adtFingerprint(wireStructs))
-    val compileWireHash = md5(adtFingerprint(compileWireStructs))
+    val programDigest   = md5(adtFingerprint(programStructs))
+    val packageDigest   = md5(adtFingerprint(packageStructs))
+    val packageWireHash = md5(packageDigest + "\n" + adtFingerprint(wireStructs))
+    val compileWireHash = md5(adtFingerprint(compileStructs))
 
     val jsonCodecHeader = CppCodecGen.emitHeader(namespace, jsonCodecSources, msgpackRoots)
     val jsonCodecImpl = CppCodecGen.emitImpl(
       namespace,
       jsonCodecFileName,
       adtHash,
-      programHash,
-      packageHash,
+      programDigest,
+      packageDigest,
       packageWireHash,
       compileWireHash,
       jsonCodecSources,
@@ -406,7 +385,7 @@ private[polyregion] object CodeGen {
     )
     println(s"MD5=$adtHash")
 
-    (programHash, packageHash) -> (() => {
+    (programDigest, packageDigest) -> (() => {
       val target = Paths.get("../native/polyast/generated/").toAbsolutePath.normalize
       val scalaTarget = Paths
         .get("compiler/src/main/scala/polyregion/scalalang/generated/PolyASTWireSchema.scala")
@@ -433,9 +412,9 @@ private[polyregion] object CodeGen {
            |import javax.annotation.processing.Generated
            |
            |@Generated(Array("polyregion.ast.CodeGen"))
-           |private[scalalang] object PolyASTWireSchema {
-           |  inline val ProgramHash = "$programHash"
-           |  inline val PackageHash = "$packageHash"
+           |object PolyASTWireSchema {
+           |  inline val ProgramHash = "$programDigest"
+           |  inline val PackageHash = "$packageDigest"
            |}
            |""".stripMargin
       )
@@ -448,7 +427,7 @@ private[polyregion] object CodeGen {
            |@Generated(Array("polyregion.ast.CodeGen"))
            |private[polyregion] object PolyPackageWireSchema {
            |  inline val Hash        = "$packageWireHash"
-           |  inline val PackageHash = "$packageHash"
+           |  inline val PackageHash = "$packageDigest"
            |}
            |""".stripMargin
       )
@@ -458,9 +437,9 @@ private[polyregion] object CodeGen {
 
   private val ((programHash, packageHash), writePolyASTSources) = generateAstBindings()
 
-  def programVersioned(x: Program)            = MsgPack.Versioned(programHash, x)
-  def structDefsVersioned(x: List[StructDef]) = MsgPack.Versioned(programHash, x)
-  def packageVersioned(x: Package)            = MsgPack.Versioned(packageHash, x)
+  def programVersioned(x: Program): MsgPack.Versioned[Program]                    = MsgPack.Versioned(programHash, x)
+  def structDefsVersioned(x: List[StructDef]): MsgPack.Versioned[List[StructDef]] = MsgPack.Versioned(programHash, x)
+  def packageVersioned(x: Package): MsgPack.Versioned[Package]                    = MsgPack.Versioned(packageHash, x)
 
   private def writeConventions(): Unit = {
     val target = Paths.get("../native/common/generated/polyregion/conventions.h").toAbsolutePath.normalize
@@ -478,7 +457,8 @@ private[polyregion] object CodeGen {
 
   private def writeCoreInterface(): Unit = {
     val outputs = List(
-      "../native/common/generated/polyregion/core.hpp" -> InterfaceCodeGen.cppHeader(Core.interfaceDef, true),
+      "../native/common/generated/polyregion/core.hpp" -> InterfaceCodeGen
+        .cppHeader(Core.interfaceDef, contextOverloads = true),
       "../polystl/include/polyregion/offload.hpp" -> InterfaceCodeGen.cppRegionHeader(Core.interfaceDef, regionCpp),
       "runtime-java/src/main/java/polyregion/Offload.java" -> InterfaceCodeGen.javaClass(Core.interfaceDef, regionJava),
       "runtime-java/src/test/java/polyregion/OffloadSurface.java" ->

@@ -16,15 +16,16 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
 
   private val t = p.Type.Var("T")
   private val u = p.Type.Var("U")
+  private def readInput(sizeParam: Int): p.Arg = p.Arg(
+    p.Named("in", p.Type.Ptr(t, p.Type.Space.Global)),
+    boundary = Some(p.Arg.Boundary(p.Arg.Access.Read, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(sizeParam))))
+  )
   private val transform = p.FunctionDecl(
     p.Sym("example.transform"),
     List(p.Type.Var("T"), p.Type.Var("U")),
     None,
     List(
-      p.Arg(
-        p.Named("in", p.Type.Ptr(t, p.Type.Space.Global)),
-        boundary = Some(p.Arg.Boundary(p.Arg.Access.Read, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(2))))
-      ),
+      readInput(2),
       p.Arg(
         p.Named("out", p.Type.Ptr(u, p.Type.Space.Global)),
         boundary = Some(p.Arg.Boundary(p.Arg.Access.Write, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(2))))
@@ -42,10 +43,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     List(p.Type.Var("T")),
     None,
     List(
-      p.Arg(
-        p.Named("in", p.Type.Ptr(t, p.Type.Space.Global)),
-        boundary = Some(p.Arg.Boundary(p.Arg.Access.Read, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(1))))
-      ),
+      readInput(1),
       p.Arg(p.Named("n", p.Type.IntS32))
     ),
     Nil,
@@ -63,10 +61,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     List(p.Type.Var("T"), p.Type.Var("U")),
     None,
     List(
-      p.Arg(
-        p.Named("in", p.Type.Ptr(t, p.Type.Space.Global)),
-        boundary = Some(p.Arg.Boundary(p.Arg.Access.Read, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(1))))
-      ),
+      readInput(1),
       p.Arg(p.Named("n", p.Type.IntS32)),
       p.Arg(p.Named("init", u)),
       p.Arg(p.Named("map", p.Type.Exec(Nil, List(t), u))),
@@ -368,16 +363,17 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     )
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def compiled[A](sources: Map[String, String])(use: Path => A): Either[String, A] = {
     val dir = Files.createTempDirectory("polyregion-bindgen-java")
     try {
-      val files = sources.map { case (name, text) =>
+      sources.foreach { case (name, text) =>
         val path = dir.resolve(name)
         Files.createDirectories(path.getParent)
         Files.writeString(path, text)
-        path.toString
-      }.toList
-      val err = ByteArrayOutputStream()
+      }
+      val files = sources.keys.map(name => dir.resolve(name).toString).toList
+      val err   = ByteArrayOutputStream()
       val rc = ToolProvider.getSystemJavaCompiler.run(
         null,
         null,
@@ -651,6 +647,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
         |  }
         |}
         |""".stripMargin
+    @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
     val result = compiled(
       Map(
         "polyregion/javalang/Interface.java"     -> annotationSource,
@@ -661,7 +658,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
       )
     ) { out =>
       Using.resource(URLClassLoader(Array(out.toUri.toURL), getClass.getClassLoader)) { loader =>
-        loader.loadClass("example.bindings.Caller").getMethod("run").invoke(null).asInstanceOf[String]
+        loader.loadClass("example.bindings.Caller").getMethod("run").invoke(null) match { case s: String => s }
       }
     }
 
@@ -782,7 +779,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     assert(!plain.contains("polyregion_interface_context"))
     assert(!plain.contains("void *context"))
 
-    val withContext = InterfaceCodeGen.cppHeader(Core.interfaceDef, true)
+    val withContext = InterfaceCodeGen.cppHeader(Core.interfaceDef, contextOverloads = true)
     assertEquals(
       """polyregion_interface_context""".r.findAllIn(withContext).size,
       Core.interfaceDef.declarations.size * 1
@@ -806,7 +803,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
       args = List(p.Arg(p.Named("context", p.Type.IntS64)))
     )
     val error = intercept[IllegalArgumentException](
-      InterfaceCodeGen.cppHeader(p.Interface(p.Sym("example"), List(clash)), true)
+      InterfaceCodeGen.cppHeader(p.Interface(p.Sym("example"), List(clash)), contextOverloads = true)
     )
     assert(error.getMessage.contains("context"))
   }
@@ -831,12 +828,12 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     assert(source.contains("inline def for_each(n: Long, inline body: Long => Unit): Unit ="))
     assert(
       source.contains(
-        "inline def for_each(context: polyregion.jvm.runtime.Context, n: Long, inline body: Long => Unit): Unit ="
+        "inline def for_each(context: Context, n: Long, inline body: Long => Unit): Unit ="
       )
     )
     assert(
       source.contains(
-        "def transform_reduce[T](\n      context: polyregion.jvm.runtime.Context,\n      n: Long,\n      init: T"
+        "def transform_reduce[T](\n      context: Context,\n      n: Long,\n      init: T"
       )
     )
     assertEquals("""@compileTimeOnly""".r.findAllIn(source).size, 2 * Core.interfaceDef.declarations.size)
@@ -847,7 +844,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     assert(
       !InterfaceCodeGen
         .scalaObject(Core.interfaceDef, ScalaConfig("polyregion", "offload"))
-        .contains("context: polyregion.jvm.runtime.Context")
+        .contains("context: Context")
     )
   }
 
@@ -897,14 +894,19 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
   test("Scala region surface calls every overload and sugar form") {
     val surface = InterfaceCodeGen.scalaSurface(Core.interfaceDef, regionScala, "OffloadSurface")
     assert(surface.contains("InterfaceSurfaceCheck.erase"))
-    assert(surface.contains("offload.for_each(context, 0L, (arg0: Long) => ())"))
+    assert(surface.contains("offload.for_each(context, 0L, (_: Long) => ())"))
     assert(
-      surface.contains("offload.transform_reduce(0L, 0.0, (arg0: Long) => 0.0, (arg0: Double, arg1: Double) => 0.0)")
+      surface.contains("offload.transform_reduce(0L, 0.0, (_: Long) => 0.0, (_: Double, _: Double) => 0.0)")
     )
-    assert(surface.contains("offload.for_each(0L, 0L, 0L, (arg0: Long, arg1: Long, arg2: Long) => ())"))
+    assert(surface.contains("offload.for_each(0L, 0L, 0L, (_: Long, _: Long, _: Long) => ())"))
     assert(surface.contains("offload.task(context, () => ())"))
   }
 
+  private val MultiplicativeOperators = Set("*", "/", "%")
+
+  private val RowMajorDimensions = List(Vector(2L, 3L, 4L), Vector(5L, 1L, 3L), Vector(1L, 7L, 2L))
+
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def evaluate(expression: String, env: Map[String, Long]): Long = {
     val tokens         = "[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[()*/%]".r.findAllIn(expression).toList
     var rest           = tokens
@@ -916,7 +918,7 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
     }
     def product(): Long = {
       var value = atom()
-      while (rest.headOption.exists(Set("*", "/", "%"))) next() match {
+      while (rest.headOption.exists(MultiplicativeOperators)) next() match {
         case "*" => value *= atom()
         case "/" => value /= atom()
         case _   => value %= atom()
@@ -929,10 +931,10 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
   test("linearised indices recover the row-major coordinates of every flat index") {
     for {
       rank <- InterfaceCodeGenSupport.Ranks
-      dims <- List(List(2L, 3L, 4L), List(5L, 1L, 3L), List(1L, 7L, 2L)).map(_.take(rank))
+      dims <- RowMajorDimensions.map(_.take(rank))
     } {
       val names       = InterfaceCodeGenSupport.extents(rank)
-      val expressions = InterfaceCodeGenSupport.linearisedIndices(rank, "i")
+      val expressions = InterfaceCodeGenSupport.linearisedIndices(rank)
       (0L until dims.product).foreach { flat =>
         val actual   = expressions.map(evaluate(_, names.zip(dims).toMap + ("i" -> flat)))
         val expected = dims.indices.map(axis => flat / dims.drop(axis + 1).product % dims(axis)).toList
@@ -952,13 +954,14 @@ class InterfaceCodeGenSuite extends munit.FunSuite {
         .cppRegionHeader(Core.interfaceDef, regionCpp)
         .contains("detail::extent(detail::extent(n0, n1), n2)")
     )
+    val extent = p.Named("n", p.Type.IntS64)
     List("i", "n0", "n2", "context").foreach { name =>
       val clash = p.FunctionDecl(
         p.Sym("example.clash"),
         Nil,
         None,
         List(
-          p.Arg(p.Named("n", p.Type.IntS64)),
+          p.Arg(extent),
           p.Arg(p.Named(name, p.Type.IntS64)),
           p.Arg(p.Named("body", p.Type.Exec(Nil, List(p.Type.IntS64), p.Type.Unit0)))
         ),

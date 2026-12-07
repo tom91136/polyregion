@@ -1,13 +1,13 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
 class MonoStructSuite extends munit.FunSuite {
 
   test("non-generic program: no rename mappings produced") {
-    val sd          = p.StructDef(sym("Pt"), Nil, List(named("x", p.Type.IntS32)), Nil)
+    val sd          = p.StructDef(sym("Pt"), Nil, List(named("x")), Nil)
     val (lookup, _) = MonoStruct(program(entry(), defs = List(sd)), NoopLog)
     assert(
       lookup.isEmpty || lookup.forall { case (mono, orig) => mono == orig },
@@ -97,7 +97,7 @@ class MonoStructSuite extends munit.FunSuite {
     val baseName  = sym("Base")
     val childName = sym("Child")
     val leafName  = sym("Leaf")
-    val base      = p.StructDef(baseName, Nil, List(named("x", p.Type.IntS32)), Nil)
+    val base      = p.StructDef(baseName, Nil, List(named("x")), Nil)
     val child = p.StructDef(
       childName,
       Nil,

@@ -1,13 +1,17 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
 import PassTest.*
 
 import java.lang.management.ManagementFactory
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.var"))
 class AddressRefinementAllocationSuite extends munit.FunSuite {
 
-  private val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+  private val bean = ManagementFactory.getThreadMXBean match {
+    case b: com.sun.management.ThreadMXBean => b
+    case other                              => throw IllegalStateException(s"no allocation counters on $other")
+  }
 
   override def beforeAll(): Unit = {
     assert(bean.isThreadAllocatedMemorySupported)
@@ -15,7 +19,9 @@ class AddressRefinementAllocationSuite extends munit.FunSuite {
     assert(bean.isThreadAllocatedMemoryEnabled)
   }
 
-  private def allocated(iterations: Int)(run: () => Long): (Long, Long) = {
+  private val iterations = 2
+
+  private def allocated(run: () => Long): (Long, Long) = {
     run()
     val before    = bean.getCurrentThreadAllocatedBytes
     var checksum  = 0L
@@ -33,7 +39,7 @@ class AddressRefinementAllocationSuite extends munit.FunSuite {
     val captures    = List.tabulate(size)(index => named(s"capture$index", captureType))
     val body = captures.zipWithIndex.flatMap { case (capture, index) =>
       val pointer = named(s"pointer$index", pointerType)
-      val value   = named(s"value$index", p.Type.IntS32)
+      val value   = named(s"value$index")
       List(
         p.Stmt.Var(
           pointer,
@@ -71,8 +77,8 @@ class AddressRefinementAllocationSuite extends munit.FunSuite {
       warmup += 1
     }
     val samples = List.fill(5) {
-      allocated(iterations = 2)(() => run(smallProgram, smallEntry)) ->
-        allocated(iterations = 2)(() => run(largeProgram, largeEntry))
+      allocated(() => run(smallProgram, smallEntry)) ->
+        allocated(() => run(largeProgram, largeEntry))
     }
     def median(values: List[Long]): Long = values.sorted.apply(values.size / 2)
     val smallChecksum                    = samples.head._1._1

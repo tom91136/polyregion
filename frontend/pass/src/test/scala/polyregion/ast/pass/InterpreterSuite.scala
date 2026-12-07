@@ -1,10 +1,12 @@
 package polyregion.ast.pass
 
+import scala.collection.mutable
+
 import polyregion.ast.PolyAST as p
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 
-@SuppressWarnings(Array("bonsai:loop-boxing"))
+@SuppressWarnings(Array("bonsai:loop-boxing", "scalafix:DisableSyntax.var"))
 class InterpreterSuite extends munit.FunSuite {
   import PassTest.*
 
@@ -12,7 +14,7 @@ class InterpreterSuite extends munit.FunSuite {
   private val f32 = p.Type.Float32
   private val g   = p.Type.Space.Global
 
-  private def onDevice[A](vm: Interpreter.Vm)(f: => A): A = {
+  private def onDevice(vm: Interpreter.Vm)(f: => V): V = {
     vm.deviceMode = true
     try f
     finally vm.deviceMode = false
@@ -80,7 +82,7 @@ class InterpreterSuite extends munit.FunSuite {
     def setup(vm: Interpreter.Vm): Long = {
       val xs = vm.allocOf(f32, 4)
       (0 until 4).foreach(k => vm.store(xs + k * 4, V.D((k + 1).toDouble), f32))
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap = vm.allocOf(capT)
       vm.store(cap + vm.offsetOf(capName, "result"), V.I(res), f32p)
@@ -89,7 +91,7 @@ class InterpreterSuite extends munit.FunSuite {
       cap
     }
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
-    (in, capT, setup, result)
+    (in, capT, setup(_), result(_, _))
   }
 
   test("scalar arithmetic and direct call") {
@@ -206,7 +208,7 @@ class InterpreterSuite extends munit.FunSuite {
     )
     val in = program(entry(args = List(p.Arg(thisN)), body = body), defs = List(capture))
     val vm = Interpreter.Vm(in)
-    val xs = vm.allocOf(f32, 1)
+    val xs = vm.allocOf(f32)
     vm.store(xs, V.D(1.0), f32)
     val cap = vm.allocOf(capT)
     vm.store(cap + vm.offsetOf(capName, "xs"), V.I(xs), f32p)
@@ -273,7 +275,7 @@ class InterpreterSuite extends munit.FunSuite {
       }
     }
 
-    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup)(dump)
+    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup(_))(dump(_, _))
     assertEquals(direct, List(2.0, 4.0, 6.0, 8.0, 10.0, 12.0))
     assertEquals(mirrored, direct)
   }
@@ -331,7 +333,7 @@ class InterpreterSuite extends munit.FunSuite {
         }
         vm.store(cube + i * 8, V.I(plane), f32pp)
       }
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap = vm.allocOf(capT)
       vm.store(cap + vm.offsetOf(capName, "result"), V.I(res), f32p)
@@ -341,7 +343,7 @@ class InterpreterSuite extends munit.FunSuite {
     }
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
 
-    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup)(result)
+    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup(_))(result(_, _))
     assertEquals(direct, V.D(36.0))
     assertEquals(mirrored, direct)
   }
@@ -383,7 +385,7 @@ class InterpreterSuite extends munit.FunSuite {
       val n    = 4
       val data = vm.allocOf(f32, n.toLong)
       (0 until n).foreach(k => vm.store(data + k * 4, V.D((k + 1).toDouble), f32))
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap     = vm.allocOf(capT)
       val implOff = vm.offsetOf(capName, "v") + vm.offsetOf(vecSym, "impl")
@@ -394,7 +396,7 @@ class InterpreterSuite extends munit.FunSuite {
     }
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
 
-    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup)(result)
+    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup(_))(result(_, _))
     assertEquals(direct, V.D(10.0))
     assertEquals(mirrored, direct)
   }
@@ -410,10 +412,10 @@ class InterpreterSuite extends munit.FunSuite {
     val capture = p.StructDef(capName, Nil, List(named("result", f32p), named("items", nodeP), named("n", i32)), Nil)
     val thisN   = named(p.Conventions.ThisReceiver, p.Type.Ptr(capT, g))
     val fld     = fieldOf(thisN)
-    def item(i: String, field: String, t: p.Type) =
+    def item(field: String, t: p.Type) =
       p.Term.Select(
         thisN,
-        List(p.PathStep.Field("items"), p.PathStep.IndexDyn(selectT(i, i32)), p.PathStep.Field(field)),
+        List(p.PathStep.Field("items"), p.PathStep.IndexDyn(selectT("i", i32)), p.PathStep.Field(field)),
         t
       )
     val n = 4
@@ -425,8 +427,8 @@ class InterpreterSuite extends munit.FunSuite {
         fld("n", i32),
         p.Term.IntS32Const(1),
         List(
-          vlet(named("vi", f32), alias(item("i", "v", f32))),
-          vlet(named("wi", f32), p.Expr.Index(item("i", "w", f32p), p.Term.IntS64Const(0), f32)),
+          vlet(named("vi", f32), alias(item("v", f32))),
+          vlet(named("wi", f32), p.Expr.Index(item("w", f32p), p.Term.IntS64Const(0), f32)),
           vlet(named("s", f32), add(selectT("vi", f32), selectT("wi", f32), f32)),
           p.Stmt.Mut(selectT("acc", f32), add(selectT("acc", f32), selectT("s", f32), f32))
         )
@@ -440,12 +442,12 @@ class InterpreterSuite extends munit.FunSuite {
       val nodeSz = vm.sizeOf(nodeT)
       val items  = vm.allocOf(nodeT, n.toLong)
       (0 until n).foreach { i =>
-        val w = vm.allocOf(f32, 1)
+        val w = vm.allocOf(f32)
         vm.store(w, V.D((i + 1) * 10.0), f32)
         vm.store(items + i * nodeSz + vm.offsetOf(nodeSym, "v"), V.D((i + 1).toDouble), f32)
         vm.store(items + i * nodeSz + vm.offsetOf(nodeSym, "w"), V.I(w), f32p)
       }
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap = vm.allocOf(capT)
       vm.store(cap + vm.offsetOf(capName, "result"), V.I(res), f32p)
@@ -455,7 +457,7 @@ class InterpreterSuite extends munit.FunSuite {
     }
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
 
-    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup)(result)
+    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup(_))(result(_, _))
     // sum_i (i+1) + (i+1)*10 = 11 * (1+2+3+4) = 110; element [1..] needing their w patched is the regression
     assertEquals(direct, V.D(110.0))
     assertEquals(mirrored, direct)
@@ -521,11 +523,11 @@ class InterpreterSuite extends munit.FunSuite {
       val nodeSz = vm.sizeOf(nodeT)
       val items  = vm.allocOf(nodeT, n.toLong)
       (0 until n).foreach { i =>
-        val w = vm.allocOf(f32, 1)
+        val w = vm.allocOf(f32)
         vm.store(w, V.D((i + 1) * 10.0), f32)
         vm.store(items + i * nodeSz + vm.offsetOf(nodeSym, "d") + vm.offsetOf(innerSym, "w"), V.I(w), f32p)
       }
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap = vm.allocOf(capT)
       vm.store(cap + vm.offsetOf(capName, "result"), V.I(res), f32p)
@@ -535,7 +537,7 @@ class InterpreterSuite extends munit.FunSuite {
     }
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
 
-    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup)(result)
+    val (direct, mirrored) = differential(in, capT, Mirror()(_, NoopLog))(setup(_))(result(_, _))
     assertEquals(direct, V.D(100.0)) // 10+20+30+40
     assertEquals(mirrored, direct)
   }
@@ -611,7 +613,7 @@ class InterpreterSuite extends munit.FunSuite {
       }
       nodes.zip(nodes.tail).foreach { case (a, b) => vm.store(a + vm.offsetOf(nodeSym, "next"), V.I(b), nodeP) }
       vm.store(nodes.last + vm.offsetOf(nodeSym, "next"), V.I(0), nodeP)
-      val res = vm.allocOf(f32, 1)
+      val res = vm.allocOf(f32)
       vm.store(res, V.D(0.0), f32)
       val cap = vm.allocOf(capT)
       vm.store(cap + vm.offsetOf(capName, "result"), V.I(res), f32p)
@@ -620,7 +622,7 @@ class InterpreterSuite extends munit.FunSuite {
     }
     def values(vm: Interpreter.Vm, cap: Long): List[Double] = {
       var p   = vm.loadPtr(cap + vm.offsetOf(capName, "head"))
-      val out = scala.collection.mutable.ListBuffer.empty[Double]
+      val out = mutable.ListBuffer.empty[Double]
       while (p != 0) {
         out += (vm.load(p + vm.offsetOf(nodeSym, "value"), f32) match { case V.D(d) => d; case _ => Double.NaN })
         p = vm.loadPtr(p + vm.offsetOf(nodeSym, "next"))
@@ -630,7 +632,7 @@ class InterpreterSuite extends munit.FunSuite {
     def result(vm: Interpreter.Vm, cap: Long): V = vm.load(vm.loadPtr(cap + vm.offsetOf(capName, "result")), f32)
 
     val (direct, mirrored) =
-      differential(in, capT, Mirror()(_, NoopLog))(setup)((vm, c) => (result(vm, c), values(vm, c)))
+      differential(in, capT, Mirror()(_, NoopLog))(setup(_))((vm, c) => (result(vm, c), values(vm, c)))
     assertEquals(direct._1, V.D(6.0))
     assertEquals(direct._2, List(2.0, 4.0, 6.0))
     assertEquals(mirrored, direct)
@@ -672,7 +674,7 @@ class InterpreterSuite extends munit.FunSuite {
 
     def run(prog: p.Program): Long = {
       val vm   = Interpreter.Vm(prog)
-      val cell = vm.allocOf(i32, 1)
+      val cell = vm.allocOf(i32)
       vm.call(p.Conventions.EntryName, List(i32p -> V.I(cell)))
       vm.load(cell, i32) match { case V.I(x) => x; case _ => Long.MinValue }
     }

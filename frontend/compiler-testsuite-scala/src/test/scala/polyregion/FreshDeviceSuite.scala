@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
@@ -10,38 +11,38 @@ object FreshDeviceSuite {
 
   // 32 Int fields give a 128-byte element, so a modest grid makes the scratch exceed 128 MB
   case class Big(
-      var f0: Int = 0,
-      var f1: Int = 0,
-      var f2: Int = 0,
-      var f3: Int = 0,
-      var f4: Int = 0,
-      var f5: Int = 0,
-      var f6: Int = 0,
-      var f7: Int = 0,
-      var f8: Int = 0,
-      var f9: Int = 0,
-      var f10: Int = 0,
-      var f11: Int = 0,
-      var f12: Int = 0,
-      var f13: Int = 0,
-      var f14: Int = 0,
-      var f15: Int = 0,
-      var f16: Int = 0,
-      var f17: Int = 0,
-      var f18: Int = 0,
-      var f19: Int = 0,
-      var f20: Int = 0,
-      var f21: Int = 0,
-      var f22: Int = 0,
-      var f23: Int = 0,
-      var f24: Int = 0,
-      var f25: Int = 0,
-      var f26: Int = 0,
-      var f27: Int = 0,
-      var f28: Int = 0,
-      var f29: Int = 0,
-      var f30: Int = 0,
-      var f31: Int = 0
+      var f0: Int,
+      var f1: Int,
+      var f2: Int,
+      var f3: Int,
+      var f4: Int,
+      var f5: Int,
+      var f6: Int,
+      var f7: Int,
+      var f8: Int,
+      var f9: Int,
+      var f10: Int,
+      var f11: Int,
+      var f12: Int,
+      var f13: Int,
+      var f14: Int,
+      var f15: Int,
+      var f16: Int,
+      var f17: Int,
+      var f18: Int,
+      var f19: Int,
+      var f20: Int,
+      var f21: Int,
+      var f22: Int,
+      var f23: Int,
+      var f24: Int,
+      var f25: Int,
+      var f26: Int,
+      var f27: Int,
+      var f28: Int,
+      var f29: Int,
+      var f30: Int,
+      var f31: Int
   )
 }
 
@@ -53,15 +54,9 @@ class FreshDeviceSuite extends munit.FunSuite {
     d.moduleFormat == 7 && sys.props.getOrElse("polyregion.platform", "").startsWith("spirv_glcompute")
   }
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
   test("[vulkan] a homed fresh object writes through to the arena on the selected device") {
     vulkan match {
-      case None => assume(false, "no selected Vulkan device in the catalogue")
+      case None => assume(cond = false, "no selected Vulkan device in the catalogue")
       case Some(device) =>
         val ctx = rt.Context.create(device)
         try {
@@ -80,7 +75,7 @@ class FreshDeviceSuite extends munit.FunSuite {
 
   test("[vulkan] scratch beyond the storage-buffer range is refused before binding") {
     vulkan match {
-      case None => assume(false, "no selected Vulkan device in the catalogue")
+      case None => assume(cond = false, "no selected Vulkan device in the catalogue")
       case Some(device) =>
         val limit = device.maxStorageBufferRange
         assume(
@@ -89,15 +84,19 @@ class FreshDeviceSuite extends munit.FunSuite {
         )
         val ctx = rt.Context.create(device)
         try {
-          val bag                              = mutable.ListBuffer(Big())
-          val out                              = Buffer.ofDim[Int](1)
-          var outcome: Either[Throwable, Unit] = null
-          compiletime.offload2(ctx, 0 until 320, 0 until 320, outcome = _) {
-            val t = if (bag(0).f0 == 0) bag(0) else Big()
+          val bag = mutable.ListBuffer(
+            Big(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+          )
+          val out     = Buffer.ofDim[Int](1)
+          var outcome = Option.empty[Either[Throwable, Unit]]
+          compiletime.offload2(ctx, 0 until 320, 0 until 320, result => outcome = Some(result)) {
+            val t =
+              if (bag(0).f0 == 0) bag(0)
+              else Big(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
             t.f0 = 7
             out(0) = bag(0).f0
           }
-          val message = outcome.fold(e => Option(e.getMessage).getOrElse(""), _ => "")
+          val message = outcome.get.fold(e => Option(e.getMessage).getOrElse(""), _ => "")
           val refusal = "arena buffer of (\\d+) bytes exceeds the device maxStorageBufferRange of (\\d+) bytes".r
           refusal.findFirstMatchIn(message) match {
             case Some(m) => assert(m.group(1).toLong > m.group(2).toLong, message)

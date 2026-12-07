@@ -1,7 +1,9 @@
 package polyregion.ast.pass
 
+import scala.collection.mutable
+
 import polyregion.ast.Traversal.*
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 
 // normalises names that cross the source-backend boundary. struct and function symbols share the C ordinary
 // identifier namespace; fields are allocated within their owner. references are rewritten with their definitions,
@@ -14,7 +16,7 @@ import polyregion.ast.{Log, PolyAST as p, *, given}
 //   OpenCL vector spellings and address-space words  ->  prefixed with `_`
 //   Metal address-space words                        ->  prefixed only when metalKeywords is true
 //   source-position and Origin.source text           ->  retained verbatim for diagnostics
-final case class SourceNameNormalise(metalKeywords: Boolean = false) extends ProgramPass derives PassArgCodec {
+case class SourceNameNormalise(metalKeywords: Boolean = false) extends ProgramPass derives PassArgCodec {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
@@ -36,27 +38,27 @@ final case class SourceNameNormalise(metalKeywords: Boolean = false) extends Pro
     if (OpenCLReserved(headed) || (metalKeywords && MetalReserved(headed))) "_" + headed else headed
   }
 
-  private final class Names {
-    private val used = scala.collection.mutable.Set.empty[String]
+  private class Names {
+    private val used = mutable.Set.empty[String]
 
     def allocate(raw: String): String = {
       val base       = identifier(raw)
       val candidates = Iterator.single(base) ++ Iterator.from(1).map(index => s"${base}_$index")
-      var candidate  = candidates.next()
-      while (!used.add(candidate)) candidate = candidates.next()
-      candidate
+      val name       = candidates.dropWhile(used).next()
+      used += name
+      name
     }
   }
 
   override def apply(program: p.Program, log: Log): p.Program = {
-    val ordinary = new Names
+    val ordinary = Names()
     val structNames =
       program.defs.map(definition => definition.name -> p.Sym(ordinary.allocate(definition.name.fqcn))).toMap
     val functions     = (program.entry.toList ::: program.functions).map(_.name).distinct
     val functionNames = functions.map(name => name -> p.Sym(ordinary.allocate(name.fqcn))).toMap
     val definitions   = program.defs.map(definition => definition.name -> definition).toMap
     val fieldNames = program.defs.map { definition =>
-      val names = new Names
+      val names = Names()
       definition.name -> definition.members.map(member => member.symbol -> names.allocate(member.symbol)).toMap
     }.toMap
 
@@ -85,10 +87,10 @@ final case class SourceNameNormalise(metalKeywords: Boolean = false) extends Pro
           case ((current, renamedSteps), p.PathStep.Field(name)) =>
             val owner = struct(current).map(_.name)
             val next = owner
-              .flatMap(definitions.get)
+              .flatMap(definitions.get(_))
               .flatMap(_.members.find(_.symbol == name))
               .fold[p.Type](p.Type.Nothing)(_.tpe)
-            val renamed = owner.flatMap(fieldNames.get).flatMap(_.get(name)).getOrElse(identifier(name))
+            val renamed = owner.flatMap(fieldNames.get(_)).flatMap(_.get(name)).getOrElse(identifier(name))
             next -> (p.PathStep.Field(renamed) :: renamedSteps)
           case ((current, renamedSteps), step @ (p.PathStep.Deref | _: p.PathStep.Index | _: p.PathStep.IndexDyn)) =>
             element(current) -> (step :: renamedSteps)
@@ -105,11 +107,15 @@ final case class SourceNameNormalise(metalKeywords: Boolean = false) extends Pro
         .modifyAll[p.Expr] {
           case offset @ p.Expr.OffsetOf(structTpe, field) =>
             val renamed =
-              struct(structTpe).map(_.name).flatMap(fieldNames.get).flatMap(_.get(field)).getOrElse(identifier(field))
+              struct(structTpe)
+                .map(_.name)
+                .flatMap(fieldNames.get(_))
+                .flatMap(_.get(field))
+                .getOrElse(identifier(field))
             offset.copy(field = renamed)
           case other => other
         }
-        .modifyAll[p.Type](renameType)
+        .modifyAll[p.Type](renameType(_))
       paths.copy(
         decl = paths.decl.copy(name = functionNames.getOrElse(function.name, function.name)),
         implements = paths.implements.map(name => functionNames.getOrElse(name, name))
@@ -128,17 +134,17 @@ final case class SourceNameNormalise(metalKeywords: Boolean = false) extends Pro
     }
 
     program.copy(
-      entry = program.entry.map(renameFunction),
-      functions = program.functions.map(renameFunction),
+      entry = program.entry.map(renameFunction(_)),
+      functions = program.functions.map(renameFunction(_)),
       metadata = renamedMeta,
       defs = program.defs.map { definition =>
         val fields = fieldNames(definition.name)
         definition
-          .modifyAll[p.Type](renameType)
+          .modifyAll[p.Type](renameType(_))
           .copy(
             name = structNames(definition.name),
             members = definition.members
-              .map(member => member.modifyAll[p.Type](renameType).copy(symbol = fields(member.symbol)))
+              .map(member => member.modifyAll[p.Type](renameType(_)).copy(symbol = fields(member.symbol)))
           )
       }
     )

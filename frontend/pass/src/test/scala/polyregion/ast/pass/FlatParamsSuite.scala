@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class FlatParamsSuite extends munit.FunSuite {
@@ -41,8 +41,8 @@ class FlatParamsSuite extends munit.FunSuite {
     assertEquals(symbols(decl.runtimeParams()), List(p.Conventions.ErrorArg, "self", "module", "term", "x"))
     val generic = decl.copy(args = List(param("t", p.Type.Var("T"))))
     val erase: p.Type => p.Type = {
-      case _: p.Type.Var => p.Type.Unit0
-      case other         => other
+      case p.Type.Var(_, _) => p.Type.Unit0
+      case other            => other
     }
     assertEquals(symbols(generic.runtimeParams(erase)), List("self", "module", "term"))
   }

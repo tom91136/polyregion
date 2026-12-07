@@ -18,7 +18,7 @@ abstract class ParCases extends munit.FunSuite {
         .platforms()
         .flatMap(_.devices)
         .find(d => d.platformKind == 1 && d.moduleFormat == 2)
-        .map(rt.Context.create),
+        .map(rt.Context.create(_)),
     owned = true
   )
 
@@ -273,6 +273,7 @@ abstract class ParCases extends munit.FunSuite {
     val built                              = java.util.concurrent.atomic.AtomicInteger()
     def source(): Array[Int]               = { built.incrementAndGet(); ints(200) }
     assertEquals(total(ints(200), 3), ints(200).map(_ * 3).filter(_ != 0).sum)
+    assertEquals(total(ints(200), 5), ints(200).map(_ * 5).filter(_ != 0).sum)
     assertEquals(source().par.on(ctx).map(_ + 1).sum, ints(200).map(_ + 1).sum)
     assertEquals(built.get, 1)
   }

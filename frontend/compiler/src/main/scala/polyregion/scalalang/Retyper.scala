@@ -1,6 +1,5 @@
 package polyregion.scalalang
 
-import cats.kernel.Monoid
 import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *}
 
@@ -115,14 +114,15 @@ object Retyper {
         }
         .toMap
 
-      if (clsSym.declaredFields.exists(_.flags.is(q.Flags.Mutable))) q.writableStructs += p.Sym(clsSym.fullName)
+      if (clsSym.declaredFields.exists(_.flags.is(q.Flags.Mutable))) q.markWritable(p.Sym(clsSym.fullName))
 
       // XXX there appears to be a bug where an assertion error is thrown if we call the start/end (but not the pos itself)
       // of certain type of trees returned from fieldMembers
-      clsSym.fieldMembers
+      clsSym.fieldMembers.view
         .filterNot(_.flags.is(q.Flags.Module)) // TODO exclude objects for now, need to implement this later
         .filter(_.maybeOwner == clsSym)        // TODO local members for now, need to workout inherited members
         .filterNot(_.flags.is(q.Flags.Lazy))
+        .toList
         .sortBy(
           _.pos.map(p => Try((p.startLine, p.startColumn)).getOrElse((0, 0)))
         ) // make sure the order follows source code decl. order
@@ -130,12 +130,12 @@ object Retyper {
           for {
             fieldTree <- definitions.get(field).failIfEmpty(s"Unexpected field $field from `Symbol.fieldMembers`")
             sm <- fieldTree match { // TODO we need to work out nested structs
-              case d: q.DefDef => ???
+              case _: q.DefDef => ???
               case d: q.ValDef =>
                 val tpe = d.tpt.tpe
                 // Skip references to objects as those are singletons and should be identified and lifted by the Remapper.
                 if (isModuleClass(tpe.typeSymbol)) None.success
-                else typer0(tpe).map { case (_ -> t, wit) => Some(p.Named(field.name, t)) }
+                else typer0(tpe).map { case (_ -> t, _) => Some(p.Named(field.name, t)) }
               case _ => ???
             }
           } yield sm
@@ -182,16 +182,16 @@ object Retyper {
       q: Quoted
   )(r: q.TypeRepr): Result[(p.Sym, List[String], q.Symbol, q.ClassKind)] =
     r.dealias.simplified match {
-      case q.ThisType(tpe)                => resolveClsFromTpeRepr(tpe)
-      case q.SuperType(thisTpe, superTpe) => resolveClsFromTpeRepr(superTpe)
+      case q.ThisType(tpe)          => resolveClsFromTpeRepr(tpe)
+      case q.SuperType(_, superTpe) => resolveClsFromTpeRepr(superTpe)
       case tpe: q.NamedType =>
         tpe.classSymbol match {
           case None                              => s"Named type is not a class: $tpe".fail
           case Some(sym) if sym.name == "<root>" => resolveClsFromTpeRepr(tpe.qualifier) // discard root package
           case Some(sym)                         => resolveClsFromSymbol(sym)
         }
-      case q.AppliedType(x, xs) => resolveClsFromTpeRepr(x)
-      case invalid              => s"Not a class TypeRepr: $invalid (repr=${Try(invalid.show)})".fail
+      case q.AppliedType(x, _) => resolveClsFromTpeRepr(x)
+      case invalid             => s"Not a class TypeRepr: $invalid (repr=${Try(invalid.show)})".fail
     }
 
   private def liftClsToTpe(using
@@ -232,17 +232,17 @@ object Retyper {
       case q.PolyType(vars, _, method @ q.MethodType(_, _, _)) =>
         // this shows up from reference to generic methods
         typer0(method).flatMap {
-          case (term -> (e @ p.Type.Exec(Nil, args, rtn)), wit) =>
+          case (term -> (p.Type.Exec(Nil, args, rtn)), wit) =>
             (term -> p.Type.Exec(vars.map(p.Type.Var(_)), args, rtn), wit).success
-          case (_ -> bad, wit) => ???
+          case (_ -> _, _) => ???
         }
-      case poly @ q.PolyType(vars, _, tpe) =>
+      case q.PolyType(vars, _, tpe) =>
         // this shows up from reference to generic no-arg methods (i.e. getters)
         typer0(tpe).flatMap { case (term -> rtn, wit) =>
           (term -> p.Type.Exec(vars.map(p.Type.Var(_)), Nil, rtn), wit).success
         }
 
-      case m @ q.MethodType(argNames, argTpes, rtn) =>
+      case q.MethodType(_, argTpes, rtn) =>
         for {
           // If this method belongs to a class, the method type needs to prepend the receiver's tpe argTpes.
           // XXX Currently, the owner symbol of the method can be found only *before* widening from a term ref,
@@ -327,7 +327,7 @@ object Retyper {
               }
             case (clsName, _, clsCtorArgs) =>
               symbol.tree match {
-                case clsDef: q.ClassDef =>
+                case _: q.ClassDef =>
                   val appliedTpe: p.Type.Struct =
                     p.Type.Struct(clsName, clsCtorArgs.map(_._2))
                   (None -> appliedTpe, wit |+| Map(symbol -> Set(appliedTpe))).success
@@ -373,8 +373,8 @@ object Retyper {
           liftClsToTpe(sym, tpeVars, symbol, kind) match {
             case s @ p.Type.Struct(_, _) if !symbol.isPackageDef =>
               symbol.tree match {
-                case clsDef: q.ClassDef => (None -> s, Map(symbol -> Set(s))).success
-                case _                  => s"$symbol is not a ClassDef".fail
+                case _: q.ClassDef => (None -> s, Map(symbol -> Set(s))).success
+                case _             => s"$symbol is not a ClassDef".fail
               }
             case s @ p.Type.Struct(_, _) =>
               (None -> s, Map(symbol -> Set(s))).success

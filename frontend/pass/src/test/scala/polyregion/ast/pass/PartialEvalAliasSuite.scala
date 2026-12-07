@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -283,7 +283,7 @@ class PartialEvalAliasSuite extends munit.FunSuite {
 
   test("a reinterpret does not forward through a union") {
     val srcDef =
-      p.StructDef(sym("Src"), Nil, List(named("a", p.Type.IntS32), named("b", p.Type.IntS32)), Nil, isUnion = true)
+      p.StructDef(sym("Src"), Nil, List(named("a"), named("b")), Nil, isUnion = true)
     val dstDef = structDef("Dst", "x" -> p.Type.IntS32, "y" -> p.Type.IntS32)
     val s      = named("s", p.Type.Struct(sym("Src"), Nil))
     val d      = named("d", p.Type.Struct(sym("Dst"), Nil))
@@ -297,7 +297,7 @@ class PartialEvalAliasSuite extends munit.FunSuite {
     val srcDef = p.StructDef(
       sym("Src"),
       Nil,
-      List(named("a", p.Type.IntS32), named("b", p.Type.IntS32)),
+      List(named("a"), named("b")),
       List(p.Type.Struct(sym("Base"), Nil))
     )
     val dstDef = structDef("Dst", "x" -> p.Type.IntS32, "y" -> p.Type.IntS32)

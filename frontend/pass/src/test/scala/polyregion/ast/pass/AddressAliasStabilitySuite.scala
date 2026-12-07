@@ -23,16 +23,16 @@ class AddressAliasStabilitySuite extends munit.FunSuite {
     val ref  = named("ref", p.Type.Ptr(point, priv))
     val path = p.Term.Select(pts, List(p.PathStep.IndexDyn(iTerm)), point)
     val body = List(
-      p.Stmt.Var(ref, Some(p.Expr.RefTo(path, None, point, priv, p.Region.Rooted(pts))), false),
+      p.Stmt.Var(ref, Some(p.Expr.RefTo(path, None, point, priv, p.Region.Rooted(pts)))),
       p.Stmt.Mut(iTerm, p.Expr.Alias(p.Term.IntS32Const(1))),
       p.Stmt.Return(p.Expr.Alias(p.Term.Select(ref, List(p.PathStep.Deref, p.PathStep.Field("x")), i32)))
     )
     val out = canonical(body)
     assert(declares(ref, out), out.map(_.repr).mkString("\n"))
-    assert(
-      out.collectFirst { case p.Stmt.Return(p.Expr.Alias(t)) => t }.exists(_.isInstanceOf[p.Term.Select]),
-      out.map(_.repr).mkString("\n")
-    )
+    out.collectFirst { case p.Stmt.Return(p.Expr.Alias(t)) => t } match {
+      case Some(p.Term.Select(_, _, _)) => ()
+      case _                            => fail(out.map(_.repr).mkString("\n"))
+    }
   }
 
   test("array-field alias keeps its address when the index term is reassigned (cpp &s.arr[i] shape)") {
@@ -44,8 +44,7 @@ class AddressAliasStabilitySuite extends munit.FunSuite {
         ref,
         Some(
           p.Expr.RefTo(p.Term.Select(s, List(p.PathStep.Field("arr")), arr), Some(iTerm), i32, priv, p.Region.Opaque)
-        ),
-        false
+        )
       ),
       p.Stmt.Mut(iTerm, p.Expr.Alias(p.Term.IntS32Const(3))),
       p.Stmt.Return(p.Expr.Index(selectT(ref), p.Term.IntS64Const(0), i32))

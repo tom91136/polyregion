@@ -2,7 +2,7 @@ package polyregion.ast
 
 import polyregion.ast.PolyAST as p
 
-private[ast] object FortranInterfaceCodeGen {
+private object FortranInterfaceCodeGen {
   import InterfaceCodeGenSupport.*
 
   private val Identifier = "[A-Za-z][A-Za-z0-9_]*".r
@@ -186,10 +186,10 @@ private[ast] object FortranInterfaceCodeGen {
     }
     indexedDecls.foreach { case (decl, overload) =>
       identifier(s"polyregion_${decl.name.last}$overload", "procedure")
-      decl.args.collect { case arg if arg.named.tpe.isInstanceOf[p.Type.Exec] => arg }.foreach { arg =>
-        val signature = arg.named.tpe.asInstanceOf[p.Type.Exec]
-        if (signature.tpeVars.isEmpty && !erased(signature))
-          identifier(s"polyregion_${decl.name.last}${overload}_${arg.named.symbol}", "callable interface")
+      decl.args.collect { case arg @ p.Arg(p.Named(_, signature: p.Type.Exec, _), _, _) => arg -> signature }.foreach {
+        (arg, signature) =>
+          if (signature.tpeVars.isEmpty && !erased(signature))
+            identifier(s"polyregion_${decl.name.last}${overload}_${arg.named.symbol}", "callable interface")
       }
     }
     val grouped = indexedDecls.groupBy(_._1.name).toList.sortBy(_._1.fqn.mkString("."))
@@ -206,10 +206,8 @@ private[ast] object FortranInterfaceCodeGen {
       }
       .mkString("\n\n")
     val callableInterfaces = indexedDecls.flatMap { case (decl, overload) =>
-      decl.args.collect {
-        case arg if arg.named.tpe.isInstanceOf[p.Type.Exec] =>
-          val signature = arg.named.tpe.asInstanceOf[p.Type.Exec]
-          Option.when(signature.tpeVars.isEmpty && !erased(signature))(callable(decl, arg, signature, overload))
+      decl.args.collect { case arg @ p.Arg(p.Named(_, signature: p.Type.Exec, _), _, _) =>
+        Option.when(signature.tpeVars.isEmpty && !erased(signature))(callable(decl, arg, signature, overload))
       }.flatten
     }
     val abstractInterfaces =

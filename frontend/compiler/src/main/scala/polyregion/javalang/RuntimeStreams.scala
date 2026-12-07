@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import cats.syntax.all.*
 import org.jetbrains.java.decompiler.struct.gen.MethodDescriptor
-import polyregion.ast.pass.{Devirtualise, PluginEntry}
+import polyregion.ast.pass.PluginEntry
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.javalang.LaunchCore.{Callable, Mode, Param, PrimOfType, Split, Twinned, callableOf, normalise}
 import polyregion.javalang.StreamProgram.*
@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets
 
 object RuntimeStreams {
 
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
   case class CompiledStep(role: String, descriptor: String, binary: Array[Byte])
 
   private val Ops = "polyregion.javalang.Ops"
@@ -137,13 +138,10 @@ object RuntimeStreams {
         case other =>
           PrimOfType.get(other).map(_.code).failIfEmpty(LaunchCore.returnTypeError(other))
       }
-      origins = entryFn.args.zipWithIndex.map((arg, i) => arg.named.symbol -> i).toMap
-      tags    = Devirtualise.tagsOf(resolved.dispatch.values.flatten.map(_.cls))
-      candidates = resolved.dispatch.view.mapValues { arms =>
-        arms.map(a => Devirtualise.Candidate(p.Type.Struct(a.cls, Nil), a.impl, tags(a.cls), Some(a.args)))
-      }.toMap
-      wrapped = entryFn.copy(decl = entryFn.decl.copy(args = Nil, termCaptures = entryFn.args))
-      raw     = p.Program(Some(wrapped), resolved.functions, resolved.structs.distinctBy(_.name))
+      origins            = entryFn.args.zipWithIndex.map((arg, i) => arg.named.symbol -> i).toMap
+      (tags, candidates) = LaunchCore.candidatesOf(resolved)
+      wrapped            = entryFn.copy(decl = entryFn.decl.copy(args = Nil, termCaptures = entryFn.args))
+      raw                = p.Program(Some(wrapped), resolved.functions, resolved.structs.distinctBy(_.name))
       (_, optimised) <- Offloader.optimise(
         tags.map((cls, tag) => cls.fqn.mkString(".") -> tag),
         candidates,
@@ -153,11 +151,7 @@ object RuntimeStreams {
         symbol,
         PluginEntry.defaultLog
       )
-      unique = LaunchCore.withUniqueNames(optimised.entry.toList ::: optimised.functions)
-      program = optimised.copy(
-        entry = unique.headOption.filter(_ => optimised.entry.isDefined),
-        functions = unique.drop(optimised.entry.toList.size)
-      )
+      program = LaunchCore.uniquelyNamed(optimised)
       entry <- program.entry.failIfEmpty(s"`${root.repr}` lost its entry")
       params <- entry.decl.termCaptures.traverse { arg =>
         origins
@@ -201,7 +195,7 @@ object RuntimeStreams {
       lamRole = planned.flatMap { step =>
         step.args.collect { case Arg.Fn(spec) => lamsOf(spec).map(_ -> step.role) }.flatten
       }.toMap
-      lowerLam = (lam: Lam, entryName: String, i: Int) => {
+      lowerLam: StreamProgram.LamLowering = (lam: Lam, entryName: String, i: Int) => {
         val lambda = steps(i)
         val owner  = lambda.getImplClass.replace('/', '.')
         val root   = MethodRef(owner, lambda.getImplMethodName, lambda.getImplMethodSignature)
@@ -214,9 +208,9 @@ object RuntimeStreams {
               e
             )
           )
-          .map(StreamProgram.helper)
+          .map(StreamProgram.helper(_))
       }
-      lowerHelper = (name: String, entryName: String, i: Int, mode: Mode) =>
+      lowerHelper: StreamProgram.HelperLowering = (name: String, entryName: String, i: Int, mode: Mode) =>
         for {
           desc <- descriptorOf(name, bytesOf)
           callable <- lower(

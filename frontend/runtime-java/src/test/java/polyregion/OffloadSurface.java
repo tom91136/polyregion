@@ -6,6 +6,9 @@ public final class OffloadSurface {
 
   public static void compile() {
     Part0.compile();
+    Part1.compile();
+    Part2.compile();
+    Part3.compile();
   }
 
   private static final class Part0 {
@@ -65,6 +68,18 @@ public final class OffloadSurface {
 
       // transform_reduce_unordered: T=float: context
       Offload.transform_reduce_unordered(context, 0L, 0.0f, (arg0) -> 0.0f, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part1 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
+      polyregion.jvm.runtime.Context context = null;
 
       // transform_reduce_unordered: T=double
       Offload.transform_reduce_unordered(0L, 0.0, (arg0) -> 0.0, (arg0, arg1) -> 0.0);
@@ -113,6 +128,18 @@ public final class OffloadSurface {
 
       // transform_reduce: T=float: rank 3
       Offload.transform_reduce(0L, 0L, 0L, 0.0f, (arg0, arg1, arg2) -> 0.0f, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part2 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
+      polyregion.jvm.runtime.Context context = null;
 
       // transform_reduce: T=float: context: rank 2
       Offload.transform_reduce(context, 0L, 0L, 0.0f, (arg0, arg1) -> 0.0f, (arg0, arg1) -> 0.0f);
@@ -201,6 +228,18 @@ public final class OffloadSurface {
           0.0f,
           (arg0, arg1, arg2) -> 0.0f,
           (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part3 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
+      polyregion.jvm.runtime.Context context = null;
 
       // transform_reduce_unordered: T=float: context: rank 2
       Offload.transform_reduce_unordered(

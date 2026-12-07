@@ -16,12 +16,9 @@ import scala.util.Random
 import scala.util.Using
 
 object Census {
+  private val StallBudgetMs = 120_000L
 
   case class Corpus(name: String, jar: File)
-
-  case class Target(owner: String, name: String, desc: String) {
-    override def toString: String = s"$owner.$name$desc"
-  }
 
   case class Report(
       corpus: Corpus,
@@ -29,8 +26,8 @@ object Census {
       attempted: Int,
       lowered: Int,
       refusals: List[(String, Int)],
-      crashes: List[(Target, Throwable)],
-      stalled: Option[Target],
+      crashes: List[(OpenSite, Throwable)],
+      stalled: Option[OpenSite],
       elapsedMs: Long
   ) {
 
@@ -46,8 +43,8 @@ object Census {
       )
       val reasons = "  refusal reasons, most frequent first:" ::
         refusals.map((reason, n) => f"    $n%7d  $reason")
-      val stall = stalled.toList.map(t => s"  STALLED on $t")
-      val bad   = crashes.map((t, e) => s"  CRASHED $t: ${describe(e)}")
+      val stall = stalled.toList.map(t => s"  STALLED on ${t.repr}")
+      val bad   = crashes.map((t, e) => s"  CRASHED ${t.repr}: ${describe(e)}")
       (head ::: reasons ::: stall ::: bad).mkString("\n")
     }
   }
@@ -116,7 +113,7 @@ object Census {
 
   def ownerOf(bytes: Array[Byte]): String = ClassReader(bytes).getClassName.replace('/', '.')
 
-  def eachClass[A](jar: File, entries: List[String])(f: (String, Array[Byte]) => Unit): Unit =
+  def eachClass(jar: File, entries: List[String])(f: (String, Array[Byte]) => Unit): Unit =
     Using.resource(JarFile(jar)) { j =>
       entries.foreach { entry =>
         val bytes =
@@ -128,7 +125,7 @@ object Census {
 
   def entriesOf(jar: File): List[String] = classEntries(jar)
 
-  private case class Heartbeat(target: Option[Target], stamp: Long)
+  private case class Heartbeat(target: Option[OpenSite], stamp: Long)
 
   private class Progress {
     val heartbeat = AtomicReference(Heartbeat(None, System.nanoTime))
@@ -136,18 +133,18 @@ object Census {
     val attempted = AtomicInteger()
     val lowered   = AtomicInteger()
     val refusals  = ConcurrentHashMap[String, AtomicInteger]()
-    val crashes   = java.util.Collections.synchronizedList(java.util.ArrayList[(Target, Throwable)]())
+    val crashes   = java.util.Collections.synchronizedList(java.util.ArrayList[(OpenSite, Throwable)]())
   }
 
   // Vineflower decompiles under a process-wide monitor, so a stuck method cannot be abandoned and retried
-  def scan(corpus: Corpus, limit: Int, stallBudgetMs: Long = 120_000L): Report = {
+  def scan(corpus: Corpus, limit: Int): Report = {
     val entries  = sample(classEntries(corpus.jar), limit)
     val progress = Progress()
     val done     = CountDownLatch(1)
     val started  = System.nanoTime
 
     def one(owner: String, bytes: Array[Byte], name: String, desc: String): Unit = {
-      val target = Target(owner, name, desc)
+      val target = OpenSite(owner, name, desc)
       progress.heartbeat.set(Heartbeat(Some(target), System.nanoTime))
       progress.attempted.incrementAndGet()
       val outcome =
@@ -173,17 +170,17 @@ object Census {
             catch { case _: Throwable => Nil }
           methods.foreach((name, desc, _) => one(owner, bytes, name, desc))
         }
-      catch { case e: Throwable => progress.crashes.add((Target(corpus.name, "<scan>", ""), e)) }
+      catch { case e: Throwable => progress.crashes.add((OpenSite(corpus.name, "<scan>", ""), e)) }
       finally done.countDown()
     val worker = Thread(body, s"census-${corpus.name}")
     worker.setDaemon(true)
     worker.start()
 
-    @tailrec def watch(): Option[Target] =
+    @tailrec def watch(): Option[OpenSite] =
       if (done.getCount == 0) None
       else if (
         !done.await(500, TimeUnit.MILLISECONDS) &&
-        (System.nanoTime - progress.heartbeat.get.stamp) / 1000000L > stallBudgetMs
+        (System.nanoTime - progress.heartbeat.get.stamp) / 1000000L > StallBudgetMs
       )
         progress.heartbeat.get.target match {
           case None  => watch()

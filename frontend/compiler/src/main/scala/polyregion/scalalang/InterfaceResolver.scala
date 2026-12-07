@@ -1,12 +1,42 @@
 package polyregion.scalalang
 
 import cats.syntax.all.*
-import polyregion.ast.{MsgPack, PolyAST as p, ProgramLinker, calleeName, given}
+import polyregion.ast.{MsgPack, PolyAST as p, ProgramLinker, calleeName}
 import polyregion.jvm.compiler.Compiler
 import polyregion.jvm.compiler.PolyregionCompilerException
 import polyregion.scalalang.generated.PolyASTWireSchema
 
-private[scalalang] object InterfaceResolver {
+import scala.annotation.tailrec
+
+private object InterfaceResolver {
+
+  def interfaceIdentity(using q: Quoted)(symbol: q.Symbol): Option[(String, String)] = {
+    import q.underlying.reflect.*
+    symbol.annotations.collectFirst(Function.unlift { annotation =>
+      val annotationType = annotation.tpe
+      if (annotationType.typeSymbol.fullName != "scala.annotation.compileTimeOnly") None
+      else {
+        @tailrec
+        def arguments(term: Term): List[Term] = term match {
+          case Apply(_, args)           => args
+          case Inlined(_, _, expansion) => arguments(expansion)
+          case Typed(inner, _)          => arguments(inner)
+          case _                        => Nil
+        }
+        arguments(annotation).collectFirst { case Literal(StringConstant(value)) => value }.flatMap { value =>
+          value.stripPrefix("polyregion_interface:") match {
+            case unchanged if unchanged == value => None
+            case identity =>
+              identity.split(":", 2).toList match {
+                case packageName :: declaration :: Nil if packageName.nonEmpty && declaration.nonEmpty =>
+                  Some(packageName -> declaration)
+                case _ => None
+              }
+          }
+        }
+      }
+    })
+  }
 
   case class Import(packageName: String, declaration: String, target: p.Expr.Invoke)
 

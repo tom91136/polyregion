@@ -6,8 +6,8 @@ import com.sun.tools.javac.code.{Symbol as JSymbol, Type as JType}
 import com.sun.tools.javac.processing.JavacProcessingEnvironment
 import com.sun.tools.javac.tree.{JCTree, TreeScanner}
 import com.sun.tools.javac.util.List as JList
-import polyregion.ast.{PolyAST as p, given, *}
-import polyregion.javalang.LaunchCore.{Callable, Mode}
+import polyregion.ast.{PolyAST as p, *}
+import polyregion.javalang.LaunchCore.Mode
 import polyregion.javalang.StreamChain.Decoded
 import polyregion.javalang.StreamProgram.*
 import polyregion.scalalang.LaunchConfig
@@ -58,11 +58,18 @@ object StreamSites {
   }
 
   private class Synth(env: JavacProcessingEnvironment) {
-    val context = env.getContext
-    val make    = com.sun.tools.javac.tree.TreeMaker.instance(context).at(com.sun.tools.javac.util.Position.NOPOS)
-    val names   = com.sun.tools.javac.util.Names.instance(context)
-    val syms    = com.sun.tools.javac.code.Symtab.instance(context)
-    val types   = com.sun.tools.javac.code.Types.instance(context)
+    private val context = env.getContext
+    val make          = com.sun.tools.javac.tree.TreeMaker.instance(context).at(com.sun.tools.javac.util.Position.NOPOS)
+    private val names = com.sun.tools.javac.util.Names.instance(context)
+    private val syms  = com.sun.tools.javac.code.Symtab.instance(context)
+    val types         = com.sun.tools.javac.code.Types.instance(context)
+
+    def objectArray(elements: List[JCTree.JCExpression]): JCTree.JCNewArray = {
+      val array =
+        make.NewArray(make.Type(syms.objectType), JList.nil[JCTree.JCExpression](), JList.from(elements.asJava))
+      array.`type` = JType.ArrayType(syms.objectType, syms.arrayClass)
+      array
+    }
 
     def method(
         cls: String,
@@ -82,11 +89,6 @@ object StreamSites {
 
     def call(m: JSymbol.MethodSymbol, args: List[JCTree.JCExpression]): JCTree.JCExpression =
       make.App(make.QualIdent(m), JList.from(args.asJava))
-
-    def symbolOf(impl: JSymbol.MethodSymbol): String = impl.owner match {
-      case cls: JSymbol.ClassSymbol => s"${JavaTyper.structName(cls)}.${impl.name}"
-      case _                        => impl.name.toString
-    }
   }
 
   case class Compiled(
@@ -111,10 +113,10 @@ object StreamSites {
     } else
       sources.env match {
         case javac: JavacProcessingEnvironment =>
-          val synth       = new Synth(javac)
+          val synth       = Synth(javac)
           val shape       = shapeOf(chain)
           val provisional = provisionalKey(chain, shape)
-          val lowerLam = (lam: Lam, _: String, _: Int) =>
+          val lowerLam: StreamProgram.LamLowering = (lam: Lam, _: String, _: Int) =>
             for {
               impl <- site.decoded.lambdas
                 .get(lam.symbol)
@@ -134,7 +136,7 @@ object StreamSites {
                 Some(lam.symbol)
               )
             } yield StreamProgram.helper(callable)
-          val lowerHelper = (name: String, entryName: String, index: Int, mode: Mode) =>
+          val lowerHelper: StreamProgram.HelperLowering = (name: String, entryName: String, index: Int, mode: Mode) =>
             for {
               impl <- synth.method(OpsClass, name)
               tree <- LaunchSites.treeOf(sources, impl)
@@ -149,7 +151,7 @@ object StreamSites {
                 mode
               )
               result <-
-                if (mode == Mode.Helper) stageHelper(lowered, p.Sym(synth.symbolOf(impl))) else lowered.success
+                if (mode == Mode.Helper) stageHelper(lowered, p.Sym(JavaTyper.methodName(impl))) else lowered.success
             } yield result
           for {
             lowered <- compose(chain, config, provisional, lowerLam, lowerHelper)
@@ -189,7 +191,7 @@ object StreamSites {
   def rewrite(sources: TreeRemapper.Sources, site: Site, chain: Chain, compiled: Compiled): Result[Unit] =
     sources.env match {
       case javac: JavacProcessingEnvironment =>
-        val synth = new Synth(javac)
+        val synth = Synth(javac)
         import synth.make
         for {
           src <- site.decoded.source match {
@@ -201,18 +203,9 @@ object StreamSites {
           tail <-
             if (compiled.runtime) {
               val callables = chain.lams.map(lam => site.decoded.stored(lam.symbol))
-              val array = {
-                val a = make.NewArray(
-                  make.Type(synth.syms.objectType),
-                  JList.nil[JCTree.JCExpression](),
-                  JList.from(callables.asJava)
-                )
-                a.`type` = JType.ArrayType(synth.syms.objectType, synth.syms.arrayClass)
-                a
-              }
               synth
                 .method(StreamsClass, "stored", _.`type`.getParameterTypes.size == 1)
-                .map(m => List(synth.call(m, List(array))))
+                .map(m => List(synth.call(m, List(synth.objectArray(callables)))))
             } else
               chain.lams
                 .flatMap(lam => site.decoded.lambdas.get(lam.symbol).fold(List.empty[JCTree.JCExpression])(_._2))
@@ -226,15 +219,7 @@ object StreamSites {
             if (chain.contextFirst) context :: src ::: extras ::: tail
             else src ::: context :: extras ::: tail
           entry <- synth.method(StreamsClass, entryOf(chain), _.`type`.getParameterTypes.size == 4)
-          array = {
-            val a = make.NewArray(
-              make.Type(synth.syms.objectType),
-              JList.nil[JCTree.JCExpression](),
-              JList.from(values.asJava)
-            )
-            a.`type` = JType.ArrayType(synth.syms.objectType, synth.syms.arrayClass)
-            a
-          }
+          array = synth.objectArray(values)
         } yield {
           site.decoded.root.meth = make.QualIdent(entry)
           site.decoded.root.typeargs = JList.nil[JCTree.JCExpression]()

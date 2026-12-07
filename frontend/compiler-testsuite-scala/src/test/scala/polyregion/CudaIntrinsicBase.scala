@@ -1,9 +1,7 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.collection.mutable
 import scala.compiletime.*
 import scala.reflect.ClassTag
 
@@ -11,9 +9,11 @@ trait CudaIntrinsicBase extends BaseSuite {
 
   protected lazy val hasCuda = CudaProbe.hasDevice
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   protected inline def onCuda[A](inline f: => A): A = {
-    val ctx   = polyregion.scalalang.blocking.CUDA.devices.head.context
-    val r     = scala.collection.mutable.ListBuffer[A](null.asInstanceOf[A])
+    val ctx = polyregion.scalalang.blocking.CUDA.devices.head.context
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
+    val r     = mutable.ListBuffer[A](null.asInstanceOf[A])
     val latch = CountDownLatch(1)
     polyregion.scalalang.compiletime.offload0(
       ctx,
@@ -26,9 +26,11 @@ trait CudaIntrinsicBase extends BaseSuite {
     r(0)
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   protected inline def offloadOutcome[A](inline f: => A): Either[Throwable, Unit] = {
-    val ctx                                      = polyregion.scalalang.blocking.CUDA.devices.head.context
-    val sink                                     = scala.collection.mutable.ListBuffer[A](null.asInstanceOf[A])
+    val ctx = polyregion.scalalang.blocking.CUDA.devices.head.context
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
+    val sink                                     = mutable.ListBuffer[A](null.asInstanceOf[A])
     var outcome: Option[Either[Throwable, Unit]] = None
     val latch                                    = CountDownLatch(1)
     polyregion.scalalang.compiletime.offload0(
@@ -56,7 +58,7 @@ trait CudaIntrinsicBase extends BaseSuite {
   }
 
   protected inline def testExpr[A <: AnyVal](inline r: A)(using C: ClassTag[A]) = if (Toggles.CudaIntrinsicSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}") {
+    test(s"${C.runtimeClass}=${codeOf(r)}=$r") {
       assume(hasCuda, "no CUDA device")
       val actual   = onCuda(r)
       val expected = r

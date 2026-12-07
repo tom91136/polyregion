@@ -5,6 +5,7 @@ import polyregion.scalalang.*
 
 import scala.compiletime.testing.typeCheckErrors
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.null"))
 trait HostArrayBase extends munit.FunSuite {
 
   protected def ctx: rt.Context
@@ -23,13 +24,13 @@ trait HostArrayBase extends munit.FunSuite {
     launch.call[Unit]("spectra:spectra.copy", ctx, xs, out.length, out)
 
   private def bump(xs: Buffer[Int]): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _) {
+    var outcome = Option.empty[Either[Throwable, Unit]]
+    compiletime.offload0(ctx, result => outcome = Some(result)) {
       var i = 0
       while (i < xs.length) { xs(i) = xs(i) + 1; i += 1 }
       ()
     }
-    outcome.fold(throw _, identity)
+    outcome.get.fold(throw _, identity)
   }
 
   test("a reflected array is a direct launch argument") {
@@ -37,7 +38,7 @@ trait HostArrayBase extends munit.FunSuite {
     val xs = rt.HostArray.ofInt(ctx, Large)
     try {
       fill(xs, 1)
-      val out = new Array[Int](Large)
+      val out = Array.ofDim[Int](Large)
       copyDirect(xs, out)
       assertEquals(out.toList, expected(Large, 1))
     } finally xs.close()
@@ -46,7 +47,7 @@ trait HostArrayBase extends munit.FunSuite {
   test("a host write between two launches reuses the mirror") {
     assume(available, "no matching device")
     val xs  = rt.HostArray.ofInt(ctx, Large)
-    val out = new Array[Int](Large)
+    val out = Array.ofDim[Int](Large)
     try {
       fill(xs, 1)
       copyDirect(xs, out)
@@ -91,11 +92,12 @@ trait HostArrayBase extends munit.FunSuite {
     assume(available, "no matching device")
     val before = ctx.stats().hostBlocks
     val xs     = rt.HostArray.ofInt(ctx, 64)
-    fill(xs, 1)
-    val out = new Array[Int](64)
-    copyDirect(xs, out)
-    assertEquals(ctx.stats().hostBlocks, before + 1)
-    xs.close()
+    try {
+      fill(xs, 1)
+      val out = Array.ofDim[Int](64)
+      copyDirect(xs, out)
+      assertEquals(ctx.stats().hostBlocks, before + 1)
+    } finally xs.close()
     assertEquals(ctx.stats().hostBlocks, before)
     xs.close()
     assertEquals(ctx.stats().hostBlocks, before)
@@ -103,12 +105,13 @@ trait HostArrayBase extends munit.FunSuite {
 
   test("access after close fails") {
     assume(available, "no matching device")
-    val xs     = rt.HostArray.ofInt(ctx, 16)
-    val buffer = Buffer.fromHostArray(xs)
-    xs.close()
+    val xs = rt.HostArray.ofInt(ctx, 16)
+    val buffer =
+      try Buffer.fromHostArray(xs)
+      finally xs.close()
     val read = intercept[IllegalStateException](buffer(0))
     assert(read.getMessage.contains("closed"), read.getMessage)
-    val write = intercept[IllegalStateException](buffer(0) = 1)
+    val write = intercept[IllegalStateException](buffer.update(idx = 0, elem = 1))
     assert(write.getMessage.contains("closed"), write.getMessage)
     val error = intercept[IllegalStateException](xs.getInt(0))
     assert(error.getMessage.contains("closed"), error.getMessage)
@@ -119,18 +122,18 @@ trait HostArrayBase extends munit.FunSuite {
     val xs = rt.HostArray.ofInt(ctx, Large)
     try {
       fill(xs, 7)
-      val a: Buffer[Int]                   = Buffer.fromHostArray(xs)
-      val b: Buffer[Int]                   = Buffer.fromHostArray(xs)
-      var outcome: Either[Throwable, Unit] = null
-      compiletime.offload0(ctx, outcome = _) {
+      val a: Buffer[Int] = Buffer.fromHostArray(xs)
+      val b: Buffer[Int] = Buffer.fromHostArray(xs)
+      var outcome        = Option.empty[Either[Throwable, Unit]]
+      compiletime.offload0(ctx, result => outcome = Some(result)) {
         a(0) = a(0) + 1
         b(1) = b(1) + 2
         ()
       }
-      outcome.fold(throw _, identity)
+      outcome.get.fold(throw _, identity)
       assertEquals(xs.getInt(0), 8)
       assertEquals(xs.getInt(1), 10)
-      val out = new Array[Int](Large)
+      val out = Array.ofDim[Int](Large)
       launch.call[Unit]("spectra:spectra.copy", ctx, xs, xs.length, xs)
       launch.call[Unit]("spectra:spectra.copy", ctx, xs, xs.length, out)
       assertEquals(out.toList, expected(Large, 7).updated(0, 8).updated(1, 10))
@@ -142,7 +145,7 @@ trait HostArrayBase extends munit.FunSuite {
     val before                = ctx.stats().hostBlocks
     var held: rt.IntHostArray = rt.HostArray.ofInt(ctx, Large)
     fill(held, 9)
-    val out = new Array[Int](Large)
+    val out = Array.ofDim[Int](Large)
     LaunchRuntime.afterPack = () => held = null
     try copyDirect(held, out)
     finally LaunchRuntime.afterPack = () => ()
@@ -177,7 +180,7 @@ trait HostArrayBase extends munit.FunSuite {
       val buffer = Buffer.fromHostArray(xs)
       assertEquals(buffer.length, 32)
       assertEquals(buffer(0), 5)
-      buffer(1) = 9
+      buffer.update(idx = 1, elem = 9)
       assertEquals(xs.getInt(1), 9)
       assertEquals(buffer.backing.capacity(), 32 * 4)
     } finally xs.close()

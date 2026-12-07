@@ -2,9 +2,9 @@ package polyregion.ast.pass
 
 import java.util.concurrent.atomic.AtomicLong
 
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // generic single-arena lowering for flat-address-space binding-slot backends (c_source, opencl1_1, metal).
@@ -31,7 +31,7 @@ object ArenaLower extends ProgramPass {
   ) {
     import AddressRefinement.{Encoding, Provenance, Query}
 
-    def root(symbol: String): Option[Encoding] = analysis.bindings.get(symbol).flatMap(_.encoding)
+    private def root(symbol: String): Option[Encoding] = analysis.bindings.get(symbol).flatMap(_.encoding)
 
     def fact(root: p.Named): AddressRefinement.AddressValue =
       analysis.bindings.getOrElse(root.symbol, AddressRefinement.AddressValue())
@@ -46,7 +46,7 @@ object ArenaLower extends ProgramPass {
         val suffix      = if (steps.headOption.contains(p.PathStep.Deref)) steps.tail else steps
         val path        = prefix ++ suffix
         val depthOffset = steps.size - suffix.size - prefix.size
-        analysis.slots.iterator
+        analysis.slots.view
           .collect {
             case (Query.Slot(`symbol`, candidate), pointer) if AddressRefinement.slotPrefix(candidate, path) =>
               (candidate.size + depthOffset) -> pointer
@@ -55,7 +55,7 @@ object ArenaLower extends ProgramPass {
           .groupBy(_._1)
           .maxByOption(_._1)
           .map { case (depth, pointers) =>
-            depth -> pointers.iterator.map(_._2).reduce(_.join(_))
+            depth -> pointers.view.map(_._2).reduce(_.join(_))
           }
       }
 
@@ -64,27 +64,26 @@ object ArenaLower extends ProgramPass {
         case p.Term.Select(root, _, _) => fact(root).provenances
         case _                         => Set.empty
       })
-      origins.exists { case Provenance.ArenaRoot(_) => true; case _ => false }
+      origins.exists(_.isArenaRoot)
     }
 
     def needsResolve(target: p.Named, source: p.Expr): Boolean =
       root(target.symbol).contains(Encoding.Absolute) &&
         analysis.result(source).encoding.contains(Encoding.ArenaRelative)
 
-    lazy val offsetRoots: Set[String] = analysis.bindings.iterator.collect {
+    lazy val offsetRoots: Set[String] = analysis.bindings.view.collect {
       case (symbol, pointer) if pointer.encoding.contains(Encoding.ArenaRelative) => symbol
     }.toSet
   }
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private val ctr = new AtomicLong(0L)
+  private val ctr = AtomicLong(0L)
 
   private def pointeeSpace(t: p.Type): p.Type.Space = t match {
     case p.Type.Ptr(_, s) => s
     case _                => p.Type.Space.Global
   }
-  private def isPtr(t: p.Type): Boolean = t match { case p.Type.Ptr(_, _) => true; case _ => false }
   private def canBeArenaOffset(t: p.Type): Boolean = t match {
     case p.Type.Ptr(_, p.Type.Space.Global) => true
     case _                                  => false
@@ -109,7 +108,7 @@ object ArenaLower extends ProgramPass {
     )
 
   private def lower(program: p.Program, shared: List[AddressRefinement.Solution]): p.Program = {
-    val members  = program.defs.iterator.map(d => d.name -> d.members).toMap
+    val members  = program.defs.view.map(d => d.name -> d.members).toMap
     val analysis = AddressRefinement.session(program)
     val carried  = (program.entry.toList ::: program.functions).zip(shared)
     def solve(function: p.Function): AddressRefinement.Solution =
@@ -118,8 +117,8 @@ object ArenaLower extends ProgramPass {
         .flatMap(_.respaced(function))
         .getOrElse(analysis.solve(function))
     program.copy(
-      entry = program.entry.map(run(members, solve, _)),
-      functions = program.functions.map(run(members, solve, _))
+      entry = program.entry.map(run(members, solve(_), _)),
+      functions = program.functions.map(run(members, solve(_), _))
     )
   }
 
@@ -131,18 +130,20 @@ object ArenaLower extends ProgramPass {
     case None => f
     case Some((capN, _)) =>
       val statements = f.collectAll[p.Stmt]
-      val localAggregates = statements.iterator.collect {
-        case p.Stmt.Var(n, _, _) if !isPtr(n.tpe) => n.symbol
+      val localAggregates = statements.view.collect {
+        case p.Stmt.Var(n, _, _) if !n.tpe.isPtr => n.symbol
       }.toSet
-      val state                           = ArenaState(localAggregates, solve(f).requireSolved)
+      val solution = solve(f)
+      solution.requireSolved()
+      val state                           = ArenaState(localAggregates, solution)
       val arena8                          = p.Named("#arena_base", BytePtr)
-      val rewritten                       = mapStmtsRec(f.body)(rwLeaf(members, state, arena8))
+      val rewritten                       = mapStmtsRec(f.body)(rwLeaf(members, state, arena8)(_))
       val capDecl                         = p.Stmt.Var(capN, Some(p.Expr.Cast(sel(arena8), capN.tpe)))
       def replaceCapture(a: p.Arg): p.Arg = if (a.named == capN) a.copy(named = arena8, boundary = None) else a
       f.copy(
         decl = f.decl.copy(
-          receiver = f.receiver.map(replaceCapture),
-          args = f.args.map(replaceCapture)
+          receiver = f.receiver.map(replaceCapture(_)),
+          args = f.args.map(replaceCapture(_))
         ),
         body = capDecl :: rewritten
       )
@@ -156,8 +157,8 @@ object ArenaLower extends ProgramPass {
     import AddressRefinement.{Provenance, Encoding}
 
     val offsetRoots = state.offsetRoots
-    val pre         = ListBuffer.empty[p.Stmt]
-    val arenaBases  = scala.collection.mutable.Set.empty[String]
+    val pre         = mutable.ListBuffer.empty[p.Stmt]
+    val arenaBases  = mutable.Set.empty[String]
 
     def arenaLValue(t: p.Term): Boolean = t match {
       case p.Term.Select(root, _, _) =>
@@ -234,7 +235,7 @@ object ArenaLower extends ProgramPass {
       }
 
     // bind `(baseTpe)&arena8[(u64)offVal]` and return the base var: a real arena pointer for an offset
-    def resolveAddress(offVal: p.Term, baseTpe0: p.Type, pre: ListBuffer[p.Stmt] = pre): p.Named = {
+    def resolveAddress(offVal: p.Term, baseTpe0: p.Type, pre: mutable.ListBuffer[p.Stmt] = pre): p.Named = {
       val baseTpe       = globalOuter(baseTpe0)
       val (off, offPre) = toU64(offVal)
       pre ++= offPre
@@ -267,7 +268,7 @@ object ArenaLower extends ProgramPass {
           case ((baseN, accSteps, curTpe), raw) =>
             // a loaded pointer (a pointer field already read, then stepped through) resolves to the arena
             val (b, acc) =
-              if (isPtr(curTpe) && accSteps.nonEmpty && offsetVal(p.Term.Select(baseN, accSteps, curTpe)))
+              if (curTpe.isPtr && accSteps.nonEmpty && offsetVal(p.Term.Select(baseN, accSteps, curTpe)))
                 (resolveAddress(p.Term.Select(baseN, accSteps, curTpe), curTpe), Nil)
               else (baseN, accSteps)
             val step = rwStep(raw)
@@ -281,26 +282,26 @@ object ArenaLower extends ProgramPass {
       case p.Expr.Alias(t)   => p.Expr.Alias(rwTerm(t))
       case p.Expr.Cast(t, a) => p.Expr.Cast(rwTerm(t), a)
       case p.Expr.Index(b, i, comp) =>
-        if (isPtr(b.tpe) && offsetVal(b))
+        if (b.tpe.isPtr && offsetVal(b))
           p.Expr.Index(sel(resolveAddress(rwTerm(b), p.Type.Ptr(comp, pointeeSpace(b.tpe)))), rwTerm(i), comp)
         else p.Expr.Index(rwTerm(b), rwTerm(i), comp)
       // `&p` addresses the local slot which holds an arena-relative pointer value. It is not
       // arithmetic on that value, so preserve the RefTo for the backend instead of converting
       // `p` itself into an arena offset address.
-      case p.Expr.RefTo(t @ p.Term.Select(root, Nil, tpe), None, comp, sp, _) if isPtr(tpe) && comp == tpe =>
+      case p.Expr.RefTo(t @ p.Term.Select(root, Nil, tpe), None, comp, sp, _) if tpe.isPtr && comp == tpe =>
         p.Expr.RefTo(rwTerm(t), None, comp, sp, p.Region.Rooted(root))
       // address-of through an arena offset pointer (`&p[i]`) remains an offset token. emitting a real
       // address here would make the next arena deref add the arena base twice.
-      case p.Expr.RefTo(t, idx, comp, p.Type.Space.Global, _) if isPtr(t.tpe) && offsetVal(t) =>
+      case p.Expr.RefTo(t, idx, comp, p.Type.Space.Global, _) if t.tpe.isPtr && offsetVal(t) =>
         p.Expr.Cast(offsetAt(rwTerm(t), idx, comp), p.Type.Ptr(comp, p.Type.Space.Global))
       // address-of a non-pointer subobject reached through an arena-relative pointer (e.g. `&result.#base`
       // where result is an offset): the result must stay an offset, else a downstream deref re-adds the
       // arena base. take the real address then subtract the base back to offset space
-      case p.Expr.RefTo(t, idx, comp, sp, r) if !isPtr(t.tpe) && arenaLValue(t) =>
+      case p.Expr.RefTo(t, idx, comp, sp, _) if !t.tpe.isPtr && arenaLValue(t) =>
         val real = p.Named(s"#ar${ctr.incrementAndGet()}", p.Type.Ptr(comp, sp))
         pre += p.Stmt.Var(
           real,
-          Some(p.Expr.RefTo(rwTerm(t), idx.map(rwTerm), comp, sp, p.Region.Opaque))
+          Some(p.Expr.RefTo(rwTerm(t), idx.map(rwTerm(_)), comp, sp, p.Region.Opaque))
         )
         val ra = p.Named(s"#aru${ctr.incrementAndGet()}", U64);
         pre += p.Stmt.Var(ra, Some(p.Expr.Cast(sel(real), U64)))
@@ -309,15 +310,15 @@ object ArenaLower extends ProgramPass {
         val off = p.Named(s"#aro${ctr.incrementAndGet()}", U64)
         pre += p.Stmt.Var(off, Some(p.Expr.IntrOp(p.Intr.Sub(sel(ra), sel(ba), U64))))
         p.Expr.Cast(sel(off), p.Type.Ptr(comp, p.Type.Space.Global))
-      case p.Expr.RefTo(t, idx, comp, sp, r)     => p.Expr.RefTo(rwTerm(t), idx.map(rwTerm), comp, sp, r)
+      case p.Expr.RefTo(t, idx, comp, sp, r)     => p.Expr.RefTo(rwTerm(t), idx.map(rwTerm(_)), comp, sp, r)
       case p.Expr.Alloc(c, sz, sp, r)            => p.Expr.Alloc(c, rwTerm(sz), sp, r)
-      case p.Expr.ForeignCall(n, args, rtn)      => p.Expr.ForeignCall(n, args.map(rwTerm), rtn)
-      case p.Expr.Invoke(n, ts, recv, args, rtn) => p.Expr.Invoke(n, ts, recv.map(rwTerm), args.map(rwTerm), rtn)
+      case p.Expr.ForeignCall(n, args, rtn)      => p.Expr.ForeignCall(n, args.map(rwTerm(_)), rtn)
+      case p.Expr.Invoke(n, ts, recv, args, rtn) => p.Expr.Invoke(n, ts, recv.map(rwTerm(_)), args.map(rwTerm(_)), rtn)
       // an arithmetic/spec op can hold an inline deref operand (e.g. `acc + p->value`); route every term
       // through the arena. there are no IndexDyn steps here (address canonicalisation does not run before
       // ArenaLower) so a Select carries no nested term and is visited once
-      case op: p.Expr.IntrOp => op.modifyAll[p.Term](rwTerm)
-      case op: p.Expr.MathOp => op.modifyAll[p.Term](rwTerm)
+      case op: p.Expr.IntrOp => op.modifyAll[p.Term](rwTerm(_))
+      case op: p.Expr.MathOp => op.modifyAll[p.Term](rwTerm(_))
       case p.Expr.SpecOp(p.Spec.GpuAtomicRMW(op, ptr, value, scope, order, rtn)) if offsetVal(ptr) =>
         p.Expr.SpecOp(
           p.Spec.GpuAtomicRMW(op, sel(resolveAddress(rwTerm(ptr), ptr.tpe)), rwTerm(value), scope, order, rtn)
@@ -337,7 +338,7 @@ object ArenaLower extends ProgramPass {
         p.Expr.SpecOp(p.Spec.GpuVolatileLoad(sel(resolveAddress(rwTerm(ptr), ptr.tpe)), rtn))
       case p.Expr.SpecOp(p.Spec.GpuVolatileStore(ptr, value)) if offsetVal(ptr) =>
         p.Expr.SpecOp(p.Spec.GpuVolatileStore(sel(resolveAddress(rwTerm(ptr), ptr.tpe)), rwTerm(value)))
-      case op: p.Expr.SpecOp => op.modifyAll[p.Term](rwTerm)
+      case op: p.Expr.SpecOp => op.modifyAll[p.Term](rwTerm(_))
       case x                 => x
     }
 
@@ -346,7 +347,7 @@ object ArenaLower extends ProgramPass {
     // preserves later mutation and arbitrary indexing through the selected branch.
     def rwAssigned(n: p.Named, e: p.Expr): p.Expr = {
       val rewritten = rwExpr(e)
-      if (isPtr(n.tpe) && state.needsResolve(n, e)) {
+      if (n.tpe.isPtr && state.needsResolve(n, e)) {
         val offset = bind("am", rewritten)
         p.Expr.Alias(sel(resolveAddress(offset, n.tpe)))
       } else rewritten
@@ -356,7 +357,7 @@ object ArenaLower extends ProgramPass {
       case p.Stmt.Var(n, Some(e), m) => p.Stmt.Var(offsetNamed(n), Some(rwAssigned(n, e)), m)
       case p.Stmt.Var(n, None, m)    => p.Stmt.Var(offsetNamed(n), None, m)
       case p.Stmt.Mut(t @ p.Term.Select(root, steps, targetTpe), e)
-          if steps.nonEmpty && localAggregateLValue(t) && isPtr(targetTpe) && offsetExpr(e) =>
+          if steps.nonEmpty && localAggregateLValue(t) && targetTpe.isPtr && offsetExpr(e) =>
         // rwExpr may already materialise an encoded field load while walking a pointer chain.
         // Only call resolveAddress for an expression that is still an offset token; otherwise this
         // local aggregate would receive a pointer rebased twice.
@@ -364,16 +365,16 @@ object ArenaLower extends ProgramPass {
         val token   = bind("ot", lowered)
         val value   = p.Expr.Alias(sel(resolveAddress(token, e.tpe)))
         p.Stmt.Mut(
-          rwTerm(t).asInstanceOf[p.Term.Select],
+          TypeOps.selection(rwTerm(t)),
           value
         )
       case p.Stmt.Mut(t @ p.Term.Select(root, Nil, _), e) =>
-        p.Stmt.Mut(rwTerm(t).asInstanceOf[p.Term.Select], rwAssigned(root, e))
-      case p.Stmt.Mut(t, e) => p.Stmt.Mut(rwTerm(t).asInstanceOf[p.Term.Select], rwExpr(e))
+        p.Stmt.Mut(TypeOps.selection(rwTerm(t)), rwAssigned(root, e))
+      case p.Stmt.Mut(t, e) => p.Stmt.Mut(TypeOps.selection(rwTerm(t)), rwExpr(e))
       case p.Stmt.Update(lhs, i, v) =>
-        if (isPtr(lhs.tpe) && offsetVal(lhs))
+        if (lhs.tpe.isPtr && offsetVal(lhs))
           p.Stmt.Update(sel(resolveAddress(rwTerm(lhs), lhs.tpe)), rwTerm(i), rwTerm(v))
-        else p.Stmt.Update(rwTerm(lhs).asInstanceOf[p.Term.Select], rwTerm(i), rwTerm(v))
+        else p.Stmt.Update(TypeOps.selection(rwTerm(lhs)), rwTerm(i), rwTerm(v))
       case p.Stmt.Return(e) => p.Stmt.Return(rwExpr(e))
       case s                => s
     }
@@ -398,19 +399,18 @@ object ArenaLower extends ProgramPass {
       case _ => Nil
     }
     val copied = leaf match {
-      case p.Stmt.Var(n, Some(p.Expr.Alias(source: p.Term.Select)), _)
-          if !isPtr(n.tpe) && state.isArenaRooted(source) =>
+      case p.Stmt.Var(n, Some(p.Expr.Alias(source: p.Term.Select)), _) if !n.tpe.isPtr && state.isArenaRooted(source) =>
         Some((offsetNamed(n), Nil, n.tpe))
       case p.Stmt.Mut(p.Term.Select(n, steps, tpe), p.Expr.Alias(source: p.Term.Select))
-          if !isPtr(tpe) && localAggregateLValue(p.Term.Select(n, steps, tpe)) && state.isArenaRooted(source) =>
+          if !tpe.isPtr && localAggregateLValue(p.Term.Select(n, steps, tpe)) && state.isArenaRooted(source) =>
         Some((n, steps, tpe))
       case _ => None
     }
-    val rebased = ListBuffer.empty[p.Stmt]
+    val rebased = mutable.ListBuffer.empty[p.Stmt]
     copied.toList.foreach { (n, steps, tpe) =>
       pointerSlots(tpe, 8).foreach { (path, slotTpe) =>
         val slot: p.Term.Select = p.Term.Select(n, steps ++ path, slotTpe)
-        val body                = ListBuffer.empty[p.Stmt]
+        val body                = mutable.ListBuffer.empty[p.Stmt]
         val nonNull             = p.Named(s"#an${ctr.incrementAndGet()}", p.Type.Bool1)
         val (off, offPre)       = toU64(slot)
         val real                = resolveAddress(off, slotTpe, body)

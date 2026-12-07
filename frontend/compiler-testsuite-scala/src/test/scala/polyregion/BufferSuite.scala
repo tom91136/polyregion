@@ -1,9 +1,7 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class BufferSuite extends BaseSuite {
@@ -12,7 +10,7 @@ class BufferSuite extends BaseSuite {
 
   final val FillN = 20
 
-  inline def assertFill[A <: AnyVal](inline n: Int, inline expected: A)(using C: ClassTag[A]) = if (
+  inline def assertFill[A <: AnyVal](inline n: Int, inline expected: A)(using C: ClassTag[A]): Unit = if (
     Toggles.BufferSuite
   ) {
     test(s"${C.runtimeClass}-fill-x$n=$expected") {

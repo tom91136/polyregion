@@ -1,15 +1,14 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
 import scala.compiletime.*
 import scala.reflect.ClassTag
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object OUT {
-  val C = 2
+  val C: Int = 2
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 implicit class RI(val i: Int) {
   //  private val x : Int = 3
   //  val y : Int = 2
@@ -33,8 +32,9 @@ class ExtensionSuite extends BaseSuite {
 
 //  import RI.*
 
+  @SuppressWarnings(Array("bonsai:duplicate-shape"))
   case class V3(a: Float, b: Float, c: Float) {
-    infix def add(that: V3) = V3(a + that.a, b + that.b, c + that.c)
+    infix def add(that: V3): V3 = V3(a + that.a, b + that.b, c + that.c)
   }
 
   {

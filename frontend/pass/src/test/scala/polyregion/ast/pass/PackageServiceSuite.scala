@@ -1,12 +1,19 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{MsgPack, PackageLinker, PolyAST as p, ProgramLinker, given}
+import polyregion.ast.{MsgPack, PackageLinker, PolyAST as p, ProgramLinker, isStruct}
 import polyregion.ast.Traversal.*
 import polyregion.ast.generated.PolyPackageWireSchema
 
 class PackageServiceSuite extends munit.FunSuite {
 
   private val unitReturn = List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
+
+  private def consumer(decl: p.FunctionDecl, implemented: p.Sym, name: String) =
+    function(
+      decl.copy(name = p.Sym(name)),
+      implements = Some(implemented),
+      visibility = p.Function.Visibility.Exported
+    )
 
   private def fragment(identity: String, functions: List[p.Function]): p.Package.Fragment =
     p.Package.Fragment(identity, p.Program(None, functions, Nil))
@@ -84,11 +91,7 @@ class PackageServiceSuite extends munit.FunSuite {
       p.Interface(p.Sym("library"), List(publicDecl)),
       p.Program(None, List(implementation, firstKernel, secondKernel), Nil)
     )
-    val root = function(
-      publicDecl.copy(name = p.Sym("consumer.launch")),
-      implements = Some(publicName),
-      visibility = p.Function.Visibility.Exported
-    )
+    val root = consumer(publicDecl, publicName, "consumer.launch")
 
     val linked = ProgramLinker.link(p.Program.LinkRequest(List(pkg), p.Program(None, List(root), Nil)))
 
@@ -172,11 +175,7 @@ class PackageServiceSuite extends munit.FunSuite {
       p.Interface(p.Sym("library"), List(publicDecl)),
       p.Program(None, List(implementation, kernel), List(p.StructDef(captureName, Nil, List(data), Nil)))
     )
-    val root = function(
-      publicDecl.copy(name = p.Sym("consumer.fill")),
-      implements = Some(publicName),
-      visibility = p.Function.Visibility.Exported
-    )
+    val root = consumer(publicDecl, publicName, "consumer.fill")
     val linked = ProgramLinker.link(
       p.Program.LinkRequest(List(pkg), p.Program(None, List(root), Nil), logicalAddressing = logicalAddressing)
     )
@@ -238,11 +237,7 @@ class PackageServiceSuite extends munit.FunSuite {
       .copy(convention = p.CallConvention.OffloadEntry)
     val pkg =
       p.Package(p.Interface(p.Sym("library"), List(publicDecl)), p.Program(None, List(implementation, device), Nil))
-    val root = function(
-      publicDecl.copy(name = p.Sym("consumer.handle")),
-      implements = Some(publicName),
-      visibility = p.Function.Visibility.Exported
-    )
+    val root = consumer(publicDecl, publicName, "consumer.handle")
 
     val linked = ProgramLinker.link(p.Program.LinkRequest(List(pkg), p.Program(None, List(root), Nil)))
 
@@ -278,11 +273,7 @@ class PackageServiceSuite extends munit.FunSuite {
       p.Interface(p.Sym("library"), List(publicDecl)),
       p.Program(None, implementation :: functions, Nil)
     )
-    val root = function(
-      publicDecl.copy(name = p.Sym("consumer.call")),
-      implements = Some(publicName),
-      visibility = p.Function.Visibility.Exported
-    )
+    val root = consumer(publicDecl, publicName, "consumer.call")
     ProgramLinker.link(p.Program.LinkRequest(List(pkg), p.Program(None, List(root), Nil)))
   }
 
@@ -766,7 +757,7 @@ class PackageServiceSuite extends munit.FunSuite {
       },
       0
     )
-    assert(!entry.body.exists(_.isInstanceOf[p.Stmt.Try]))
+    assertEquals(entry.body.collect { case p.Stmt.Try(body, _, _) => body }, Nil)
   }
 
   test("result-bounded outputs download the returned count into the caller's buffer") {
@@ -831,8 +822,8 @@ class PackageServiceSuite extends munit.FunSuite {
     val entry = (linked.toOption.get.entry.toList ::: linked.toOption.get.functions).find(_.name == root.name).get
     val specs = entry.body.flatMap(_.collectAll[p.Expr]).collect { case p.Expr.SpecOp(value) => value }
     assertEquals(specs.collect { case value: p.Spec.RemoteExtent => value }.size, 1)
-    val copies    = specs.collect { case p.Spec.RemoteMemcpy(_, _, _, count, direction) => (direction, count) }
-    val uploads   = copies.collect { case (p.Direction.LocalToRemote, count) => count }
+    val copies  = specs.collect { case p.Spec.RemoteMemcpy(bytes = count, direction = direction) => (direction, count) }
+    val uploads = copies.collect { case (p.Direction.LocalToRemote, count) => count }
     val downloads = copies.collect { case (p.Direction.RemoteToLocal, count) => count }
     assertEquals(uploads.size, 0)
     assertEquals(downloads.size, 1)
@@ -1382,7 +1373,22 @@ class PackageServiceSuite extends munit.FunSuite {
     assert(functions.exists(_.name == callDecl.name))
   }
 
-  private def linkClosureEnvironment(launching: Boolean, hostCall: Boolean) = {
+  private type Arrange = (p.Function, p.Function, p.Stmt) => List[p.Function]
+
+  private val hostOnlyImplementation: Arrange = (callable, _, _) => List(callable)
+
+  private val launchingImplementation: Arrange = (callable, kernel, launch) => {
+    val value = callable.decl.args.head.named
+    List(
+      callable.copy(body = List(launch, p.Stmt.Return(p.Expr.Alias(p.Term.Select(value, Nil, value.tpe))))),
+      kernel
+    )
+  }
+
+  private val hostCallingImplementation: Arrange = (callable, kernel, launch) =>
+    List(callable.copy(body = launch :: callable.body), kernel)
+
+  private def linkClosureEnvironment(arrange: Arrange) = {
     val name       = p.Sym("library.apply")
     val public     = applyPublic(name)
     val kernelName = p.Sym("implementation.kernel")
@@ -1410,12 +1416,7 @@ class PackageServiceSuite extends munit.FunSuite {
         )
       )
     )
-    val callable = callableImplementation(p.Sym("implementation.apply"), name)
-    val value    = callable.decl.args.head.named
-    val implementation =
-      if (!launching) callable
-      else if (hostCall) callable.copy(body = launch :: callable.body)
-      else callable.copy(body = List(launch, p.Stmt.Return(p.Expr.Alias(p.Term.Select(value, Nil, value.tpe)))))
+    val callable  = callableImplementation(p.Sym("implementation.apply"), name)
     val lookup    = p.Sym("caller.Lookup")
     val lookupTpe = p.Type.Struct(lookup, Nil)
     val table     = p.Named("table", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
@@ -1433,7 +1434,7 @@ class PackageServiceSuite extends munit.FunSuite {
     val call = function(callDecl, List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(0)))))
     val pkg = p.Package(
       p.Interface(p.Sym("library"), List(public)),
-      p.Program(None, if (launching) List(implementation, kernel) else List(implementation), Nil)
+      p.Program(None, arrange(callable, kernel, launch), Nil)
     )
     val root = function(
       public.copy(
@@ -1452,26 +1453,26 @@ class PackageServiceSuite extends munit.FunSuite {
     ) -> root.name
   }
 
-  private def closureEnvironmentLink(launching: Boolean, hostCall: Boolean) = {
-    val (resolved, rootName) = linkClosureEnvironment(launching, hostCall)
+  private def closureEnvironmentLink(arrange: Arrange) = {
+    val (resolved, rootName) = linkClosureEnvironment(arrange)
     assert(resolved.isRight, resolved)
     val functions = resolved.toOption.get.entry.toList ::: resolved.toOption.get.functions
     functions.find(_.name == rootName).get
   }
 
   test("program linking leaves closure environments for device launches to the runtime") {
-    val entry = closureEnvironmentLink(launching = true, hostCall = false)
+    val entry = closureEnvironmentLink(launchingImplementation)
     assertEquals(entry.collectAll[p.Expr].collect { case call: p.Expr.ForeignCall => call.name }, Nil)
     assertEquals(entry.collectAll[p.Stmt].collect { case p.Stmt.Mut(target, _) => target.root.symbol }, Nil)
   }
 
   test("program linking keeps host closure environments for host-only implementations") {
-    val entry = closureEnvironmentLink(launching = false, hostCall = true)
+    val entry = closureEnvironmentLink(hostOnlyImplementation)
     assertEquals(entry.collectAll[p.Expr].collect { case call: p.Expr.ForeignCall => call.name }, Nil)
   }
 
   test("program linking accepts an implementation that launches and calls a captured closure on the host") {
-    val (resolved, _) = linkClosureEnvironment(launching = true, hostCall = true)
+    val (resolved, _) = linkClosureEnvironment(hostCallingImplementation)
     assert(resolved.isRight, resolved)
   }
 
@@ -1585,7 +1586,7 @@ class PackageServiceSuite extends munit.FunSuite {
     val functions = resolved.toOption.get.entry.toList ::: resolved.toOption.get.functions
     val callees   = functions.flatMap(_.collectAll[p.Expr].collect { case invoke: p.Expr.Invoke => invoke.callee })
     assert(callees.contains(p.Type.FnRef(callDecl.name)), callees)
-    assert(!callees.exists(_.isInstanceOf[p.Type.Struct]), callees)
+    assert(!callees.exists(_.isStruct), callees)
   }
 
   test("program linking drops a package receiver for a stateless callable") {

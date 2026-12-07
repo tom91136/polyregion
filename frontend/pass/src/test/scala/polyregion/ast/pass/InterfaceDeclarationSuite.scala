@@ -8,8 +8,7 @@ import polyregion.ast.{
   remapArgs,
   signature,
   validate,
-  validateInterfaceDeclaration,
-  given
+  validateInterfaceDeclaration
 }
 import polyregion.ast.Traversal.*
 
@@ -77,7 +76,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
 
     assertEquals(MsgPack.decode[p.FunctionDecl](MsgPack.encode(decl)), Right(decl))
 
-    val library = p.Interface(p.Sym(List("foo")), List(decl), Nil)
+    val library = p.Interface(p.Sym(List("foo")), List(decl))
     assertEquals(MsgPack.decode[p.Interface](MsgPack.encode(library)), Right(library))
     assertEquals(library.declarations, List(decl))
     assertNotEquals(
@@ -1227,8 +1226,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
       p.Function.Visibility.Exported,
       p.Function.FpMode.Relaxed,
       p.CallConvention.RegularCall,
-      Some(public.name),
-      Nil
+      Some(public.name)
     )
     val result = p
       .Package(p.Interface(p.Sym("foo"), List(public)), p.Program(None, List(candidate), Nil))

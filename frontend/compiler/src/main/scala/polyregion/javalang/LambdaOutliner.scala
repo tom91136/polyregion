@@ -115,7 +115,7 @@ object LambdaOutliner {
         (
           m.getModifiers.getFlags.asScala.toSet,
           m.getName.toString,
-          m.getParameters.asScala
+          m.getParameters.asScala.view
             .map(_.getType)
             .collect {
               case i: MemberSelectTree => i.getIdentifier.toString // general case of unqualified use

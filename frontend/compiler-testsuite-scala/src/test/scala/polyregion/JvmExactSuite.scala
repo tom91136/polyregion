@@ -1,13 +1,13 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
 import scala.compiletime.*
 import scala.concurrent.Await
 import scala.concurrent.duration.*
 import scala.reflect.ClassTag
 
+@SuppressWarnings(Array("bonsai:pure-discard"))
 class JvmExactSuite extends BaseSuite {
 
   private inline def testExpr[A <: AnyVal](inline r: A)(using C: ClassTag[A]) = if (Toggles.JvmExactSuite) {

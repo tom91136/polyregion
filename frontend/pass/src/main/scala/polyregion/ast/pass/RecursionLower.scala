@@ -2,9 +2,10 @@ package polyregion.ast.pass
 
 import java.util.concurrent.atomic.AtomicLong
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // lowers self- and mutually-recursive offload functions to an iterative explicit-stack driver so they run on
@@ -27,11 +28,11 @@ import polyregion.ast.Traversal.*
 //   mutual recursion (call-graph SCC) ->  merged into __scc, then lowered as one self-recursive driver
 //   mutual w/ mixed returns or sigs   ->  rejected: members must share one return type and parameter signature
 //   mutual with captures              ->  rejected: a merged frame cannot carry per-member captures
-final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives PassArgCodec {
+case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives PassArgCodec {
 
   private val i32                           = p.Type.IntS32
   private val bool                          = p.Type.Bool1
-  private val ctr                           = new AtomicLong(0L)
+  private val ctr                           = AtomicLong(0L)
   private def fresh(prefix: String): String = s"$prefix${ctr.incrementAndGet()}"
 
   private def i32c(v: Int): p.Term                = p.Term.IntS32Const(v)
@@ -109,6 +110,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
   }
 
   // Tarjan's SCCs of the call graph
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
   private def stronglyConnected(nodes: List[p.Sym], edges: Map[p.Sym, List[p.Sym]]): List[List[p.Sym]] = {
     var counter = 0
     val index   = mutable.Map.empty[p.Sym, Int]
@@ -192,7 +194,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
       val args  = mergedArgs(i, m.args.map(a => sel(a.named)))
       val temps = args.map(a => p.Named(fresh("_scc_w"), a.tpe))
       val binds = temps.zip(args).map((t, a) => p.Stmt.Var(t, Some(alias(a)), isMutable = true))
-      m.copy(body = binds :+ p.Stmt.Return(p.Expr.Invoke(p.Type.FnRef(sccName), Nil, None, temps.map(sel), rtn)))
+      m.copy(body = binds :+ p.Stmt.Return(p.Expr.Invoke(p.Type.FnRef(sccName), Nil, None, temps.map(sel(_)), rtn)))
     }
     (merged, wrappers)
   }
@@ -234,12 +236,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
     val resultN = p.Named(fresh("#tco_result"), f.rtn)
     val contN   = p.Named(fresh("#tco_continue"), bool)
 
-    def relocal(t: p.Term): p.Term = t match {
-      case p.Term.Select(root, steps, tpe) if toLocal.contains(root.symbol) =>
-        p.Term.Select(toLocal(root.symbol), steps, tpe)
-      case x => x
-    }
-    val body = f.body.map(_.modifyAll[p.Term](relocal))
+    val body = f.body.map(_.modifyAll[p.Term](StmtBinders.rerooted(toLocal)(_)))
 
     def repl(s: p.Stmt): List[p.Stmt] = s match {
       case p.Stmt.Return(i: p.Expr.Invoke) if i.calleeName == f.name =>
@@ -249,7 +246,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
           locals.zip(temps).map((l, t) => p.Stmt.Mut(sel(l), alias(sel(t))))
       case p.Stmt.Return(e) =>
         List(setVar(resultN, e), setVar(contN, alias(p.Term.Bool1Const(false))))
-      case p.Stmt.Cond(c, t, e)       => List(p.Stmt.Cond(c, t.flatMap(repl), e.flatMap(repl)))
+      case p.Stmt.Cond(c, t, e)       => List(p.Stmt.Cond(c, t.flatMap(repl(_)), e.flatMap(repl(_))))
       case p.Stmt.Annotated(i, p0, c) => repl(i).map(p.Stmt.Annotated(_, p0, c))
       case other                      => List(other)
     }
@@ -259,7 +256,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
         List(
           assignVar(resultN, defaultExpr(f.rtn)),
           assignVar(contN, alias(p.Term.Bool1Const(true))),
-          p.Stmt.While(sel(contN), body.flatMap(repl)),
+          p.Stmt.While(sel(contN), body.flatMap(repl(_))),
           p.Stmt.Return(alias(sel(resultN)))
         )
     f.copy(body = newBody)
@@ -268,8 +265,8 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
   private def transformGeneric(f: p.Function): (p.Function, p.StructDef) = {
     val retName                             = p.Named(fresh("#rec_ret"), f.rtn)
     val blocks                              = mutable.ArrayBuffer.empty[(Int, Block)]
-    var nextId                              = 0
-    def freshId(): Int                      = { val i = nextId; nextId += 1; i }
+    val blockIds                            = Iterator.from(0)
+    def freshId(): Int                      = blockIds.next()
     def emit(id: Int, b: Block): Unit       = blocks += (id -> b)
     def isSelf(ivk: p.Expr.Invoke): Boolean = ivk.calleeName == f.name
 
@@ -279,6 +276,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
     // lower a statement list, continuing to `next` on fall-through; returns the entry block id
     def lower(stmts: List[p.Stmt], next: Int): Int = {
       val entry = freshId()
+      @tailrec
       def go(rem: List[p.Stmt], acc: List[p.Stmt], curId: Int): Unit = rem match {
         case Nil                                   => emit(curId, Block(acc.reverse, Terminator.Goto(next)))
         case p.Stmt.Annotated(inner, _, _) :: rest => go(inner :: rest, acc, curId)
@@ -341,15 +339,15 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
     val useBlk = mutable.Map.empty[String, mutable.Set[Int]]
     blocks.foreach { case (id, b) =>
       def bump(s: p.Term.Select): Unit = useBlk.getOrElseUpdate(s.root.symbol, mutable.Set.empty) += id
-      def usesIn(e: p.Expr): Unit      = e.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump)
+      def usesIn(e: p.Expr): Unit      = e.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump(_))
       b.stmts.foreach {
-        case p.Stmt.Var(n, e, _) => defBlk.getOrElseUpdate(n.symbol, mutable.Set.empty) += id; e.foreach(usesIn)
-        case other               => other.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump)
+        case p.Stmt.Var(n, e, _) => defBlk.getOrElseUpdate(n.symbol, mutable.Set.empty) += id; e.foreach(usesIn(_))
+        case other               => other.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump(_))
       }
       b.end match {
-        case Terminator.CondBr(c, _, _) => c.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump)
+        case Terminator.CondBr(c, _, _) => c.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump(_))
         case Terminator.Call(args, _) =>
-          args.foreach(_.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump))
+          args.foreach(_.collectWhere[p.Term] { case s: p.Term.Select => s }.foreach(bump(_)))
         case Terminator.Ret(e) => usesIn(e)
         case _                 => ()
       }
@@ -358,7 +356,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
     val params    = f.args.map(_.named)
     val paramSyms = params.map(_.symbol).toSet
     // gather every declared/used Named so promoted ones carry their type
-    val declared = blocks.flatMap(_._2.stmts).collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
+    val declared = blocks.flatMap(_._2.stmts.collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }).toMap
     val namedOf  = declared ++ params.map(n => n.symbol -> n).toMap
     val touched  = defBlk.keySet ++ useBlk.keySet
     // params always live in the frame; everything else only if it crosses a block boundary
@@ -367,7 +365,7 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
     }
     // a frame field per promoted name; deriving pset from the resolved members keeps the rewrite and the
     // struct layout in lockstep and excludes synthetic driver vars (ret/sp/ci) that never resolve to a field
-    val promoted = promotedSym.toList.flatMap(namedOf.get)
+    val promoted = promotedSym.toList.flatMap(namedOf.get(_))
     val pset     = promoted.map(_.symbol).toSet
 
     val frameSym = p.Sym(List(s"#RecFrame_${f.name.fqn.mkString("_")}"))
@@ -396,14 +394,14 @@ final case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derive
         p.Term.Select(stackName, p.PathStep.IndexDyn(sel(ciName)) :: p.PathStep.Field(root.symbol) :: steps, tpe)
       case other => other
     }
-    def exprRw(e: p.Expr): p.Expr = e.modifyAll[p.Term](termRw)
+    def exprRw(e: p.Expr): p.Expr = e.modifyAll[p.Term](termRw(_))
     def rewriteStmts(stmts: List[p.Stmt]): List[p.Stmt] =
       stmts
         .map {
           case p.Stmt.Var(n, Some(e), _) if pset.contains(n.symbol) => setSel(curField(n.symbol, n.tpe), e)
           case s                                                    => s
         }
-        .map(_.modifyAll[p.Term](termRw))
+        .map(_.modifyAll[p.Term](termRw(_)))
 
     def overflowGuard: List[p.Stmt] = {
       val g = p.Named(fresh("#rec_ovf"), bool)

@@ -4,15 +4,17 @@ import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.PolyAST as p
 import polyregion.ast.Traversal.*
-import polyregion.ast.{*, given}
+import polyregion.ast.*
 
 import scala.annotation.compileTimeOnly
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object FooApi {
   @compileTimeOnly("polyregion_interface:foo:bar.increment")
   def increment(x: Int): Int = throw IllegalStateException("compiler did not replace bar.increment")
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object LookalikeApi {
   @compileTimeOnly("generated for another purpose")
   def increment(x: Int): Int = x
@@ -106,9 +108,7 @@ class InterfaceResolverSuite extends munit.FunSuite {
     val program = p.Program(
       Some(resolved.copy(convention = p.CallConvention.OffloadEntry)),
       functions.filterNot(_ == resolved),
-      defs.toList,
-      p.Pass.Phase.Initial,
-      Nil
+      defs.toList
     )
 
     val vm = Interpreter.Vm(program)
@@ -182,8 +182,7 @@ class InterfaceResolverSuite extends munit.FunSuite {
           Nil,
           p.Function.Visibility.Internal,
           p.Function.FpMode.Relaxed,
-          p.CallConvention.RegularCall,
-          None
+          p.CallConvention.RegularCall
         )
       )
     )

@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import net.bytebuddy.jar.asm.Type
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
 class BytecodeReceiverSuite extends munit.FunSuite {
 
@@ -35,13 +35,16 @@ class BytecodeReceiverSuite extends munit.FunSuite {
   private def descOf(klass: String, name: String): String =
     Type.getMethodDescriptor(loaded.loadClass(klass.replace('/', '.')).getDeclaredMethods.find(_.getName == name).get)
 
-  private def lowered(klass: String, name: String, receiver: Boolean = false): Result[BytecodeRemapper.Lowered] =
+  private def lowered(klass: String, name: String): Result[BytecodeRemapper.Lowered] =
+    BytecodeRemapper.lowerWithCalls(loaded.bytesOf(klass), name, descOf(klass, name), loaded.classes.get(_))
+
+  private def loweredWithReceiver(klass: String, name: String): Result[BytecodeRemapper.Lowered] =
     BytecodeRemapper.lowerWithCalls(
       loaded.bytesOf(klass),
       name,
       descOf(klass, name),
-      loaded.classes.get,
-      withReceiver = receiver
+      loaded.classes.get(_),
+      withReceiver = true
     )
 
   test("calls on an object of a final class are direct calls with the object first") {
@@ -61,7 +64,7 @@ class BytecodeReceiverSuite extends munit.FunSuite {
   }
 
   test("an instance method lowered for a receiver declares it as its receiver") {
-    val l = lowered(Counter, "next", receiver = true).fold(e => fail(e.getMessage), identity)
+    val l = loweredWithReceiver(Counter, "next").fold(e => fail(e.getMessage), identity)
     assertEquals(l.fn.receiver.map(_.named.tpe), Some(CounterRef))
     assertEquals(l.fn.args, Nil)
     val stores = l.fn.collectWhere[p.Stmt] {
@@ -76,7 +79,7 @@ class BytecodeReceiverSuite extends munit.FunSuite {
 
   test("the resolver lowers each method once and the struct once") {
     val root = MethodRef("Receivers", "counting", descOf("Receivers", "counting"))
-    BytecodeResolver.resolve(List(root), loaded.classes.get) match {
+    BytecodeResolver.resolve(List(root), loaded.classes.get(_)) match {
       case Left(e) => fail(e.getMessage)
       case Right(r) =>
         assertEquals(
@@ -94,7 +97,10 @@ class BytecodeReceiverSuite extends munit.FunSuite {
   }
 
   private def resolveRefusal(name: String): String =
-    BytecodeResolver.resolve(List(MethodRef("Receivers", name, descOf("Receivers", name))), loaded.classes.get) match {
+    BytecodeResolver.resolve(
+      List(MethodRef("Receivers", name, descOf("Receivers", name))),
+      loaded.classes.get(_)
+    ) match {
       case Left(e)  => e.getMessage
       case Right(_) => fail(s"`$name` was expected to be refused")
     }

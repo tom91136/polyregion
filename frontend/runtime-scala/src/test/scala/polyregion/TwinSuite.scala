@@ -8,6 +8,7 @@ import polyregion.jvm.twin.Layout.{Field, Kind}
 import java.nio.{ByteBuffer, ByteOrder}
 import scala.jdk.CollectionConverters.*
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:MutableExposure.exposed-mutable"))
 object TwinSuite {
   class Expanded {
     private val a = 7
@@ -16,6 +17,7 @@ object TwinSuite {
       Reader().get
     }
   }
+  @SuppressWarnings(Array("bonsai:base-class-single-subclass"))
   class Twice {
     private val a = 1
     def viaLocal: Int = {
@@ -30,11 +32,6 @@ object TwinSuite {
       Reader().get
     }
   }
-
-  val HostKind: Int        = 1
-  val ObjectFmt: Int       = 2
-  val ManagedKind: Int     = 2
-  val FallbackArch: String = "sm_80"
 
   class Prims(
       var b: Byte,
@@ -58,15 +55,17 @@ object TwinSuite {
   class Wrong(var items: Array[Prims])
   class Wide(var xs: Array[Long])
   class Beacon(var code: Int, var lit: Boolean)
-  final class BeaconTwin(layout: Layout, twins: Twins) extends GeneratedTwin(layout, twins) {
+  class BeaconTwin(layout: Layout, twins: Twins) extends GeneratedTwin(layout, twins) {
+    @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
     def write(m: Marshal, root: AnyRef, dst: ByteBuffer, at: Int): Unit = {
-      val b = root.asInstanceOf[Beacon]
+      val b = root match { case beacon: Beacon => beacon }
       dst.putInt(at + offsets(0), b.code)
       dst.put(at + offsets(1), if (b.lit) 1.toByte else 0.toByte)
       putTag(root, dst, at)
     }
+    @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
     def read(m: Marshal, root: AnyRef, src: ByteBuffer, at: Int): Unit = {
-      val b = root.asInstanceOf[Beacon]
+      val b = root match { case beacon: Beacon => beacon }
       b.code = src.getInt(at + offsets(0))
       b.lit = GeneratedTwin.getBool(src, at + offsets(1))
     }
@@ -77,166 +76,190 @@ object TwinSuite {
   class DriftHolder(var inner: Object)
   class WrongPrim(var x: Float)
 
-  def prim(name: String, offset: Int, size: Int, descriptor: String) =
-    Field(name, descriptor, Kind.PRIM, offset, size, "")
+  def prim(name: String, offset: Int, size: Int, descriptor: String): Field =
+    Field(name, descriptor = descriptor, kind = Kind.PRIM, offset = offset, size = size, element = "")
 
   val primsLayout: Layout = Layout(
     "Prims",
-    classOf[Prims].getName,
-    48,
-    8,
-    -1,
-    -1,
-    Array(
-      prim("b", 0, 1, "B"),
-      prim("s", 2, 2, "S"),
-      prim("c", 4, 2, "C"),
-      prim("i", 8, 4, "I"),
-      prim("j", 16, 8, "J"),
-      prim("f", 24, 4, "F"),
-      prim("d", 32, 8, "D"),
-      prim("z", 40, 1, "Z")
+    className = classOf[Prims].getName,
+    size = 48,
+    alignment = 8,
+    tagOffset = -1,
+    tag = -1,
+    fields = Array(
+      prim("b", offset = 0, size = 1, descriptor = "B"),
+      prim("s", offset = 2, size = 2, descriptor = "S"),
+      prim("c", offset = 4, size = 2, descriptor = "C"),
+      prim("i", offset = 8, size = 4, descriptor = "I"),
+      prim("j", offset = 16, size = 8, descriptor = "J"),
+      prim("f", offset = 24, size = 4, descriptor = "F"),
+      prim("d", offset = 32, size = 8, descriptor = "D"),
+      prim("z", offset = 40, size = 1, descriptor = "Z")
     )
   )
   val innerLayout: Layout = Layout(
     "Inner",
-    classOf[Inner].getName,
-    16,
-    8,
-    -1,
-    -1,
-    Array(prim("a", 0, 4, "F"), prim("b", 8, 8, "D"))
+    className = classOf[Inner].getName,
+    size = 16,
+    alignment = 8,
+    tagOffset = -1,
+    tag = -1,
+    fields = Array(prim("a", offset = 0, size = 4, descriptor = "F"), prim("b", offset = 8, size = 8, descriptor = "D"))
   )
   val outerLayout: Layout = Layout(
     "Outer",
-    classOf[Outer].getName,
-    32,
-    8,
-    -1,
-    -1,
-    Array(
-      prim("id", 0, 4, "I"),
-      Field("inner", "", Kind.STRUCT, 8, 16, "Inner"),
-      prim("tail", 24, 8, "J")
+    className = classOf[Outer].getName,
+    size = 32,
+    alignment = 8,
+    tagOffset = -1,
+    tag = -1,
+    fields = Array(
+      prim("id", offset = 0, size = 4, descriptor = "I"),
+      Field("inner", descriptor = "", kind = Kind.STRUCT, offset = 8, size = 16, element = "Inner"),
+      prim("tail", offset = 24, size = 8, descriptor = "J")
     )
   )
   val holderLayout: Layout = Layout(
     "Holder",
-    classOf[Holder].getName,
-    24,
-    8,
-    -1,
-    -1,
-    Array(
-      Field("items", "", Kind.ARRAY, 0, 8, "Inner"),
-      Field("ints", "", Kind.ARRAY, 8, 8, ""),
-      Field("more", "", Kind.ARRAY, 16, 8, "")
+    className = classOf[Holder].getName,
+    size = 24,
+    alignment = 8,
+    tagOffset = -1,
+    tag = -1,
+    fields = Array(
+      Field("items", descriptor = "", kind = Kind.ARRAY, offset = 0, size = 8, element = "Inner"),
+      Field("ints", descriptor = "", kind = Kind.ARRAY, offset = 8, size = 8, element = ""),
+      Field("more", descriptor = "", kind = Kind.ARRAY, offset = 16, size = 8, element = "")
     )
   )
   val gridLayout: Layout =
-    Layout("Grid", classOf[Grid].getName, 8, 8, -1, -1, Array(Field("rows", "", Kind.ARRAY, 0, 8, "")))
-  val taggedLayout: Layout = Layout("Tagged", classOf[Tagged].getName, 8, 4, 4, 7, Array(prim("x", 0, 4, "I")))
+    Layout(
+      "Grid",
+      className = classOf[Grid].getName,
+      size = 8,
+      alignment = 8,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(Field("rows", descriptor = "", kind = Kind.ARRAY, offset = 0, size = 8, element = ""))
+    )
+  val taggedLayout: Layout = Layout(
+    "Tagged",
+    className = classOf[Tagged].getName,
+    size = 8,
+    alignment = 4,
+    tagOffset = 4,
+    tag = 7,
+    fields = Array(prim("x", offset = 0, size = 4, descriptor = "I"))
+  )
 
   def layout(name: String, cls: Class[?], size: Int, fields: Field*): Layout =
-    Layout(name, cls.getName, size, 8, -1, -1, fields.toArray)
+    Layout(name, className = cls.getName, size = size, alignment = 8, tagOffset = -1, tag = -1, fields = fields.toArray)
 
-  def ref(name: String, offset: Int, element: String, kind: Kind = Kind.ARRAY): Field =
-    Field(name, "", kind, offset, 8, element)
+  def ref(name: String, element: String, kind: Kind = Kind.ARRAY): Field =
+    Field(name, descriptor = "", kind = kind, offset = 0, size = 8, element = element)
 
-  val nodeLayout: Layout = layout("Node", classOf[Node], 8, ref("children", 0, "Node"))
-  val linkLayout: Layout = layout("Link", classOf[Link], 8, ref("next", 0, "Link", Kind.STRUCT))
+  val nodeLayout: Layout = layout("Node", classOf[Node], 8, ref("children", "Node"))
+  val linkLayout: Layout = layout("Link", classOf[Link], 8, ref("next", "Link", Kind.STRUCT))
   val pair2Layout: Layout = layout(
     "Pair2",
     classOf[Pair2],
     32,
-    Field("a", "", Kind.STRUCT, 0, 16, "Inner"),
-    Field("b", "", Kind.STRUCT, 16, 16, "Inner")
+    Field("a", descriptor = "", kind = Kind.STRUCT, offset = 0, size = 16, element = "Inner"),
+    Field("b", descriptor = "", kind = Kind.STRUCT, offset = 16, size = 16, element = "Inner")
   )
-  val fixedLayout: Layout = layout("Fixed", classOf[Fixed], 4, prim("x", 0, 4, "I"))
-  val wrongLayout: Layout = layout("Wrong", classOf[Wrong], 8, ref("items", 0, "Inner"))
-  val wideLayout: Layout  = layout("Wide", classOf[Wide], 8, Field("xs", "[I", Kind.ARRAY, 0, 8, ""))
+  val fixedLayout: Layout = layout("Fixed", classOf[Fixed], 4, prim("x", offset = 0, size = 4, descriptor = "I"))
+  val wrongLayout: Layout = layout("Wrong", classOf[Wrong], 8, ref("items", "Inner"))
+  val wideLayout: Layout = layout(
+    "Wide",
+    classOf[Wide],
+    8,
+    Field("xs", descriptor = "[I", kind = Kind.ARRAY, offset = 0, size = 8, element = "")
+  )
   val beaconLayout: Layout =
-    Layout("Beacon", classOf[Beacon].getName, 12, 4, 8, 42, Array(prim("code", 0, 4, "I"), prim("lit", 4, 1, "Z")))
+    Layout(
+      "Beacon",
+      className = classOf[Beacon].getName,
+      size = 12,
+      alignment = 4,
+      tagOffset = 8,
+      tag = 42,
+      fields =
+        Array(prim("code", offset = 0, size = 4, descriptor = "I"), prim("lit", offset = 4, size = 1, descriptor = "Z"))
+    )
 
-  val goodLayout: Layout = layout("Good", classOf[Good], 8, prim("x", 0, 4, "I"), prim("y", 4, 4, "I"))
-  val badLayout: Layout  = layout("Bad", classOf[Bad], 16, prim("z", 0, 8, "J"), prim("w", 8, 8, "J"))
+  val goodLayout: Layout = layout(
+    "Good",
+    classOf[Good],
+    8,
+    prim("x", offset = 0, size = 4, descriptor = "I"),
+    prim("y", offset = 4, size = 4, descriptor = "I")
+  )
+  val badLayout: Layout = layout(
+    "Bad",
+    classOf[Bad],
+    16,
+    prim("z", offset = 0, size = 8, descriptor = "J"),
+    prim("w", offset = 8, size = 8, descriptor = "J")
+  )
   val driftHolderLayout: Layout = layout(
     "DriftHolder",
     classOf[DriftHolder],
     8,
-    Field("inner", "", Kind.STRUCT, 0, 8, "Good")
+    Field("inner", descriptor = "", kind = Kind.STRUCT, offset = 0, size = 8, element = "Good")
   )
 
   val cellInnerLayout: Layout =
     Layout(
       "CellInner",
-      classOf[Inner].getName,
-      16,
-      8,
-      -1,
-      -1,
-      Array(prim("a", 0, 4, "F"), prim("b", 8, 8, "D")),
+      className = classOf[Inner].getName,
+      size = 16,
+      alignment = 8,
+      tagOffset = -1,
+      tag = -1,
+      fields =
+        Array(prim("a", offset = 0, size = 4, descriptor = "F"), prim("b", offset = 8, size = 8, descriptor = "D")),
       needsCells = true
     )
   val cellNodeLayout: Layout =
     Layout(
       "CellNode",
-      classOf[Node].getName,
-      8,
-      8,
-      -1,
-      -1,
-      Array(ref("children", 0, "CellNode")),
+      className = classOf[Node].getName,
+      size = 8,
+      alignment = 8,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(ref("children", "CellNode")),
       needsCells = true
     )
   val immutableGoodLayout: Layout =
     Layout(
       "Good",
-      classOf[Good].getName,
-      8,
-      8,
-      -1,
-      -1,
-      Array(
-        Field("x", "I", Kind.PRIM, 0, 4, "", true),
-        Field("y", "I", Kind.PRIM, 4, 4, "", true)
+      className = classOf[Good].getName,
+      size = 8,
+      alignment = 8,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(
+        Field("x", descriptor = "I", kind = Kind.PRIM, offset = 0, size = 4, element = "", readOnly = true),
+        Field("y", descriptor = "I", kind = Kind.PRIM, offset = 4, size = 4, element = "", readOnly = true)
       )
     )
 
   val all: List[Layout] = List(primsLayout, innerLayout, outerLayout, holderLayout, gridLayout, taggedLayout)
 }
 
+@SuppressWarnings(Array("bonsai:pure-discard", "scalafix:DisableSyntax.null"))
 class TwinSuite extends munit.FunSuite {
   import TwinSuite.*
 
-  private case class Row(label: String, device: Option[rt.DeviceInfo], target: ct.Target, arch: String)
-
-  private val rows = {
-    val devices = rt.Context.platforms().flatMap(_.devices)
-    val host = Row(
-      "host",
-      devices.find(d => d.platformKind == HostKind && d.moduleFormat == ObjectFmt),
-      ct.Target.LLVM_HOST,
-      "native"
-    )
-    val nvidia = devices.find(d => d.platformKind == ManagedKind && d.cudaArchitectureMajor > 0)
-    List(
-      host,
-      Row(
-        "nvidia",
-        nvidia,
-        ct.Target.LLVM_NVPTX64,
-        nvidia.fold(FallbackArch)(d => s"sm_${d.cudaArchitectureMajor}${d.cudaArchitectureMinor}")
-      )
-    )
-  }
+  private val rows = DeviceRow.all
 
   private def twins(layouts: List[Layout] = all) = Twins(
     java.util.HashMap(layouts.map(l => l.className -> l).toMap.asJava)
   )
 
   private class Fixture(val ctx: rt.Context) {
-    val queue = ctx.queue()
+    val queue: rt.Queue = ctx.queue()
     def device(pointer: Long, bytes: Int): ByteBuffer = {
       val b = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
       ctx.copyFromDevice(pointer, b, bytes)
@@ -249,8 +272,8 @@ class TwinSuite extends munit.FunSuite {
     }
   }
 
-  private def withRow(row: Row)(f: Fixture => Unit): Unit = row.device match {
-    case None => assume(false, s"no ${row.label} device in the catalogue")
+  private def withRow(row: DeviceRow)(f: Fixture => Unit): Unit = row.device match {
+    case None => assume(cond = false, s"no ${row.label} device in the catalogue")
     case Some(device) =>
       val ctx = rt.Context.create(device)
       try f(Fixture(ctx))
@@ -265,7 +288,15 @@ class TwinSuite extends munit.FunSuite {
       assertEquals(d.encode, l.encode)
       assertEquals(d.fields.map(_.toString).toList, l.fields.map(_.toString).toList)
     }
-    val awkward = Layout("a:b,c~d|e@f;g", "x.Y", 4, 4, -1, -1, Array(Field("n@m:o", "[Lx/Y;", Kind.ARRAY, 0, 8, "x:y")))
+    val awkward = Layout(
+      "a:b,c~d|e@f;g",
+      className = "x.Y",
+      size = 4,
+      alignment = 4,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(Field("n@m:o", descriptor = "[Lx/Y;", kind = Kind.ARRAY, offset = 0, size = 8, element = "x:y"))
+    )
     assertEquals(Layout.decode(awkward.encode).encode, awkward.encode)
     assertEquals(Layout.decode(awkward.encode).fields.head.name, "n@m:o")
   }
@@ -277,7 +308,7 @@ class TwinSuite extends munit.FunSuite {
   rows.foreach { row =>
     test(s"[${row.label}] primitives round trip") {
       withRow(row) { fx =>
-        val p = Prims(1, 2, 'c', 4, 5L, 6f, 7.0, true)
+        val p = Prims(1, 2, 'c', 4, 5L, 6f, 7.0, z = true)
         val m = Marshal(fx.queue, twins())
         try {
           val ptr = m.instance(p)
@@ -408,7 +439,7 @@ class TwinSuite extends munit.FunSuite {
           val e = intercept[TwinException](m.instance(Outer(1, null, 2L)))
           assert(e.getMessage.contains("is null"), e.getMessage)
           val h =
-            intercept[TwinException](m.array(Array[AnyRef](Inner(1f, 1.0), Prims(1, 1, 'a', 1, 1L, 1f, 1.0, true))))
+            intercept[TwinException](m.array(Array[AnyRef](Inner(1f, 1.0), Prims(1, 1, 'a', 1, 1L, 1f, 1.0, z = true))))
           assert(h.getMessage.contains("one concrete type"), h.getMessage)
         } finally m.close()
       }
@@ -616,7 +647,10 @@ class TwinSuite extends munit.FunSuite {
             }
           )
           assert(latch.await(10, java.util.concurrent.TimeUnit.SECONDS), "the completion thread deadlocked in Marshal")
-          assert(failure.get.isInstanceOf[IllegalStateException], String.valueOf(failure.get))
+          failure.get match {
+            case _: IllegalStateException => ()
+            case other                    => fail(String.valueOf(other))
+          }
         } finally {
           fx.queue.release(probe)
           m.close()
@@ -637,12 +671,13 @@ class TwinSuite extends munit.FunSuite {
     assert(e.getMessage.contains("final"), e.getMessage)
     val readOnly = Layout(
       "Fixed",
-      classOf[Fixed].getName,
-      4,
-      4,
-      -1,
-      -1,
-      Array(Field("x", "I", Kind.PRIM, 0, 4, "", true))
+      className = classOf[Fixed].getName,
+      size = 4,
+      alignment = 4,
+      tagOffset = -1,
+      tag = -1,
+      fields =
+        Array(Field("x", descriptor = "I", kind = Kind.PRIM, offset = 0, size = 4, element = "", readOnly = true))
     )
     assertEquals(twins(List(readOnly)).of(classOf[Fixed]).layout.fields.head.readOnly, true)
     assertEquals(Layout.decode(readOnly.encode).fields.head.readOnly, true)
@@ -709,7 +744,7 @@ class TwinSuite extends munit.FunSuite {
     withRow(rows.head) { fx =>
       val layouts = List(goodLayout, badLayout, driftHolderLayout)
       val twins   = Twins.decode(Layout.encodeAll(layouts.asJava))
-      val holder  = new DriftHolder(new Bad(1L, 2L))
+      val holder  = DriftHolder(Bad(1L, 2L))
       val m       = Marshal.inPlace(fx.ctx, twins, null)
       try {
         val dst = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder)
@@ -717,7 +752,7 @@ class TwinSuite extends munit.FunSuite {
         val failure = intercept[TwinException](twins.of(classOf[DriftHolder]).write(m, holder, dst, 0))
         assert(failure.getMessage.contains("declares Good but holds a"), failure.getMessage)
         assert(dst.array().forall(_ == 0x7f.toByte), "the drifted field was written")
-        m.child(holder, "inner", new Bad(3L, 4L))
+        m.child(holder, "inner", Bad(3L, 4L))
         val readFailure = intercept[TwinException](twins.of(classOf[DriftHolder]).read(m, holder, dst, 0))
         assert(readFailure.getMessage.contains("declares Good but holds a"), readFailure.getMessage)
       } finally m.close()
@@ -728,23 +763,51 @@ class TwinSuite extends munit.FunSuite {
     val tw = twins(List(beaconLayout))
     tw.addTag(classOf[Beacon].getName, 99)
     val dst = ByteBuffer.allocate(12).order(ByteOrder.nativeOrder)
-    new BeaconTwin(beaconLayout, tw).write(null, Beacon(1, true), dst, 0)
+    BeaconTwin(beaconLayout, tw).write(null, Beacon(1, lit = true), dst, 0)
     assertEquals(dst.getInt(8), 99)
   }
 
   test("a same-size type drift is refused") {
-    val layout = Layout("WrongPrim", classOf[WrongPrim].getName, 4, 4, -1, -1, Array(prim("x", 0, 4, "I")))
-    val e      = intercept[TwinException](new ReflectiveTwin(layout, classOf[WrongPrim], Twins(java.util.HashMap())))
+    val layout = Layout(
+      "WrongPrim",
+      className = classOf[WrongPrim].getName,
+      size = 4,
+      alignment = 4,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(prim("x", offset = 0, size = 4, descriptor = "I"))
+    )
+    val e = intercept[TwinException](ReflectiveTwin(layout, classOf[WrongPrim], Twins(java.util.HashMap())))
     assert(e.getMessage.contains("has type F but the layout expects I"), e.getMessage)
   }
 
   test("a layout that has drifted from the class fails on load") {
-    def one(f: Field) = Layout("L", classOf[Inner].getName, 16, 8, -1, -1, Array(f))
-    mismatch(one(prim("a", 0, 4, "I")), classOf[Inner], "has type F but the layout expects I")
-    mismatch(one(prim("gone", 0, 4, "F")), classOf[Inner], "has no field `gone`")
-    mismatch(one(prim("a", 0, 8, "F")), classOf[Inner], "is 8 bytes in the layout")
-    mismatch(one(Field("a", "", Kind.ARRAY, 0, 8, "")), classOf[Inner], "is an array in the layout")
-    mismatch(one(Field("a", "", Kind.STRUCT, 0, 8, "")), classOf[Inner], "is an object in the layout")
+    def one(f: Field) = Layout(
+      "L",
+      className = classOf[Inner].getName,
+      size = 16,
+      alignment = 8,
+      tagOffset = -1,
+      tag = -1,
+      fields = Array(f)
+    )
+    mismatch(
+      one(prim("a", offset = 0, size = 4, descriptor = "I")),
+      classOf[Inner],
+      "has type F but the layout expects I"
+    )
+    mismatch(one(prim("gone", offset = 0, size = 4, descriptor = "F")), classOf[Inner], "has no field `gone`")
+    mismatch(one(prim("a", offset = 0, size = 8, descriptor = "F")), classOf[Inner], "is 8 bytes in the layout")
+    mismatch(
+      one(Field("a", descriptor = "", kind = Kind.ARRAY, offset = 0, size = 8, element = "")),
+      classOf[Inner],
+      "is an array in the layout"
+    )
+    mismatch(
+      one(Field("a", descriptor = "", kind = Kind.STRUCT, offset = 0, size = 8, element = "")),
+      classOf[Inner],
+      "is an object in the layout"
+    )
   }
 
   test("a private field the compiler renamed for a nested class resolves by its source name") {

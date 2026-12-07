@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -22,9 +22,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       ),
-      args = List(p.Arg(capture)),
-      moduleCaptures = Nil,
-      termCaptures = Nil
+      args = List(p.Arg(capture))
     ).modifyDecl(_.copy(affinity = p.Function.Affinity.Host))
   }
 
@@ -33,8 +31,8 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
     val capSym   = sym("Capture")
     val innerTpe = p.Type.Struct(innerSym, Nil)
     val capTpe   = p.Type.Struct(capSym, Nil)
-    val innerDef = p.StructDef(innerSym, Nil, List(named("data", i32p), named("count", p.Type.IntS32)), Nil)
-    val capDef   = p.StructDef(capSym, Nil, List(named("inner", innerTpe), named("scalar", p.Type.IntS32)), Nil)
+    val innerDef = p.StructDef(innerSym, Nil, List(named("data", i32p), named("count")), Nil)
+    val capDef   = p.StructDef(capSym, Nil, List(named("inner", innerTpe), named("scalar")), Nil)
     val self     = named(p.Conventions.ThisReceiver, p.Type.Ptr(capTpe, global))
     val data     = p.Term.Select(self, List(p.PathStep.Field("inner"), p.PathStep.Field("data")), i32p)
     val scalar   = p.Term.Select(self, List(p.PathStep.Field("scalar")), p.Type.IntS32)
@@ -75,7 +73,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
   }
 
   test("is available as a pipeline step") {
-    val built = PassPipelineParser.parseStep("KernelCaptureFlatten").flatMap(PassRegistry.build)
+    val built = PassPipelineParser.parseStep("KernelCaptureFlatten").flatMap(PassRegistry.build(_))
     assert(built.isRight, built.toString)
   }
 
@@ -114,9 +112,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
           )
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
-      ),
-      moduleCaptures = Nil,
-      termCaptures = Nil
+      )
     ).modifyDecl(_.copy(affinity = p.Function.Affinity.Host))
 
     val out       = KernelCaptureFlatten(program(caller, List(kernel), List(capDef)), NoopLog)
@@ -138,7 +134,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
   test("extracts pointer leaves from a trampoline's by-value aggregate argument") {
     val capSym = sym("TrampolineCapture")
     val capTpe = p.Type.Struct(capSym, Nil)
-    val capDef = p.StructDef(capSym, Nil, List(named("data", i32p), named("count", p.Type.IntS32)), Nil)
+    val capDef = p.StructDef(capSym, Nil, List(named("data", i32p), named("count")), Nil)
     val capArg = named("kernel", capTpe)
     val data   = p.Term.Select(capArg, List(p.PathStep.Field("data")), i32p)
     val capPtr = p.Type.Ptr(capTpe, global)
@@ -162,9 +158,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
           Some(p.Expr.Invoke(p.Type.FnRef(kernel.name), Nil, None, List(selectT(capture)), p.Type.Unit0))
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
-      ),
-      moduleCaptures = Nil,
-      termCaptures = Nil
+      )
     ).modifyDecl(_.copy(affinity = p.Function.Affinity.Host))
 
     val out       = KernelCaptureFlatten(program(caller, List(kernel), List(capDef)), NoopLog)
@@ -324,7 +318,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     ).modifyDecl(_.copy(args = List(p.Arg(capArg)), affinity = p.Function.Affinity.Offload))
-    val other = fn("overloadedKernel", args = List(arg("value", p.Type.IntS32)))
+    val other = fn("overloadedKernel", args = List(arg("value")))
       .modifyDecl(_.copy(affinity = p.Function.Affinity.Offload))
     val capture = named("capture", capPtr)
     val context = p.Term.NullPtrConst(p.Type.IntU8, global, p.Region.Opaque)
@@ -415,7 +409,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
   test("leaves a scalar-only capture unchanged") {
     val capSym = sym("ScalarCapture")
     val capTpe = p.Type.Struct(capSym, Nil)
-    val capDef = p.StructDef(capSym, Nil, List(named("value", p.Type.IntS32)), Nil)
+    val capDef = p.StructDef(capSym, Nil, List(named("value")), Nil)
     val self   = named(p.Conventions.ThisReceiver, p.Type.Ptr(capTpe, global))
     val kernel =
       fn("scalarKernel", convention = p.CallConvention.OffloadEntry)
@@ -454,7 +448,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
     val capSym   = sym("RepairCapture")
     val innerTpe = p.Type.Struct(innerSym, Nil)
     val capTpe   = p.Type.Struct(capSym, Nil)
-    val innerDef = p.StructDef(innerSym, Nil, List(named("data", i32p), named("count", p.Type.IntS32)), Nil)
+    val innerDef = p.StructDef(innerSym, Nil, List(named("data", i32p), named("count")), Nil)
     val capDef   = p.StructDef(capSym, Nil, List(named("inner", innerTpe)), Nil)
     val self     = named(p.Conventions.ThisReceiver, p.Type.Ptr(capTpe, global))
     val inner    = p.Term.Select(self, List(p.PathStep.Field("inner")), innerTpe)
@@ -499,7 +493,7 @@ class KernelCaptureFlattenSuite extends munit.FunSuite {
     val innerDef = p.StructDef(
       innerSym,
       Nil,
-      List(named("input", i32p), named("output", i32p), named("count", p.Type.IntS32)),
+      List(named("input", i32p), named("output", i32p), named("count")),
       Nil
     )
     val capDef  = p.StructDef(capSym, Nil, List(named("view", innerTpe)), Nil)

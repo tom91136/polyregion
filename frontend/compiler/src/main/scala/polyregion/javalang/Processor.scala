@@ -26,7 +26,7 @@ object Processor {
   final val DeferErrorsOption     = "polyregion.deferErrors"
   final val ProcessorDigestOption = "polyregion.processorDigest"
 
-  private val javacPackages = Seq(
+  private val JavacPackages = Seq(
     "com.sun.tools.javac.code",
     "com.sun.tools.javac.comp",
     "com.sun.tools.javac.file",
@@ -103,7 +103,7 @@ object Processor {
 }
 
 class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
-  def this() = this(LaunchSites.collect)
+  def this() = this(LaunchSites.collect(_))
 
   import polyregion.ast.Env.debug
 
@@ -282,7 +282,9 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
           val regionImpls = xs.flatMap { case (_, m: JCTree.JCMethodDecl) => Option(m.sym).toList; case _ => Nil }.toSet
           val scanned     = guard(Either.catchNonFatal(scan(scope)))
           val nestedImpls = scanned.toOption.fold(Set.empty[MethodSymbol]) { collected =>
-            (collected.sites.flatMap(LaunchSites.callables) ++ collected.sugars.flatMap(LaunchSites.callables)).toSet
+            (collected.sites.flatMap(LaunchSites.callables(_)) ++ collected.sugars.flatMap(
+              LaunchSites.callables(_)
+            )).toSet
           }
           scanned match {
             case Left(failure) => report(s"find launch sites in ${e.getTypeElement}", failure)
@@ -410,7 +412,7 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
     debug(getClass.getClassLoader)
 
     (for {
-      _ <- addOpens(Processor.javacPackages).adaptError(e => RuntimeException("Unable to add opens at runtime", e))
+      _ <- addOpens(Processor.JavacPackages).adaptError(e => RuntimeException("Unable to add opens at runtime", e))
       tasks <- Either
         .catchNonFatal(JavacTask.instance(processingEnv))
         .adaptError(e => RuntimeException("Unable to obtain an instance of JavacTask", e))

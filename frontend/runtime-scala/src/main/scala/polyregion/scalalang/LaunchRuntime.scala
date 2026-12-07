@@ -1,6 +1,7 @@
 package polyregion.scalalang
 
 import polyregion.ast.{MsgPack, PolyAST as p}
+import polyregion.jvm.Binary
 import polyregion.jvm.compiler.Target
 import polyregion.jvm.runtime as rt
 import polyregion.jvm.twin.{Marshal, Twins}
@@ -10,8 +11,11 @@ import java.nio.{ByteBuffer, ByteOrder}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
 
+import scala.annotation.tailrec
+
 object LaunchRuntime {
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:NoPackagePrivate.package-private"))
   private[polyregion] var afterPack: () => Unit = () => ()
 
   sealed trait Arg {
@@ -45,7 +49,7 @@ object LaunchRuntime {
 
   class Group(val program: String, bundle: Array[String], val hostOnly: Boolean) {
     private lazy val decoded: p.Compile.Bundle =
-      MsgPack.decode[MsgPack.Versioned[p.Compile.Bundle]](polyregion.jvm.Binary.decode(bundle)) match {
+      MsgPack.decode[MsgPack.Versioned[p.Compile.Bundle]](Binary.decode(bundle)) match {
         case Left(error)      => throw error
         case Right(versioned) => versioned.t
       }
@@ -81,15 +85,15 @@ object LaunchRuntime {
     val twins: Twins = Twins.decode(layouts)
 
     def select(ctx: rt.Context): Group = {
-      val refusals = List.newBuilder[rt.LoadOutcome]
-      ordered
-        .find(group =>
+      @tailrec def first(remaining: List[Group], refusals: List[rt.LoadOutcome]): Group = remaining match {
+        case Nil => throw refusal(s"No compiled variant of `$entry` accepts $ctx", refusals.reverse)
+        case group :: rest =>
           group.refusal(ctx) match {
-            case None          => true
-            case Some(refusal) => refusals += refusal; false
+            case None          => group
+            case Some(outcome) => first(rest, outcome :: refusals)
           }
-        )
-        .getOrElse(throw refusal(s"No compiled variant of `$entry` accepts $ctx", refusals.result()))
+      }
+      first(ordered.toList, Nil)
     }
   }
 
@@ -97,7 +101,7 @@ object LaunchRuntime {
 
   private val loadLock = ReentrantLock()
 
-  private[scalalang] def ensureLoaded(program: String, isLoaded: => Boolean)(load: => Unit): Unit =
+  def ensureLoaded(program: String, isLoaded: => Boolean)(load: => Unit): Unit =
     if (!loaded.contains(program)) {
       loadLock.lock()
       try

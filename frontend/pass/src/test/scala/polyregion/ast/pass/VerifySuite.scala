@@ -1,7 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class VerifySuite extends munit.FunSuite {
@@ -59,8 +58,7 @@ class VerifySuite extends munit.FunSuite {
   test("raise descriptor agrees with the raised value") {
     val invalid = p.Stmt.Raise(
       p.Term.IntS32Const(1),
-      p.ExceptionKind(p.Type.IntS64, "int"),
-      Nil
+      p.ExceptionKind(p.Type.IntS64, "int")
     )
     val errs = errors(List(invalid))
     assert(errs.exists(_.contains("does not match value type")), errs.mkString("\n"))

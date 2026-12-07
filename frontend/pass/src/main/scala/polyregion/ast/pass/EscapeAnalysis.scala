@@ -1,46 +1,24 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
+import scala.annotation.tailrec
 import scala.collection.mutable
-
-final case class EscapeAnalysis(refuse: Boolean = false) extends ProgramPass derives PassArgCodec {
-
-  import EscapeAnalysis.*
-
-  override def apply(program: p.Program, log: Log): p.Program = {
-    val defs      = program.defs.map(d => d.name -> d).toMap
-    val functions = program.entry.toList ::: program.functions
-    val summaries = summarise(functions)
-    val analysed  = functions.map(f => f -> Analysis(f, summaries).solve())
-
-    val refused = analysed.flatMap { case (f, analysis) =>
-      if (refuse && f.affinity == p.Function.Affinity.Offload) analysis.escapingSites.map(diagnostic(f, _)) else Nil
-    }
-    if (refused.nonEmpty)
-      throw IllegalStateException(
-        s"offload code may not let an allocation escape:\n${refused.map("  " + _).mkString("\n")}"
-      )
-
-    val rewritten = analysed.map { case (f, analysis) => rewrite(f, analysis, defs) }
-    log.info(s"analysed ${functions.size} function(s)")
-    if (program.entry.isDefined) program.copy(entry = rewritten.headOption, functions = rewritten.drop(1))
-    else program.copy(functions = rewritten)
-  }
-}
 
 object EscapeAnalysis {
 
-  private final case class Signature(name: p.Sym, params: List[p.Type])
+  private case class Signature(name: p.Sym, params: List[p.Type])
   private type Summaries = Map[Signature, Map[Int, String]]
 
-  private sealed trait Obj
-  private final case class Site(symbol: String) extends Obj
-  private final case class Param(index: Int)    extends Obj
-  private case object Top                       extends Obj
+  private enum Obj {
+    case Site(symbol: String)
+    case Param(index: Int)
+    case Top
+  }
+  import Obj.*
 
-  private final case class SiteInfo(
+  private case class SiteInfo(
       named: p.Named,
       comp: p.Type,
       size: p.Term,
@@ -55,22 +33,13 @@ object EscapeAnalysis {
       f.termCaptures.map(_.named -> "capture") :::
       f.args.map(_.named -> "argument")
 
+  @tailrec
   private def mayHoldPointer(t: p.Type): Boolean = t match {
     case p.Type.Ptr(_, _)       => true
     case p.Type.Struct(_, _)    => true
     case p.Type.Arr(comp, _, _) => mayHoldPointer(comp)
     case p.Type.Var(_, _)       => true
     case _                      => false
-  }
-
-  private def isArr(t: p.Type): Boolean = t match {
-    case p.Type.Arr(comp = _) => true
-    case _                    => false
-  }
-
-  private def isPtr(t: p.Type): Boolean = t match {
-    case p.Type.Ptr(_, _) => true
-    case _                => false
   }
 
   private def constIndex(t: p.Term): Option[Long] = t match {
@@ -93,13 +62,14 @@ object EscapeAnalysis {
     case _                   => true
   }
 
-  private final class Analysis(f: p.Function, summaries: Summaries) {
+  private class Analysis(f: p.Function, summaries: Summaries) {
 
     private val vals    = mutable.Map.empty[String, Set[Obj]].withDefaultValue(Set.empty)
     private val mem     = mutable.Map.empty[Obj, Set[Obj]].withDefaultValue(Set.empty)
     private val sites   = mutable.LinkedHashMap.empty[String, SiteInfo]
     private val reasons = mutable.LinkedHashMap.empty[Obj, String]
     private val params  = flatParams(f)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private var changed = false
 
     private val anonymous = java.util.IdentityHashMap[p.Expr.Alloc, p.Named]()
@@ -152,6 +122,7 @@ object EscapeAnalysis {
         if (!reasons.contains(o)) { reasons(o) = why; changed = true }
     }
 
+    @SuppressWarnings(Array("bonsai:complexity"))
     private def close(): Unit =
       reasons.toList.foreach { case (o, _) => escape(mem(o), s"stored into escaping ${describe(o)}") }
 
@@ -181,11 +152,13 @@ object EscapeAnalysis {
         else into(reach(vals(lhs.root.symbol), loads - 1), value)
       }
 
+    @SuppressWarnings(Array("bonsai:complexity"))
     private def into(targets: Set[Obj], value: Set[Obj]): Unit = targets.foreach {
       case s: Site => addMem(s, value)
       case o       => escape(value, s"stored into ${describe(o)}")
     }
 
+    @SuppressWarnings(Array("bonsai:complexity"))
     private def summary(name: p.Sym, actuals: List[p.Term]): Option[Map[Int, String]] = {
       val candidates  = summaries.keys.filter(k => k.name == name && k.params.size == actuals.size).toList
       val actualTypes = actuals.map(_.tpe)
@@ -201,16 +174,15 @@ object EscapeAnalysis {
       if (f.convention == p.CallConvention.OffloadEntry) "returned from the offload entry"
       else s"returned from `${f.name.repr}`"
 
+    private def converted(from: p.Term, as: p.Type): Set[Obj] =
+      if (from.tpe.isPtr && !as.isPtr) { escape(term(from), "converted to an integer"); Set.empty }
+      else if (!from.tpe.isPtr && as.isPtr) Set(Top)
+      else term(from)
+
     private def expr(e: p.Expr, ctx: Option[p.Named], pos: Option[p.SourcePosition]): Set[Obj] = e match {
-      case p.Expr.Alias(t) => term(t)
-      case p.Expr.Cast(from, as) =>
-        if (isPtr(from.tpe) && !isPtr(as)) { escape(term(from), "converted to an integer"); Set.empty }
-        else if (!isPtr(from.tpe) && isPtr(as)) Set(Top)
-        else term(from)
-      case p.Expr.BitCast(from, as) =>
-        if (isPtr(from.tpe) && !isPtr(as)) { escape(term(from), "converted to an integer"); Set.empty }
-        else if (!isPtr(from.tpe) && isPtr(as)) Set(Top)
-        else term(from)
+      case p.Expr.Alias(t)          => term(t)
+      case p.Expr.Cast(from, as)    => converted(from, as)
+      case p.Expr.BitCast(from, as) => converted(from, as)
       case p.Expr.Index(lhs, _, comp) =>
         if (mayHoldPointer(comp)) { val base = term(lhs); base ++ load(base) }
         else Set.empty
@@ -257,13 +229,14 @@ object EscapeAnalysis {
 
     private def block(stmts: List[p.Stmt], pos: Option[p.SourcePosition]): Unit = stmts.foreach(stmt(_, pos))
 
+    @tailrec
     private def stmt(s: p.Stmt, pos: Option[p.SourcePosition]): Unit = s match {
       case p.Stmt.Var(n, Some(e), _) => addVal(n.symbol, expr(e, Some(n), pos))
       case p.Stmt.Var(_, None, _)    => ()
       case p.Stmt.Mut(lhs, e) =>
         val v = expr(e, Some(lhs.root), pos)
         if (lhs.steps.isEmpty) addVal(lhs.root.symbol, v) else store(lhs, v, throughPointer = false)
-      case p.Stmt.Update(lhs, _, value) => store(lhs, term(value), throughPointer = isPtr(lhs.tpe))
+      case p.Stmt.Update(lhs, _, value) => store(lhs, term(value), throughPointer = lhs.tpe.isPtr)
       case p.Stmt.Return(e)             => escape(expr(e, None, pos), returnReason)
       case p.Stmt.Raise(value, _, cleanup) =>
         escape(term(value), "thrown")
@@ -284,21 +257,15 @@ object EscapeAnalysis {
   }
 
   private def summarise(functions: List[p.Function]): Summaries = {
-    def key(f: p.Function)   = Signature(f.name, flatParams(f).map(_._1.tpe))
-    var summaries: Summaries = functions.map(f => key(f) -> Map.empty[Int, String]).toMap
-    var again                = true
-    while (again) {
-      again = false
-      functions.foreach { f =>
-        val found = Analysis(f, summaries).solve().paramEscapes
-        val known = summaries(key(f))
-        if (!found.keySet.subsetOf(known.keySet)) {
-          summaries = summaries.updated(key(f), found ++ known)
-          again = true
-        }
+    def key(f: p.Function) = Signature(f.name, flatParams(f).map(_._1.tpe))
+    val initial: Summaries = functions.map(f => key(f) -> Map.empty[Int, String]).toMap
+    doUntilNotEq(initial) { (_, summaries) =>
+      functions.foldLeft(summaries) { (current, f) =>
+        val found = Analysis(f, current).solve().paramEscapes
+        val known = current(key(f))
+        if (found.keySet.subsetOf(known.keySet)) current else current.updated(key(f), found ++ known)
       }
-    }
-    summaries
+    }._2
   }
 
   private def diagnostic(f: p.Function, site: (SiteInfo, String)): String = {
@@ -314,27 +281,23 @@ object EscapeAnalysis {
   private def mentions(s: p.Stmt, symbols: Set[String]): Boolean =
     s.collectWhere[p.Term] { case p.Term.Select(root, _, _) if symbols(root.symbol) => () }.nonEmpty
 
-  private def symbolsOf(f: p.Function): Set[String] =
-    (flatParams(f).map(_._1.symbol) :::
+  private def declaredSymbols(f: p.Function): List[String] =
+    flatParams(f).map(_._1.symbol) :::
       f.collectAll[p.Stmt].flatMap {
         case p.Stmt.Var(n, _, _)                    => List(n.symbol)
         case p.Stmt.ForRange(induction = induction) => List(induction.symbol)
         case p.Stmt.Try(_, handlers, _)             => handlers.flatMap(_.binder.map(_.symbol))
         case _                                      => Nil
-      }).toSet
+      }
 
-  private def declCounts(f: p.Function): Map[String, Int] =
-    (flatParams(f).map(_._1.symbol) :::
-      f.collectAll[p.Stmt].flatMap {
-        case p.Stmt.Var(n, _, _)                    => List(n.symbol)
-        case p.Stmt.ForRange(induction = induction) => List(induction.symbol)
-        case p.Stmt.Try(_, handlers, _)             => handlers.flatMap(_.binder.map(_.symbol))
-        case _                                      => Nil
-      }).groupMapReduce(identity)(_ => 1)(_ + _)
+  private def symbolsOf(f: p.Function): Set[String] = declaredSymbols(f).toSet
+
+  private def declCounts(f: p.Function): Map[String, Int] = declaredSymbols(f).groupMapReduce(identity)(_ => 1)(_ + _)
 
   private def uniqueName(taken: mutable.Set[String], base: String): String = {
-    val name = Iterator.single(base).concat(Iterator.from(0).map(i => s"${base}_$i")).find(taken.add)
-    name.get
+    val name = Iterator.single(base).concat(Iterator.from(0).map(i => s"${base}_$i")).find(!taken(_)).get
+    taken += name
+    name
   }
 
   private def rewrite(f: p.Function, analysis: Analysis, defs: Map[p.Sym, p.StructDef]): p.Function = {
@@ -387,7 +350,7 @@ object EscapeAnalysis {
           p.Expr.Alias(p.Term.Select(c, Nil, comp))
         case other => other
       }
-      val body = Binders.mapStmts(exprs.body) {
+      val body = StmtBinders.mapStmts(exprs.body) {
         case p.Stmt.Var(n, Some(p.Expr.Alloc(comp = _)), _) if cells.contains(n.symbol) =>
           sites(n.symbol)._2
         case p.Stmt.Update(p.Term.Select(root, Nil, _), idx, value) if cell(root, idx).isDefined =>
@@ -409,17 +372,16 @@ object EscapeAnalysis {
   }
 
   private def structMembers(defs: Map[p.Sym, p.StructDef], tpe: p.Type): Option[List[(String, p.Type)]] =
-    Zero.members(defs, tpe).filter(_.forall((_, t) => !isArr(t)))
+    Zero.members(defs, tpe).filter(_.forall((_, t) => !t.isArr))
+
+  private def addressedSymbols(f: p.Function): Set[String] =
+    f.collectWhere[p.Expr] { case p.Expr.RefTo(p.Term.Select(root, _, _), _, _, _, _) => root.symbol }.toSet
 
   private def expandCopies(f: p.Function, defs: Map[p.Sym, p.StructDef]): p.Function = {
-    val decls = declCounts(f)
-    val terms = f.collectAll[p.Term]
-    val addressed = f
-      .collectWhere[p.Expr] { case p.Expr.RefTo(p.Term.Select(root, _, _), _, _, _, _) =>
-        root.symbol
-      }
-      .toSet
-    val plain = f.collectWhere[p.Stmt] { case p.Stmt.Var(n, None, _) => n.symbol }.toSet
+    val decls     = declCounts(f)
+    val terms     = f.collectAll[p.Term]
+    val addressed = addressedSymbols(f)
+    val plain     = f.collectWhere[p.Stmt] { case p.Stmt.Var(n, None, _) => n.symbol }.toSet
     val copies = f.collectWhere[p.Stmt] {
       case p.Stmt.Var(y, Some(p.Expr.Alias(p.Term.Select(x, Nil, _))), _) if structMembers(defs, y.tpe).isDefined =>
         (y, x)
@@ -442,6 +404,7 @@ object EscapeAnalysis {
     val chain = copies.collect {
       case (y, x) if decls.getOrElse(y.symbol, 0) == 1 && !wholeWrites(y.symbol) => y.symbol -> x.symbol
     }.toMap
+    @tailrec
     def rootOf(s: String, seen: Set[String] = Set.empty): Option[String] =
       if (seen(s)) None
       else
@@ -457,12 +420,8 @@ object EscapeAnalysis {
     val rewritten =
       if (forwarded.isEmpty) f
       else {
-        val r = f.modifyAll[p.Term] {
-          case p.Term.Select(root, steps, tpe) if forwarded.contains(root.symbol) =>
-            p.Term.Select(forwarded(root.symbol), steps, tpe)
-          case other => other
-        }
-        r.copy(body = Binders.mapStmts(r.body) {
+        val r = f.modifyAll[p.Term](StmtBinders.rerooted(forwarded)(_))
+        r.copy(body = StmtBinders.mapStmts(r.body) {
           case p.Stmt.Var(n, _, _) if forwarded.contains(n.symbol) => Nil
           case other                                               => List(other)
         })
@@ -478,7 +437,7 @@ object EscapeAnalysis {
       .toSet
     if (keptSources.isEmpty) rewritten
     else
-      rewritten.copy(body = Binders.mapStmts(rewritten.body) {
+      rewritten.copy(body = StmtBinders.mapStmts(rewritten.body) {
         case p.Stmt.Var(y, Some(p.Expr.Alias(p.Term.Select(x, Nil, _))), m) if keptSources(x.symbol) =>
           val members = structMembers(defs, y.tpe).get
           p.Stmt.Var(y, None, m) :: members.map { case (name, tpe) =>
@@ -491,22 +450,24 @@ object EscapeAnalysis {
       })
   }
 
+  @tailrec
   private def replaceStructs(f0: p.Function, defs: Map[p.Sym, p.StructDef], taken: mutable.Set[String]): p.Function = {
-    val f     = expandCopies(f0, defs)
-    val decls = declCounts(f)
-    val terms = f.collectAll[p.Term]
-    val addressed = f
-      .collectWhere[p.Expr] { case p.Expr.RefTo(p.Term.Select(root, _, _), _, _, _, _) =>
-        root.symbol
-      }
-      .toSet
+    val f         = expandCopies(f0, defs)
+    val decls     = declCounts(f)
+    val terms     = f.collectAll[p.Term]
+    val addressed = addressedSymbols(f)
     val candidates = f.collectWhere[p.Stmt] { case p.Stmt.Var(n, None, _) => n }.distinct.flatMap { n =>
       val uses   = terms.collect { case p.Term.Select(root, steps, _) if root.symbol == n.symbol => steps }
       val fields = uses.collect { case p.PathStep.Field(name) :: _ => name }.distinct
       val types  = fields.map(name => name -> memberType(defs, n.tpe, name))
       Option.when(
-        n.tpe.isInstanceOf[p.Type.Struct] && decls.get(n.symbol).contains(1) && !addressed(n.symbol) &&
-          uses.forall(_.headOption.exists(_.isInstanceOf[p.PathStep.Field])) &&
+        n.tpe.isStruct && decls
+          .get(n.symbol)
+          .contains(1) && !addressed(n.symbol) &&
+          uses.forall {
+            case p.PathStep.Field(_) :: _ => true
+            case _                        => false
+          } &&
           types.forall(_._2.exists {
             case p.Type.Arr(comp = _) => false
             case _                    => true
@@ -529,7 +490,7 @@ object EscapeAnalysis {
           p.Term.Select(cells(root.symbol)(name), rest, tpe)
         case other => other
       }
-      val body = Binders.mapStmts(terms2.body) {
+      val body = StmtBinders.mapStmts(terms2.body) {
         case p.Stmt.Var(n, None, mutable) if cells.contains(n.symbol) =>
           candidates.find(_._1.symbol == n.symbol).get._2.map { case (name, _) =>
             p.Stmt.Var(cells(n.symbol)(name), None, mutable)
@@ -550,11 +511,7 @@ object EscapeAnalysis {
         case _                                              => Nil
       }
       .groupMapReduce(identity)(_ => 1)(_ + _)
-    val addressed = f
-      .collectWhere[p.Expr] { case p.Expr.RefTo(p.Term.Select(root, _, _), _, _, _, _) =>
-        root.symbol
-      }
-      .toSet
+    val addressed          = addressedSymbols(f)
     def fusable(c: String) = cells(c) && writes.get(c).contains(1) && !addressed(c)
     def isZero(tpe: p.Type, e: p.Expr) = e match {
       case p.Expr.Alias(t) => Zero.term(tpe).contains(t)
@@ -564,7 +521,7 @@ object EscapeAnalysis {
     def go(stmts: List[p.Stmt]): List[p.Stmt] = stmts match {
       case Nil => Nil
       case (decl @ p.Stmt.Var(n, init, _)) :: rest
-          if fusable(n.symbol) && !isArr(n.tpe) && init.forall(isZero(n.tpe, _)) =>
+          if fusable(n.symbol) && !n.tpe.isArr && init.forall(isZero(n.tpe, _)) =>
         val (before, after) = rest.span(!mentions(_, Set(n.symbol)))
         after match {
           case p.Stmt.Mut(p.Term.Select(root, Nil, _), e) :: tail
@@ -574,6 +531,31 @@ object EscapeAnalysis {
         }
       case other :: rest => other :: go(rest)
     }
-    f.copy(body = Binders.mapBlocks(f.body)(go))
+    f.copy(body = StmtBinders.mapBlocks(f.body)(go(_)))
+  }
+}
+
+case class EscapeAnalysis(refuse: Boolean = false) extends ProgramPass derives PassArgCodec {
+
+  import EscapeAnalysis.*
+
+  override def apply(program: p.Program, log: Log): p.Program = {
+    val defs      = program.defs.map(d => d.name -> d).toMap
+    val functions = program.entry.toList ::: program.functions
+    val summaries = summarise(functions)
+    val analysed  = functions.map(f => f -> Analysis(f, summaries).solve())
+
+    val refused = analysed.flatMap { case (f, analysis) =>
+      if (refuse && f.affinity == p.Function.Affinity.Offload) analysis.escapingSites.map(diagnostic(f, _)) else Nil
+    }
+    if (refused.nonEmpty)
+      throw IllegalStateException(
+        s"offload code may not let an allocation escape:\n${refused.map("  " + _).mkString("\n")}"
+      )
+
+    val rewritten = analysed.map { case (f, analysis) => rewrite(f, analysis, defs) }
+    log.info(s"analysed ${functions.size} function(s)")
+    if (program.entry.isDefined) program.copy(entry = rewritten.headOption, functions = rewritten.drop(1))
+    else program.copy(functions = rewritten)
   }
 }

@@ -1,9 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class CompoundCaptureSuite extends BaseSuite {
@@ -13,33 +9,35 @@ class CompoundCaptureSuite extends BaseSuite {
   }
 
   object Foo {
-    var x                         = 10
-    def bar                       = x + 1
-    def baz                       = bar + 1
-    def nBar(n: Int)              = n * bar + baz
-    inline def nBarInline(n: Int) = n * bar + baz + nBar(baz)
+    var x: Int                         = 10
+    def bar: Int                       = x + 1
+    def baz: Int                       = bar + 1
+    def nBar(n: Int): Int              = n * bar + baz
+    inline def nBarInline(n: Int): Int = n * bar + baz + nBar(baz)
+    @SuppressWarnings(Array("scalafix:FinalValPascalCase.final-val-name"))
     object Bar {
-      val y1 = 3
+      val y1: Int = 3
       object Baz {
-        val y2 = 4
+        val y2: Int = 4
       }
     }
   }
 
-  object Bar { val y = Foo.bar }
-  val a         = 10
-  val b         = 20
-  val x         = a
+  object Bar { val y: Int = Foo.bar }
+  val a: Int    = 10
+  val b: Int    = 20
+  val x: Int    = a
   private def c = (a + b) * 2
 
   {
 
     object Local {
-      val g      = Foo.bar + Foo.baz + a + b + c + x
+      val g: Int = Foo.bar + Foo.baz + a + b + c + x
+      @SuppressWarnings(Array("scalafix:FinalValPascalCase.final-val-name"))
       val levelB = LevelA.LevelB
       object LevelA {
         val a1 = Foo.bar
-        object LevelB { val a2 = g + a1 + x }
+        object LevelB { val a2: Int = g + a1 + x }
       }
     }
 

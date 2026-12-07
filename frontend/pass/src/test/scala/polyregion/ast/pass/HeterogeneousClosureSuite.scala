@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{MsgPack, PolyAST as p, given}
+import polyregion.ast.{MsgPack, PolyAST as p}
 import PassTest.*
 
 class HeterogeneousClosureSuite extends munit.FunSuite {
@@ -72,7 +72,7 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
 
   test("remote operation operands are verified") {
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    def launch(kernel: p.Term, args: List[p.Term] = Nil) = p.Spec.RemoteLaunch(
+    def launch(kernel: p.Term) = p.Spec.RemoteLaunch(
       context,
       kernel,
       Nil,
@@ -83,7 +83,7 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
       p.Term.IntU32Const(1),
       p.Term.IntU32Const(1),
       p.Term.IntU32Const(0),
-      args
+      Nil
     )
     val existingKernel = fn("existing.kernel", args = List(arg("value", p.Type.IntU32)))
     val badOps: List[p.Spec] = List(

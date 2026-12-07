@@ -1,40 +1,18 @@
 package polyregion.ast
 
+import polyregion.ast.PolyAST as p
+import scala.collection.mutable
 import scala.deriving.Mirror
 import scala.compiletime.{erasedValue, summonInline}
 import scala.util.NotGiven
 import scala.quoted.*
 
-trait Traversal[A, B] {
-  extension (a: A) {
-    def visitAll(f: B => Unit): Unit
-    def collectAll: List[B] = {
-      val out = List.newBuilder[B]
-      visitAll(out += _)
-      out.result()
-    }
-    def collectWhere[C](f: PartialFunction[B, C]): List[C] = {
-      val out     = List.newBuilder[C]
-      val collect = f.runWith(out += _)
-      visitAll { value =>
-        collect(value)
-        ()
-      }
-      out.result()
-    }
-    def collectFirst_[C](f: PartialFunction[B, C]): Option[C]
-    def modifyAll(f: B => B): A
-    def modifyCollect[C](f: B => (B, C)): (A, List[C])
-    def modifyAllInternal(f: B => B): A
-    def modifyCollectInternal[C](f: B => (B, C)): (A, List[C])
-  }
-}
-
 object Traversal {
 
-  inline def constructProduct[A](inline tup: Tuple)(using inline m: Mirror.ProductOf[A]): A =
+  inline def constructProduct[A](inline tup: Tuple)(using Mirror.ProductOf[A]): A =
     ${ constructProductImpl[A]('tup) }
 
+  @SuppressWarnings(Array("bonsai:as-instance-of", "scalafix:BannedSyntax.product-traversal"))
   private def constructProductImpl[A: Type](tup: Expr[Tuple])(using Quotes): Expr[A] = {
     import quotes.reflect.*
     val tpe = TypeRepr.of[A]
@@ -69,33 +47,48 @@ object Traversal {
   }
 
   private def singleton[A, B](aSubB: Boolean): Traversal[A, B] =
-    new Traversal[A, B] {
-      extension (a: A) {
-        def visitAll(f: B => Unit): Unit = if (aSubB) f(a.asInstanceOf[B])
-        def collectFirst_[C](f: PartialFunction[B, C]): Option[C] =
-          if (aSubB) f.lift(a.asInstanceOf[B]) else None
-        def modifyAll(f: B => B): A =
-          if (aSubB) {
-            val fb = f(a.asInstanceOf[B])
-            if (a.getClass.isInstance(fb)) fb.asInstanceOf[A] else a
-          } else a
-        def modifyAllInternal(f: B => B): A = a
-        def modifyCollect[C](f: B => (B, C)): (A, List[C]) =
-          if (aSubB) {
-            val (b0, c0) = f(a.asInstanceOf[B])
-            if (a.getClass.isInstance(b0)) (b0.asInstanceOf[A], c0 :: Nil) else (a, c0 :: Nil)
-          } else (a, Nil)
-        def modifyCollectInternal[C](f: B => (B, C)): (A, List[C]) = (a, Nil)
-      }
+    SingletonTraversal(aSubB)
+
+  private class SingletonTraversal[A, B](aSubB: Boolean) extends Traversal[A, B] {
+    extension (a: A) {
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
+      def visitAll(f: B => Unit): Unit = if (aSubB) f(a.asInstanceOf[B])
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
+      def collectFirst_[C](f: PartialFunction[B, C]): Option[C] =
+        if (aSubB) f.lift(a.asInstanceOf[B]) else None
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
+      def modifyAll(f: B => B): A =
+        if (aSubB) {
+          val fb = f(a.asInstanceOf[B])
+          if (a.getClass.isInstance(fb)) fb.asInstanceOf[A] else a
+        } else a
+      def modifyAllInternal(f: B => B): A = a
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
+      def modifyCollect[C](f: B => (B, C)): (A, List[C]) =
+        if (aSubB) {
+          val (b0, c0) = f(a.asInstanceOf[B])
+          if (a.getClass.isInstance(b0)) (b0.asInstanceOf[A], c0 :: Nil) else (a, c0 :: Nil)
+        } else (a, Nil)
+      def modifyCollectInternal[C](f: B => (B, C)): (A, List[C]) = (a, Nil)
     }
+  }
 
   private def product[A, B](
       m: Mirror.ProductOf[A],
       tssThunk: => Array[Traversal[?, B]],
       aSubB: Boolean
-  ): Traversal[A, B] = new Traversal[A, B] {
+  ): Traversal[A, B] = ProductTraversal(m, tssThunk, aSubB)
+
+  private class ProductTraversal[A, B](
+      m: Mirror.ProductOf[A],
+      tssThunk: => Array[Traversal[?, B]],
+      aSubB: Boolean
+  ) extends Traversal[A, B] {
     private lazy val tss = tssThunk
     extension (a: A) {
+      @SuppressWarnings(
+        Array("bonsai:as-instance-of", "scalafix:DisableSyntax.var", "scalafix:BannedSyntax.product-traversal")
+      )
       def visitAll(f: B => Unit): Unit = {
         if (aSubB) f(a.asInstanceOf[B])
         val prod = a.asInstanceOf[Product]
@@ -106,10 +99,12 @@ object Traversal {
           i += 1
         }
       }
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def collectFirst_[C](f: PartialFunction[B, C]): Option[C] = {
         val prod = a.asInstanceOf[Product]
         val arr  = tss
         val n    = arr.length
+        @SuppressWarnings(Array("scalafix:BannedSyntax.product-traversal"))
         def loop(i: Int): Option[C] =
           if (i >= n) None
           else
@@ -119,6 +114,7 @@ object Traversal {
               .orElse(loop(i + 1))
         if (aSubB) f.lift(a.asInstanceOf[B]).orElse(loop(0)) else loop(0)
       }
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyAll(f: B => B): A = {
         val a0 = modifyAllInternal(f)
         if (aSubB) {
@@ -126,6 +122,14 @@ object Traversal {
           if (a0.getClass.isInstance(fb)) fb.asInstanceOf[A] else a0
         } else a0
       }
+      @SuppressWarnings(
+        Array(
+          "bonsai:as-instance-of",
+          "scalafix:DisableSyntax.var",
+          "scalafix:DisableSyntax.null",
+          "scalafix:BannedSyntax.product-traversal"
+        )
+      )
       def modifyAllInternal(f: B => B): A = {
         val prod = a.asInstanceOf[Product]
         val arr  = tss
@@ -137,7 +141,7 @@ object Traversal {
           val y = arr(i).asInstanceOf[Traversal[Any, B]].modifyAll(x)(f)
           if (out != null) out(i) = y
           else if (y.asInstanceOf[AnyRef] ne x.asInstanceOf[AnyRef]) {
-            val copy = new Array[Any](n)
+            val copy = Array.ofDim[Any](n)
             var j    = 0
             while (j < i) {
               copy(j) = prod.productElement(j)
@@ -150,6 +154,7 @@ object Traversal {
         }
         if (out == null) a else m.fromProduct(Tuple.fromArray(out.nn))
       }
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyCollect[C](f: B => (B, C)): (A, List[C]) = {
         val (a0, cs) = modifyCollectInternal(f)
         if (aSubB) {
@@ -157,12 +162,15 @@ object Traversal {
           if (a0.getClass.isInstance(b0)) (b0.asInstanceOf[A], c0 :: cs) else (a0, c0 :: cs)
         } else (a0, cs)
       }
+      @SuppressWarnings(
+        Array("bonsai:as-instance-of", "scalafix:DisableSyntax.var", "scalafix:BannedSyntax.product-traversal")
+      )
       def modifyCollectInternal[C](f: B => (B, C)): (A, List[C]) = {
         val prod = a.asInstanceOf[Product]
         val arr  = tss
         val n    = arr.length
-        val out  = new Array[Any](n)
-        val cs   = scala.collection.mutable.ListBuffer.empty[C]
+        val out  = Array.ofDim[Any](n)
+        val cs   = mutable.ListBuffer.empty[C]
         var i    = 0
         while (i < n) {
           val (nx, cx) = arr(i).asInstanceOf[Traversal[Any, B]].modifyCollect(prod.productElement(i))(f)
@@ -179,19 +187,27 @@ object Traversal {
       s: Mirror.SumOf[A],
       tssThunk: => Array[Traversal[?, B]],
       aSubB: Boolean
-  ): Traversal[A, B] = new Traversal[A, B] {
+  ): Traversal[A, B] = SumTraversal(s, tssThunk, aSubB)
+
+  private class SumTraversal[A, B](s: Mirror.SumOf[A], tssThunk: => Array[Traversal[?, B]], aSubB: Boolean)
+      extends Traversal[A, B] {
     private lazy val tss = tssThunk
     extension (a: A) {
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def visitAll(f: B => Unit): Unit =
         tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].visitAll(a)(f)
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def collectFirst_[C](f: PartialFunction[B, C]): Option[C] =
         tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].collectFirst_(a)(f)
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyAll(f: B => B): A = {
         val a1 = tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].modifyAllInternal(a)(f)
         if (aSubB) f(a1.asInstanceOf[B]).asInstanceOf[A] else a1
       }
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyAllInternal(f: B => B): A =
         tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].modifyAllInternal(a)(f)
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyCollect[C](f: B => (B, C)): (A, List[C]) = {
         val (a1, cs) = tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].modifyCollectInternal(a)(f)
         if (aSubB) {
@@ -199,6 +215,7 @@ object Traversal {
           (b0.asInstanceOf[A], c0 :: cs)
         } else (a1, cs)
       }
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       def modifyCollectInternal[C](f: B => (B, C)): (A, List[C]) =
         tss(s.ordinal(a)).asInstanceOf[Traversal[A, B]].modifyCollectInternal(a)(f)
     }
@@ -214,7 +231,7 @@ object Traversal {
         sum[A, B](s, summonAll[s.MirroredElemTypes, B].toArray, isB[A, B])
     }
 
-  private val nullTraversal: Traversal[Any, Any] = new Traversal[Any, Any] {
+  private object NullTraversal extends Traversal[Any, Any] {
     extension (a: Any) {
       def visitAll(f: Any => Unit): Unit                               = ()
       def collectFirst_[C](f: PartialFunction[Any, C]): Option[C]      = None
@@ -225,13 +242,16 @@ object Traversal {
     }
   }
 
+  @SuppressWarnings(
+    Array("bonsai:as-instance-of", "scalafix:DisableSyntax.return", "scalafix:DisableSyntax.var")
+  )
   private def mapShared[A](xs: List[A])(g: A => A): List[A] = {
     var rest = xs
     while (rest.nonEmpty) {
       val x = rest.head
       val y = g(x)
       if (y.asInstanceOf[AnyRef] ne x.asInstanceOf[AnyRef]) {
-        val out = scala.collection.mutable.ListBuffer.empty[A]
+        val out = mutable.ListBuffer.empty[A]
         var it  = xs
         while (it ne rest) {
           out += it.head
@@ -250,6 +270,9 @@ object Traversal {
     xs
   }
 
+  @SuppressWarnings(
+    Array("bonsai:as-instance-of", "scalafix:DisableSyntax.return", "scalafix:DisableSyntax.var")
+  )
   private def mapShared[A](xs: Vector[A])(g: A => A): Vector[A] = {
     var i = 0
     while (i < xs.length) {
@@ -271,6 +294,7 @@ object Traversal {
     xs
   }
 
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
   private def mapShared[A](o: Option[A])(g: A => A): Option[A] = o match {
     case Some(x) =>
       val y = g(x)
@@ -278,13 +302,17 @@ object Traversal {
     case None => o
   }
 
-  def empty[A, B]: Traversal[A, B] = nullTraversal.asInstanceOf[Traversal[A, B]]
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
+  def empty[A, B]: Traversal[A, B] = NullTraversal.asInstanceOf[Traversal[A, B]]
 
   given [A, B](using NotGiven[A <:< Product]): Traversal[A, B] =
     empty
 
-  given [A, B](using t: Traversal[A, B]): Traversal[List[A], B] = new Traversal[List[A], B] {
+  given [A, B](using t: Traversal[A, B]): Traversal[List[A], B] = ListTraversal(t)
+
+  private class ListTraversal[A, B](t: Traversal[A, B]) extends Traversal[List[A], B] {
     extension (xs: List[A]) {
+      @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
       def visitAll(f: B => Unit): Unit = {
         var it = xs
         while (it.nonEmpty) {
@@ -296,9 +324,10 @@ object Traversal {
         xs.view.map(t.collectFirst_(_)(f)).collectFirst { case Some(x) => x }
       def modifyAll(f: B => B): List[A]         = mapShared(xs)(t.modifyAll(_)(f))
       def modifyAllInternal(f: B => B): List[A] = mapShared(xs)(t.modifyAll(_)(f))
+      @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
       def modifyCollect[C](f: B => (B, C)): (List[A], List[C]) = {
-        val bsBuf  = scala.collection.mutable.ListBuffer.empty[A]
-        val cssBuf = scala.collection.mutable.ListBuffer.empty[C]
+        val bsBuf  = mutable.ListBuffer.empty[A]
+        val cssBuf = mutable.ListBuffer.empty[C]
         var it     = xs
         while (it.nonEmpty) {
           val r = t.modifyCollect(it.head)(f)
@@ -312,8 +341,11 @@ object Traversal {
     }
   }
 
-  given [A, B](using t: Traversal[A, B]): Traversal[Vector[A], B] = new Traversal[Vector[A], B] {
+  given [A, B](using t: Traversal[A, B]): Traversal[Vector[A], B] = VectorTraversal(t)
+
+  private class VectorTraversal[A, B](t: Traversal[A, B]) extends Traversal[Vector[A], B] {
     extension (xs: Vector[A]) {
+      @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
       def visitAll(f: B => Unit): Unit = {
         var i = 0
         while (i < xs.length) {
@@ -326,8 +358,8 @@ object Traversal {
       def modifyAll(f: B => B): Vector[A]         = mapShared(xs)(t.modifyAll(_)(f))
       def modifyAllInternal(f: B => B): Vector[A] = mapShared(xs)(t.modifyAll(_)(f))
       def modifyCollect[C](f: B => (B, C)): (Vector[A], List[C]) = {
-        val bsBuf  = scala.collection.mutable.ArrayBuffer.empty[A]
-        val cssBuf = scala.collection.mutable.ListBuffer.empty[C]
+        val bsBuf  = mutable.ArrayBuffer.empty[A]
+        val cssBuf = mutable.ListBuffer.empty[C]
         xs.foreach { x =>
           val r = t.modifyCollect(x)(f)
           bsBuf += r._1
@@ -339,7 +371,9 @@ object Traversal {
     }
   }
 
-  given [A, B](using t: Traversal[A, B]): Traversal[Option[A], B] = new Traversal[Option[A], B] {
+  given [A, B](using t: Traversal[A, B]): Traversal[Option[A], B] = OptionTraversal(t)
+
+  private class OptionTraversal[A, B](t: Traversal[A, B]) extends Traversal[Option[A], B] {
     extension (o: Option[A]) {
       def visitAll(f: B => Unit): Unit                          = if (o.isDefined) t.visitAll(o.get)(f)
       def collectFirst_[C](f: PartialFunction[B, C]): Option[C] = o.fold(None)(t.collectFirst_(_)(f))
@@ -352,6 +386,40 @@ object Traversal {
       def modifyCollectInternal[C](f: B => (B, C)): (Option[A], List[C]) = modifyCollect(f)
     }
   }
+
+  given Traversal[p.Term, p.Type] = derived
+  given Traversal[p.Expr, p.Type] = derived
+  given Traversal[p.Stmt, p.Type] = derived
+  given Traversal[p.Type, p.Type] = derived
+
+  given Traversal[p.Type, p.Term] = derived
+  given Traversal[p.Term, p.Term] = derived
+  given Traversal[p.Expr, p.Term] = derived
+  given Traversal[p.Stmt, p.Term] = derived
+
+  given Traversal[p.Type, p.Expr] = derived
+  given Traversal[p.Term, p.Expr] = derived
+  given Traversal[p.Expr, p.Expr] = derived
+  given Traversal[p.Stmt, p.Expr] = derived
+
+  given Traversal[p.Type, p.Stmt] = derived
+  given Traversal[p.Term, p.Stmt] = derived
+  given Traversal[p.Expr, p.Stmt] = derived
+  given Traversal[p.Stmt, p.Stmt] = derived
+
+  given Traversal[p.Signature, p.Type]    = derived
+  given Traversal[p.Arg.Boundary, p.Type] = empty
+  given Traversal[p.FunctionDecl, p.Type] = derived
+  given Traversal[p.FunctionDecl, p.Term] = empty
+  given Traversal[p.FunctionDecl, p.Expr] = empty
+  given Traversal[p.FunctionDecl, p.Stmt] = empty
+
+  given Traversal[p.Function, p.Type] = derived
+  given Traversal[p.Function, p.Term] = derived
+  given Traversal[p.Function, p.Expr] = derived
+  given Traversal[p.Function, p.Stmt] = derived
+
+  given Traversal[p.StructDef, p.Type] = derived
 
   extension [A](a: A) {
 
@@ -369,7 +437,35 @@ object Traversal {
       (f: B => Option[C]) => t.collectFirst_(a)(f.unlift)
 
     def modifyAll[B](using t: Traversal[A, B])(f: B => B): A = t.modifyAll(a)(f)
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
     def modifyCollect[B, C](using t: Traversal[A, B])(f: B => (B, C)): (A, List[C]) =
       t.modifyCollect(a)(f)
+  }
+}
+
+trait Traversal[A, B] {
+  extension (a: A) {
+    def visitAll(f: B => Unit): Unit
+    def collectAll: List[B] = {
+      val out = List.newBuilder[B]
+      visitAll(out += _)
+      out.result()
+    }
+    def collectWhere[C](f: PartialFunction[B, C]): List[C] = {
+      val out     = List.newBuilder[C]
+      val collect = f.runWith(out += _)
+      visitAll { value =>
+        collect(value)
+        ()
+      }
+      out.result()
+    }
+    def collectFirst_[C](f: PartialFunction[B, C]): Option[C]
+    def modifyAll(f: B => B): A
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
+    def modifyCollect[C](f: B => (B, C)): (A, List[C])
+    def modifyAllInternal(f: B => B): A
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
+    def modifyCollectInternal[C](f: B => (B, C)): (A, List[C])
   }
 }

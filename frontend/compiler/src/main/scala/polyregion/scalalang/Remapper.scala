@@ -1,9 +1,7 @@
 package polyregion.scalalang
 
-import cats.data.EitherT
 import cats.syntax.all.*
-import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.intrinsic.IntrinsicTable
 
 import scala.annotation.tailrec
@@ -50,7 +48,7 @@ object Remapper {
     case x                      => x
   }
 
-  private[scalalang] def typedTermParams(using
+  def typedTermParams(using
       q: Quoted
   )(
       f: q.DefDef
@@ -62,7 +60,7 @@ object Remapper {
     }
 
   def callableParams(using q: Quoted)(f: q.DefDef): List[p.Type.Var] =
-    f.termParamss.flatMap(_.params).flatMap(arg => Retyper.callableVar(arg.symbol))
+    f.termParamss.flatMap(_.params.flatMap(arg => Retyper.callableVar(arg.symbol)))
 
   private def closureDefOf(using q: Quoted)(term: q.Term, depth: Int = 0): Option[q.DefDef] =
     if (depth > 8) None
@@ -90,7 +88,7 @@ object Remapper {
         case _ => None
       }
 
-  private[scalalang] def receiverOf(owningClass: p.Type): Result[(Option[p.Named], List[p.Type.Var])] =
+  def receiverOf(owningClass: p.Type): Result[(Option[p.Named], List[p.Type.Var])] =
     owningClass match {
       case t @ p.Type.Struct(_, args) =>
         (
@@ -131,6 +129,13 @@ object Remapper {
   private def isScalaRange(using q: Quoted)(tpe: q.TypeRepr): Boolean =
     tpe.widen.dealias <:< q.rangeRepr
 
+  private def isThrow(using q: Quoted)(fn: q.Term): Boolean = fn.symbol.name == "throw"
+
+  private def isScalaOrJava(using q: Quoted)(fn: q.Term): Boolean = {
+    val fullName = fn.symbol.fullName
+    fullName.startsWith("scala.") || fullName.startsWith("java.")
+  }
+
   @tailrec private def isStringLiteral(using q: Quoted)(term: q.Term): Boolean = term match {
     case q.Literal(q.StringConstant(_)) => true
     case q.Inlined(_, _, x)             => isStringLiteral(x)
@@ -158,19 +163,6 @@ object Remapper {
     }
 
   private def exceptionClassName(using q: Quoted)(tpe: q.TypeRepr): Either[String, String] = {
-    def binaryName(sym: q.Symbol): Option[String] = {
-      val owner      = sym.maybeOwner
-      val ownerFlags = owner.flags
-      val ownerName  = owner.fullName
-      val base       = sym.name.stripSuffix("$")
-      val self       = if (sym.flags.is(q.Flags.Module)) "$" else ""
-      if (owner.isNoSymbol) None
-      else if (ownerFlags.is(q.Flags.Package))
-        Some((if (ownerName.startsWith("<")) base else s"$ownerName.$base") + self)
-      else if (owner.isClassDef && ownerFlags.is(q.Flags.Module))
-        binaryName(owner).map(o => (if (o.endsWith("$")) o + base else s"$o$$$base") + self)
-      else None
-    }
     def takesString(ctor: q.Symbol) = tpe.dealias.memberType(ctor) match {
       case q.MethodType(_, arg :: Nil, _) => arg.dealias.typeSymbol.fullName == "java.lang.String"
       case _                              => false
@@ -187,9 +179,11 @@ object Remapper {
           if !sym.declarations.filter(_.name == "<init>").exists(c => !c.flags.is(q.Flags.Private) && takesString(c)) =>
         Left(s"`${sym.fullName}` has no public constructor taking a single String, intrinsics.raise needs one")
       case Some(sym) =>
-        binaryName(sym).toRight(
-          s"`${sym.fullName}` is a local or inner class, intrinsics.raise needs a top-level class or one nested in an object"
-        )
+        Option
+          .when(q.isStaticallyNested(sym))(q.binaryName(sym))
+          .toRight(
+            s"`${sym.fullName}` is a local or inner class, intrinsics.raise needs a top-level class or one nested in an object"
+          )
     }
   }
 
@@ -306,13 +300,14 @@ object Remapper {
 
     def mapTree(tree: q.Tree): Result[(p.Expr, q.RemapContext)] = tree match {
       case q.ValDef(name, tpeTree, Some(rhs)) if isScalaRange(tpeTree.tpe) =>
+        val symbol = tree.symbol
         for {
-          (name, c)     <- c.down(tree).mkName(tree.symbol).success
+          (name, c)     <- c.down(tree).mkName(symbol).success
           (_ -> tpe, c) <- c.typerAndWitness(q.rangeInfoRepr)
           (ref, c)      <- c.mapTerm(rhs, Some(tpe))
         } yield (
           p.Expr.Alias(p.Term.Unit0Const),
-          c.copy(refs = c.refs.updated(tree.symbol, ref)) ::= p.Stmt.Var(p.Named(name, tpe), Some(ref))
+          c.copy(refs = c.refs.updated(symbol, ref)) ::= p.Stmt.Var(p.Named(name, tpe), Some(ref))
         )
       case q.ValDef(name, tpeTree, Some(rhs)) =>
         for {
@@ -340,7 +335,7 @@ object Remapper {
       case defDef @ q.DefDef(_, _, _, _) =>
         val defSymbol = defDef.symbol
         // The outliner would consider function args as foreign so we need to collect them first and discard.
-        val argSymbols = defDef.termParamss.flatMap(_.params).map(_.symbol).toSet
+        val argSymbols = defDef.termParamss.flatMap(_.params.map(_.symbol)).toSet
 
         for {
           (captures, c) <- RefOutliner
@@ -349,7 +344,7 @@ object Remapper {
               captures.filterNot(cap => argSymbols.contains(cap._2.symbol) || isOwnMember(defSymbol, cap._2))
             )
             .map(xs =>
-              xs.foldLeft(List.empty[(q.Symbol, p.Named)] -> c) { case ((acc, c0), (_, ref, (term, tpe))) =>
+              xs.foldLeft(List.empty[(q.Symbol, p.Named)] -> c) { case ((acc, c0), (_, ref, (_, tpe))) =>
                 val sym = ref.symbol
                 c0.refs.get(sym) match {
                   case Some(p.Expr.Alias(p.Term.Select(named, Nil, _))) => ((sym, named) :: acc) -> c0
@@ -360,9 +355,9 @@ object Remapper {
               }
             )
           (fn, c0) <- c.withFnName(defSymbol).mapFn(defDef, RenderedLog(""))
-          allCaptureNames = (fn.termCaptures ++ captures
-            .map(_._2)
-            .map(p.Arg(_))).distinct // Include outlined and propagated
+          allCaptureNames = (fn.termCaptures ++ captures.map(capture =>
+            p.Arg(capture._2)
+          )).distinct // Include outlined and propagated
           c <- c
             .copy(fnNames = c0.fnNames)
             .withInvokeCapture(
@@ -374,9 +369,12 @@ object Remapper {
               _.witness(
                 fn.copy(decl =
                   fn.decl.copy(
-                    tpeVars = (fn.tpeVars ::: allCaptureNames.map(_.named.tpe).collect {
-                      case v: p.Type.Var if Retyper.isCallableVar(v) => v
-                    }).distinct,
+                    tpeVars = (fn.tpeVars ::: allCaptureNames.view
+                      .map(_.named.tpe)
+                      .collect {
+                        case v: p.Type.Var if Retyper.isCallableVar(v) => v
+                      }
+                      .toList).distinct,
                     termCaptures = allCaptureNames
                   )
                 )
@@ -389,10 +387,10 @@ object Remapper {
           c // FIXME restore statements!!!
         )
 
-      case q.Import(_, _)  => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
-      case q.TypeDef(_, _) => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
-      case q.ClassDef(name, ctor, parents, selfTpeValDef, body) => (p.Expr.Alias(p.Term.Unit0Const), c).success
-      case t: q.Term                                            => (c !! tree).mapTerm(t)
+      case q.Import(_, _)            => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
+      case q.TypeDef(_, _)           => (p.Expr.Alias(p.Term.Unit0Const), c).success // ignore
+      case q.ClassDef(_, _, _, _, _) => (p.Expr.Alias(p.Term.Unit0Const), c).success
+      case t: q.Term                 => (c !! tree).mapTerm(t)
 
       // def f(x...) : A = ??? === val f : x... => A = ???
 
@@ -422,7 +420,7 @@ object Remapper {
         (receiver, receiverTpeVars) <- receiverOf(owningClass)
         // Fuse receiver's tpe vars with what's explicitly defined
         fnTpeVars: List[p.Type.Var] =
-          f.paramss.flatMap(_.params).collect { case q.TypeDef(name, _) => p.Type.Var(name) }
+          f.paramss.flatMap(_.params.collect { case q.TypeDef(name, _) => p.Type.Var(name) })
         allTpeArgs: List[p.Type.Var] = (receiverTpeVars ::: fnTpeVars ::: callableParams(f)).distinct
 
         // Finally, we compile the def body like a closure or return the term if we have one.
@@ -451,7 +449,7 @@ object Remapper {
             name = c.fnSym(sym),
             tpeVars = allTpeArgs,
             receiver = receiver.map(p.Arg(_)),
-            args = fnArgs.map(_._2).map(p.Arg(_)),
+            args = fnArgs.map { case (_, named) => p.Arg(named) },
             moduleCaptures = deriveModuleStructCaptures(c.deps).map(p.Arg(_)),
             termCaptures = Nil, // filled by Compiler.patchFn from the call sites
             rtn = fnRtnTpe,
@@ -464,6 +462,19 @@ object Remapper {
         )
 
       } yield fn -> c
+
+    def mapRaiseNamed(
+        site: q.Term,
+        raise: q.Term,
+        message: q.Term,
+        name: String
+    ): Result[(p.Expr, q.RemapContext)] = for {
+      (args, cArgs) <- c.down(site).mapTerms(message :: Nil)
+      (expr, cExpr) <- (cArgs !! site).mapTerm(
+        raise,
+        termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
+      )
+    } yield (expr, cExpr)
 
     def mapTerms(args: List[q.Term]): Result[(List[p.Expr], q.RemapContext)] = args match {
       case Nil => (Nil, c).pure
@@ -552,8 +563,8 @@ object Remapper {
         val ivk: p.Expr.Invoke = p.Expr.Invoke(
           p.Type.FnRef(c.fnSym(sym)),
           receiverTpeArgs ::: tpeArgs,
-          receiver.map(asTerm),
-          args.map(asTerm),
+          receiver.map(asTerm(_)),
+          args.map(asTerm(_)),
           rtnTpe
         )
         val (named, cFresh) = c.freshNamed(rtnTpe)
@@ -601,7 +612,7 @@ object Remapper {
           Some(p.Expr.RefTo(asTerm(receiver), None, callable, p.Type.Space.Global, p.Region.Opaque))
         )
         val result = c0.named(rtnTpe)
-        val ivk    = p.Expr.Invoke(callable, Nil, Some(selectTerm(Nil, ptr)), termArgss.flatten.map(asTerm), rtnTpe)
+        val ivk    = p.Expr.Invoke(callable, Nil, Some(selectTerm(Nil, ptr)), termArgss.flatten.map(asTerm(_)), rtnTpe)
         (selectExpr(Nil, result), c0.down(root) ::= p.Stmt.Var(result, Some(ivk)))
       }
 
@@ -621,8 +632,8 @@ object Remapper {
     ): Result[(p.Expr, q.RemapContext)] = {
       val refTpe = ref.tpe
       c.typerAndWitness(refTpe).flatMap {
-        case (Some(term) -> tpe, c) => (term, c).success
-        case (None -> tpe0, c)      =>
+        case (Some(term) -> _, c) => (term, c).success
+        case (None -> tpe0, c)    =>
           // Apply any unresolved type vars first.
           val callable = ref match {
             case _: q.Ident => Retyper.callableVar(ref.symbol)
@@ -715,10 +726,11 @@ object Remapper {
           // implicit `this` only for bare idents and `this.x`; `param.x` qualifies on the parameter
           def handleThisRef(ref: q.Ref, named: p.Named) =
             if (isOwnMember(c.root, ref)) {
-              val ownerSym = ref.symbol.owner
+              val refSymbol = ref.symbol
+              val ownerSym  = refSymbol.owner
               Some(for {
                 (thisCls, c) <- mkThisVar(ownerSym)
-                (invoke, c) <- invokeOrSelect(c)(ref.symbol, Some(selectExpr(Nil, thisCls)))(
+                (invoke, c) <- invokeOrSelect(c)(refSymbol, Some(selectExpr(Nil, thisCls)))(
                   selectExpr(thisCls :: Nil, named).success
                 )
               } yield (invoke, c))
@@ -937,7 +949,7 @@ object Remapper {
                 c1.down(term).mapTerm(expr).map { case (value, c) =>
                   (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c ::= p.Stmt.Return(value))
                 }
-            case (Nil, Nil, q.Apply(fn, raised :: Nil)) if fn.symbol.name == "throw" =>
+            case (Nil, Nil, q.Apply(fn, raised :: Nil)) if isThrow(fn) =>
               raised match {
                 case q.Apply(q.Select(q.New(tpt), _), message :: Nil) =>
                   exceptionClassName(tpt.tpe) match {
@@ -950,11 +962,7 @@ object Remapper {
                             "raiseNamed"
                           )
                           for {
-                            (args, cArgs) <- c1.down(term).mapTerms(message :: Nil)
-                            (expr, cExpr) <- (cArgs !! term).mapTerm(
-                              raise,
-                              termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
-                            )
+                            (expr, cExpr) <- c1.mapRaiseNamed(term, raise, message, name)
                             (varName, cFinal) = cExpr.mkName(fn.symbol)
                           } yield (
                             p.Expr.Alias(p.Term.Unit0Const),
@@ -965,15 +973,15 @@ object Remapper {
                   }
                 case q.Apply(q.Select(q.New(_), _), _) => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
                 case _: q.Ref                          => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
-                case q.Apply(raisedFn, _)
-                    if raisedFn.symbol.fullName.startsWith("scala.") || raisedFn.symbol.fullName.startsWith("java.") =>
+                case q.Apply(raisedFn, _) if isScalaOrJava(raisedFn) =>
                   (p.Expr.Alias(p.Term.Poison(p.Type.Nothing)), c1).success
                 case _ => "Unsupported `throw`; PolyRegion kernels cannot throw".fail
               }
             case (Nil, Nil, q.NamedArg(name, rhs)) => (c1 !! term).mapTerm(rhs) // named argument: `$name = $rhs`
             case (ta, ts, q.Typed(x, _)) =>
               (c1 !! term).mapTerm(x, tpeArgs = ta, termArgss = ts) // type ascription: `value : T`
-            case (ta, ts, q.Inlined(Some(call: q.Term), _, _)) if Compiler.interfaceIdentity(call.symbol).isDefined => // launch stub reached inside a region
+            case (ta, ts, q.Inlined(Some(call: q.Term), _, _))
+                if InterfaceResolver.interfaceIdentity(call.symbol).isDefined => // launch stub reached inside a region
               (c1 !! term).mapTerm(call, tpeArgs = ta, termArgss = ts)
             case (ta, ts, q.Inlined(call, bindings, expansion)) => // inlined DefDef
               for {
@@ -1010,8 +1018,8 @@ object Remapper {
                     case Some(bad) => s"`this` type symbol points to a non-ClassDef tree: $bad".fail
                     case None      => "`this` does not contain a class symbol".fail
                   }
-                case (Some(value) -> tpe, _) => "`this` isn't supposed to have a value".fail /*(value, c).success*/
-                case (None -> illegal, _)    => "`this` isn't typed as a struct type".fail
+                case (Some(value) -> _, _) => "`this` isn't supposed to have a value".fail /*(value, c).success*/
+                case (None -> _, _)        => "`this` isn't typed as a struct type".fail
               }
             case (
                   _,
@@ -1025,7 +1033,8 @@ object Remapper {
             case (refTpeArgs, refTermArgs, r: q.Ref) =>
               c1.refs.get(r.symbol) match {
                 case Some(refTerm) =>
-                  val repr = if (isScalaRange(r.tpe)) q.rangeInfoRepr else r.tpe
+                  val refTpe = r.tpe
+                  val repr   = if (isScalaRange(refTpe)) q.rangeInfoRepr else refTpe
                   c1.typerAndWitness(repr).flatMap { case (_ -> tpe, c) =>
                     if (refTerm.tpe != tpe) s"Ref type mismatch (${refTerm.tpe} != $tpe)".fail
                     else (refTerm, c !! r).success
@@ -1044,13 +1053,7 @@ object Remapper {
                     case _ =>
                       q.Select.unique(q.Ref(q.Symbol.requiredModule("polyregion.scalalang.intrinsics")), "raiseNamed")
                   }
-                  for {
-                    (args, c) <- c1.down(ap).mapTerms(message :: Nil)
-                    (res, c) <- (c !! ap).mapTerm(
-                      named,
-                      termArgss = (p.Expr.Alias(p.Term.StringConst(name)) :: args) :: Nil
-                    )
-                  } yield (res, c)
+                  c1.mapRaiseNamed(ap, named, message, name)
               }
             case (Nil, Nil, ap @ q.Apply(r: q.Ref, args))
                 if isMethod(r.symbol, "scala.runtime.Scala3RunTime", "assertFailed") =>
@@ -1176,7 +1179,7 @@ object Remapper {
               } yield {
                 def hoistDecls(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
                   case p.Stmt.Var(n, _, _)  => List(p.Stmt.Var(n, None, isMutable = true))
-                  case p.Stmt.Cond(c, t, f) => hoistDecls(t) ++ hoistDecls(f)
+                  case p.Stmt.Cond(_, t, f) => hoistDecls(t) ++ hoistDecls(f)
                   case _                    => Nil
                 }
                 def varsToMuts(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {

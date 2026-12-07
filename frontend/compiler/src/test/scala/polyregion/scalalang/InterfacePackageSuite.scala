@@ -1,7 +1,6 @@
 package polyregion.scalalang
 
 import polyregion.ast.PolyAST as p
-import polyregion.ast.given
 
 import java.nio.file.{Files, Path, Paths}
 

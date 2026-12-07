@@ -1,12 +1,13 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
 import scala.collection.mutable
 
 object VulkanCaptureSuite {
-  val SpirvGlcomputeFormat = 7
+  val SpirvGlcomputeFormat: Int = 7
   case class Fixed(n: Int)
 }
 
@@ -22,12 +23,6 @@ class VulkanCaptureSuite extends munit.FunSuite {
         .getOrElse("polyregion.platform", "")
         .startsWith("spirv_glcompute")
     )
-
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
 
   private def onVulkan(f: rt.Context => Unit): Unit = {
     assume(vulkan.isDefined, "no selected Vulkan device")

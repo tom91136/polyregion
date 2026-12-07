@@ -216,27 +216,19 @@ class Lowerer(val q: Quotes) extends ParChain {
       )
     }.asTerm
 
-  private def coreReduce[R: Type](order: Order, ctx: Term, n: Term, init: Term, map: Term, op: Term): Term =
-    if (order == Order.Ordered)
-      '{
-        polyregion.offload.transform_reduce[R](
-          ${ ctx.asExprOf[rt.Context] },
-          ${ n.asExprOf[Long] },
-          ${ init.asExprOf[R] },
-          ${ map.asExprOf[Long => R] },
-          ${ op.asExprOf[(R, R) => R] }
-        )
-      }.asTerm
-    else
-      '{
-        polyregion.offload.transform_reduce_unordered[R](
-          ${ ctx.asExprOf[rt.Context] },
-          ${ n.asExprOf[Long] },
-          ${ init.asExprOf[R] },
-          ${ map.asExprOf[Long => R] },
-          ${ op.asExprOf[(R, R) => R] }
-        )
-      }.asTerm
+  private def coreReduce[R: Type](order: Order, ctx: Term, n: Term, init: Term, map: Term, op: Term): Term = {
+    val context = ctx.asExprOf[rt.Context]
+    val count   = n.asExprOf[Long]
+    val zero    = init.asExprOf[R]
+    val mapped  = map.asExprOf[Long => R]
+    val combine = op.asExprOf[(R, R) => R]
+    val reduced =
+      if (order == Order.Ordered) '{
+        polyregion.offload.transform_reduce[R]($context, $count, $zero, $mapped, $combine)
+      }
+      else '{ polyregion.offload.transform_reduce_unordered[R]($context, $count, $zero, $mapped, $combine) }
+    reduced.asTerm
+  }
 
   private def newArray(elem: TypeRepr, n: Term): Term = elem.asType match {
     case '[t] =>

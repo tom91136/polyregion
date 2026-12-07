@@ -13,7 +13,7 @@ object Main {
 
   private inline val RocmVersion = "5.0.0"
 
-  val All: Vector[Wrangler] = Vector(
+  private val All: Vector[Wrangler] = Vector(
     Wrangler(
       "hsaew",
       Vector(
@@ -26,7 +26,8 @@ object Main {
           ),
           headers = Vector("inc/hsa.h", "inc/hsa_ext_amd.h"),
           includes = Vector("inc"),
-          symPrefixes = Vector("hsa_", "HSA_")
+          symPrefixes = Vector("hsa_", "HSA_"),
+          versioning = None
         )
       )
     ),
@@ -50,7 +51,8 @@ object Main {
             "CL_USE_DEPRECATED_OPENCL_2_1_APIS",
             "CL_USE_DEPRECATED_OPENCL_2_2_APIS"
           ),
-          symPrefixes = Vector("cl", "CL_")
+          symPrefixes = Vector("cl", "CL_"),
+          versioning = None
         )
       )
     ),
@@ -66,7 +68,8 @@ object Main {
           headers = Vector("include/hip/hip_runtime_api.h"),
           includes = Vector("include"),
           defines = Vector("__HIP_PLATFORM_AMD__=1"),
-          symPrefixes = Vector("hip", "HIP_")
+          symPrefixes = Vector("hip", "HIP_"),
+          versioning = None
         ),
         Group(
           name = "hiprtc",
@@ -77,7 +80,8 @@ object Main {
           headers = Vector("include/hip/hiprtc.h"),
           includes = Vector("include"),
           defines = Vector("__HIP_PLATFORM_AMD__=1"),
-          symPrefixes = Vector("hiprtc", "HIPRTC_")
+          symPrefixes = Vector("hiprtc", "HIPRTC_"),
+          versioning = None
         )
       )
     ),
@@ -93,7 +97,8 @@ object Main {
           ),
           headers = Vector("include/cuda.h"),
           includes = Vector("include"),
-          symPrefixes = Vector("cu", "CU")
+          symPrefixes = Vector("cu", "CU"),
+          versioning = None
         ),
         Group(
           name = "nvrtc",
@@ -104,7 +109,8 @@ object Main {
           ),
           headers = Vector("include/nvrtc.h"),
           includes = Vector("include"),
-          symPrefixes = Vector("nvrtc")
+          symPrefixes = Vector("nvrtc"),
+          versioning = None
         )
       )
     ),
@@ -119,15 +125,16 @@ object Main {
           ),
           headers = Vector("include/ze_api.h", "include/zes_api.h", "include/zet_api.h"),
           includes = Vector("include"),
-          symPrefixes = Vector("ze", "ZE")
+          symPrefixes = Vector("ze", "ZE"),
+          versioning = None
         )
       )
     )
   )
 
-  given TokensReader.Simple[Path] with {
-    def shortName = "path"
-    def read(s: Seq[String]) = s.lastOption.toRight("missing value").map { v =>
+  private given TokensReader.Simple[Path] with {
+    def shortName: String = "path"
+    def read(s: Seq[String]): Either[String, Path] = s.lastOption.toRight("missing value").map { v =>
       val p = Path.of(v)
       (if (p.isAbsolute) p else Paths.get("").toAbsolutePath.resolve(p)).normalize()
     }
@@ -142,9 +149,9 @@ object Main {
       @arg(doc = "Working tree for extracted archives, one subdir per group")
       work: Path = Paths.get("").toAbsolutePath.resolve("work").normalize(),
       @arg(doc = "Comma-separated wrangler names to build (default: all)")
-      only: Option[String] = None
+      only: String = All.map(_.name).mkString(",")
   ): Unit = {
-    val selected = only.fold(All)(names => All.filter(w => names.split(',').toSet(w.name)))
+    val selected = All.filter(w => only.split(',').toSet(w.name))
     if (selected.isEmpty) println("No wranglers selected.")
     else {
       Vector(out, cache, work).foreach(Files.createDirectories(_))

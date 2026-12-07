@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.jvm.twin.TwinException
 import polyregion.scalalang.*
@@ -12,7 +13,7 @@ object ReceiverSuite {
     def get: Int          = n
   }
   class Plain(var total: Double) {
-    def bump(by: Double): Unit = total += by
+    def bump(): Unit = total += 2.25
   }
   class Outer(val inner: Counter, var calls: Int) {
     def touch(): Unit = { calls += 1; inner.inc() }
@@ -27,14 +28,8 @@ class ReceiverSuite extends munit.FunSuite {
   private val host    = devices.find(d => d.platformKind == 1 && d.moduleFormat == 2)
   private val nvidia  = devices.find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
   private def withContext(label: String, device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = device match {
-    case None => assume(false, s"no $label device in the catalogue")
+    case None => assume(cond = false, s"no $label device in the catalogue")
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)
@@ -97,7 +92,7 @@ class ReceiverSuite extends munit.FunSuite {
       withContext(label, device) { ctx =>
         val p = Plain(1.5)
         launch(ctx) {
-          p.bump(2.25)
+          p.bump()
         }
         assertEquals(p.total, 3.75)
       }
@@ -198,7 +193,7 @@ class ReceiverSuite extends munit.FunSuite {
 
     test(s"[$label] a class method offloading mutates its public var") {
       withContext(label, device) { ctx =>
-        val w = Worker(1, 4)
+        val w = Worker(count = 1, step = 4)
         w.runPublic(ctx)
         assertEquals(w.count, 5)
       }
@@ -206,7 +201,7 @@ class ReceiverSuite extends munit.FunSuite {
 
     test(s"[$label] a class method offloading mutates its private var") {
       withContext(label, device) { ctx =>
-        val w = Worker(1, 4)
+        val w = Worker(count = 1, step = 4)
         w.runPrivate(ctx)
         assertEquals(w.secretValue, 4)
       }
@@ -214,7 +209,7 @@ class ReceiverSuite extends munit.FunSuite {
 
     test(s"[$label] a class method offloading calls its own mutating method") {
       withContext(label, device) { ctx =>
-        val w = Worker(1, 4)
+        val w = Worker(count = 1, step = 4)
         w.runViaMethod(ctx)
         assertEquals(w.count, 9)
       }

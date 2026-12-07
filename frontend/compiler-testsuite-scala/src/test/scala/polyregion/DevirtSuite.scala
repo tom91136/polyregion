@@ -1,12 +1,14 @@
 package polyregion
 
 import polyregion.DevirtFixtures.{Op, Outsider}
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
 import scala.collection.mutable
 
 object DevirtSuite {
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   sealed trait Shape {
     def area: Double
   }
@@ -23,6 +25,7 @@ object DevirtSuite {
   sealed trait Animal {
     def legs: Int
   }
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   sealed trait Pet            extends Animal
   case class Dog(age: Int)    extends Pet    { def legs: Int = 4 + age * 0       }
   case class Cat(lives: Int)  extends Pet    { def legs: Int = 4 + lives * 0 + 1 }
@@ -51,6 +54,7 @@ object DevirtSuite {
   sealed trait Polygon {
     def sides: Int
   }
+  @SuppressWarnings(Array("bonsai:enum-candidate", "bonsai:identical-cases"))
   sealed trait Quadrilateral extends Polygon {
     def sides: Int = 4
   }
@@ -82,20 +86,15 @@ class DevirtSuite extends munit.FunSuite {
   private val host    = devices.find(d => d.platformKind == 1 && d.moduleFormat == 2)
   private val nvidia  = devices.find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
   private def withContext(label: String, device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = device match {
-    case None => assume(false, s"no $label device in the catalogue")
+    case None => assume(cond = false, s"no $label device in the catalogue")
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)
       finally ctx.close()
   }
 
+  @SuppressWarnings(Array("bonsai:loop-boxing"))
   private inline def cases(label: String, device: Option[rt.DeviceInfo]): Unit = {
 
     test(s"[$label] sealed trait elements dispatch to their own class") {
@@ -160,7 +159,7 @@ class DevirtSuite extends munit.FunSuite {
 
     test(s"[$label] subclasses of an abstract class dispatch") {
       withContext(label, device) { ctx =>
-        val gauges = mutable.ListBuffer[Gauge](new Doubler(1), new Adder(2), new Doubler(3))
+        val gauges = mutable.ListBuffer[Gauge](Doubler(1), Adder(2), Doubler(3))
         val out    = Buffer.ofDim[Int](3)
         launch(ctx) {
           var i = 0
@@ -190,8 +189,14 @@ class DevirtSuite extends munit.FunSuite {
 
     test(s"[$label] a class that only inherits a superclass implementation dispatches to it") {
       withContext(label, device) { ctx =>
-        val meters = mutable.ListBuffer[Meter](new Linear(1), new Offset(20, 7), new Flat, new Offset(300, 8))
-        val out    = Buffer.ofDim[Int](4)
+        val meters =
+          mutable.ListBuffer[Meter](
+            Linear(1),
+            Offset(base = 20, extra = 7),
+            Flat(),
+            Offset(base = 300, extra = 8)
+          )
+        val out = Buffer.ofDim[Int](4)
         launch(ctx) {
           var i = 0
           while (i < 4) {
@@ -205,8 +210,9 @@ class DevirtSuite extends munit.FunSuite {
 
     test(s"[$label] a subclass that overrides an inherited implementation dispatches to its own") {
       withContext(label, device) { ctx =>
-        val meters = mutable.ListBuffer[Meter](new Linear(1), new Steep(2), new Offset(3, 9), new Steep(4))
-        val out    = Buffer.ofDim[Int](4)
+        val meters =
+          mutable.ListBuffer[Meter](Linear(1), Steep(2), Offset(base = 3, extra = 9), Steep(4))
+        val out = Buffer.ofDim[Int](4)
         launch(ctx) {
           var i = 0
           while (i < 4) {

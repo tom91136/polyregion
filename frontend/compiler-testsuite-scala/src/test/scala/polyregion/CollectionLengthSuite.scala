@@ -1,9 +1,8 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
-import scala.collection.mutable.ArrayBuffer
+import scala.collection.mutable
 import scala.compiletime.*
 
 class CollectionLengthSuite extends BaseSuite {
@@ -54,7 +53,7 @@ class CollectionLengthSuite extends BaseSuite {
   // }
 
   {
-    val xs = ArrayBuffer[Int](1, 2, 3)
+    val xs = mutable.ArrayBuffer[Int](1, 2, 3)
     testExpr(xs.size)
     testExpr(xs.length)
     testExpr(xs.length + xs.size + 10)
@@ -74,8 +73,8 @@ class CollectionLengthSuite extends BaseSuite {
 
   class ClassB(val b: Int) extends Base(42) {
     override def foo(n: Int): Int = b
-    def bar                       = foo(2)
-    def baz                       = b
+    def bar: Int                  = foo(2)
+    def baz: Int                  = b
   }
 
 //  trait XFunction1  {
@@ -85,7 +84,7 @@ class CollectionLengthSuite extends BaseSuite {
 //  }
 
   class F0 extends Function0[Int] {
-    override def apply() = 42
+    override def apply(): Int = 42
   }
 
 //  class F1 extends XFunction1  {
@@ -102,11 +101,11 @@ class CollectionLengthSuite extends BaseSuite {
 //     def andThen [A](g: XFunction1[R, A]): XFunction1[T1 ,  A] = { x => g(apply(x)) }
   }
   class F1 extends XFunction1[Int, Int] {
-    override def apply(a: Int) = a + 42
+    override def apply(a: Int): Int = a + 42
   }
 
   class F2 extends XFunction1[Int, Int] {
-    override def apply(a: Int) = a + 1
+    override def apply(a: Int): Int = a + 1
   }
 
   trait Foo {
@@ -117,7 +116,7 @@ class CollectionLengthSuite extends BaseSuite {
 // f1.andThen(f1).apply(42)
 // take(f1)
 
-  def take(f: Int => Int) =
+  def take(f: Int => Int): Int =
     f.apply(42)
 // struct Anon0 <: F<Int, Int> {  }
 // (this: Anon0) apply(a : Int) {  return a + 42; }

@@ -1,8 +1,6 @@
 package polyregion.examples
 
-import scala.collection.IterableOnceOps
-import scala.concurrent.{Await, Future, Promise}
-import scala.util.Try
+import polyregion.scalalang.Buffer
 
 //object Foo {
 //  var x                         = 10
@@ -21,8 +19,6 @@ object Simple {
 
   def main(args: Array[String]): Unit = {
     println("Start")
-    val x = 1
-    val z = 1
 
 //    object Local {
 //      val g      = Foo.bar + Foo.baz + a + b + c + x
@@ -32,10 +28,10 @@ object Simple {
 //        object LevelB { val a2 = g + a1 + x }
 //      }
 //    }
-    val y = 50
+
     val n = 10
 
-    val xs = polyregion.scalalang.Buffer.range[Int](0, n)
+    val xs = Buffer.range[Int](0, n)
 
     val cow = Array(42, 100)
 
@@ -57,13 +53,7 @@ object Simple {
 
     // val result = HIP.devices(0).aot.task[Config[Target.AMDGCN.gfx803.type, Opt.O0], Int](42)
 
-    val a = 1
-    object M {
-      val x = 1
-      def a = x + 1
-    }
-
-    val bb = Buffer[Boolean](true)
+    Buffer[Boolean](true)
 
     Host.ops.task[Double] {
       val xs = Array.ofDim[Double](4)

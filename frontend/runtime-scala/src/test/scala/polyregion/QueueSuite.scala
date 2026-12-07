@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.ProgramFixtures.select
 import polyregion.ast.{CodeGen, MsgPack, PolyAST as p}
 import polyregion.jvm.compiler as ct
 import polyregion.jvm.runtime as rt
@@ -11,14 +12,10 @@ import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import scala.concurrent.Await
 import scala.concurrent.duration.*
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
 class QueueSuite extends munit.FunSuite {
 
   private val IntPtr = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-
-  private def select(tpe: p.Type, n: String): (p.Named, p.Term.Select) = {
-    val named = p.Named(n, tpe)
-    named -> p.Term.Select(named, Nil, tpe)
-  }
 
   private def bumpProgram: p.Program = {
     val (out, outRef) = select(IntPtr, "out")
@@ -28,36 +25,14 @@ class QueueSuite extends munit.FunSuite {
     val (cur, curRef) = select(p.Type.IntS32, "cur")
     val (nxt, nxtRef) = select(p.Type.IntS32, "nxt")
     val body = List(
-      p.Stmt.Var(gid, Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0)))), false),
-      p.Stmt.Var(idx, Some(p.Expr.Cast(gidRef, p.Type.IntS32)), false),
-      p.Stmt.Var(cur, Some(p.Expr.Index(outRef, idxRef, p.Type.IntS32)), false),
-      p.Stmt.Var(nxt, Some(p.Expr.IntrOp(p.Intr.Add(curRef, byRef, p.Type.IntS32))), false),
+      p.Stmt.Var(gid, Some(p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(0))))),
+      p.Stmt.Var(idx, Some(p.Expr.Cast(gidRef, p.Type.IntS32))),
+      p.Stmt.Var(cur, Some(p.Expr.Index(outRef, idxRef, p.Type.IntS32))),
+      p.Stmt.Var(nxt, Some(p.Expr.IntrOp(p.Intr.Add(curRef, byRef, p.Type.IntS32)))),
       p.Stmt.Update(outRef, idxRef, nxtRef),
       p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
     )
-    val decl = p.FunctionDecl(
-      p.Sym("bump"),
-      Nil,
-      None,
-      List(p.Arg(out), p.Arg(by)),
-      Nil,
-      Nil,
-      p.Type.Unit0,
-      p.Function.Affinity.Offload
-    )
-    p.Program(
-      Some(
-        p.Function(
-          decl,
-          body,
-          p.Function.Visibility.Exported,
-          p.Function.FpMode.Relaxed,
-          p.CallConvention.OffloadEntry
-        )
-      ),
-      Nil,
-      Nil
-    )
+    ProgramFixtures.offloadEntry("bump", List(out, by), body)
   }
 
   private def compile(target: ct.Target, arch: String): ct.Compilation = {
@@ -72,27 +47,7 @@ class QueueSuite extends munit.FunSuite {
     finally compiler.close()
   }
 
-  private case class Row(label: String, device: Option[rt.DeviceInfo], target: ct.Target, arch: String)
-
-  private val rows = {
-    val all = rt.Context.platforms().flatMap(_.devices)
-    val host = Row(
-      "host",
-      all.find(d => d.platformKind == 1 && d.moduleFormat == 2),
-      ct.Target.LLVM_HOST,
-      "native"
-    )
-    val nvidia = Row(
-      "nvidia",
-      all.find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0),
-      ct.Target.LLVM_NVPTX64,
-      all
-        .find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
-        .map(d => s"sm_${d.cudaArchitectureMajor}${d.cudaArchitectureMinor}")
-        .getOrElse("sm_80")
-    )
-    List(host, nvidia)
-  }
+  private val rows = DeviceRow.all
 
   private def direct(bytes: Int): ByteBuffer = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder)
 
@@ -125,8 +80,8 @@ class QueueSuite extends munit.FunSuite {
     }
   }
 
-  private def withRow(row: Row)(f: Fixture => Unit): Unit = row.device match {
-    case None => assume(false, s"no ${row.label} device in the catalogue")
+  private def withRow(row: DeviceRow)(f: Fixture => Unit): Unit = row.device match {
+    case None => assume(cond = false, s"no ${row.label} device in the catalogue")
     case Some(device) =>
       val c     = compile(row.target, row.arch)
       val image = rt.ModuleImage(s"bump@${row.label}", row.target, c.features, c.program)
@@ -203,7 +158,10 @@ class QueueSuite extends munit.FunSuite {
         val buffer = ints(4, identity)
         fx.ctx.close()
         val failure = fx.await(c => assertEquals(fx.queue.invalidate(buffer, c), 0L))
-        assert(failure.isInstanceOf[rt.PolyregionRuntimeException], String.valueOf(failure))
+        failure match {
+          case _: rt.PolyregionRuntimeException => ()
+          case other                            => fail(String.valueOf(other))
+        }
         assert(failure.getMessage.endsWith(" is closed"), failure.getMessage)
       }
     }
@@ -406,7 +364,10 @@ class QueueSuite extends munit.FunSuite {
         )
         val result = outcome.poll(30, TimeUnit.SECONDS)
         assert(result != null, "the completion never returned")
-        assert(result.left.exists(_.isInstanceOf[IllegalStateException]), String.valueOf(result))
+        result match {
+          case Left(_: IllegalStateException) => ()
+          case other                          => fail(String.valueOf(other))
+        }
         fx.queue.release(buffer)
       }
     }
@@ -433,7 +394,7 @@ class QueueSuite extends munit.FunSuite {
         val buffers  = Array.fill(4)(ints(64, identity))
         val failures = java.util.concurrent.ConcurrentLinkedQueue[Throwable]()
         val threads = (0 until 8).map { t =>
-          new Thread(
+          Thread(
             (
                 () =>
                   try
@@ -499,7 +460,10 @@ class QueueSuite extends munit.FunSuite {
         fx.ctx.close()
         val failed: CompletableFuture[Void] = polyregion.javalang.QueueFutures.invalidate(fx.queue, ints(4, identity))
         val e = intercept[java.util.concurrent.ExecutionException](failed.get(30, TimeUnit.SECONDS))
-        assert(e.getCause.isInstanceOf[rt.PolyregionRuntimeException], String.valueOf(e.getCause))
+        e.getCause match {
+          case _: rt.PolyregionRuntimeException => ()
+          case other                            => fail(String.valueOf(other))
+        }
       }
     }
   }

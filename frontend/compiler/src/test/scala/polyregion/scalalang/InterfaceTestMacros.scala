@@ -9,6 +9,6 @@ object InterfaceTestMacros {
     val q = Quoted(quotes)
     import q.underlying.reflect.*
     val method = TypeRepr.of[T].typeSymbol.methodMember("increment").head
-    Expr(Compiler.interfaceIdentity(using q)(method))
+    Expr(InterfaceResolver.interfaceIdentity(using q)(method))
   }
 }

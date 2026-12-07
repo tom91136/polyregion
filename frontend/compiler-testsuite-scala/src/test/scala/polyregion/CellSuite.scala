@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
@@ -21,14 +22,8 @@ class CellSuite extends munit.FunSuite {
     d.moduleFormat == 7 && sys.props.getOrElse("polyregion.platform", "").startsWith("spirv_glcompute")
   )
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
   private def withContext(label: String, device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = device match {
-    case None => assume(false, s"no $label device in the catalogue")
+    case None => assume(cond = false, s"no $label device in the catalogue")
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)

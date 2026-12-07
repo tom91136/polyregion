@@ -16,7 +16,7 @@ object Config {
       includes: Vector[String],
       defines: Vector[String] = Vector.empty,
       symPrefixes: Vector[String],
-      versioning: Option[VersioningStrategy] = None
+      versioning: Option[VersioningStrategy]
   )
 
   enum VersioningStrategy { case opencl }

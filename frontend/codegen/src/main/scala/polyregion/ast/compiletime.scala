@@ -1,15 +1,13 @@
 package polyregion.ast
 
-import pprint.pprintln
-
 @SuppressWarnings(Array("bonsai:fixed-type-parameter"))
-private[polyregion] object compiletime {
+private object compiletime {
 
   import scala.quoted.*
 
   enum MirrorKind { case CaseClass, CaseSum, CaseProduct }
-  given ToExpr[MirrorKind] with {
-    def apply(x: MirrorKind)(using Quotes) =
+  private given ToExpr[MirrorKind] with {
+    def apply(x: MirrorKind)(using Quotes): Expr[MirrorKind] =
       x match {
         case MirrorKind.CaseClass   => '{ MirrorKind.CaseClass }
         case MirrorKind.CaseSum     => '{ MirrorKind.CaseSum }
@@ -18,7 +16,7 @@ private[polyregion] object compiletime {
   }
 
   inline def symbolNames[T] = ${ symbolNamesImpl[T] }
-  def symbolNamesImpl[T: Type](using quotes: Quotes): Expr[List[String]] = {
+  private def symbolNamesImpl[T: Type](using quotes: Quotes): Expr[List[String]] = {
     import quotes.reflect.*
     val sym  = TypeRepr.of[T].dealias.simplified.typeSymbol
     val name = List.unfold(sym)(s => if (!s.isPackageDef) Some((s.name, s.owner)) else None)
@@ -26,7 +24,7 @@ private[polyregion] object compiletime {
   }
 
   inline def mirrorMeta[T] = ${ mirrorMetaImpl[T] }
-  def mirrorMetaImpl[T: Type](using quotes: Quotes): Expr[(List[String], MirrorKind)] = {
+  private def mirrorMetaImpl[T: Type](using quotes: Quotes): Expr[(List[String], MirrorKind)] = {
     import quotes.reflect.*
     val tpe   = TypeRepr.of[T].dealias.simplified
     val sym   = tpe.typeSymbol
@@ -75,8 +73,8 @@ private[polyregion] object compiletime {
     Expr((owners, kind))
   }
 
-  type TermResolver[A, R] = Option[A] => R
-  type TypeResolver[R]    = () => R
+  private type TermResolver[A, R] = Option[A] => R
+  private type TypeResolver[R]    = () => R
 
   enum Value[+A] {
     case Const(value: String)
@@ -112,14 +110,14 @@ private[polyregion] object compiletime {
       CtorTraverser().foldOverTree(None, tpe.termSymbol.tree)(Symbol.noSymbol)
     } else {
       tpe.typeSymbol.tree match {
-        case ClassDef(name, _, ctors, _, _) => ctors.collectFirst(Function.unlift(matchCtor(_, None)))
-        case _                              => report.errorAndAbort("Not a classdef")
+        case ClassDef(_, _, ctors, _, _) => ctors.collectFirst(Function.unlift(matchCtor(_, None)))
+        case _                           => report.errorAndAbort("Not a classdef")
       }
     }
   }
 
   inline def generateReprSource[T] = ${ generateReprSourceImpl[T] }
-  def generateReprSourceImpl[T: Type](using quotes: Quotes) = {
+  private def generateReprSourceImpl[T: Type](using quotes: Quotes) = {
     import quotes.reflect.*
     val tpe = TypeRepr.of[T].dealias.simplified
 
@@ -175,14 +173,18 @@ private[polyregion] object compiletime {
     }
 
     @SuppressWarnings(Array("bonsai:repeated-subexpression"))
+    val names = List("_x", "_y", "_z")
+
     def remap(tree: Tree, scope: Map[String, String], depth: Int, fnDef: Boolean = false): String = tree match {
 
       case Block(Nil, term)            => remap(term, scope, depth + 1)
       case Block(stmts, Closure(_, _)) => s"${stmts.map(remap(_, scope, depth + 1)).mkString("\n")}"
       case Block(stmts, term) =>
         s"${stmts.map(remap(_, scope, depth + 1)).mkString("\n")}\n${remap(term, scope, depth + 1)}"
-      case ValDef(name, tpe, rhs) =>
-        s"${retype(tpe.tpe, const = fnDef)} ${normalise(name)}${rhs.fold("")(x => s" = ${remap(x, scope, depth + 1)}")}"
+      case ValDef(name, declared, rhs) =>
+        s"${retype(declared.tpe, const = fnDef)} ${normalise(
+            name
+          )}${rhs.fold("")(x => s" = ${remap(x, scope, depth + 1)}")}"
       case Literal(StringConstant(s)) => s"\"${s.replaceAll("\n", "\\\\n")}\"s"
       case Literal(IntConstant(i))    => s"$i"
       case TypedOrTest(x, _)          => remap(x, scope, depth + 1)
@@ -192,26 +194,29 @@ private[polyregion] object compiletime {
       case f @ DefDef("$anonfun", _, _, Some(rhs)) =>
         val params = f.termParamss.flatMap(_.params).collect { case v: ValDef => v }
         val (args, lambdaScope) = params.zipWithIndex.foldLeft((List.empty[String], scope)) {
-          case ((acc, sc), (ValDef(name, tpe, _), i)) =>
-            val newName = if name.startsWith("_$") then s"_v${depth}_$i" else name
-            (s"${retype(tpe.tpe, const = true)} $newName" :: acc, sc + (name -> newName))
+          case ((acc, sc), (ValDef(name, declared, _), i)) =>
+            val newName = if (name.startsWith("_$")) s"_v${depth}_$i" else name
+            (s"${retype(declared.tpe, const = true)} $newName" :: acc, sc + (name -> newName))
         }
         s"[&](${args.reverse.mkString(", ")}){ return ${remap(rhs, lambdaScope, depth + 1)}; }"
       case Match(term, cases) =>
-        val names       = List("_x", "_y", "_z")
         val nameAtDepth = names((names.size - 1) % depth)
         val expr        = remap(term, scope, depth + 1)
 
+        def unhandled(x: CaseDef) = s"/* unhandled case ${x.show} */"
         val mapped = cases.map {
-          case CaseDef(TypedOrTest(Unapply(_, _, pats), tpeTree), None, rhs) if tpeTree.symbol.flags.is(Flags.Case) =>
-            val bindScopes = tpeTree.symbol.caseFields
-              .zip(pats)
-              .collect { case (caseVal, Bind(name, _)) => name -> s"$nameAtDepth->${caseVal.name}" }
-              .toMap
-            s"if (auto $nameAtDepth = $expr.get<${retype(tpeTree.tpe)}>()) {\n  return ${remap(rhs, scope = bindScopes, depth + 1)};\n}"
+          case x @ CaseDef(TypedOrTest(Unapply(_, _, pats), tpeTree), None, rhs) =>
+            val caseClass = tpeTree.symbol
+            if (caseClass.flags.is(Flags.Case)) {
+              val bindScopes = caseClass.caseFields
+                .zip(pats)
+                .collect { case (caseVal, Bind(name, _)) => name -> s"$nameAtDepth->${caseVal.name}" }
+                .toMap
+              s"if (auto $nameAtDepth = $expr.get<${retype(tpeTree.tpe)}>()) {\n  return ${remap(rhs, scope = bindScopes, depth + 1)};\n}"
+            } else unhandled(x)
           case CaseDef(s: Select, None, rhs) =>
             s"if ($expr.is<${retype(s.tpe)}>()) { return ${remap(rhs, scope, depth + 1)}; }"
-          case x => s"/* unhandled case ${x.show} */"
+          case x => unhandled(x)
         }
 
         s"""|[&]{
@@ -256,25 +261,25 @@ private[polyregion] object compiletime {
           case '{ wrapString($x: String) } =>
             s"${remap(x.asTerm, scope, depth + 1)}"
           case '{ StringContext.apply(${ Varargs(Exprs(elems)) }*).s(${ Varargs(args) }*) } =>
-            if (elems.size == 1) return s"\"${elems.head}\"s"
+            if (elems.size == 1) s"\"${elems.head}\"s"
             else
               s"fmt::format(\"${elems.mkString("{}")}\", ${args.map(_.asTerm).map(remap(_, scope, depth + 1)).mkString(", ")})"
           case _ =>
             tree match { // ident/select happens last as it could point to methods
-              case i @ Ident(name)        => scope.getOrElse(name, normalise(name))
-              case s @ Select(term, name) => s"${remap(term, scope, depth + 1)}.${normalise(name)}"
-              case _                      => s"/*failed $x*/"
+              case Ident(name)        => scope.getOrElse(name, normalise(name))
+              case Select(term, name) => s"${remap(term, scope, depth + 1)}.${normalise(name)}"
+              case _                  => s"/*failed $x*/"
             }
         }
     }
 
-    val methods = tpe.classSymbol.toList.flatMap(_.declaredMethods).filterNot(_.flags.is(Flags.Private))
+    val methods = tpe.classSymbol.toList.flatMap(_.declaredMethods.filterNot(_.flags.is(Flags.Private)))
 
     val (protos, impls) = methods
       .filterNot(_.isNoSymbol)
       .map(_.tree)
       .collect { case f @ DefDef(name, _, _, Some(rhs)) =>
-        val args  = f.termParamss.flatMap(_.params).map(p => remap(p, Map.empty, 1, fnDef = true)).mkString(", ")
+        val args  = f.termParamss.flatMap(_.params.map(p => remap(p, Map.empty, 1, fnDef = true))).mkString(", ")
         val proto = s"${retype(f.returnTpt.tpe)} $name($args)"
         val impl =
           s"""
@@ -295,7 +300,7 @@ private[polyregion] object compiletime {
       Tpe,
       TypeRes[_] <: TypeResolver[Tpe]
   ] = ${ primaryCtorApplyTermsImpl[T, Val, TermRes, Tpe, TypeRes] }
-  def primaryCtorApplyTermsImpl[
+  private def primaryCtorApplyTermsImpl[
       T: Type,
       Val: Type,
       TermRes[x] <: TermResolver[x, Val]: Type,
@@ -308,6 +313,7 @@ private[polyregion] object compiletime {
       case Some(imp) => f(imp)
       case _         => report.errorAndAbort(s"No implicit found for ${TypeRepr.of[TermRes[A]].show}")
     }
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
     def summonTypeRes(r: TypeRepr): Expr[TypeRes[Any]] = {
       val shape = TypeRepr.of[TypeRes].appliedTo(r)
       Implicits.search(shape) match {
@@ -327,7 +333,15 @@ private[polyregion] object compiletime {
     val symbol = tpe.typeSymbol
 
     def liftTermToValue(term: Term): Expr[Value[Tpe]] = term match {
-      case Typed(x, _)     => liftTermToValue(x)
+      case Typed(x, _) => liftTermToValue(x)
+      case TypeApply(Select(Ident("List"), "empty"), tpt :: Nil) =>
+        '{
+          lazy val _x = Value.CtorAp[Tpe](
+            ${ summonTypeRes(TypeRepr.of[List].appliedTo(tpt.tpe).widenTermRefByName.dealias) }(),
+            ${ Expr.ofList(List.empty[Expr[Value[Tpe]]]) }
+          )
+          _x
+        }
       case TypeApply(x, _) => liftTermToValue(x)
       case Apply(Select(tail, "::"), head :: Nil) =>
         '{ Value.Prepend[Tpe](${ liftTermToValue(head) }, ${ liftTermToValue(tail) }) }
@@ -345,7 +359,7 @@ private[polyregion] object compiletime {
           )
           _x
         }
-      case ap @ Apply(x, args) =>
+      case ap @ Apply(_, args) =>
         '{
           Value.CtorAp[Tpe](
             ${ summonTypeRes(ap.tpe.widenTermRefByName.dealias) }(),
@@ -357,16 +371,16 @@ private[polyregion] object compiletime {
         if (sym.owner == symbol) selectValue(x, i.tpe, Nil)
         else {
           sym.tree match {
-            case ValDef(_, _, Some(x)) if !sym.flags.is(Flags.Case) => liftTermToValue(x)
-            case DefDef(_, Nil :: Nil, _, Some(x))                  => liftTermToValue(x)
-            case x =>
+            case ValDef(_, _, Some(body)) if !sym.flags.is(Flags.Case) => liftTermToValue(body)
+            case DefDef(_, Nil :: Nil, _, Some(body))                  => liftTermToValue(body)
+            case _ =>
               '{ Value.CtorAp[Tpe](${ summonTypeRes(i.tpe.dealias) }(), Nil) }
             // report.errorAndAbort(
             //   s"Ident ${i}:${i.tpe.widenTermRefByName.show} with tree${x} doesn't refer to a term tree"
             // )
           }
         }
-      case s @ Select(qualifier, "asInstanceOf") => liftTermToValue(qualifier)
+      case Select(qualifier, "asInstanceOf") => liftTermToValue(qualifier)
       case s @ Select(qualifier, name) =>
         val qualifierSym = qualifier.symbol
         if (qualifierSym.owner == symbol) { // we're selecting from one of the ctor args
@@ -376,11 +390,11 @@ private[polyregion] object compiletime {
           sym.tree match {
             case ValDef(_, _, Some(x)) if !sym.flags.is(Flags.Case) => liftTermToValue(x)
             case DefDef(_, Nil :: Nil | Nil, _, Some(x))            => liftTermToValue(x)
-            case x =>
+            case _ =>
               '{ Value.CtorAp[Tpe](${ summonTypeRes(s.tpe.dealias) }(), Nil) }
           }
         }
-      case x =>
+      case _ =>
         pprint.pprintln(term)
         report.errorAndAbort(s"Can't handle expr: $term\n${term.show}")
     }
@@ -395,7 +409,8 @@ private[polyregion] object compiletime {
   inline def sumTypeCtorParams[T, U, TypeRes[_] <: TypeResolver[U]] =
     ${ sumTypeCtorParamsImpl[T, U, TypeRes] }
 
-  def sumTypeCtorParamsImpl[T: Type, U: Type, TypeRes[_] <: TypeResolver[U]: Type](using
+  @SuppressWarnings(Array("bonsai:as-instance-of"))
+  private def sumTypeCtorParamsImpl[T: Type, U: Type, TypeRes[_] <: TypeResolver[U]: Type](using
       quotes: Quotes
   ): Expr[List[(String, U)]] = {
     import quotes.reflect.*
@@ -406,8 +421,8 @@ private[polyregion] object compiletime {
       symbol.tree match {
         case ClassDef(_, ctor: DefDef, _, _, _) =>
           ctor match {
-            case dd @ DefDef("<init>", head :: _, _, _) =>
-              Expr.ofList(head.params.collect { case d @ ValDef(name, tpeTree, _) =>
+            case DefDef("<init>", head :: _, _, _) =>
+              Expr.ofList(head.params.collect { case ValDef(name, tpeTree, _) =>
                 val shape = TypeRepr.of[TypeRes].appliedTo(tpeTree.tpe)
                 val instance = Implicits.search(shape) match {
                   case s: ImplicitSearchSuccess => s.tree

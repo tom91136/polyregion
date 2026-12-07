@@ -7,6 +7,7 @@ import scala.collection.mutable
 
 object WriteSetAnalysis {
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   private enum Loc {
     case Member(struct: p.Sym, name: String)
     case Param(function: p.Sym, index: Int)
@@ -33,7 +34,7 @@ object WriteSetAnalysis {
     val seen    = mutable.Set.empty[Loc]
     while (pending.nonEmpty) {
       val next = pending.dequeue()
-      if (seen.add(next)) pending.enqueueAll(graph.getOrElse(next, Set.empty[Loc]))
+      if (seen.add(next)) pending ++= graph.getOrElse(next, Set.empty[Loc])
     }
     seen.toSet
   }
@@ -380,7 +381,7 @@ object WriteSetAnalysis {
       val members = closure(aliases, frames.flatMap(_.written))
         .collect { case Loc.Member(s, n) => s -> n }
         .groupMap(_._1)(_._2)
-      frames.flatMap(f => captureStructs(f.function)).map(_ -> Set.empty[String]).toMap ++ members
+      frames.flatMap(f => captureStructs(f.function).map(_ -> Set.empty[String])).toMap ++ members
     }
   }
 

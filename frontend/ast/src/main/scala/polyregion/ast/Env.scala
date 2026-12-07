@@ -8,5 +8,6 @@ object Env {
 
   def debugEnabled: Boolean = sys.env.contains(PolyregionDebug)
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   inline def debug(inline s: => Any): Unit = if (debugEnabled) println(s)
 }

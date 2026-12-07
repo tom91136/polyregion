@@ -11,7 +11,7 @@ object Contexts {
   def platformIndex(platformName: String): Int = rt.Context.platforms().filter(_.name == platformName) match {
     case Array(platform) => platform.index
     case matches =>
-      throw new IllegalArgumentException(s"Expected one polyrt platform named `$platformName`, found ${matches.length}")
+      throw IllegalArgumentException(s"Expected one polyrt platform named `$platformName`, found ${matches.length}")
   }
 
   def of(platformIndex: Int, device: Int): rt.Context =

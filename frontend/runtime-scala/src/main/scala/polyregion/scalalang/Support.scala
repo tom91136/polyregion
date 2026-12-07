@@ -1,14 +1,9 @@
 package polyregion.scalalang
 
-import scala.reflect.ClassTag
-import scala.math.Integral
-import scala.collection.immutable.ArraySeq
-import scala.collection.mutable
-
 object Support {
 
   inline def splitStatic(range: Range)(n: Int): Seq[Range] =
-    if (range.isEmpty) Seq()
+    if (range.isEmpty) Seq.empty
     else if (n == 1) Seq(range)
     else if (range.size < n) range.map(n => n to n)
     else {
@@ -17,8 +12,8 @@ object Support {
       val m  = xn % n
 
       val start = range.start
-      val bound = if (range.isInclusive) range.end - 1 else range.end
-      val step  = range.step
+      if (range.isInclusive) range.end - 1 else range.end
+      val step = range.step
 
       (0 until n).map { i =>
 
@@ -29,6 +24,7 @@ object Support {
       }
     }
 
-  inline def linearise(inline start: Int, inline step: Int)(inline index: Int) = start + (index * step)
+  @SuppressWarnings(Array("scalafix:PublicSignatures.primitive-run"))
+  inline def linearise(inline start: Int, inline step: Int)(inline index: Int): Int = start + (index * step)
 
 }

@@ -2,7 +2,7 @@ package polyregion.ast
 
 import polyregion.ast.PolyAST as p
 
-private[ast] object ScalaInterfaceCodeGen {
+private object ScalaInterfaceCodeGen {
   import InterfaceCodeGenSupport.*
 
   private val ProjectedBuiltinTypes = Set("Array", "Boolean", "Byte", "Double", "Float", "Int", "Long", "Short", "Unit")
@@ -60,7 +60,7 @@ private[ast] object ScalaInterfaceCodeGen {
   private def identifier(value: String, what: String): String =
     targetIdentifier(value, s"Scala $what", Keywords)
 
-  private[ast] def tpe(value: p.Type): String = value match {
+  private def tpe(value: p.Type): String = value match {
     case p.Type.Float32             => "Float"
     case p.Type.Float64             => "Double"
     case p.Type.IntS8               => "Byte"
@@ -91,7 +91,15 @@ private[ast] object ScalaInterfaceCodeGen {
     else s"$prefix\n${parameters.map("      " + _).mkString(",\n")}\n  $suffix"
   }
 
-  private val CurrentContext = "polyregion.jvm.runtime.Context.current()"
+  private val CurrentContext = "Context.current()"
+
+  private val ContextImport = "polyregion.jvm.runtime.Context"
+
+  private val LaunchImport = "polyregion.scalalang.launch"
+
+  private val SurfaceEntriesPerPart = 24
+
+  private def simpleName(qualified: String): String = qualified.substring(qualified.lastIndexOf('.') + 1)
 
   private def signature(decl: p.FunctionDecl, context: Option[String], mirror: Boolean): String = {
     val tpeVars = if (decl.tpeVars.nonEmpty) decl.tpeVars.map(_.name).mkString("[", ", ", "]") else ""
@@ -115,11 +123,11 @@ private[ast] object ScalaInterfaceCodeGen {
 
   private def launchCall(interfaceDef: p.Interface, decl: p.FunctionDecl, arguments: List[String]): String = {
     val prefix =
-      s"    polyregion.scalalang.launch.call[${tpe(decl.rtn)}](\"${interfaceIdentity(interfaceDef, decl)}\", "
+      s"    launch.call[${tpe(decl.rtn)}](\"${interfaceIdentity(interfaceDef, decl)}\", "
     val inline = s"$prefix${arguments.mkString(", ")})"
     if (inline.length <= 120) inline
     else
-      s"    polyregion.scalalang.launch.call[${tpe(decl.rtn)}](\n      \"${interfaceIdentity(interfaceDef, decl)}\",\n${arguments
+      s"    launch.call[${tpe(decl.rtn)}](\n      \"${interfaceIdentity(interfaceDef, decl)}\",\n${arguments
           .map("      " + _)
           .mkString(",\n")}\n    )"
   }
@@ -142,18 +150,15 @@ private[ast] object ScalaInterfaceCodeGen {
     val arguments = ctxArg ++ (total :: rest.map { arg =>
       arg.named.tpe match {
         case p.Type.Exec(Nil, List(p.Type.IntS64), _) =>
-          s"($LinearIndex: Long) => ${arg.named.symbol}(${linearisedIndices(rank, LinearIndex).mkString(", ")})"
+          s"($LinearIndex: Long) => ${arg.named.symbol}(${linearisedIndices(rank).mkString(", ")})"
         case _ => arg.named.symbol
       }
     })
     val signature = render(s"  inline def ${decl.name.last}$tpeVars(", parameters, s"): ${tpe(decl.rtn)} =")
-    s"""$signature
-       |${bodyCall(decl.name.last, arguments)}""".stripMargin
-  }
-
-  private def bodyCall(name: String, arguments: List[String]): String = {
-    val inline = s"    $name(${arguments.mkString(", ")})"
-    if (inline.length <= 120) inline else s"    $name(\n${arguments.map("      " + _).mkString(",\n")}\n    )"
+    val positionalExtents =
+      if (rank < 3) "" else "  @SuppressWarnings(Array(\"scalafix:PublicSignatures.primitive-run\"))\n"
+    s"""$positionalExtents$signature
+       |${call("    ", decl.name.last, arguments)}""".stripMargin
   }
 
   private def task(decl: p.FunctionDecl, context: Option[String]): String = {
@@ -197,14 +202,21 @@ private[ast] object ScalaInterfaceCodeGen {
     config.packageName.split('.').foreach(identifier(_, "package"))
     identifier(config.objectName, "object")
     val decls    = validated(interfaceDef, region = config.region.nonEmpty)
-    val contexts = None :: config.region.map(region => Some(region.contextType)).toList
+    val contexts = None :: config.region.map(region => Some(simpleName(region.contextType))).toList
     val stubs    = decls.flatMap(decl => contexts.map(declaration(interfaceDef, decl, _)))
     val sugars = config.region.toList.flatMap { _ =>
-      decls.filter(isIndexed).flatMap(decl => contexts.flatMap(context => Ranks.map(sugar(decl, context, _))))
-        ++ decls.filter(isTask).flatMap(decl => contexts.map(task(decl, _)))
+      decls.view
+        .filter(isIndexed(_))
+        .flatMap(decl => contexts.flatMap(context => Ranks.map(sugar(decl, context, _))))
+        .toList
+        ++ decls.view.filter(isTask(_)).flatMap(decl => contexts.map(task(decl, _))).toList
     }
     val body = (stubs ++ sugars).mkString("\n\n")
+    val projectImports =
+      (Set(LaunchImport, ContextImport) ++ config.region.map(_.contextType)).toList.sorted.map(i => s"import $i")
     s"""package ${config.packageName}
+       |
+       |${projectImports.mkString("\n")}
        |
        |import scala.annotation.compileTimeOnly
        |
@@ -238,14 +250,16 @@ private[ast] object ScalaInterfaceCodeGen {
     case other               => ScalaInterfaceCodeGen.tpe(other)
   }
 
-  private def surfaceCall(prefix: String, args: List[String]): String = {
-    val inline = s"    $prefix(${args.mkString(", ")})"
-    if (inline.length <= 120) inline else s"    $prefix(\n${args.map("      " + _).mkString(",\n")}\n    )"
+  private def indexParameters(rank: Int): String = List.fill(rank)("_: Long").mkString(", ")
+
+  private def call(indent: String, prefix: String, args: List[String]): String = {
+    val inline = s"$indent$prefix(${args.mkString(", ")})"
+    if (inline.length <= 120) inline else s"$indent$prefix(\n${args.map(s"$indent  " + _).mkString(",\n")}\n$indent)"
   }
 
   private def surfaceArgument(tpe: p.Type, profile: Map[String, (String, String)]): String = tpe match {
     case p.Type.Exec(_, args, rtn) =>
-      val parameters = args.zipWithIndex.map((arg, i) => s"arg$i: ${surfaceTypeName(arg, profile)}")
+      val parameters = args.map(arg => s"_: ${surfaceTypeName(arg, profile)}")
       s"(${parameters.mkString(", ")}) => ${surfaceZero(rtn, profile)}"
     case other => surfaceZero(other, profile)
   }
@@ -253,7 +267,7 @@ private[ast] object ScalaInterfaceCodeGen {
   def surface(interfaceDef: p.Interface, config: ScalaConfig, objectName: String): String = {
     val decls = declarations(interfaceDef)
     identifier(objectName, "object")
-    val contexts = None :: config.region.map(region => Some(region.contextType)).toList
+    val contexts = None :: config.region.map(region => Some(simpleName(region.contextType))).toList
     val calls = for {
       decl <- decls
       profile <- decl.tpeVars match {
@@ -272,46 +286,60 @@ private[ast] object ScalaInterfaceCodeGen {
     } yield {
       val shown   = decl.tpeVars.map(variable => s"${variable.name}=${profile(variable.name)._1}")
       val label   = (shown ++ context.map(_ => ContextParameter)).mkString(": ")
-      val comment = s"    // ${decl.name.last}${if (label.isEmpty) "" else s": $label"}"
+      val comment = s"      // ${decl.name.last}${if (label.isEmpty) "" else s": $label"}"
       val args = Option.when(context.isDefined)(ContextParameter).toList ++ decl.args.map(arg =>
         surfaceArgument(arg.named.tpe, profile)
       )
-      s"$comment\n${surfaceCall(s"${config.objectName}.${decl.name.last}", args)}"
+      s"$comment\n${call("      ", s"${config.objectName}.${decl.name.last}", args)}"
     }
     val sugar = config.region.toList.flatMap { _ =>
       val indexedCalls = for {
-        decl    <- decls.filter(isIndexed)
+        decl <- decls
+        if isIndexed(decl)
+        profile = decl.tpeVars.map(variable => variable.name -> ("Int", "0")).toMap
         rank    <- Ranks
         context <- contexts
       } yield {
-        val profile = decl.tpeVars.map(variable => variable.name -> ("Int", "0")).toMap
         val args =
           Option.when(context.isDefined)(ContextParameter).toList ++ List.fill(rank)("0L") ++ decl.args.tail.map { arg =>
             arg.named.tpe match {
               case callable if isIndexCallable(callable) =>
                 val rtn = callable match { case p.Type.Exec(_, _, rtn) => rtn; case other => other }
-                s"(${List.tabulate(rank)(i => s"arg$i: Long").mkString(", ")}) => ${surfaceZero(rtn, profile)}"
+                s"(${indexParameters(rank)}) => ${surfaceZero(rtn, profile)}"
               case other => surfaceArgument(other, profile)
             }
           }
-        s"    // ${decl.name.last}: rank $rank\n${surfaceCall(s"${config.objectName}.${decl.name.last}", args)}"
+        s"      // ${decl.name.last}: rank $rank\n${call("      ", s"${config.objectName}.${decl.name.last}", args)}"
       }
       val taskCalls = for {
-        _       <- decls.filter(isTask)
+        decl <- decls
+        if isTask(decl)
         context <- contexts
       } yield {
         val args = Option.when(context.isDefined)(ContextParameter).toList :+ "() => ()"
-        s"    // task\n    ${config.objectName}.task(${args.mkString(", ")})"
+        s"      // task\n      ${config.objectName}.task(${args.mkString(", ")})"
       }
       indexedCalls ++ taskCalls
     }
-    val parameter = config.region.fold("")(region => s"$ContextParameter: ${region.contextType}")
+    val parameter = config.region.fold("")(region => s"$ContextParameter: ${simpleName(region.contextType)}")
+    val argument  = config.region.fold("")(_ => ContextParameter)
+    val parts = (calls ++ sugar).grouped(SurfaceEntriesPerPart).toList.zipWithIndex.map { (group, index) =>
+      s"""  private object Part$index {
+         |    def compile($parameter): Unit = InterfaceSurfaceCheck.erase {
+         |${group.mkString("\n\n")}
+         |    }
+         |  }""".stripMargin
+    }
+    val dispatch = parts.indices.map(index => s"    Part$index.compile($argument)").mkString("\n")
+    val imports  = config.region.fold("")(region => s"import ${region.contextType}\n\n")
     s"""package ${config.packageName}
        |
-       |object $objectName {
-       |  def compile($parameter): Unit = InterfaceSurfaceCheck.erase {
-       |${(calls ++ sugar).mkString("\n\n")}
+       |${imports}object $objectName {
+       |  def compile($parameter): Unit = {
+       |$dispatch
        |  }
+       |
+       |${parts.mkString("\n\n")}
        |}
        |""".stripMargin
   }

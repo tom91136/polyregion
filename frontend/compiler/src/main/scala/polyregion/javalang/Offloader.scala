@@ -30,6 +30,7 @@ object Offloader {
     finally compiler.close()
   }
 
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
   case class Executable(fqcn: String, bytes: Array[Byte], twins: List[TwinEmitter.Emitted] = Nil)
 
   // MonoStruct renames structs, and layouts are reported under the new names
@@ -48,7 +49,7 @@ object Offloader {
   ): Result[p.Program] = {
     def go(defs: List[p.StructDef]): Result[List[p.StructDef]] = {
       val seen    = defs.map(_.name).toSet
-      val missing = defs.flatMap(_.members.map(_.tpe)).flatMap(JavaTyper.structSyms).distinct.filterNot(seen)
+      val missing = defs.flatMap(_.members.map(_.tpe)).flatMap(JavaTyper.structSyms(_)).distinct.filterNot(seen)
       if (missing.isEmpty) defs.success
       else
         missing
@@ -181,7 +182,7 @@ object Offloader {
               sdef.copy(members = Devirtualise.hostMembers(sdef)),
               l,
               host.fold("")(_.binary),
-              host.flatMap(h => tags.get(h.fqn)),
+              host.fold(-1)(h => tags.getOrElse(h.fqn, -1)),
               nameOf,
               name => fields.get(name).fold("")(_.descriptor),
               name => fields.get(name).exists(_.readOnly),

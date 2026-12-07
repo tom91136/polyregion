@@ -12,15 +12,27 @@ object ZeroAlloc extends ProgramPass {
   private def isHeap(a: p.Expr.Alloc): Boolean = a.space == p.Type.Space.Global && a.region == p.Region.Opaque
 
   private def fill(f: p.Function, defs: Map[p.Sym, p.StructDef]): p.Function = {
-    val fresh = Binders.freshNamer(f, "_zero_")
+    val fresh = StmtBinders.freshNamer(f, "_zero_")
     def zeroed(stmt: p.Stmt, ptr: p.Term.Select, a: p.Expr.Alloc): List[p.Stmt] =
       zeroFill(ptr, a, defs, fresh).fold(List(stmt))(stmt :: _)
-    f.copy(body = Binders.mapStmts(f.body) {
+    f.copy(body = StmtBinders.mapStmts(f.body) {
       case s @ p.Stmt.Var(n, Some(a @ p.Expr.Alloc(comp = _)), _) if isHeap(a) =>
         zeroed(s, p.Term.Select(n, Nil, n.tpe), a)
       case s @ p.Stmt.Mut(lhs, a @ p.Expr.Alloc(comp = _)) if isHeap(a) => zeroed(s, lhs, a)
       case other                                                        => List(other)
     })
+  }
+
+  private def one(tpe: p.Type): Option[p.Term] = tpe match {
+    case p.Type.IntU8  => Some(p.Term.IntU8Const(1))
+    case p.Type.IntU16 => Some(p.Term.IntU16Const(1))
+    case p.Type.IntU32 => Some(p.Term.IntU32Const(1))
+    case p.Type.IntU64 => Some(p.Term.IntU64Const(1L))
+    case p.Type.IntS8  => Some(p.Term.IntS8Const(1))
+    case p.Type.IntS16 => Some(p.Term.IntS16Const(1))
+    case p.Type.IntS32 => Some(p.Term.IntS32Const(1))
+    case p.Type.IntS64 => Some(p.Term.IntS64Const(1L))
+    case _             => None
   }
 
   private def zeroFill(
@@ -31,7 +43,7 @@ object ZeroAlloc extends ProgramPass {
   ): Option[List[p.Stmt]] =
     for {
       zeroIdx <- Zero.term(a.size.tpe)
-      oneIdx  <- Zero.one(a.size.tpe)
+      oneIdx  <- one(a.size.tpe)
       value <- Zero.term(a.comp).map(t => (Nil, t)).orElse {
         val z = fresh(a.comp)
         Zero.declare(defs, z, mutable = false).map(_ -> p.Term.Select(z, Nil, z.tpe))

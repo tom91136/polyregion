@@ -3,11 +3,10 @@ package polyregion.scalalang
 import cats.syntax.all.*
 import polyregion.ast.Traversal.*
 import polyregion.ast.pass.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.intrinsic.IntrinsicTable
 import polyregion.javalang.BytecodeResolver
 
-import java.nio.file.Paths
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.quoted.Expr
@@ -18,35 +17,30 @@ object Compiler {
   import Remapper.*
   import Retyper.*
 
-  private[scalalang] def interfaceIdentity(using q: Quoted)(symbol: q.Symbol): Option[(String, String)] = {
-    import q.underlying.reflect.*
-    symbol.annotations.collectFirst(Function.unlift { annotation =>
-      val annotationType = annotation.tpe
-      if (annotationType.typeSymbol.fullName != "scala.annotation.compileTimeOnly") None
-      else {
-        @tailrec
-        def arguments(term: Term): List[Term] = term match {
-          case Apply(_, args)           => args
-          case Inlined(_, _, expansion) => arguments(expansion)
-          case Typed(inner, _)          => arguments(inner)
-          case _                        => Nil
-        }
-        arguments(annotation).collectFirst { case Literal(StringConstant(value)) => value }.flatMap { value =>
-          value.stripPrefix("polyregion_interface:") match {
-            case unchanged if unchanged == value => None
-            case identity =>
-              identity.split(":", 2).toList match {
-                case packageName :: declaration :: Nil if packageName.nonEmpty && declaration.nonEmpty =>
-                  Some(packageName -> declaration)
-                case _ => None
-              }
-          }
-        }
-      }
-    })
+  object MirrorBridge extends MirrorHost {
+
+    def deriveSignature(using q: Quoted)(f: q.DefDef): Result[p.Signature] = Compiler.deriveSignature(f)
+
+    def compileFn(using
+        q: Quoted
+    )(
+        sink: Log,
+        f: q.DefDef,
+        scope: Map[q.Symbol, p.Expr],
+        intrinsify: Boolean
+    ): Result[(p.Function, q.Dependencies)] = Compiler.compileFn(sink, f, scope, intrinsify)
+
+    def compileAndReplaceStructDependencies(using
+        q: Quoted
+    )(
+        sink: Log,
+        fn: p.Function,
+        deps: q.Dependencies
+    )(clsLut: Map[p.Sym, p.StructDef]): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol])] =
+      Compiler.compileAndReplaceStructDependencies(sink, fn, deps)(clsLut)
   }
 
-  private[scalalang] def failIfVerificationErrors(
+  private def failIfVerificationErrors(
       label: String,
       verification: List[(p.Function, List[String])]
   ): Result[Unit] =
@@ -131,7 +125,7 @@ object Compiler {
     Option.when(flags.is(q.Flags.JavaDefined) && flags.is(q.Flags.JavaStatic)) {
       for {
         signature <- deriveSignature(defDef)
-        _ <- (signature.rtn :: signature.args).filterNot(BytecodeResolver.lowerable) match {
+        _ <- (signature.rtn :: signature.args).filterNot(BytecodeResolver.lowerable(_)) match {
           case Nil => ().success
           case unfit =>
             (s"Cannot lower the Java static `${sym.fullName}` from its class file: " +
@@ -206,7 +200,10 @@ object Compiler {
                   case _ :: Nil => // We have a perfect match from existing functions, no further actions needed
                     (xs, depss, clsDepss, moduleSymDepss).success
                   case Nil => // Not there, we now look at actual dependencies
-                    val defDef = sym.tree.asInstanceOf[q.DefDef]
+                    val defDef = sym.tree match {
+                      case d: q.DefDef => d
+                      case _           => throw IllegalStateException(s"${sym.fullName} is not a method definition")
+                    }
                     // scala.Array methods have throwing stub bodies in the stdlib and are lowered by Intrinsify
                     // intrinsics stubs are likewise replaced by Intrinsify at their call sites.
                     val owner              = sym.maybeOwner.fullName
@@ -235,7 +232,7 @@ object Compiler {
                           val actualDefDef = missingDefDefs.getOrElse(sym, defDef)
                           val actualSym    = actualDefDef.symbol
 
-                          interfaceIdentity(actualSym) match {
+                          InterfaceResolver.interfaceIdentity(actualSym) match {
                             case Some((packageName, declaration)) =>
                               interfaceImports += InterfaceResolver.Import(
                                 packageName,
@@ -364,7 +361,7 @@ object Compiler {
       (fnArgs, paramCtx) = q.RemapContext(root = symbol).bindParams(declaredArgs)
 
       fnTypeVars: List[p.Type.Var] =
-        f.paramss.flatMap(_.params).collect { case q.TypeDef(name, _) => p.Type.Var(name) }
+        f.paramss.flatMap(_.params.collect { case q.TypeDef(name, _) => p.Type.Var(name) })
 
       // And then work out whether this def is part of a class/object instance or free-standing (e.g. local methods),
       // class defs will have a `this` receiver arg with the appropriate type.
@@ -412,7 +409,7 @@ object Compiler {
           name = p.Sym(symbol.fullName),
           tpeVars = allTypeVars,
           receiver = receiver.map(p.Arg(_)),
-          args = fnArgs.map(_._2).map(p.Arg(_)),
+          args = fnArgs.map { case (_, named) => p.Arg(named) },
           moduleCaptures = deriveModuleStructCaptures(deps).map(p.Arg(_)),
           termCaptures = Nil,
           rtn = fnRtnTpe,
@@ -580,14 +577,14 @@ object Compiler {
     case None => "compiler optimisation removed the program entry".fail
     case Some(entry) =>
       val fnByName: Map[p.Sym, p.Function] = (entry :: program.functions).map(fn => fn.name -> fn).toMap
+      lazy val callGraph: Map[p.Sym, List[p.Sym]] =
+        fnByName.view
+          .mapValues(_.collectWhere[p.Expr] { case p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) => name })
+          .toMap
       // Transitive module-capture types each function needs, including those from its callees.
       // The call graph is invariant across iterations: only the per-fn capture sets grow;
       // we collect callees once up front rather than re-walking every body each iteration.
       def computeTransitiveModuleCaps(): Map[p.Sym, List[p.Arg]] = {
-        val callGraph: Map[p.Sym, List[p.Sym]] =
-          fnByName.view
-            .mapValues(_.collectWhere[p.Expr] { case p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) => name })
-            .toMap
         @tailrec def fixpoint(current: Map[p.Sym, List[p.Arg]]): Map[p.Sym, List[p.Arg]] = {
           val next = current.map { case (sym, caps) =>
             val seen = mutable.Set.from(caps.map(_.named.tpe))
@@ -613,10 +610,6 @@ object Compiler {
           }
           .flatten
       def computeTransitiveTermCaps(): Map[p.Sym, List[p.Arg]] = {
-        val callGraph: Map[p.Sym, List[p.Sym]] =
-          fnByName.view
-            .mapValues(_.collectWhere[p.Expr] { case p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) => name })
-            .toMap
         val declared = fnByName.view.mapValues(declaredNames(_)).toMap
         @tailrec def fixpoint(current: Map[p.Sym, List[p.Arg]]): Map[p.Sym, List[p.Arg]] = {
           val next = current.map { case (sym, caps) =>
@@ -775,7 +768,7 @@ object Compiler {
     // And then outline the term.
     (captures, wit) <- RefOutliner.outline(log, term)
     (capturedNames, captureScope) = captures.foldMap[(List[(p.Named, q.Ref)], List[(q.Symbol, p.Expr)])] {
-      case (root, ref, value -> tpe) =>
+      case (_, ref, value -> tpe) =>
         (value, tpe) match {
           case (Some(x), _) => (Nil, (ref.symbol -> x) :: Nil)
           case (None, t) =>
@@ -879,7 +872,7 @@ object Compiler {
       exprDeps.functions.toList.flatMap { (method, ivks) =>
         val receivers = ivks.flatMap(_.receiver.flatMap(r => referent(r.tpe)))
         val arms      = Dispatch.classesOf(method, known)
-        Option.when(!receivers.exists(mirrors.structDefs.contains) && Dispatch.isVirtual(method, arms))(
+        Option.when(!receivers.exists(mirrors.structDefs.contains(_)) && Dispatch.isVirtual(method, arms))(
           (method, arms, receivers)
         )
       }
@@ -896,11 +889,11 @@ object Compiler {
       else
         s"Cannot devirtualise generic candidate classes, a tag identifies a class but not its type arguments: ${genericArms.mkString(", ")}".fail
     armClasses      = virtualCalls.flatMap(_._2.map(_._1))
-    implClasses     = virtualCalls.flatMap(_._2.map(_._2.maybeOwner)).filter(_.isClassDef)
+    implClasses     = virtualCalls.flatMap(_._2.view.map(_._2.maybeOwner).filter(_.isClassDef))
     allClassSymbols = (declaredClasses ++ armClasses ++ implClasses).distinct
     depsWithOverrides = exprDeps.functions.flatMap { (sym, ivks) =>
       val symOwner = sym.maybeOwner
-      val overridesFromHierarchy = allClassSymbols
+      val overridesFromHierarchy = allClassSymbols.view
         .filter(c =>
           !symOwner.isNoSymbol && c.isClassDef &&
             Try(c.typeRef.baseClasses.contains(symOwner)).getOrElse(false)
@@ -918,6 +911,7 @@ object Compiler {
         .map(_.tree)
         .collect { case x: q.DefDef => x.symbol }
         .filter(_ != sym)
+        .toList
       (sym -> ivks) :: overridesFromHierarchy.map(_ -> ivks)
     }
 
@@ -937,12 +931,13 @@ object Compiler {
     // We also mark all parents of those virtual methods, these are abstract
     abstractDefs = exprDeps.functions
       .flatMap { (sym, ivks) =>
-        allClassSymbols
+        allClassSymbols.view
           .map(sym.overridingSymbol(_))
           .filter(s => s.isDefDef)
           .map(_.tree)
           .collect { case x: q.DefDef => x }
           .filter(_.symbol.flags.is(q.Flags.Deferred))
+          .toList
       }
       .toList
       .distinctBy(_.symbol)
@@ -953,9 +948,9 @@ object Compiler {
           name = sig.name,
           tpeVars = sig.tpeVars,
           receiver = sig.receiver.map(p.Named("this", _)).map(p.Arg(_)),
-          args = sig.args.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
-          moduleCaptures = sig.moduleCaptures.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
-          termCaptures = sig.termCaptures.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
+          args = sig.args.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
+          moduleCaptures = sig.moduleCaptures.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
+          termCaptures = sig.termCaptures.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
           rtn = sig.rtn,
           affinity = p.Function.Affinity.Offload
         ),
@@ -988,7 +983,7 @@ object Compiler {
       .copy(
         functions = depsWithOverrides,
         classes = exprDeps.classes ++ (armClasses ++ implClasses)
-          .filterNot(exprDeps.classes.contains)
+          .filterNot(exprDeps.classes.contains(_))
           .distinct
           .map(c => c -> Set[p.Type.Struct](p.Type.Struct(structName0(c), Nil)))
       )
@@ -1095,7 +1090,7 @@ object Compiler {
     specialisedWired <- wireCaptures(DeadArgElimination(specialisedTerms, optPassLog))
     inlined          <- wireCaptures(printPass(CallableInline)(specialisedWired, optPassLog), includeModules = false)
     (monomorphicToPolymorphicSym, mono) <- MonoStruct(inlined, log).success
-    writable = monomorphicToPolymorphicSym.collect { case (m, poly) if q.writableStructs(poly) => m }.toSet
+    writable = monomorphicToPolymorphicSym.collect { case (m, poly) if q.isWritable(poly) => m }.toSet
     referenced <- CellReferences(mono, writable).fold(_.fail, _.success)
     opt = scala.Function.chain(
       List[ProgramPass](ArithmeticGuard, PartialEval(), DeadArgElimination).map(p => p(_, optPassLog))

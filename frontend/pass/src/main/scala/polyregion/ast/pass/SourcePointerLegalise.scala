@@ -1,6 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import scala.collection.mutable
+
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // legalises pointer representations for source dialects without a generic address space. it refines rooted pointer
@@ -15,12 +17,11 @@ import polyregion.ast.Traversal.*
 //   mixed pointer escapes / mixed aggregate slot  ->  rejected for strict source dialects
 //   indexed address &p[i]                         ->  retains p's element type, not pointer-slot type
 //   non-strict C11                                ->  retains representable generic pointer forms
-final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) extends ProgramPass
-    derives PassArgCodec {
+case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) extends ProgramPass derives PassArgCodec {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private final case class PointerMerge(symbol: String, scalar: p.Type, aliases: Set[String], readIndex: p.Term)
+  private case class PointerMerge(symbol: String, scalar: p.Type, aliases: Set[String], readIndex: p.Term)
 
   private type FieldPath   = List[String]
   private type Requirement = Map[FieldPath, p.Type.Space]
@@ -46,12 +47,12 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
     case p.Type.Space.Private  => "p"
   }
 
-  private final class AggregateSpecialiser(program: p.Program) {
+  private class AggregateSpecialiser(program: p.Program) {
     private val originalDefs = program.defs.map(definition => definition.name -> definition).toMap
-    private val definitions  = scala.collection.mutable.LinkedHashMap.from(originalDefs)
-    private val clones       = scala.collection.mutable.LinkedHashMap.empty[(p.Sym, Requirement), p.Type.Struct]
-    private val specialised  = scala.collection.mutable.LinkedHashMap.empty[(p.Sym, List[p.Named]), p.Type.Struct]
-    private val takenNames   = scala.collection.mutable.Set.from(program.defs.map(_.name.fqn.mkString(".")))
+    private val definitions  = mutable.LinkedHashMap.from(originalDefs)
+    private val clones       = mutable.LinkedHashMap.empty[(p.Sym, Requirement), p.Type.Struct]
+    private val specialised  = mutable.LinkedHashMap.empty[(p.Sym, List[p.Named]), p.Type.Struct]
+    private val takenNames   = mutable.Set.from(program.defs.map(_.name.fqn.mkString(".")))
 
     private def memberType(owner: p.Type, name: String): Option[p.Type] = structOf(owner).flatMap { structure =>
       definitions.get(structure.name).flatMap(_.members.find(_.symbol == name).map(_.tpe))
@@ -63,7 +64,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       case other                       => other
     }
 
-    def typeAt(root: p.Type, steps: List[p.PathStep]): p.Type = steps.foldLeft(root) {
+    private def typeAt(root: p.Type, steps: List[p.PathStep]): p.Type = steps.foldLeft(root) {
       case (current, CellPointer.Marker)     => current
       case (current, p.PathStep.Field(name)) => memberType(current, name).getOrElse(p.Type.Nothing)
       case (current, p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => element(current)
@@ -100,58 +101,59 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       val base       = original.fqn.lastOption.getOrElse("") + "_as" + suffix
       val prefix     = original.fqn.dropRight(1)
       val candidates = (Iterator.single(base) ++ Iterator.from(1).map(base + _)).map(prefix :+ _)
-      var fqn        = candidates.next()
-      while (!takenNames.add(fqn.mkString("."))) fqn = candidates.next()
+      val fqn        = candidates.dropWhile(candidate => takenNames(candidate.mkString("."))).next()
+      takenNames += fqn.mkString(".")
       p.Sym(fqn)
     }
 
-    private def cloneStruct(structure: p.Type.Struct, requirement: Requirement): p.Type.Struct = {
-      if (requirement.isEmpty) return structure
-      clones.getOrElseUpdate(
-        structure.name -> requirement, {
-          val definition = definitions.getOrElse(
-            structure.name,
-            throw IllegalArgumentException(s"missing definition for ${structure.name.fqn.mkString(".")}")
-          )
-          val nestedByHead = requirement.toList
-            .collect { case (head :: tail, space) if tail.nonEmpty => head -> (tail -> space) }
-            .groupMap(_._1)(_._2)
-            .map((head, entries) => head -> entries.toMap)
-          val members = definition.members.map { member =>
-            val direct = requirement.get(List(member.symbol))
-            val nested = nestedByHead.getOrElse(member.symbol, Map.empty)
-            val retyped = (member.tpe, direct) match {
-              case (p.Type.Ptr(component, old), Some(space)) if old != space => p.Type.Ptr(component, space)
-              case _                                                         => member.tpe
-            }
-            val nestedRetyped = structOf(retyped).filter(_ => nested.nonEmpty).fold(retyped) { child =>
-              retypeStruct(retyped, cloneStruct(child, nested))
-            }
-            member.copy(tpe = nestedRetyped)
-          }
-          if (members == definition.members) structure
-          else
-            specialised.getOrElseUpdate(
-              structure.name -> members, {
-                val signature            = members.flatMap(member => pointerLeaves(member.tpe)).map(spaceCode).mkString
-                val name                 = freshName(structure.name, signature)
-                val clone: p.Type.Struct = p.Type.Struct(name, structure.args)
-                def retargetSelf(tpe: p.Type): p.Type = tpe match {
-                  case value: p.Type.Struct if value == structure => clone
-                  case p.Type.Ptr(component, space)               => p.Type.Ptr(retargetSelf(component), space)
-                  case p.Type.Arr(component, size, space)         => p.Type.Arr(retargetSelf(component), size, space)
-                  case other                                      => other
-                }
-                definitions(name) = definition.copy(
-                  name = name,
-                  members = members.map(member => member.copy(tpe = retargetSelf(member.tpe)))
-                )
-                clone
-              }
+    private def cloneStruct(structure: p.Type.Struct, requirement: Requirement): p.Type.Struct =
+      if (requirement.isEmpty) structure
+      else {
+        clones.getOrElseUpdate(
+          structure.name -> requirement, {
+            val definition = definitions.getOrElse(
+              structure.name,
+              throw IllegalArgumentException(s"missing definition for ${structure.name.fqn.mkString(".")}")
             )
-        }
-      )
-    }
+            val nestedByHead = requirement.toList
+              .collect { case (head :: tail, space) if tail.nonEmpty => head -> (tail -> space) }
+              .groupMap(_._1)(_._2)
+              .map((head, entries) => head -> entries.toMap)
+            val members = definition.members.map { member =>
+              val direct = requirement.get(List(member.symbol))
+              val nested = nestedByHead.getOrElse(member.symbol, Map.empty)
+              val retyped = (member.tpe, direct) match {
+                case (p.Type.Ptr(component, old), Some(space)) if old != space => p.Type.Ptr(component, space)
+                case _                                                         => member.tpe
+              }
+              val nestedRetyped = structOf(retyped).filter(_ => nested.nonEmpty).fold(retyped) { child =>
+                retypeStruct(retyped, cloneStruct(child, nested))
+              }
+              member.copy(tpe = nestedRetyped)
+            }
+            if (members == definition.members) structure
+            else
+              specialised.getOrElseUpdate(
+                structure.name -> members, {
+                  val signature = members.flatMap(member => pointerLeaves(member.tpe).map(spaceCode(_))).mkString
+                  val name      = freshName(structure.name, signature)
+                  val clone: p.Type.Struct = p.Type.Struct(name, structure.args)
+                  def retargetSelf(tpe: p.Type): p.Type = tpe match {
+                    case value: p.Type.Struct if value == structure => clone
+                    case p.Type.Ptr(component, space)               => p.Type.Ptr(retargetSelf(component), space)
+                    case p.Type.Arr(component, size, space)         => p.Type.Arr(retargetSelf(component), size, space)
+                    case other                                      => other
+                  }
+                  definitions(name) = definition.copy(
+                    name = name,
+                    members = members.map(member => member.copy(tpe = retargetSelf(member.tpe)))
+                  )
+                  clone
+                }
+              )
+          }
+        )
+      }
 
     private def requirements(
         function: p.Function,
@@ -178,7 +180,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
           case p.Stmt.Mut(p.Term.Select(root, steps, _), expression) if steps.nonEmpty =>
             val path = fieldPath(steps)
             Option
-              .when(path.nonEmpty && AddressRefinement.isPtr(typeAt(root.tpe, steps))) {
+              .when(path.nonEmpty && typeAt(root.tpe, steps).isPtr) {
                 expressionSpace(expression, solution).map(space => (root.symbol -> path) -> space)
               }
               .flatten
@@ -188,7 +190,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
         .view
         .mapValues(_.toSet)
         .toMap
-      val effective = (grouped.keySet ++ stores.keySet).iterator.map { slot =>
+      val effective = (grouped.keySet ++ stores.keySet).view.map { slot =>
         slot -> stores.get(slot).filter(_.nonEmpty).orElse(grouped.get(slot)).getOrElse(Set.empty)
       }.toMap
       val ambiguous = effective.collect {
@@ -198,7 +200,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
         throw IllegalArgumentException(
           s"aggregate pointer slot has incompatible address spaces: ${ambiguous.toList.sorted.mkString(", ")}"
         )
-      effective.iterator
+      effective.view
         .collect { case ((root, path), spaces) if spaces.size == 1 => root -> (path -> spaces.head) }
         .toList
         .groupMap(_._1)(_._2)
@@ -238,7 +240,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       val addressed = index.fold(select)(i => select.copy(steps = select.steps :+ p.PathStep.IndexDyn(i)))
       if (select.steps.isEmpty && index.isEmpty) p.Type.Space.Private
       else if (storedPointerSpace(rootTpe, addressed).nonEmpty) storedPointerSpace(rootTpe, addressed).get
-      else if (localStorage(select.root.symbol) && !AddressRefinement.isPtr(select.root.tpe))
+      else if (localStorage(select.root.symbol) && !select.root.tpe.isPtr)
         select.root.tpe match {
           case p.Type.Arr(_, _, p.Type.Space.Global) => p.Type.Space.Private
           case _ => AddressRefinement.spaceOf(select.root.tpe).getOrElse(p.Type.Space.Private)
@@ -250,7 +252,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
     private def inferredTypes(function: p.Function, requirement: Map[String, Requirement]): Map[String, p.Type] = {
       val declared     = AddressRefinement.declaredNames(function)
       val localStorage = function.collectAll[p.Stmt].collect { case p.Stmt.Var(name, _, _) => name.symbol }.toSet
-      val initial = declared.iterator.map { case (symbol, named) =>
+      val initial = declared.view.map { case (symbol, named) =>
         val retyped = structOf(named.tpe)
           .flatMap { structure =>
             requirement.get(symbol).map(req => retypeStruct(named.tpe, cloneStruct(structure, req)))
@@ -267,7 +269,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
         val targetType = types.getOrElse(name.symbol, name.tpe)
         val sourceType = selectedType(source, types)
         val specialised = List(targetType, sourceType)
-          .flatMap(structOf)
+          .flatMap(structOf(_))
           .find(structure => !originalDefs.contains(structure.name))
         specialised match {
           case Some(structure) =>
@@ -330,7 +332,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
             val source = selectedType(select, types)
             if (structOf(source).nonEmpty) types.updated(name.symbol, source) else types
           case (types, p.Stmt.Var(name, Some(p.Expr.RefTo(lhs = select: p.Term.Select, space = space)), _))
-              if AddressRefinement.isPtr(name.tpe) && structOf(name.tpe).nonEmpty =>
+              if name.tpe.isPtr && structOf(name.tpe).nonEmpty =>
             structOf(selectedType(select, types)).fold(types)(structure =>
               types.updated(name.symbol, p.Type.Ptr(structure, space))
             )
@@ -349,8 +351,8 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       def retype(name: p.Named): p.Named = types.get(name.symbol).fold(name)(tpe => name.copy(tpe = tpe))
       def retypeArg(arg: p.Arg): p.Arg   = arg.copy(named = retype(arg.named))
       def conform(expression: p.Expr, expected: p.Type): p.Expr = expression match {
-        case cast @ p.Expr.Cast(_, p.Type.Ptr(_, _)) if AddressRefinement.isPtr(expected) => cast.copy(as = expected)
-        case other                                                                        => other
+        case cast @ p.Expr.Cast(_, p.Type.Ptr(_, _)) if expected.isPtr => cast.copy(as = expected)
+        case other                                                     => other
       }
       val rewritten = function
         .modifyAll[p.Term] {
@@ -393,10 +395,10 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       val returns = rewritten.collectAll[p.Stmt].collect { case p.Stmt.Return(value) => value.tpe }.distinct
       rewritten.copy(
         decl = rewritten.decl.copy(
-          receiver = rewritten.receiver.map(retypeArg),
-          args = rewritten.args.map(retypeArg),
-          moduleCaptures = rewritten.moduleCaptures.map(retypeArg),
-          termCaptures = rewritten.termCaptures.map(retypeArg),
+          receiver = rewritten.receiver.map(retypeArg(_)),
+          args = rewritten.args.map(retypeArg(_)),
+          moduleCaptures = rewritten.moduleCaptures.map(retypeArg(_)),
+          termCaptures = rewritten.termCaptures.map(retypeArg(_)),
           rtn = returns.headOption.getOrElse(rewritten.rtn)
         )
       )
@@ -406,7 +408,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       program.copy(
         entry = entry,
         functions = functions,
-        defs = originalDefs.values.toList ++ definitions.iterator
+        defs = originalDefs.values.toList ++ definitions.view
           .filterNot((name, _) => originalDefs.contains(name))
           .map(_._2)
           .toList
@@ -427,7 +429,7 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
   }
 
   private def load(candidate: PointerMerge, expr: p.Expr): Option[p.Expr] = expr match {
-    case p.Expr.Alias(ref) if AddressRefinement.isPtr(ref.tpe) =>
+    case p.Expr.Alias(ref) if ref.tpe.isPtr =>
       Some(p.Expr.Index(ref, candidate.readIndex, candidate.scalar))
     case p.Expr.RefTo(lhs, Some(index), _, _, _) => Some(p.Expr.Index(lhs, index, candidate.scalar))
     case p.Expr.RefTo(lhs = lhs, idx = None)     => Some(p.Expr.Alias(lhs))
@@ -438,104 +440,108 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
     val statements = function.collectAll[p.Stmt]
     val variables  = statements.collect { case variable: p.Stmt.Var => variable }
     val mutations  = statements.collect { case mutation: p.Stmt.Mut => mutation }
-    val declaration = variables.collect {
-      case p.Stmt.Var(name @ p.Named(`symbol`, p.Type.Ptr(component, _), _), None, _) => name -> component
+    val declared = variables.collect { case p.Stmt.Var(p.Named(`symbol`, p.Type.Ptr(component, _), _), None, _) =>
+      component
     }
-    if (declaration.size != 1) return None
-    val scalar = declaration.head._2
+    declared match {
+      case List(scalar) =>
 
-    val aliases = doUntilNotEq(Set(symbol)) { (_, known) =>
-      known ++ variables.collect {
-        case p.Stmt.Var(
-              p.Named(alias, p.Type.Ptr(component, _), _),
-              Some(p.Expr.Alias(p.Term.Select(root, Nil, _))),
-              _
-            ) if component == scalar && known(root.symbol) =>
-          alias
-      }
-    }._2
-    def rooted(select: p.Term.Select): Boolean = aliases(select.root.symbol)
+        val aliases = doUntilNotEq(Set(symbol)) { (_, known) =>
+          known ++ variables.collect {
+            case p.Stmt.Var(
+                  p.Named(alias, p.Type.Ptr(component, _), _),
+                  Some(p.Expr.Alias(p.Term.Select(root, Nil, _))),
+                  _
+                ) if component == scalar && known(root.symbol) =>
+              alias
+          }
+        }._2
+        def rooted(select: p.Term.Select): Boolean = aliases(select.root.symbol)
 
-    val assignments = mutations.collect {
-      case mutation @ p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == symbol => mutation
-    }
-    if (assignments.size != 2) return None
+        val assignments = mutations.collect {
+          case mutation @ p.Stmt.Mut(p.Term.Select(root, Nil, _), _) if root.symbol == symbol => mutation
+        }
 
-    val aliasInitialisers = variables.count {
-      case p.Stmt.Var(name, Some(p.Expr.Alias(select: p.Term.Select)), _) =>
-        name.symbol != symbol && aliases(name.symbol) && select.steps.isEmpty && rooted(select)
-      case _ => false
-    }
-    val indexedReads = function.collectAll[p.Expr].collect {
-      case index @ p.Expr.Index(select: p.Term.Select, _, component)
-          if select.steps.isEmpty && rooted(select) && component == scalar =>
-        index
-    }
-    val dereferenceReads = function.collectAll[p.Expr].collect {
-      case alias @ p.Expr.Alias(select: p.Term.Select)
-          if select.steps == List(p.PathStep.Deref) && rooted(select) && select.tpe == scalar =>
-        alias
-    }
-    if (indexedReads.size + dereferenceReads.size != 1) return None
-
-    val selectionCount = function.collectAll[p.Term].count {
-      case select: p.Term.Select => rooted(select)
-      case _                     => false
-    }
-    if (selectionCount != assignments.size + aliasInitialisers + indexedReads.size + dereferenceReads.size) return None
-
-    val readIndex = indexedReads.headOption.fold[p.Term](p.Term.IntS64Const(0))(_.idx)
-    val merge     = PointerMerge(symbol, scalar, aliases, readIndex)
-    if (!isZero(readIndex) || assignments.exists(mutation => load(merge, mutation.expr).isEmpty))
-      return None
-
-    def assigns(body: List[p.Stmt]): Int = body.count {
-      case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root.symbol == symbol
-      case _                                          => false
-    }
-    def containsRead(statement: p.Stmt): Boolean = statement.collectAll[p.Expr].exists {
-      case p.Expr.Index(select: p.Term.Select, _, _) => rooted(select)
-      case p.Expr.Alias(select: p.Term.Select)       => select.steps.nonEmpty && rooted(select)
-      case _                                         => false
-    }
-    def aliasInitialiser(statement: p.Stmt): Boolean = statement match {
-      case p.Stmt.Var(name, Some(p.Expr.Alias(select: p.Term.Select)), _) =>
-        name.symbol != symbol && aliases(name.symbol) && select.steps.isEmpty && rooted(select)
-      case _ => false
-    }
-    def pureVariable(statement: p.Stmt): Boolean = statement match {
-      case variable: p.Stmt.Var =>
-        !variable.collectAll[p.Expr].exists {
-          case p.Expr.Invoke(_, _, _, _, _) | p.Expr.ForeignCall(_, _, _) | p.Expr.SpecOp(_) |
-              p.Expr.Alloc(_, _, _, _) =>
-            true
+        val aliasInitialisers = variables.count {
+          case p.Stmt.Var(name, Some(p.Expr.Alias(select: p.Term.Select)), _) =>
+            name.symbol != symbol && aliases(name.symbol) && select.steps.isEmpty && rooted(select)
           case _ => false
         }
-      case _ => false
+        val indexedReads = function.collectAll[p.Expr].collect {
+          case index @ p.Expr.Index(select: p.Term.Select, _, component)
+              if select.steps.isEmpty && rooted(select) && component == scalar =>
+            index
+        }
+        val dereferenceReads = function.collectAll[p.Expr].collect {
+          case alias @ p.Expr.Alias(select: p.Term.Select)
+              if select.steps == List(p.PathStep.Deref) && rooted(select) && select.tpe == scalar =>
+            alias
+        }
+        val reads = indexedReads.size + dereferenceReads.size
+
+        def selectionCount = function.collectAll[p.Term].count {
+          case select: p.Term.Select => rooted(select)
+          case _                     => false
+        }
+
+        val readIndex = indexedReads.headOption.fold[p.Term](p.Term.IntS64Const(0))(_.idx)
+        val merge     = PointerMerge(symbol, scalar, aliases, readIndex)
+
+        def assigns(body: List[p.Stmt]): Int = body.count {
+          case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root.symbol == symbol
+          case _                                          => false
+        }
+        def containsRead(statement: p.Stmt): Boolean = statement.collectAll[p.Expr].exists {
+          case p.Expr.Index(select: p.Term.Select, _, _) => rooted(select)
+          case p.Expr.Alias(select: p.Term.Select)       => select.steps.nonEmpty && rooted(select)
+          case _                                         => false
+        }
+        def aliasInitialiser(statement: p.Stmt): Boolean = statement match {
+          case p.Stmt.Var(name, Some(p.Expr.Alias(select: p.Term.Select)), _) =>
+            name.symbol != symbol && aliases(name.symbol) && select.steps.isEmpty && rooted(select)
+          case _ => false
+        }
+        def pureVariable(statement: p.Stmt): Boolean = statement match {
+          case variable: p.Stmt.Var =>
+            !variable.collectAll[p.Expr].exists {
+              case p.Expr.Invoke(_, _, _, _, _) | p.Expr.ForeignCall(_, _, _) | p.Expr.SpecOp(_) |
+                  p.Expr.Alloc(_, _, _, _) =>
+                true
+              case _ => false
+            }
+          case _ => false
+        }
+        def safeEnvelope(body: List[p.Stmt]): Boolean = {
+          def tailAssigns(branch: List[p.Stmt]): Boolean = branch.lastOption.exists {
+            case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root.symbol == symbol
+            case _                                          => false
+          }
+          def search(rest: List[p.Stmt], declared: Boolean): Boolean = rest match {
+            case Nil                                                        => false
+            case p.Stmt.Var(name, None, _) :: tail if name.symbol == symbol => search(tail, declared = true)
+            case p.Stmt.Cond(_, trueBr, falseBr) :: tail =>
+              val local = declared && tailAssigns(trueBr) && tailAssigns(falseBr) && assigns(trueBr) == 1 && assigns(
+                falseBr
+              ) == 1 && tail.view
+                .takeWhile(statement =>
+                  containsRead(statement) || aliasInitialiser(statement) || pureVariable(statement)
+                )
+                .exists(containsRead(_))
+              local || safeEnvelope(trueBr) || safeEnvelope(falseBr) || search(tail, declared)
+            case p.Stmt.While(_, loop) :: tail         => safeEnvelope(loop) || search(tail, declared)
+            case p.Stmt.ForRange(body = loop) :: tail  => safeEnvelope(loop) || search(tail, declared)
+            case p.Stmt.Annotated(inner, _, _) :: tail => safeEnvelope(List(inner)) || search(tail, declared)
+            case _ :: tail                             => search(tail, declared)
+          }
+          search(body, declared = false)
+        }
+        Option.when(
+          assignments.size == 2 && reads == 1 && selectionCount == assignments.size + aliasInitialisers + reads &&
+            isZero(readIndex) && assignments.forall(mutation => load(merge, mutation.expr).isDefined) &&
+            safeEnvelope(function.body)
+        )(merge)
+      case _ => None
     }
-    def safeEnvelope(body: List[p.Stmt]): Boolean = {
-      def tailAssigns(branch: List[p.Stmt]): Boolean = branch.lastOption.exists {
-        case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root.symbol == symbol
-        case _                                          => false
-      }
-      def search(rest: List[p.Stmt], declared: Boolean): Boolean = rest match {
-        case Nil                                                        => false
-        case p.Stmt.Var(name, None, _) :: tail if name.symbol == symbol => search(tail, declared = true)
-        case p.Stmt.Cond(_, trueBr, falseBr) :: tail =>
-          val local = declared && tailAssigns(trueBr) && tailAssigns(falseBr) && assigns(trueBr) == 1 && assigns(
-            falseBr
-          ) == 1 && tail.iterator
-            .takeWhile(statement => containsRead(statement) || aliasInitialiser(statement) || pureVariable(statement))
-            .exists(containsRead)
-          local || safeEnvelope(trueBr) || safeEnvelope(falseBr) || search(tail, declared)
-        case p.Stmt.While(_, loop) :: tail         => safeEnvelope(loop) || search(tail, declared)
-        case p.Stmt.ForRange(body = loop) :: tail  => safeEnvelope(loop) || search(tail, declared)
-        case p.Stmt.Annotated(inner, _, _) :: tail => safeEnvelope(List(inner)) || search(tail, declared)
-        case _ :: tail                             => search(tail, declared)
-      }
-      search(body, declared = false)
-    }
-    Option.when(safeEnvelope(function.body))(PointerMerge(symbol, scalar, aliases, readIndex))
   }
 
   @SuppressWarnings(Array("bonsai:complexity"))
@@ -581,10 +587,10 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       def retypeArg(arg: p.Arg): p.Arg = arg.copy(named = retype(arg.named))
       rewritten.copy(
         decl = rewritten.decl.copy(
-          receiver = rewritten.receiver.map(retypeArg),
-          args = rewritten.args.map(retypeArg),
-          moduleCaptures = rewritten.moduleCaptures.map(retypeArg),
-          termCaptures = rewritten.termCaptures.map(retypeArg)
+          receiver = rewritten.receiver.map(retypeArg(_)),
+          args = rewritten.args.map(retypeArg(_)),
+          moduleCaptures = rewritten.moduleCaptures.map(retypeArg(_)),
+          termCaptures = rewritten.termCaptures.map(retypeArg(_))
         )
       )
     }
@@ -596,28 +602,30 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
       function: p.Function
   ): (p.Function, AddressRefinement.Solution) = {
     val conflicts = analysis.refinedSpaces.collect { case (symbol, spaces) if spaces.size > 1 => symbol }.toSet
-    if (conflicts.isEmpty) return function -> analysis
-    val demoted = demote(function, conflicts)
-    val demotedProgram = program.copy(
-      entry = Option.when(program.entry.contains(function))(demoted),
-      functions = program.functions.map {
-        case `function` => demoted
-        case other      => other
-      }
-    )
-    val demotedAnalysis = AddressRefinement.solve(demotedProgram, demoted)
-    val remaining = demotedAnalysis.refinedSpaces.collect {
-      case (symbol, spaces) if spaces.size > 1 => symbol -> spaces
-    }
-    if (requiresConcreteSpaces && remaining.nonEmpty) {
-      val details = remaining.toList.sortBy(_._1).map { case (symbol, spaces) =>
-        s"$symbol=${spaces.toList.map(_.toString).sorted.mkString("|")}"
-      }
-      throw IllegalArgumentException(
-        s"cross-address-space pointer merge escapes read-only use in `${function.name.fqn.mkString(".")}`: ${details.mkString(", ")}"
+    if (conflicts.isEmpty) function -> analysis
+    else {
+      val demoted = demote(function, conflicts)
+      val demotedProgram = program.copy(
+        entry = Option.when(program.entry.contains(function))(demoted),
+        functions = program.functions.map {
+          case `function` => demoted
+          case other      => other
+        }
       )
+      val demotedAnalysis = AddressRefinement.solve(demotedProgram, demoted)
+      val remaining = demotedAnalysis.refinedSpaces.collect {
+        case (symbol, spaces) if spaces.size > 1 => symbol -> spaces
+      }
+      if (requiresConcreteSpaces && remaining.nonEmpty) {
+        val details = remaining.toList.sortBy(_._1).map { case (symbol, spaces) =>
+          s"$symbol=${spaces.toList.map(_.toString).sorted.mkString("|")}"
+        }
+        throw IllegalArgumentException(
+          s"cross-address-space pointer merge escapes read-only use in `${function.name.fqn.mkString(".")}`: ${details.mkString(", ")}"
+        )
+      }
+      demoted -> demotedAnalysis
     }
-    demoted -> demotedAnalysis
   }
 
   override def apply(program: p.Program, log: Log): p.Program = {
@@ -634,11 +642,11 @@ final case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) e
     }
 
     val (entry0, entryCount, entryAnalysis) = program.entry
-      .map(respace)
+      .map(respace(_))
       .fold[(Option[p.Function], Int, Option[AddressRefinement.Solution])]((None, 0, None)) {
         case (function, count, analysis) => (Some(function), count, Some(analysis))
       }
-    val functionResults  = program.functions.map(respace)
+    val functionResults  = program.functions.map(respace(_))
     val functions0       = functionResults.map(_._1)
     val counts           = functionResults.map(_._2)
     val functionAnalyses = functionResults.map(_._3)

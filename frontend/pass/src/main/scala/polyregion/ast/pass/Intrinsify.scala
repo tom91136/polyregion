@@ -1,7 +1,7 @@
 package polyregion.ast.pass
 
 import cats.syntax.all.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
 // lowers recognised library/builtin Invokes into Spec/Math/Intr ops; binary operands are cast-promoted
@@ -47,7 +47,7 @@ object Intrinsify extends ProgramPass {
   }
 
   private def intrinsifyOne(f: p.Function, log: Log): p.Function = {
-    val counter               = new java.util.concurrent.atomic.AtomicInteger()
+    val counter               = java.util.concurrent.atomic.AtomicInteger()
     val (xs, instanceInvokes) = f.body.foldMapM(intrinsifyInstanceApply(_, counter))
     val (ys, moduleInvokes)   = xs.foldMapM(intrinsifyModuleApply(_, counter))
     log.info(s"${f.signatureKey}: ", (instanceInvokes ++ moduleInvokes).map(_.repr)*)
@@ -57,11 +57,6 @@ object Intrinsify extends ProgramPass {
   private final inline val DegreesToRadians = 0.017453292519943295
   private final inline val RadiansToDegrees = 57.29577951308232
 
-  private def unaryPromote(t: p.Type) = t match {
-    case p.Type.IntS8 | p.Type.IntS16 | p.Type.IntU16 => p.Type.IntS32
-    case x                                            => x
-  }
-
   private def binaryPromote(t: p.Type, u: p.Type) = Set(t, u) match {
     case xs if xs contains p.Type.Float64 => p.Type.Float64
     case xs if xs contains p.Type.Float32 => p.Type.Float32
@@ -70,13 +65,13 @@ object Intrinsify extends ProgramPass {
   }
 
   private def binaryPromoteIntr(x: p.Term, y: p.Term, upper: p.Type, idx: Int)(f: (p.Term, p.Term) => p.Intr) = {
-    val (xVal, xStmts) = castOrId(x, upper, s"intr_l${idx}")
-    val (yVal, yStmts) = castOrId(y, upper, s"intr_r${idx}")
+    val (xVal, xStmts) = castOrId(x, upper, s"intr_l$idx")
+    val (yVal, yStmts) = castOrId(y, upper, s"intr_r$idx")
     (f(xVal, yVal), xStmts ++ yStmts)
   }
 
   private def unaryPromoteIntr(x: p.Term, upper: p.Type, idx: Int)(f: p.Term => p.Intr) = {
-    val (xVal, xStmts) = castOrId(x, upper, s"intr_${idx}")
+    val (xVal, xStmts) = castOrId(x, upper, s"intr_$idx")
     (f(xVal), xStmts)
   }
 
@@ -168,8 +163,7 @@ object Intrinsify extends ProgramPass {
       case "update" -> ((s @ p.Term.Select(_, _, p.Type.Ptr(c, _))) :: i :: x :: Nil) //
           if i.tpe == p.Type.IntS32 && x.tpe == c && rtn == p.Type.Unit0 =>
         p.Expr.Alias(p.Term.Unit0Const) -> (p.Stmt.Update(s, i, x) :: Nil)
-      case (unsupported, args) =>
-        throw IllegalStateException(s"intrinsifyNamed: unsupported op `$unsupported` with ${args.size} args")
+      case _ => throw IllegalStateException(s"intrinsifyNamed: unsupported op `$op` with ${args.size} args")
     }
 
   }
@@ -235,7 +229,7 @@ object Intrinsify extends ProgramPass {
                   _,
                   _
                 ),
-                xs
+                _
               ) =>
             val (expr, stmts) = intrinsifyNamed(op, args, tpeArgs, rtn)
             (expr, (stmts, inv :: Nil))
@@ -243,15 +237,14 @@ object Intrinsify extends ProgramPass {
           case (
                 "polyregion" :: "scalalang" :: "intrinsics$" :: "TypedBuffer" :: op :: Nil,
                 xs @ p.Term.Select(_, _, _),
-                args
+                operands
               ) =>
-            (op, args) match {
+            (op, operands) match {
               case "update" -> (i :: x :: Nil) if i.tpe.kind == p.Type.Kind.Integral =>
                 (p.Expr.Alias(p.Term.Unit0Const), (p.Stmt.Update(xs, i, x) :: Nil, inv :: Nil))
               case "apply" -> (i :: Nil) if i.tpe.kind == p.Type.Kind.Integral =>
                 (p.Expr.Index(xs, i, rtn), (Nil, inv :: Nil))
-              case (op, args) =>
-                throw IllegalStateException(s"unsupported TypedBuffer op `$op` with ${args.size} args")
+              case _ => throw IllegalStateException(s"unsupported TypedBuffer op `$op` with ${operands.size} args")
             }
           case (_ :+ op, x, y :: Nil) if x.tpe == p.Type.Bool1 && y.tpe == p.Type.Bool1 && rtn == p.Type.Bool1 =>
             val (expr, stmts) = op match {
@@ -275,7 +268,7 @@ object Intrinsify extends ProgramPass {
                 (p.Intr.LogicEq(x, y), Nil)
             }
             (p.Expr.IntrOp(intr), (stmts, inv :: Nil))
-          case ("scala" :: "Boolean" :: op :: Nil, x, Nil) =>
+          case ("scala" :: "Boolean" :: op :: Nil, _, Nil) =>
             val (expr, stmts) = op match {
               case "unary_!" if recv.tpe == p.Type.Bool1 =>
                 (p.Expr.IntrOp(p.Intr.LogicNot(recv)), Nil)
@@ -338,18 +331,18 @@ object Intrinsify extends ProgramPass {
                 ("scala" :: "collection" :: "SeqOps" :: "apply" :: Nil) |             //
                 ("scala" :: "collection" :: "mutable" :: "SeqOps" :: "apply" :: Nil), //
                 xs @ p.Term.Select(_, _, p.Type.Ptr(_, _)),
-                idx :: Nil
-              ) if idx.tpe.kind == p.Type.Kind.Integral =>
-            (p.Expr.Index(xs, idx, rtn), (Nil, inv :: Nil))
+                index :: Nil
+              ) if index.tpe.kind == p.Type.Kind.Integral =>
+            (p.Expr.Index(xs, index, rtn), (Nil, inv :: Nil))
           case (
                 ("scala" :: "Array" :: "update" :: Nil) |                             //
                 ("polyregion" :: "scalalang" :: "Buffer" :: "update" :: Nil) |        //
                 ("scala" :: "collection" :: "mutable" :: "SeqOps" :: "update" :: Nil) //
                 ,
                 xs @ p.Term.Select(_, _, p.Type.Ptr(_, _)),
-                idx :: x :: Nil
-              ) if idx.tpe.kind == p.Type.Kind.Integral =>
-            (p.Expr.Alias(p.Term.Unit0Const), (p.Stmt.Update(xs, idx, x) :: Nil, inv :: Nil))
+                index :: x :: Nil
+              ) if index.tpe.kind == p.Type.Kind.Integral =>
+            (p.Expr.Alias(p.Term.Unit0Const), (p.Stmt.Update(xs, index, x) :: Nil, inv :: Nil))
           case _ =>
             (inv, (Nil, Nil))
         }

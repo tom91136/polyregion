@@ -1,9 +1,8 @@
 package polyregion.ast.pass
 
-import scala.collection.mutable.ListBuffer
+import scala.collection.mutable
 
-import polyregion.ast.Traversal.*
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.pass.TypeOps.pathType
 
 // chooses the source-language storage representation before rendering. erased callable members retain their ABI
@@ -16,7 +15,7 @@ import polyregion.ast.pass.TypeOps.pathType
 // edge cases:
 //   elideRecursivelyEmptyAggregates  ->  also elides aggregates whose complete member tree is empty (required by Metal)
 //   ForeignCall and diagnostic source names  ->  unaffected
-final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean = false) extends ProgramPass
+case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean = false) extends ProgramPass
     derives PassArgCodec {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
@@ -94,14 +93,19 @@ final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean 
     def throughPointer(select: p.Term.Select, indexed: Boolean): Boolean =
       select.steps.nonEmpty && {
         val prefixes = (1 to select.steps.size).map(i => selectedType(select.root.tpe, select.steps.take(i)))
-        prefixes.init.exists(_.isInstanceOf[p.Type.Ptr]) || (indexed && prefixes.last.isInstanceOf[p.Type.Ptr])
+        prefixes.init.exists(_.isPtr) || (indexed && prefixes.last.isPtr)
       }
 
+    def hasStorage(term: p.Term): Boolean = term match {
+      case p.Term.Select(_, _, _) | p.Term.StringConst(_) => true
+      case _                                              => term.tpe.isPtr || term.tpe.isArr
+    }
+
     def legalise(function: p.Function): p.Function = {
-      val fresh                                = Binders.freshNamer(function, "#source_storage_")
+      val fresh                                = StmtBinders.freshNamer(function, "#source_storage_")
       def select(name: p.Named): p.Term.Select = p.Term.Select(name, Nil, name.tpe)
 
-      def lowerExpr(expression: p.Expr, prefix: ListBuffer[p.Stmt]): p.Expr = expression match {
+      def lowerExpr(expression: p.Expr, prefix: mutable.ListBuffer[p.Stmt]): p.Expr = expression match {
         case ref @ p.Expr.RefTo(lhs: p.Term.Select, index, comp, _, region) =>
           val space = lvalueSpace(lhs, index.nonEmpty)
           trailingElidedBase(lhs) match {
@@ -117,10 +121,7 @@ final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean 
                 region = if (throughPointer(lhs, index.nonEmpty)) region else p.Region.Rooted(lhs.root)
               )
           }
-        case ref @ p.Expr.RefTo(lhs = lhs, comp = comp)
-            if !lhs.isInstanceOf[p.Term.Select] &&
-              !lhs.isInstanceOf[p.Term.StringConst] && !lhs.tpe.isInstanceOf[p.Type.Ptr] && !lhs.tpe
-                .isInstanceOf[p.Type.Arr] =>
+        case ref @ p.Expr.RefTo(lhs = lhs, comp = comp) if !hasStorage(lhs) =>
           val temporary = fresh(comp)
           prefix += p.Stmt.Var(temporary, Some(p.Expr.Alias(lhs)), isMutable = true)
           ref.copy(lhs = select(temporary), space = p.Type.Space.Private, region = p.Region.Rooted(temporary))
@@ -129,22 +130,23 @@ final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean 
 
       def lowerBlock(body: List[p.Stmt]): List[p.Stmt] = body.flatMap {
         case variable @ p.Stmt.Var(_, expression, _) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
+          val prefix  = mutable.ListBuffer.empty[p.Stmt]
           val lowered = expression.map(lowerExpr(_, prefix))
           prefix.toList :+ variable.copy(expr = lowered)
         case mutation @ p.Stmt.Mut(_, expression) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
+          val prefix  = mutable.ListBuffer.empty[p.Stmt]
           val lowered = lowerExpr(expression, prefix)
           prefix.toList :+ mutation.copy(expr = lowered)
         case returned @ p.Stmt.Return(value) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
+          val prefix  = mutable.ListBuffer.empty[p.Stmt]
           val lowered = lowerExpr(value, prefix)
           prefix.toList :+ returned.copy(value = lowered)
-        case loop @ p.Stmt.While(_, body)        => List(loop.copy(body = lowerBlock(body)))
-        case loop @ p.Stmt.ForRange(body = body) => List(loop.copy(body = lowerBlock(body)))
+        case loop @ p.Stmt.While(_, loopBody)        => List(loop.copy(body = lowerBlock(loopBody)))
+        case loop @ p.Stmt.ForRange(body = loopBody) => List(loop.copy(body = lowerBlock(loopBody)))
         case branch @ p.Stmt.Cond(_, trueBr, falseBr) =>
           List(branch.copy(trueBr = lowerBlock(trueBr), falseBr = lowerBlock(falseBr)))
-        case nested @ (p.Stmt.Annotated(_, _, _) | p.Stmt.Try(_, _, _)) => Binders.lowerNested(lowerBlock)(nested)
+        case nested @ (p.Stmt.Annotated(_, _, _) | p.Stmt.Try(_, _, _)) =>
+          StmtBinders.lowerNested(lowerBlock(_))(nested)
         case raised @ p.Stmt.Raise(_, _, cleanup) => List(raised.copy(cleanup = lowerBlock(cleanup)))
         case other                                => List(other)
       }
@@ -153,13 +155,14 @@ final case class SourceStorageLegalise(elideRecursivelyEmptyAggregates: Boolean 
     }
 
     val physicalDefs = program.defs.map { definition =>
-      definition.copy(members = definition.members.filterNot(emptyMember).map { member =>
-        if (member.tpe.isInstanceOf[p.Type.FnRef]) member.copy(tpe = p.Type.IntU8) else member
+      definition.copy(members = definition.members.filterNot(emptyMember(_)).map { member =>
+        if (member.tpe.isFnRef) member.copy(tpe = p.Type.IntU8)
+        else member
       })
     }
     program.copy(
-      entry = program.entry.map(legalise),
-      functions = program.functions.map(legalise),
+      entry = program.entry.map(legalise(_)),
+      functions = program.functions.map(legalise(_)),
       defs = physicalDefs
     )
   }

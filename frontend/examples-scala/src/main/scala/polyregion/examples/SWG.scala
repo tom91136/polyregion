@@ -2,9 +2,8 @@ package polyregion.examples
 
 import better.files.File
 
-import java.nio.file.{FileSystems, Path}
+import java.nio.file.FileSystems
 import scala.collection.immutable.ArraySeq
-import scala.collection.mutable.ArrayBuffer
 import scala.collection.parallel.CollectionConverters.*
 
 object SWG {
@@ -30,11 +29,11 @@ object SWG {
 
   }
 
-  def run(xs: ArraySeq[String], needle: String): Unit = {
+  private def run(xs: ArraySeq[String], needle: String): Unit = {
 
     val results = Array.ofDim[(Int, Double)](xs.size)
     val (swgNs, _) = time {
-      for (i <- results.indices.par) results(i) = i -> smithWatermanGotoh(xs(i), needle)
+      for (i <- results.indices.par) results(i) = i -> smithWatermanGotoh(xs(i), needle, gap = -1, max = 1, min = -2)
     }
 
     val (sortNs, matches) = time {
@@ -54,10 +53,11 @@ object SWG {
     )
   }
 
-  def smithWatermanGotoh(haystack: String, needle: String, gap: Int = -1, max: Int = 1, min: Int = -2): Double = {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private def smithWatermanGotoh(haystack: String, needle: String, gap: Int, max: Int, min: Int): Double = {
 
     inline def max4(a: Int, b: Int, c: Int, d: Int): Int = math.max(math.max(math.max(a, b), c), d)
-    inline def max3(a: Int, b: Int, c: Int): Int         = math.max(math.max(a, b), c)
+    inline def max0(b: Int, c: Int): Int                 = math.max(math.max(0, b), c)
     inline def max2(a: Int, b: Int): Int                 = math.max(a, b)
 
     inline def cmp(a: String, ai: Int, b: String, bi: Int): Int = if (a(ai) == b(bi)) max else min
@@ -65,21 +65,21 @@ object SWG {
     if (haystack.isEmpty && needle.isEmpty) 1d
     else if (haystack.isEmpty || needle.isEmpty) 0d
     else {
-      var v0 = new Array[Int](needle.length)
-      var m  = max3(0, gap, cmp(haystack, 0, needle, 0))
+      var v0 = Array.ofDim[Int](needle.length)
+      var m  = max0(gap, cmp(haystack, 0, needle, 0))
       v0(0) = m
       var j = 1
       while (j < needle.length) {
         // if (needle(j) != ' ' && haystack.indexOf(needle(j)) < 0) return 0
-        v0(j) = max3(0, v0(j - 1) + gap, cmp(haystack, 0, needle, j))
+        v0(j) = max0(v0(j - 1) + gap, cmp(haystack, 0, needle, j))
         m = max2(m, v0(j))
         j += 1
       }
 
-      var v1 = new Array[Int](needle.length)
+      var v1 = Array.ofDim[Int](needle.length)
       var i  = 1
       while (i < haystack.length) {
-        v1(0) = max3(0, v0(0) + gap, cmp(haystack, i, needle, 0))
+        v1(0) = max0(v0(0) + gap, cmp(haystack, i, needle, 0))
 
         m = max2(m, v1(0))
         var j = 1

@@ -1,5 +1,6 @@
 package polyregion
 
+import polyregion.BaseSuite.launch
 import polyregion.jvm.runtime as rt
 import polyregion.scalalang.*
 
@@ -65,24 +66,20 @@ class TwinSuite extends munit.FunSuite {
   private val host    = devices.find(d => d.platformKind == 1 && d.moduleFormat == 2)
   private val nvidia  = devices.find(d => d.platformKind == 2 && d.cudaArchitectureMajor > 0)
 
-  private inline def launch(inline ctx: rt.Context)(inline f: Unit): Unit = {
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(ctx, outcome = _)(f)
-    outcome.fold(throw _, identity)
-  }
-
+  @SuppressWarnings(Array("bonsai:message-classification"))
   private def withContext(label: String, device: Option[rt.DeviceInfo])(f: rt.Context => Unit): Unit = device match {
-    case None => assume(false, s"no $label device in the catalogue")
+    case None => assume(cond = false, s"no $label device in the catalogue")
     case Some(d) =>
       val ctx = rt.Context.create(d)
       try f(ctx)
       catch {
         case e: rt.PolyregionRuntimeException
             if e.getMessage.contains("does not accept any of the following binaries") =>
-          assume(false, s"$label device cannot run the compiled targets")
+          assume(cond = false, s"$label device cannot run the compiled targets")
       } finally ctx.close()
   }
 
+  @SuppressWarnings(Array("bonsai:loop-boxing"))
   private inline def cases(label: String, device: Option[rt.DeviceInfo]): Unit = {
 
     test(s"[$label] nested case classes are read inline by the kernel") {

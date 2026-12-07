@@ -2,19 +2,24 @@ package polyregion.ast
 
 import polyregion.ast.PolyAST as p
 
-final case class FortranConfig(moduleName: String)
-final case class RegionConfig(contextType: String)
-final case class CppRegionConfig(namespaceName: String, includes: List[String])
-final case class ScalaConfig(packageName: String, objectName: String, region: Option[RegionConfig] = None)
-final case class JavaConfig(packageName: String, className: String, region: Option[RegionConfig] = None)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class FortranConfig(moduleName: String)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class RegionConfig(contextType: String)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class CppRegionConfig(namespaceName: String, includes: List[String])
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class ScalaConfig(packageName: String, objectName: String, region: Option[RegionConfig] = None)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class JavaConfig(packageName: String, className: String, region: Option[RegionConfig] = None)
 
-private[ast] object InterfaceCodeGenSupport {
+private object InterfaceCodeGenSupport {
 
   private val Identifier = "[A-Za-z_][A-Za-z0-9_]*".r
 
   def fail(message: String): Nothing = throw IllegalArgumentException(message)
 
-  def identifier(value: String, what: String): String =
+  private def identifier(value: String, what: String): String =
     if (Identifier.matches(value)) value else fail(s"invalid $what identifier `$value`")
 
   def targetIdentifier(value: String, what: String, keywords: Set[String]): String = {
@@ -56,23 +61,23 @@ private[ast] object InterfaceCodeGenSupport {
     sorted
   }
 
-  val Ranks            = List(2, 3)
-  val ContextParameter = "context"
-  val LinearIndex      = "i"
+  val Ranks: List[Int]         = List(2, 3)
+  val ContextParameter: String = "context"
+  val LinearIndex: String      = "i"
 
-  private def reject(decls: List[p.FunctionDecl], reserved: List[String]): Unit =
+  private def reject(decls: List[p.FunctionDecl], reserved: Set[String]): Unit =
     decls.foreach { decl =>
-      decl.args.map(_.named.symbol).find(reserved.contains).foreach { name =>
+      decl.args.map(_.named.symbol).find(reserved).foreach { name =>
         fail(
           s"declaration `${decl.name.fqn.mkString(".")}` has a parameter named `$name`, which the projection reserves"
         )
       }
     }
 
-  def validateContextName(decls: List[p.FunctionDecl]): Unit = reject(decls, List(ContextParameter))
+  def validateContextName(decls: List[p.FunctionDecl]): Unit = reject(decls, Set(ContextParameter))
 
   def validateRegionNames(decls: List[p.FunctionDecl]): Unit =
-    reject(decls, ContextParameter :: LinearIndex :: extents(Ranks.max))
+    reject(decls, extents(Ranks.max).toSet + ContextParameter + LinearIndex)
 
   def isIndexCallable(tpe: p.Type): Boolean = tpe match {
     case p.Type.Exec(Nil, List(p.Type.IntS64), _) => true
@@ -89,19 +94,16 @@ private[ast] object InterfaceCodeGenSupport {
 
   def extents(rank: Int): List[String] = RegionIndices.extents(rank)
 
-  def linearisedIndices(rank: Int, linear: String): List[String] =
+  def linearisedIndices(rank: Int): List[String] =
     RegionIndices.axes(rank).map { axis =>
       val divisor = axis.quotient.map(index => s"n$index")
       val quot = divisor match {
-        case Nil        => linear
-        case List(only) => s"$linear / $only"
-        case several    => s"$linear / (${several.mkString(" * ")})"
+        case Nil        => LinearIndex
+        case List(only) => s"$LinearIndex / $only"
+        case several    => s"$LinearIndex / (${several.mkString(" * ")})"
       }
       axis.modulus.fold(quot)(index => s"$quot % n$index")
     }
-
-  val FallbackMarker = "polyregion_interface_fallback"
-  val ContextMarker  = "polyregion_interface_context"
 
   def interfaceIdentity(interfaceDef: p.Interface, decl: p.FunctionDecl): String =
     List(interfaceDef.name.fqn.mkString("."), decl.name.fqn.mkString(".")).mkString(":")

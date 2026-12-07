@@ -20,8 +20,7 @@ object Dispatch {
     val siblings = top.toList ++ top.toList.flatMap { t =>
       Try(t.maybeOwner.declarations)
         .getOrElse(Nil)
-        .flatMap(s => List(s, s.moduleClass))
-        .filter(s => !s.isNoSymbol && s.isClassDef && inSource(s))
+        .flatMap(s => List(s, s.moduleClass).filter(s => !s.isNoSymbol && s.isClassDef && inSource(s)))
     }
     siblings.distinct.flatMap { s =>
       Try(q.collectTree(s.tree) {
@@ -52,9 +51,10 @@ object Dispatch {
   def classesOf(using q: Quoted)(method: q.Symbol, known: List[q.Symbol]): List[(q.Symbol, q.Symbol)] = {
     val owner    = method.maybeOwner
     val universe = (sealedDescendants(owner) ::: known).distinct
-    universe
+    universe.view
       .filter(c => isConcrete(c) && subtype(c, owner))
       .flatMap(c => implementation(method, c).map(c -> _))
+      .toList
       .sortBy(_._1.fullName)
   }
 

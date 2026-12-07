@@ -143,7 +143,7 @@ class DevirtualiseSuite extends munit.FunSuite {
     p.Stmt.Update(selectT(out), p.Term.IntS32Const(0), selectT("r"))
   )
 
-  private def lowered(in: p.Program, tbl: Map[p.Sym, List[Devirtualise.Candidate]] = table): p.Program =
+  private def lowered(in: p.Program, tbl: Map[p.Sym, List[Devirtualise.Candidate]]): p.Program =
     StructuredExit(FnInline(Devirtualise(tbl)(in, NoopLog), NoopLog), NoopLog)
 
   private case class Run(out: Long, code: Int, message: String, rect: (Long, Long))
@@ -174,15 +174,7 @@ class DevirtualiseSuite extends munit.FunSuite {
     }
     vm.call(p.Conventions.EntryName, args)
     def i32At(a: Long): Long = vm.load(a, i32) match { case V.I(v) => v; case _ => fail("non-integral") }
-    val message = String(
-      Iterator
-        .from(4)
-        .map(o => vm.load(err + o, p.Type.IntU8) match { case V.I(v) => v.toInt; case _ => 0 })
-        .takeWhile(_ != 0)
-        .map(_.toByte)
-        .toArray,
-      java.nio.charset.StandardCharsets.UTF_8
-    )
+    val message              = errorMessage(vm, err)
     Run(i32At(dst), i32At(err).toInt, message, (i32At(obj + 4), i32At(obj + 8)))
   }
 

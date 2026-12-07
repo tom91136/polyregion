@@ -13,12 +13,36 @@ class Quoted(val underlying: Quotes) {
 
   import underlying.reflect.*
   export underlying.reflect.*
-  given quotes: Quotes = underlying
+  given Quotes = underlying
 
-  val writableStructs: mutable.Set[p.Sym] = mutable.Set.empty
+  private val writableStructs: mutable.Set[p.Sym] = mutable.Set.empty
+  def markWritable(sym: p.Sym): Unit              = writableStructs += sym
+  def isWritable(sym: p.Sym): Boolean             = writableStructs(sym)
 
   def rangeRepr: TypeRepr     = TypeRepr.of[Range]
   def rangeInfoRepr: TypeRepr = TypeRepr.of[RangeOps.Info]
+
+  def binaryName(sym: Symbol): String = {
+    val owner      = sym.maybeOwner
+    val ownerFlags = owner.flags
+    val ownerName  = owner.fullName
+    val base       = sym.name.stripSuffix("$")
+    val self       = if (sym.flags.is(Flags.Module)) "$" else ""
+    if (owner.isNoSymbol) base + self
+    else if (ownerFlags.is(Flags.Package))
+      (if (ownerName.startsWith("<")) base else s"$ownerName.$base") + self
+    else if (sym.isClassDef && ownerFlags.is(Flags.Module)) {
+      val o = binaryName(owner)
+      (if (o.endsWith("$")) o + base else s"$o$$$base") + self
+    } else binaryName(owner) + "$" + base + self
+  }
+
+  def isStaticallyNested(sym: Symbol): Boolean = {
+    val owner      = sym.maybeOwner
+    val ownerFlags = owner.flags
+    !owner.isNoSymbol && (ownerFlags.is(Flags.Package) ||
+      (owner.isClassDef && ownerFlags.is(Flags.Module) && isStaticallyNested(owner)))
+  }
 
   // // TODO rename to FnScope
   // case class FnDependencies(
@@ -103,9 +127,11 @@ class Quoted(val underlying: Quotes) {
     def down(t: Tree): RemapContext     = !!(t).copy(depth = depth + 1)
     def named(tpe: p.Type): p.Named     = p.Named(s"_v$depth", tpe)
 
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
     def freshNamed(tpe: p.Type): (p.Named, RemapContext) =
       (p.Named(s"_e$tempCount", tpe), copy(tempCount = tempCount + 1))
 
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
     def mkName(s: Symbol): (String, RemapContext) = {
       def indexedName(ord: Int) = ord match {
         case 0 => s.name
@@ -123,6 +149,7 @@ class Quoted(val underlying: Quotes) {
       }
     }
 
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
     def bindParams(params: List[(ValDef, p.Named)]): (List[(ValDef, p.Named)], RemapContext) = {
       val (bound, c) = params.foldLeft(Vector.empty[(ValDef, p.Named)] -> this) { case ((acc, c), (arg, named)) =>
         val (name, c0) = c.mkName(arg.symbol)
@@ -199,12 +226,12 @@ class Quoted(val underlying: Quotes) {
   //     )
   // )
 
-  def collectTree[A](in: Tree)(f: Tree => List[A]): List[A] = {
-    val acc = new TreeAccumulator[List[A]] {
-      def foldTree(xs: List[A], tree: Tree)(owner: Symbol): List[A] =
-        foldOverTree(f(tree) ::: xs, tree)(owner)
-    }
-    f(in) ::: acc.foldOverTree(Nil, in)(Symbol.noSymbol)
+  def collectTree[A](in: Tree)(f: Tree => List[A]): List[A] =
+    f(in) ::: TreeCollector(f).foldOverTree(Nil, in)(Symbol.noSymbol)
+
+  private class TreeCollector[A](f: Tree => List[A]) extends TreeAccumulator[List[A]] {
+    def foldTree(xs: List[A], tree: Tree)(owner: Symbol): List[A] =
+      foldOverTree(f(tree) ::: xs, tree)(owner)
   }
 
 }

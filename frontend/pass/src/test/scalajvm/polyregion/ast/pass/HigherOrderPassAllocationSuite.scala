@@ -1,14 +1,18 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, given}
+import polyregion.ast.{Log, PolyAST as p}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
 import java.lang.management.ManagementFactory
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.var"))
 class HigherOrderPassAllocationSuite extends munit.FunSuite {
 
-  private val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+  private val bean = ManagementFactory.getThreadMXBean match {
+    case b: com.sun.management.ThreadMXBean => b
+    case other                              => throw IllegalStateException(s"no allocation counters on $other")
+  }
 
   override def beforeAll(): Unit = {
     assert(bean.isThreadAllocatedMemorySupported)
@@ -16,7 +20,9 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
     assert(bean.isThreadAllocatedMemoryEnabled)
   }
 
-  private def allocated(iterations: Int)(run: () => Long): (Long, Long) = {
+  private val iterations = 3
+
+  private def allocated(run: () => Long): (Long, Long) = {
     run()
     val before    = bean.getCurrentThreadAllocatedBytes
     var checksum  = 0L
@@ -35,7 +41,7 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
       large()
       warmup += 1
     }
-    val samples = List.fill(5)(allocated(iterations = 3)(small) -> allocated(iterations = 3)(large))
+    val samples                          = List.fill(5)(allocated(small) -> allocated(large))
     def median(values: List[Long]): Long = values.sorted.apply(values.size / 2)
     (
       samples.head._1._1,
@@ -46,7 +52,7 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
   }
 
   test("disabled specialisation logging avoids diagnostic allocation") {
-    final class SinkLog(override val enabled: Boolean) extends Log {
+    class SinkLog(override val enabled: Boolean) extends Log {
       var calls                                         = 0
       def info(message: String, details: String*): Unit = calls += 1
       def subLog(name: String): Log                     = this
@@ -94,8 +100,8 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
     disabled.calls = 0
     enabled.calls = 0
     val samples = List.fill(5) {
-      allocated(iterations = 3)(() => Specialisation(input, disabled).functions.size.toLong) ->
-        allocated(iterations = 3)(() => Specialisation(input, enabled).functions.size.toLong)
+      allocated(() => Specialisation(input, disabled).functions.size.toLong) ->
+        allocated(() => Specialisation(input, enabled).functions.size.toLong)
     }
     def median(values: List[Long]): Long = values.sorted.apply(values.size / 2)
     val disabledChecksum                 = samples.head._1._1
@@ -164,7 +170,7 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
         one,
         one,
         p.Term.IntU32Const(0),
-        List.tabulate(size)(p.Term.IntS32Const.apply)
+        List.tabulate(size)(p.Term.IntS32Const.apply(_))
       )
       program(entry(body = List(p.Stmt.Return(p.Expr.SpecOp(launch)))), List(kernel))
     }

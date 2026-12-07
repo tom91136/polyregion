@@ -1,7 +1,7 @@
 package polyregion.scalalang
 
 import cats.syntax.all.*
-import polyregion.ast.pass.{CellReferences, Devirtualise}
+import polyregion.ast.pass.{CellReferences, Devirtualise, TermCaptureRoot}
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.jvm.twin.{Layout, Marshal}
 import polyregion.javalang.TwinEmitter
@@ -9,12 +9,9 @@ import polyregion.jvm.{compiler as ct, runtime as rt}
 import polyregion.twin.StructLayouts
 import polyregion.scalalang as srt
 
-import java.nio.file.Paths
 import java.nio.{ByteBuffer, ByteOrder}
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
-import scala.annotation.{compileTimeOnly, tailrec}
-import scala.collection.immutable.VectorMap
-import scala.collection.mutable.ArrayBuffer
+import java.util.concurrent.atomic.AtomicLong
+import scala.annotation.compileTimeOnly
 import scala.jdk.CollectionConverters.*
 import scala.quoted.*
 import scala.util.Try
@@ -24,8 +21,8 @@ import scala.util.Try
 object compiletime {
   import Env.debug
 
-  inline def showExpr(inline x: Any): Any = ${ showExprImpl('x) }
-  def showExprImpl(x: Expr[Any])(using q: Quotes): Expr[Any] = {
+  inline def showExpr[A](inline x: A): A = ${ showExprImpl('x) }
+  def showExprImpl[A: Type](x: Expr[A])(using q: Quotes): Expr[A] = {
     import q.reflect.*
     given Printer[Tree] = Printer.TreeAnsiCode
     println(x.show)
@@ -41,8 +38,10 @@ object compiletime {
     println(s"IS=${is
         .filter(x => x.symbol.isDefDef || true)
         .reverse
-        .map(x => x -> x.tpe.dealias.widenTermRefByName.simplified)
-        .map((x, tpe) => s"-> $x : ${x.show} `${x.symbol.fullName}` : ${tpe.show}\n\t${tpe}")
+        .map { x =>
+          val tpe = x.tpe.dealias.widenTermRefByName.simplified
+          s"-> $x : ${x.show} `${x.symbol.fullName}` : ${tpe.show}\n\t$tpe"
+        }
         .mkString("\n")}")
     println("===")
     x
@@ -68,8 +67,8 @@ object compiletime {
     }
 
   private inline def checked(e: Result[Expr[Unit]]): Expr[Unit] = e match {
-    case Left(e)  => throw e
-    case Right(x) => x
+    case Left(failure) => throw failure
+    case Right(x)      => x
   }
 
   private def binaryChunksExpr(bytes: Array[Byte])(using q: Quotes): Expr[Array[String]] = {
@@ -80,32 +79,32 @@ object compiletime {
   private def binaryExpr(bytes: Array[Byte])(using q: Quotes): Expr[Array[Byte]] =
     '{ polyregion.jvm.Binary.decode(${ binaryChunksExpr(bytes) }) }
 
-  inline def offload0(inline ctx: rt.Context, inline cb: Callback[Unit])(
-      inline f: Any
+  inline def offload0[A](inline ctx: rt.Context, inline cb: Callback[Unit])(
+      inline f: A
   ): Unit = ${ generate0('ctx, 'f, 'cb) }
   private def generate0(using
       q: Quotes
   )(ctx: Expr[rt.Context], f: Expr[Any], cb: Expr[Callback[Unit]]) =
     checked(generate(using Quoted(q))(ctx, f, '{ rt.Dim3(1, 1, 1) }, cb))
 
-  inline def offload1(
+  inline def offload1[A](
       inline ctx: rt.Context,
       inline rangeX: Range,
       inline cb: Callback[Unit]
   )(
-      inline f: Any
+      inline f: A
   ): Unit = ${ generate1('ctx, 'f, 'rangeX, 'cb) }
   private def generate1(using
       q: Quotes
   )(ctx: Expr[rt.Context], f: Expr[Any], rangeX: Expr[Range], cb: Expr[Callback[Unit]]) =
     checked(generate(using Quoted(q))(ctx, f, '{ rt.Dim3($rangeX.size, 1, 1) }, cb))
 
-  inline def offload2(
+  inline def offload2[A](
       inline ctx: rt.Context,
       inline rangeX: Range,
       inline rangeY: Range,
       inline cb: Callback[Unit]
-  )(inline f: Any): Unit = ${ generate2('ctx, 'f, 'rangeX, 'rangeY, 'cb) }
+  )(inline f: A): Unit = ${ generate2('ctx, 'f, 'rangeX, 'rangeY, 'cb) }
   private def generate2(using
       q: Quotes
   )(
@@ -118,13 +117,13 @@ object compiletime {
     generate(using Quoted(q))(ctx, f, '{ rt.Dim3($rangeX.size, $rangeY.size, 1) }, cb)
   )
 
-  inline def offload3(
+  inline def offload3[A](
       inline ctx: rt.Context,
       inline rangeX: Range,
       inline rangeY: Range,
       inline rangeZ: Range,
       inline cb: Callback[Unit]
-  )(inline f: Any): Unit = ${ generate3('ctx, 'f, 'rangeX, 'rangeY, 'rangeZ, 'cb) }
+  )(inline f: A): Unit = ${ generate3('ctx, 'f, 'rangeX, 'rangeY, 'rangeZ, 'cb) }
   private def generate3(using
       q: Quotes
   )(
@@ -144,23 +143,8 @@ object compiletime {
   )
 
   private val ProgramCounter = AtomicLong(0)
-  private final case class HostInfo(name: String, mutable: Set[String])
-  private final case class StructInfo[R](sdef: p.StructDef, repr: R, host: HostInfo)
-
-  private def binaryName(using q: Quoted)(sym: q.Symbol): String = {
-    val owner      = sym.maybeOwner
-    val ownerFlags = owner.flags
-    val ownerName  = owner.fullName
-    val base       = sym.name.stripSuffix("$")
-    val self       = if (sym.flags.is(q.Flags.Module)) "$" else ""
-    if (owner.isNoSymbol) base + self
-    else if (ownerFlags.is(q.Flags.Package))
-      (if (ownerName.startsWith("<")) base else s"$ownerName.$base") + self
-    else if (sym.isClassDef && ownerFlags.is(q.Flags.Module)) {
-      val o = binaryName(using q)(owner)
-      (if (o.endsWith("$")) o + base else s"$o$$$base") + self
-    } else binaryName(using q)(owner) + "$" + base + self
-  }
+  private case class HostInfo(name: String, mutable: Set[String])
+  private case class StructInfo[R](sdef: p.StructDef, repr: R, host: HostInfo)
 
   private def jvmDescriptor(using q: Quoted)(tpe: q.TypeRepr): String = {
     val t   = tpe.widenTermRefByName.dealias.simplified
@@ -175,7 +159,7 @@ object compiletime {
       else if (sym == q.defn.FloatClass) "F"
       else if (sym == q.defn.DoubleClass) "D"
       else if (sym == q.defn.ArrayClass) "[" + jvmDescriptor(t.typeArgs.head)
-      else "L" + binaryName(sym).replace('.', '/') + ";"
+      else "L" + q.binaryName(sym).replace('.', '/') + ";"
     if (desc.exists(c => c == '<' || c == '>' || c.isWhitespace)) "" else desc
   }
 
@@ -184,18 +168,19 @@ object compiletime {
     repr.typeSymbol.declarations
       .find(_.name == name)
       .map(_.tree)
-      .map {
+      .fold("") {
         case q.ValDef(_, tpt, _)    => jvmDescriptor(tpt.tpe)
         case q.DefDef(_, _, ret, _) => jvmDescriptor(ret.tpe)
         case _                      => ""
       }
-      .getOrElse("")
   }
 
-  private def publicHost(using q: Quoted)(sym: q.Symbol): Boolean =
-    !sym.flags.is(q.Flags.Private) && !sym.flags.is(q.Flags.Protected) && !sym.flags.is(q.Flags.Local)
+  private def publicHost(using q: Quoted)(sym: q.Symbol): Boolean = {
+    val flags = sym.flags
+    !flags.is(q.Flags.Private) && !flags.is(q.Flags.Protected) && !flags.is(q.Flags.Local)
+  }
 
-  /** The struct graph reachable from the captures, with each node's host class information. */
+  // The struct graph reachable from the captures, with each node's host class information.
   private def structGraph(using
       q: Quoted
   )(
@@ -229,7 +214,7 @@ object compiletime {
       val widened      = repr.widenTermRefByName
       val host         = widened.typeSymbol
       val mutableNames = host.declaredFields.filter(_.flags.is(q.Flags.Mutable)).map(_.name).toSet
-      val info         = StructInfo(sdef, widened, HostInfo(binaryName(host), mutableNames))
+      val info         = StructInfo(sdef, widened, HostInfo(q.binaryName(host), mutableNames))
       info.sdef.members.flatMap {
         case p.Named(member, p.Type.Struct(name, _), _)                          => descend(name, member)
         case p.Named(_, p.Type.Ptr(p.Type.Struct(name, _), _), _)                => descendArrayElement(name)
@@ -262,11 +247,13 @@ object compiletime {
         val members = Devirtualise.hostMembers(sdef)
         val fields  = layout.fields
         if (
-          params.nonEmpty && params.size == members.size && fields.size == members.size &&
+          params.nonEmpty && params.size == members.size && fields.length == members.size &&
           !sym.flags.is(q.Flags.Trait) && fields.forall(f => f.kind != Layout.Kind.ARRAY)
         ) {
+          @SuppressWarnings(Array("bonsai:anonymous-allocation", "bonsai:as-instance-of"))
           val create: Expr[polyregion.jvm.twin.TwinFactory] = '{
             new polyregion.jvm.twin.TwinFactory {
+              @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
               def create(m: Marshal, src: ByteBuffer, at: Int): AnyRef = ${
                 val mExpr: Expr[Marshal]      = 'm
                 val srcExpr: Expr[ByteBuffer] = 'src
@@ -305,34 +292,38 @@ object compiletime {
       info: StructInfo[q.TypeRepr],
       layout: Layout
   ): Map[String, TwinEmitter.HostField] = {
-    val host    = info.repr.typeSymbol
-    val owner   = binaryName(host)
-    val cls     = if (host.flags.is(q.Flags.Module)) host.moduleClass else host
-    val decls   = cls.declarations.toList
-    val members = (decls ++ cls.methodMembers.toList).distinct
+    val host     = info.repr.typeSymbol
+    val isModule = host.flags.is(q.Flags.Module)
+    val owner    = q.binaryName(host)
+    val cls      = if (isModule) host.moduleClass else host
+    val decls    = cls.declarations
+    val members  = (decls ++ cls.methodMembers).distinct
     def getterOf(name: String): Option[(q.Symbol, String)] =
-      members.collectFirst {
-        case sym
-            if sym.name == name && !sym.flags.is(q.Flags.JavaDefined) && !sym.flags.is(q.Flags.Private) &&
-              !sym.flags.is(q.Flags.Protected) =>
-          val flags = sym.flags
-          val accessor = sym.tree match {
-            case q.ValDef(_, _, _) =>
-              host.flags.is(q.Flags.Module) || flags.is(q.Flags.CaseAccessor) ||
-              flags.is(q.Flags.FieldAccessor) || flags.is(q.Flags.ParamAccessor)
-            case q.DefDef(_, ps, _, _) =>
-              ps.collect { case q.TermParamClause(xs) => xs }.flatten.isEmpty
-            case _ => false
-          }
-          if (!accessor) None
-          else {
-            val desc = sym.tree match {
-              case v: q.ValDef => jvmDescriptor(v.tpt.tpe)
-              case d: q.DefDef => jvmDescriptor(d.returnTpt.tpe)
+      members
+        .filter(_.name == name)
+        .map(sym => (sym, sym.flags))
+        .collectFirst {
+          case (sym, flags)
+              if !flags.is(q.Flags.JavaDefined) && !flags.is(q.Flags.Private) && !flags.is(q.Flags.Protected) =>
+            val tree = sym.tree
+            val accessor = tree match {
+              case q.ValDef(_, _, _) =>
+                isModule || flags.is(q.Flags.CaseAccessor) ||
+                flags.is(q.Flags.FieldAccessor) || flags.is(q.Flags.ParamAccessor)
+              case q.DefDef(_, ps, _, _) =>
+                ps.collect { case q.TermParamClause(xs) => xs }.flatten.isEmpty
+              case _ => false
             }
-            Option(desc).filter(_.nonEmpty).map(sym -> _)
-          }
-      }.flatten
+            if (!accessor) None
+            else {
+              val desc = tree match {
+                case v: q.ValDef => jvmDescriptor(v.tpt.tpe)
+                case d: q.DefDef => jvmDescriptor(d.returnTpt.tpe)
+              }
+              Option(desc).filter(_.nonEmpty).map(sym -> _)
+            }
+        }
+        .flatten
     def setterOf(name: String): Option[(q.Symbol, String)] =
       decls.collectFirst {
         case sym
@@ -348,14 +339,16 @@ object compiletime {
             case _ => None
           }
       }.flatten
+    lazy val ownerClass =
+      if (isModule) Try(Class.forName(owner, false, Thread.currentThread().getContextClassLoader)).toOption else None
     layout.fields.map { f =>
       val symbolGetter = getterOf(f.name).map { case (sym, d) =>
         sym.name.replace("_=", "_$eq") -> d
       }
       val moduleGetter =
-        if (symbolGetter.nonEmpty || !host.flags.is(q.Flags.Module)) None
+        if (symbolGetter.nonEmpty) None
         else
-          Try(Class.forName(owner, false, Thread.currentThread().getContextClassLoader)).toOption.flatMap { cls =>
+          ownerClass.flatMap { cls =>
             cls.getMethods
               .find { m =>
                 m.getName == f.name && m.getParameterCount == 0 &&
@@ -365,7 +358,7 @@ object compiletime {
           }
       val getter = symbolGetter.orElse(moduleGetter)
       val setter = setterOf(f.name + "_=")
-      val desc   = getter.map(_._2).getOrElse(f.descriptor)
+      val desc   = getter.fold(f.descriptor)(_._2)
       f.name -> TwinEmitter.HostField(
         owner = owner,
         name = f.name,
@@ -422,13 +415,15 @@ object compiletime {
       val capture = compilation.layouts
         .find(_.name == p.Conventions.TermCaptureStruct)
         .getOrElse(throw RuntimeException("arena scratch has no capture layout"))
+      val members = capture.members.map(member => member.name -> member).toMap
+      val layouts = compilation.layouts.map(layout => layout.name -> layout).toMap
       scratchEntries(compilation).map { (name, tpe) =>
-        val offset = capture.members
-          .find(_.name == name)
+        val offset = members
+          .get(name)
           .map(_.offsetInBytes.toInt)
           .getOrElse(throw RuntimeException(s"arena scratch member $name is absent from the capture layout"))
-        val stride = compilation.layouts
-          .find(_.name == tpe)
+        val stride = layouts
+          .get(tpe)
           .map(_.sizeInBytes)
           .getOrElse(throw RuntimeException(s"arena scratch element $tpe has no layout"))
         (name, offset, stride)
@@ -450,6 +445,7 @@ object compiletime {
       val offset = fields
         .get(name.symbol)
         .fold(q.report.errorAndAbort(s"Capture ${name.repr} is absent from the capture layout"))(_.offset)
+      @SuppressWarnings(Array("bonsai:as-instance-of"))
       val expr = ((name.tpe, structDef): @scala.unchecked) match {
         case (p.Type.Ptr(_, _), None) =>
           q.report.errorAndAbort(s"Top level arrays at parameter boundary is illegal: name=${name.repr}")
@@ -479,7 +475,7 @@ object compiletime {
     stmts
   }
 
-  @SuppressWarnings(Array("bonsai:invariant-in-loop"))
+  @SuppressWarnings(Array("bonsai:invariant-in-loop", "scalafix:DisableSyntax.var", "scalafix:DisableSyntax.null"))
   private def generate(using
       q: Quoted
   )(
@@ -550,13 +546,14 @@ object compiletime {
 
     } yield {
 
+      val compilationOf = compilations.toMap
       compilations.foreach { (config, c) =>
-        debug(s"Config=${config}")
+        debug(s"Config=$config")
         debug(s"Program=${c.program.length}")
         debug(s"Messages=\n  ${c.messages}")
         debug(s"Features=\n  ${c.features.toList}")
         debug(s"Elapsed=\n${c.events.sortBy(_.epochMillis).mkString("\n")}")
-        debug(s"Captures=\n${capturesWithStructDefs}")
+        debug(s"Captures=\n$capturesWithStructDefs")
       }
 
       given Quotes = q.underlying
@@ -608,17 +605,12 @@ object compiletime {
       val captureStructDef = p.StructDef(
         captureStructSym,
         Nil,
-        capturesWithStructDefs.map { case (named, _, _) =>
-          named.tpe match {
-            case s: p.Type.Struct => named.copy(tpe = p.Type.Ptr(s, p.Type.Space.Global))
-            case _                => named
-          }
-        },
+        capturesWithStructDefs.map((named, _, _) => TermCaptureRoot.rooted(named)),
         Nil
       )
       val legacyCaptureLayout = {
         val fields = captureTpeSizes.scan(0)(_ + _).zip(capturesWithStructDefs).map { case (offset, (named, _, _)) =>
-          new Layout.Field(
+          Layout.Field(
             named.symbol,
             "",
             Layout.Kind.PRIM,
@@ -628,7 +620,7 @@ object compiletime {
             false
           )
         }
-        new Layout("legacy_capture", "", captureTpeSizes.sum, 8, -1, -1, fields.toArray)
+        Layout("legacy_capture", "", captureTpeSizes.sum, 8, -1, -1, fields.toArray)
       }
 
       val code = '{
@@ -640,6 +632,7 @@ object compiletime {
         var marshal: Marshal            = null
         var residents: Residents.Launch = null
 
+        @SuppressWarnings(Array("bonsai:anonymous-allocation"))
         val outcome: Either[Throwable, Unit] =
           try {
             val found = $ctx.select(modules)
@@ -658,8 +651,8 @@ object compiletime {
               ${
                 q.Match(
                   'found.asTerm,
-                  perConfigLayouts.zipWithIndex.map { case ((config, configLayouts), i) =>
-                    val configDefs = programFor(config.name).defs
+                  perConfigLayouts.zipWithIndex.map { case ((reified, configLayouts), i) =>
+                    val configDefs = programFor(reified.name).defs
                     val lut        = configDefs.map(s => s.name -> s).toMap
                     val layouts0   = configLayouts.map(l => p.Sym(l.name) -> l).toMap
                     val graph      = structGraph(lut, capturesWithStructDefs, tags)
@@ -701,7 +694,7 @@ object compiletime {
                           sd.copy(members = Devirtualise.hostMembers(sd)),
                           l,
                           className = hostNames.get(sd.name).fold("")(_.name),
-                          tag = tags.get(sd.name),
+                          tag = tags.getOrElse(sd.name, -1),
                           nameOf = _.fqcn,
                           descriptors = field => descriptorsByName.getOrElse((sd.name, field), ""),
                           readOnly = field => !hostNames.get(sd.name).exists(_.mutable.contains(field)),
@@ -710,7 +703,7 @@ object compiletime {
                         )
                       }
                     }
-                    val compilation = compilations.find(_._1 == config).map(_._2)
+                    val compilation = compilationOf.get(reified)
                     val scratch     = compilation.toList.flatMap(c => scratchWrites(c))
                     val arenaAbi    = compilation.exists(_.entryArgs.contains(p.Conventions.ArenaRoot))
                     val scratchNamed = compilation.toList.flatMap { c =>
@@ -728,7 +721,7 @@ object compiletime {
                       if (!Dispatch.isRoot(info.sdef, tags)) Nil
                       else
                         Dispatch.candidateReprs(info.repr, tags).map { (name, repr) =>
-                          binaryName(using q)(repr.typeSymbol) -> tags(name)
+                          q.binaryName(repr.typeSymbol) -> tags(name)
                         }
                     }.distinct
                     val candidateTagsExpr = Expr.ofList(candidateTags.map { case (cls, tag) =>
@@ -748,7 +741,6 @@ object compiletime {
                       q.Block(
                         Nil,
                         '{
-                          import scala.jdk.CollectionConverters.*
                           val layoutText = $layoutsExpr
                           val twins = polyregion.jvm.twin.Twins.decodeGenerated(
                             layoutText,
@@ -763,7 +755,7 @@ object compiletime {
                           }
                           residents = Residents.launch($ctx)
                           ${
-                            if arenaAbi then
+                            if (arenaAbi)
                               '{
                                 marshal = Marshal.inPlace($ctx, twins, Platforms.directBufferFromPointer(_, _))
                               }
@@ -788,14 +780,14 @@ object compiletime {
                             )
                           }
                           val scratchBuffers = ${
-                            if scratch.isEmpty then '{ Array.empty[ByteBuffer] }
+                            if (scratch.isEmpty) '{ Array.empty[ByteBuffer] }
                             else {
                               val offsets = Expr(scratch.map(_._2).toArray)
                               val strides = Expr(scratch.map(_._3).toArray)
                               '{ polyregion.scalalang.LaunchRuntime.scratch($dim, fnValues, $offsets, $strides) }
                             }
                           }
-                          val fnBytes = new Array[Byte](${ Expr(imageSize) })
+                          val fnBytes = Array.ofDim[Byte](${ Expr(imageSize) })
                           fnValues.duplicate().get(fnBytes)
                           if (sys.env.contains(Env.PolyregionDebug)) {
                             println("Dispatch tid=" + Thread.currentThread.getId)
@@ -803,7 +795,7 @@ object compiletime {
                             println(s"fnValues.array=0x${fnBytes.map(byte => f"$byte%02x").mkString(" ")}")
                           }
                           ${
-                            if arenaAbi then
+                            if (arenaAbi)
                               '{
                                 require(
                                   fnValues.capacity() == ${ Expr(imageSize) },

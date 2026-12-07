@@ -3,6 +3,11 @@ package polyregion.ast.pass
 import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.PolyAST.Conventions.RuntimeAbi
 
+object Mirror {
+  val PreludeName: String  = p.Conventions.Reflect.MirrorPrelude
+  val PostludeName: String = p.Conventions.Reflect.MirrorPostlude
+}
+
 // appends host prelude/postlude functions that deep-mirror a pointer capture to the device and read mutations
 // back, walking the capture struct field-by-field and emitting SMA mirror ABI calls; every pointer field is
 // null-guarded so only live pointers are mirrored/patched
@@ -19,12 +24,12 @@ import polyregion.ast.PolyAST.Conventions.RuntimeAbi
 //   scalar pointee, O3-reused   ->  ensure_min floors at AST size so a stale-small reflect record can't truncate
 //   array-of-structs pointee    ->  element count = max(pointee_bytes, sizeof elem) / sizeof elem
 //   postlude read-alloc dedup   ->  visit_clear resets the visited set per postlude
-final case class Mirror(id: String = "") extends ProgramPass derives PassArgCodec {
+case class Mirror(id: String = "") extends ProgramPass derives PassArgCodec {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
   private def captureStruct(program: p.Program): Option[(p.Type.Struct, p.StructDef)] =
-    program.entry.flatMap(captureRoot).flatMap((_, s) => program.defs.find(_.name == s.name).map(s -> _))
+    program.entry.flatMap(captureRoot(_)).flatMap((_, s) => program.defs.find(_.name == s.name).map(s -> _))
 
   def apply(program: p.Program, log: Log): p.Program = {
     val capture = p.Named("capture", BytePtr)
@@ -78,22 +83,36 @@ final case class Mirror(id: String = "") extends ProgramPass derives PassArgCode
   }
 }
 
-final case class MirrorTarget(base: p.Term, offset: p.Term)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+case class MirrorTarget(base: p.Term, offset: p.Term)
 
-private final case class EnsureCall(rw: String, ro: String) {
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private case class EnsureCall(rw: String, ro: String) {
   def apply(readOnly: Boolean): String = if (readOnly) ro else rw
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 private val EnsureDeep = EnsureCall(RuntimeAbi.SmaEnsureDeep, RuntimeAbi.SmaEnsureDeepRO)
-private val EnsureMin  = EnsureCall(RuntimeAbi.SmaEnsureMin, RuntimeAbi.SmaEnsureMinRO)
-private val Ensure     = EnsureCall(RuntimeAbi.SmaEnsure, RuntimeAbi.SmaEnsureRO)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private val EnsureMin = EnsureCall(RuntimeAbi.SmaEnsureMin, RuntimeAbi.SmaEnsureMinRO)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private val Ensure = EnsureCall(RuntimeAbi.SmaEnsure, RuntimeAbi.SmaEnsureRO)
 
-final class MirrorWalk(program: p.Program) {
+@SuppressWarnings(Array("bonsai:data-clump", "scalafix:FilenameConventions.top-level-filename"))
+class MirrorWalk(program: p.Program) {
 
   private val defsByName = program.defs.distinctBy(_.name).map(d => d.name -> d).toMap
 
   private def add(a: p.Term, b: p.Term): p.Expr                = p.Expr.IntrOp(p.Intr.Add(a, b, U64))
   private def u64v(name: String, e: p.Expr): (p.Named, p.Stmt) = vlet(name, U64, e)
+  private def scaled(name: String, k: p.Named, size: Long): (p.Named, p.Stmt) =
+    u64v(name, p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(size), U64)))
+  private def hostRef(name: String, root: p.Named, steps: List[p.PathStep], tpe: p.Type): (p.Named, p.Stmt) =
+    vlet(
+      name,
+      p.Type.Ptr(tpe, p.Type.Space.Global),
+      p.Expr.RefTo(p.Term.Select(root, steps, tpe), None, tpe, p.Type.Space.Global, p.Region.Opaque)
+    )
 
   private def fieldTarget(
       target: MirrorTarget,
@@ -154,17 +173,7 @@ final class MirrorWalk(program: p.Program) {
       val base: (List[p.Stmt], p.Term) = hostSteps match {
         case Nil => Nil -> sel(hostRoot)
         case _ =>
-          val (ref, refDecl) = vlet(
-            s"${tagName}_ref",
-            p.Type.Ptr(structTpe, p.Type.Space.Global),
-            p.Expr.RefTo(
-              p.Term.Select(hostRoot, hostSteps, structTpe),
-              None,
-              structTpe,
-              p.Type.Space.Global,
-              p.Region.Opaque
-            )
-          )
+          val (ref, refDecl) = hostRef(s"${tagName}_ref", hostRoot, hostSteps, structTpe)
           List(refDecl) -> sel(ref)
       }
       val (bytes, bytesDecl) = vlet(s"${tagName}_bytes", BytePtr, p.Expr.Cast(base._2, BytePtr))
@@ -275,7 +284,7 @@ final class MirrorWalk(program: p.Program) {
       val patch  = patchTo(target, tag)
       comp match {
         // straight-line code can't unroll a runtime-length chain; mirror the whole graph at runtime
-        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
+        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode(_)) =>
           val nd    = structDefOf(s.name).get
           val reset = vlet(s"#grreset_$tag", p.Type.Unit0, call(RuntimeAbi.SmaPoolReset, Nil, p.Type.Unit0))._2
           val ptrDecls = selfPtrMembers(nd).flatMap { sp =>
@@ -325,8 +334,7 @@ final class MirrorWalk(program: p.Program) {
                   ptrTpe,
                   p.Expr.RefTo(p.Term.Select(fp, Nil, ptrTpe), Some(sel(k)), comp, space, p.Region.Opaque)
                 )
-                val (offK, offKDecl) =
-                  u64v(s"#offk_$tag", p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(elemSize), U64)))
+                val (offK, offKDecl) = scaled(s"#offk_$tag", k, elemSize)
                 val loopBody =
                   ehDecl :: offKDecl ::
                     mirror(
@@ -353,6 +361,16 @@ final class MirrorWalk(program: p.Program) {
       }
     }
 
+  private def hostElement(hostArray: p.Named, comp: p.Type, prefix: String): (p.Named, p.Named, p.Stmt) = {
+    val k = p.Named(s"#k_$prefix", U64)
+    val (element, elementDecl) = vlet(
+      s"#e_$prefix",
+      p.Type.Ptr(comp, p.Type.Space.Global),
+      p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
+    )
+    (k, element, elementDecl)
+  }
+
   private def mirrorArray(
       target: MirrorTarget,
       hostArray: p.Named,
@@ -365,16 +383,10 @@ final class MirrorWalk(program: p.Program) {
       val elemSize = sizeAlignOf(program, comp)._1.toLong
       if (elemSize == 0 || len == 0) Nil
       else {
-        val k = p.Named(s"#k_$prefix", U64)
-        val (element, elementDecl) = vlet(
-          s"#e_$prefix",
-          p.Type.Ptr(comp, p.Type.Space.Global),
-          p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
-        )
-        val (step, stepDecl) =
-          u64v(s"#o_$prefix", p.Expr.IntrOp(p.Intr.Mul(sel(k), p.Term.IntU64Const(elemSize), U64)))
-        val (off, offsetDecl) = u64v(s"#ofa_$prefix", add(target.offset, sel(step)))
-        val offset            = target.copy(offset = sel(off))
+        val (k, element, elementDecl) = hostElement(hostArray, comp, prefix)
+        val (step, stepDecl)          = scaled(s"#o_$prefix", k, elemSize)
+        val (off, offsetDecl)         = u64v(s"#ofa_$prefix", add(target.offset, sel(step)))
+        val offset                    = target.copy(offset = sel(off))
         val sub = comp match {
           case p.Type.Ptr(c, sp) =>
             mirrorPointer(offset, element, List(p.PathStep.Deref), c, sp, prefix, seen, readOnly)
@@ -434,7 +446,7 @@ final class MirrorWalk(program: p.Program) {
     ptrFieldGuard(hostRoot, steps, tag, comp, space) { (fp, fp8) =>
       val depth = ptrDepth(comp)
       val pointee = comp match {
-        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode) =>
+        case s: p.Type.Struct if structDefOf(s.name).exists(isPoolableNode(_)) =>
           List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadGraph, List(sel(fp8)), p.Type.Unit0))._2)
         case _ if depth > 0 =>
           List(
@@ -453,12 +465,8 @@ final class MirrorWalk(program: p.Program) {
         case _ =>
           List(vlet(s"r_$tag", p.Type.Unit0, call(RuntimeAbi.SmaReadAlloc, List(sel(fp8)), p.Type.Unit0))._2)
       }
-      val ptrTpe = p.Type.Ptr(comp, space)
-      val (slot, slotDecl) = vlet(
-        s"sl_$tag",
-        p.Type.Ptr(ptrTpe, p.Type.Space.Global),
-        p.Expr.RefTo(p.Term.Select(hostRoot, steps, ptrTpe), None, ptrTpe, p.Type.Space.Global, p.Region.Opaque)
-      )
+      val ptrTpe             = p.Type.Ptr(comp, space)
+      val (slot, slotDecl)   = hostRef(s"sl_$tag", hostRoot, steps, ptrTpe)
       val (slot8, slot8Decl) = vlet(s"sl8_$tag", BytePtr, p.Expr.Cast(sel(slot), BytePtr))
       pointee ::: List(
         slotDecl,
@@ -476,12 +484,7 @@ final class MirrorWalk(program: p.Program) {
     case p.Type.Arr(comp, len, _) =>
       if (len == 0) Nil
       else {
-        val k = p.Named(s"#k_$prefix", U64)
-        val (element, elementDecl) = vlet(
-          s"#e_$prefix",
-          p.Type.Ptr(comp, p.Type.Space.Global),
-          p.Expr.RefTo(sel(hostArray), Some(sel(k)), comp, p.Type.Space.Global, p.Region.Opaque)
-        )
+        val (k, element, elementDecl) = hostElement(hostArray, comp, prefix)
         val sub = comp match {
           case p.Type.Ptr(c, sp) => readbackPointer(element, List(p.PathStep.Deref), c, sp, prefix, seen)
           case s: p.Type.Struct if !seen(s.name) && hasPointers(s.name, Set.empty) =>
@@ -503,15 +506,11 @@ final class MirrorWalk(program: p.Program) {
 
 }
 
-object Mirror {
-  val PreludeName  = p.Conventions.Reflect.MirrorPrelude
-  val PostludeName = p.Conventions.Reflect.MirrorPostlude
-}
-
 def preludeName(id: String): String  = if (id.isEmpty) Mirror.PreludeName else s"${Mirror.PreludeName}_$id"
 def postludeName(id: String): String = if (id.isEmpty) Mirror.PostludeName else s"${Mirror.PostludeName}_$id"
 
 // runtime::Type tag, kept in sync with the generated C enum via p.Enums.Type.value
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 private def runtimeTag(t: p.Type): Long = (t match {
   case p.Type.Ptr(_, _) => Some(p.Enums.Type.Ptr)
   case p.Type.Bool1     => Some(p.Enums.Type.Bool1)
@@ -523,9 +522,11 @@ private def runtimeTag(t: p.Type): Long = (t match {
   case p.Type.Float64   => Some(p.Enums.Type.Float64)
   case _                => None
 }).fold(0L)(_.value.toLong)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def scalarTagOf(t: p.Type): Long = t match { case p.Type.Ptr(_, _) => 0L; case _ => runtimeTag(t) }
 
-def sizeAlignOf(program: p.Program, t: p.Type): (Int, Int) = t match {
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private def sizeAlignOf(program: p.Program, t: p.Type): (Int, Int) = t match {
   case p.Type.Struct(n, _) =>
     program.defs.find(_.name == n) match {
       case None => (0, 1)
@@ -547,6 +548,7 @@ def sizeAlignOf(program: p.Program, t: p.Type): (Int, Int) = t match {
   case other                 => val s = scalarBytesOr8(other); (s, s)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def hostFn(name: String, rtn: p.Type, body: List[p.Stmt]): p.Function =
   p.Function(
     p.FunctionDecl(
@@ -565,9 +567,11 @@ def hostFn(name: String, rtn: p.Type, body: List[p.Stmt]): p.Function =
     convention = p.CallConvention.RegularCall
   )
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def selfPtrMembers(sdef: p.StructDef): List[p.Named] = sdef.members.filter { m =>
   m.tpe match { case p.Type.Ptr(p.Type.Struct(n, _), _) => n == sdef.name; case _ => false }
 }
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def isPoolableNode(sdef: p.StructDef): Boolean =
   selfPtrMembers(sdef).nonEmpty && sdef.members.forall { m =>
     m.tpe match {
@@ -576,6 +580,7 @@ def isPoolableNode(sdef: p.StructDef): Boolean =
     }
   }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def typeHasPointers(program: p.Program, t: p.Type, seen: Set[p.Sym]): Boolean = t match {
   case p.Type.Ptr(_, _)       => true
   case p.Type.Arr(comp, _, _) => typeHasPointers(program, comp, seen)
@@ -583,6 +588,7 @@ def typeHasPointers(program: p.Program, t: p.Type, seen: Set[p.Sym]): Boolean = 
   case _                      => false
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def structHasPointers(program: p.Program, sym: p.Sym, seen: Set[p.Sym]): Boolean =
   !seen(sym) && program.defs
     .find(_.name == sym)

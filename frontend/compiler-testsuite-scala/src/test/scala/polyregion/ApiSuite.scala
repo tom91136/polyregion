@@ -1,9 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
-import scala.compiletime.*
-
 class ApiSuite extends BaseSuite {
 
 //   test("reduction") {

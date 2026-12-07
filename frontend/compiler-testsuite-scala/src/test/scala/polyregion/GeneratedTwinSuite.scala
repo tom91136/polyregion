@@ -24,9 +24,9 @@ class GeneratedTwinSuite extends munit.FunSuite {
 
   private inline def launch(inline f: Any): Unit = {
     import polyregion.scalalang.blocking.Host
-    var outcome: Either[Throwable, Unit] = null
-    compiletime.offload0(Host.context, outcome = _)(f)
-    outcome.fold(throw _, identity)
+    var outcome = Option.empty[Either[Throwable, Unit]]
+    compiletime.offload0(Host.context, result => outcome = Some(result))(f)
+    outcome.get.fold(throw _, identity)
   }
 
   test("an inner class with an outer instance writes and reads back through a generated twin") {
@@ -64,7 +64,7 @@ class GeneratedTwinSuite extends munit.FunSuite {
 
   test("a local class stages through the strict reflective fallback") {
     class Local(val v: Int)
-    val local = new Local(7)
+    val local = Local(7)
     val out   = Buffer.ofDim[Int](1)
     launch {
       out(0) = local.v
@@ -74,7 +74,7 @@ class GeneratedTwinSuite extends munit.FunSuite {
   }
 
   test("a non-public host class stays on the reflective twin") {
-    val cell = new PrivateCell(21)
+    val cell = PrivateCell(21)
     val out  = Buffer.ofDim[Int](1)
     launch {
       out(0) = cell.v
@@ -84,7 +84,7 @@ class GeneratedTwinSuite extends munit.FunSuite {
   }
 
   test("a field with no public accessor refuses generation and uses the reflective twin") {
-    val hidden = new Hidden(12)
+    val hidden = Hidden(12)
     val out    = Buffer.ofDim[Int](1)
     launch {
       out(0) = hidden.value

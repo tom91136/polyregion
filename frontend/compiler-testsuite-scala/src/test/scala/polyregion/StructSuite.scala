@@ -5,8 +5,8 @@ import polyregion.scalalang.compiletime.*
 
 import polyregion.StructSuiteElements.*
 
-import scala.collection.mutable.ArrayBuffer
-import scala.collection.mutable.ListBuffer
+import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.compiletime.*
 import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
@@ -110,7 +110,7 @@ class StructSuite extends BaseSuite {
     // `Buffer` holds primitives only. Use a
     // `scala.collection.mutable.ListBuffer` - it is reshaped into a MutableSeq as a
     // MutableSeq and marshals as a sized struct capture.
-    val xs = scala.collection.mutable.ListBuffer.tabulate[Float3](10)(x =>
+    val xs = mutable.ListBuffer.tabulate[Float3](10)(x =>
       Float3(
         x * math.Pi.toFloat * 1, //
         x * math.Pi.toFloat * 2, //
@@ -210,12 +210,15 @@ class StructSuite extends BaseSuite {
   //   println(a.field)
   // }
 
-  private def elements(): ListBuffer[RC] = ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+  private def elements(): mutable.ListBuffer[RC] = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
 
-  private def snapshot(bag: ListBuffer[RC], originals: List[RC]): (List[Int], List[Int], List[Int]) =
-    (bag.map(_.x).toList, bag.toList.map(e => originals.indexWhere(_ eq e)), originals.map(_.x))
+  private def snapshot(bag: mutable.ListBuffer[RC], originals: List[RC]): (List[Int], List[Int], List[Int]) = {
+    val positions = java.util.IdentityHashMap[RC, Int]()
+    originals.zipWithIndex.foreach((e, i) => positions.putIfAbsent(e, i))
+    (bag.map(_.x).toList, bag.toList.map(e => positions.getOrDefault(e, -1)), originals.map(_.x))
+  }
 
-  private inline def testElements(inline name: String)(inline body: ListBuffer[RC] => Int) =
+  private inline def testElements(inline name: String)(inline body: mutable.ListBuffer[RC] => Int) =
     if (Toggles.StructSuite) {
       test(name) {
         val actualBag         = elements()
@@ -245,7 +248,7 @@ class StructSuite extends BaseSuite {
   testElements("object-element-helper-returns-value")(bag => bumpGet(bag(0)))
 
   {
-    def boxes(): ListBuffer[RB] = ListBuffer.tabulate[RB](2)(i => RB(RC(i)))
+    def boxes(): mutable.ListBuffer[RB] = mutable.ListBuffer.tabulate[RB](2)(i => RB(RC(i)))
     if (Toggles.StructSuite) test("nested-object-element-passed-to-def") {
       val actual = boxes()
       offload0(using AssertTarget.Offload) {
@@ -262,7 +265,7 @@ class StructSuite extends BaseSuite {
   }
 
   {
-    val xs = scala.collection.mutable.ListBuffer.tabulate[Int](2)(_ => 0)
+    val xs = mutable.ListBuffer.tabulate[Int](2)(_ => 0)
     testExpr("primitive-element-swap") {
       xs(0) = 1
       xs(1) = 2
@@ -305,9 +308,9 @@ class StructSuite extends BaseSuite {
   }
 
   if (Toggles.StructSuite) test("one-object-captured-in-two-slots") {
-    def shared(): ListBuffer[RC] = {
+    def shared(): mutable.ListBuffer[RC] = {
       val c = RC(1)
-      ListBuffer(c, c, RC(5))
+      mutable.ListBuffer(c, c, RC(5))
     }
     val actual = shared()
     val first  = actual(0)
@@ -322,8 +325,8 @@ class StructSuite extends BaseSuite {
   }
 
   if (Toggles.StructSuite) test("immutable-elements-stay-packed") {
-    def values(): ListBuffer[RV] = ListBuffer.tabulate[RV](2)(i => RV(i + 1))
-    val actual                   = values()
+    def values(): mutable.ListBuffer[RV] = mutable.ListBuffer.tabulate[RV](2)(i => RV(i + 1))
+    val actual                           = values()
     val actualSum = offload1(using AssertTarget.Offload) {
       val a = actual(0)
       actual(0) = actual(1)
@@ -334,7 +337,7 @@ class StructSuite extends BaseSuite {
   }
 
   {
-    val bag = ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
     testExpr("element-read-then-fresh-value") {
       val t = bag(0).x
       val f = fresh(3)
@@ -343,7 +346,7 @@ class StructSuite extends BaseSuite {
   }
 
   {
-    val bag = ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
     testExpr("non-mutating-object-element-receiver") {
       bag(0).scaled(3) + bag(1).scaled(5)
     }
@@ -373,7 +376,7 @@ class StructSuite extends BaseSuite {
   }
 
   testElements("object-element-constructor-argument") { bag =>
-    val h = new Holder(bag(0))
+    val h = Holder(bag(0))
     h.c.x += 1
     h.c.x
   }
@@ -391,7 +394,7 @@ class StructSuite extends BaseSuite {
   testElements("curried-element-read")(bag => curryReadCaller(bag(0), RC(9)))
 
   {
-    val bs = ListBuffer.tabulate[Bump](2)(_ => BumpSq())
+    val bs = mutable.ListBuffer.tabulate[Bump](2)(_ => BumpSq())
     testElements("override-element-write") { bag =>
       bs(0).bump(bag(0))
       0
@@ -399,7 +402,7 @@ class StructSuite extends BaseSuite {
   }
 
   {
-    val rs = ListBuffer.tabulate[Read](2)(_ => ReadSq())
+    val rs = mutable.ListBuffer.tabulate[Read](2)(_ => ReadSq())
     testElements("override-element-read")(bag => rs(0).read(bag(0)))
   }
 
@@ -426,7 +429,7 @@ class StructSuite extends BaseSuite {
   }
 
   {
-    val bag = ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
     testExpr("storing-a-fresh-object-into-a-slot-copies-its-value") {
       bag(0) = RC(5)
       bag(0).x
@@ -457,6 +460,7 @@ class StructSuite extends BaseSuite {
 
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object StructSuiteElements {
   case class RC(var x: Int) {
     def bumpSelf(): Unit    = x += 1
@@ -475,8 +479,10 @@ object StructSuiteElements {
   def fresh(n: Int): RC    = RC(n)
   def h(c: RC): Int        = c.x
 
+  @tailrec
   def swapWrite(a: RC, b: RC, n: Int): Unit =
     if (n == 0) b.x = 2 else swapWrite(b, a, n - 1)
+  @tailrec
   def swapRead(a: RC, b: RC, n: Int): Int =
     if (n == 0) b.x else swapRead(b, a, n - 1)
   def curryWrite(p: RC)(q: RC): Unit         = q.x = 1

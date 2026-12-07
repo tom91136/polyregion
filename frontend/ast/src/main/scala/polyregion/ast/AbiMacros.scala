@@ -12,8 +12,8 @@ object AbiMacros {
   private def simpleObjectName[T: Type](using Quotes): String =
     quotes.reflect.TypeRepr.of[T].typeSymbol.name.stripSuffix("$")
 
-  private[ast] def pascalToSnake(s: String): String =
-    s.iterator.zipWithIndex.map { case (c, i) =>
+  def pascalToSnake(s: String): String =
+    s.view.zipWithIndex.map { case (c, i) =>
       if (c.isUpper && i > 0) "_" + c.toLower
       else if (c.isUpper) c.toLower.toString
       else c.toString

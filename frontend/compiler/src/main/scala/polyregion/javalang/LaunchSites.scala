@@ -2,7 +2,7 @@ package polyregion.javalang
 
 import cats.syntax.all.*
 import com.sun.source.tree.{ExpressionTree, MethodInvocationTree, MethodTree, ParenthesizedTree, Tree, TypeCastTree}
-import com.sun.tools.javac.code.{Flags, Symbol as JSymbol, Type as JType}
+import com.sun.tools.javac.code.{Flags, Symbol as JSymbol, Symtab, Type as JType}
 import com.sun.tools.javac.processing.JavacProcessingEnvironment
 import com.sun.tools.javac.util.{List as JList, Names, Position}
 import com.sun.tools.javac.tree.{JCTree, TreeInfo, TreeMaker, TreeScanner}
@@ -33,6 +33,7 @@ object LaunchSites {
     "java.lang.Boolean"   -> TypeKind.BOOLEAN
   )
 
+  @SuppressWarnings(Array("bonsai:identical-cases"))
   private enum Kind {
     case Context
     case Scalar(prim: Prim)
@@ -117,7 +118,7 @@ object LaunchSites {
   def callables(site: SugarSite): List[JSymbol.MethodSymbol] = callablesIn(site.call)
 
   private def elementPrim(tpe: TypeMirror): Option[Prim] =
-    JavaTyper.reflectedElement(tpe).flatMap(PrimOfType.get)
+    JavaTyper.reflectedElement(tpe).flatMap(PrimOfType.get(_))
 
   private def classify(tpe: TypeMirror): Result[Kind] = {
     val unsupported = CompilerException(s"launch argument of type `$tpe` is not supported")
@@ -228,11 +229,7 @@ object LaunchSites {
         PluginEntry.defaultLog
       )
       (monoToPoly, optimisedProgram) = optimised
-      unique                         = withUniqueNames(optimisedProgram.entry.toList ::: optimisedProgram.functions)
-      program = optimisedProgram.copy(
-        entry = unique.headOption.filter(_ => optimisedProgram.entry.isDefined),
-        functions = unique.drop(optimisedProgram.entry.toList.size)
-      )
+      program                        = LaunchCore.uniquelyNamed(optimisedProgram)
       resultCode <- rawEntry.rtn match {
         case p.Type.Unit0 => 'V'.success
         case other =>
@@ -375,9 +372,9 @@ object LaunchSites {
           val make         = TreeMaker.instance(context).at(Position.NOPOS)
           val names        = Names.instance(context)
           val (site, impl) = lambdaOf(callable).get
-          if (!impl.isStatic) throw new IllegalArgumentException("a launch callable cannot use `this`")
+          if (!impl.isStatic) throw IllegalArgumentException("a launch callable cannot use `this`")
           val captured = site.getArguments.size
-          val longTpe  = javac.getTypeUtils.getPrimitiveType(TypeKind.LONG).asInstanceOf[JType]
+          val longTpe  = Symtab.instance(context).longType
           val paramTypes = impl.`type`.getParameterTypes.asScala.toList.take(captured) ++
             List.fill(rank)(longTpe) ++ List(longTpe)
           val resultType = impl.getReturnType
@@ -433,12 +430,13 @@ object LaunchSites {
       parameters.headOption.exists(param => classify(param.asType).toOption.contains(Kind.Context))
     val offset  = site.rank + Option.when(contextFirst)(1).getOrElse(0)
     val actuals = site.call.getArguments.asScala.toList
-    val rest    = actuals.drop(offset)
+    val rest    = actuals.drop(offset).toVector
     val kinds   = parameters.drop(offset).map(_.asType).traverse(classify(_))
     for {
-      identity                        <- Identity.parse(site.identity)
-      (rtn, rtnCode)                  <- resultOf(site.stub.getReturnType)
-      ks                              <- kinds
+      identity       <- Identity.parse(site.identity)
+      (rtn, rtnCode) <- resultOf(site.stub.getReturnType)
+      ks             <- kinds
+      kindAt = ks.toVector
       (wrapper, wrapperSym, captured) <- wrapperOf(sources, rest(site.map), site.rank)
       parts <- ks.zipWithIndex.traverse {
         case (Kind.Scalar(prim), _)     => prim.code.toString.success
@@ -447,17 +445,16 @@ object LaunchSites {
         case (Kind.Callable, i) if i == site.map =>
           s"@${wrapperSym.owner.flatName.toString.replace('.', '/')}.${wrapperSym.name}".success
         case (Kind.Callable, i) =>
-          lambdaOf(rest(i))
-            .map(_._2)
-            .map(impl => s"@${impl.owner.flatName.toString.replace('.', '/')}.${impl.name}".success)
-            .getOrElse("a launch callable must be a lambda expression".fail)
+          lambdaOf(rest(i)).fold("a launch callable must be a lambda expression".fail[String]) { (_, impl) =>
+            s"@${impl.owner.flatName.toString.replace('.', '/')}.${impl.name}".success
+          }
         case (Kind.Context, _) => "".success
       }
       name      = LaunchSite.nameOf(site.identity, ("J" :: parts).asJava)
       entryName = entryNameOf(name)
       lowered <- rest.indices.toList
         .filter { i =>
-          ks(i) == Kind.Callable
+          kindAt(i) == Kind.Callable
         }
         .traverse { i =>
           val expanded = i + 1

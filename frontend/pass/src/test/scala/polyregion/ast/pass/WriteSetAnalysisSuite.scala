@@ -307,10 +307,10 @@ class WriteSetAnalysisSuite extends munit.FunSuite {
     val s    = sym("UpdateValue")
     val sdef = p.StructDef(s, Nil, List(named("out", pi), named("heap", pi)), Nil)
     val cap2 = arg("capture", p.Type.Ptr(p.Type.Struct(s, Nil), g))
-    def at(name: String, i: Int): p.Term.Select =
-      p.Term.Select(cap2.named, List(p.PathStep.Field(name), p.PathStep.Index(i)), i32)
+    def at(name: String): p.Term.Select =
+      p.Term.Select(cap2.named, List(p.PathStep.Field(name), p.PathStep.Index(0)), i32)
     val in = program(
-      entry(args = List(cap2), body = List(p.Stmt.Update(at("out", 0), int(0), at("heap", 0)))),
+      entry(args = List(cap2), body = List(p.Stmt.Update(at("out"), int(0), at("heap")))),
       Nil,
       List(sdef)
     )

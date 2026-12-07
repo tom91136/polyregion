@@ -1,18 +1,19 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.Traversal.*
 
+@SuppressWarnings(Array("bonsai:near-duplicate-code"))
 class RecursionLowerSuite extends munit.FunSuite {
   import PassTest.*
 
   private val i32  = p.Type.IntS32
   private val bool = p.Type.Bool1
 
-  private def vlet(n: String, e: p.Expr, t: p.Type = i32, mut: Boolean = false) =
-    p.Stmt.Var(named(n, t), Some(e), mut)
+  private def vlet(n: String, e: p.Expr, t: p.Type = i32) =
+    p.Stmt.Var(named(n, t), Some(e))
   private def ret(t: p.Term)            = p.Stmt.Return(p.Expr.Alias(t))
   private def lt(a: p.Term, b: p.Term)  = p.Expr.IntrOp(p.Intr.LogicLt(a, b))
   private def lte(a: p.Term, b: p.Term) = p.Expr.IntrOp(p.Intr.LogicLte(a, b))
@@ -492,7 +493,10 @@ class RecursionLowerSuite extends munit.FunSuite {
     }
     assert(stackLengths.contains(maxDepth + 1), "the private stack must reserve one undispatched overflow frame")
 
-    val loopIndex = lowered.body.indexWhere(_.isInstanceOf[p.Stmt.While])
+    val loopIndex = lowered.body.indexWhere {
+      case p.Stmt.While(_, _) => true
+      case _                  => false
+    }
     assert(
       lowered.body
         .drop(loopIndex + 1)

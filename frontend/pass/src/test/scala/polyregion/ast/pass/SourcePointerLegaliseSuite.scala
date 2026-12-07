@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
@@ -201,8 +201,9 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
         case p.Type.Ptr(structure: p.Type.Struct, _) => structure
       }
       .toSet
-    val used   = structOfVar(source) ++ structOfVar(local) ++ structOfVar(address)
-    val clones = out.defs.filter(definition => used.exists(_.name == definition.name) && definition.name != outerSym)
+    val used      = structOfVar(source) ++ structOfVar(local) ++ structOfVar(address)
+    val usedNames = used.map(_.name)
+    val clones    = out.defs.filter(definition => usedNames(definition.name) && definition.name != outerSym)
     assertEquals(clones.map(_.name).toSet.size, 1, clues(used, out.defs))
   }
 
@@ -389,9 +390,8 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
     val input     = named("input", globalPtr)
     val iter      = named("iter", iterTpe)
     val advanced  = named("advanced", globalPtr)
-    val stored = p.Term
-      .Select(iter, List(p.PathStep.Field(baseField), p.PathStep.Field("ptr")), globalPtr)
-      .asInstanceOf[p.Term.Select]
+    val stored: p.Term.Select =
+      p.Term.Select(iter, List(p.PathStep.Field(baseField), p.PathStep.Field("ptr")), globalPtr)
     val kernel = entry(
       args = List(p.Arg(input)),
       body = List(
@@ -615,7 +615,7 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
           )
         ),
         p.Stmt.Mut(
-          p.Term.Select(self, List(p.PathStep.Field("storage")), globalPtr).asInstanceOf[p.Term.Select],
+          p.Term.Select(self, List(p.PathStep.Field("storage")), globalPtr),
           p.Expr.Alias(selectT(element))
         ),
         p.Stmt.Var(loaded, Some(p.Expr.Alias(p.Term.Select(local, List(p.PathStep.Field("storage")), globalPtr)))),
@@ -648,7 +648,7 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
   test("an address through a stored pointer field takes the stored pointer's space") {
     val innerSym  = sym("Inner")
     val inner     = p.Type.Struct(innerSym, Nil)
-    val innerDef  = p.StructDef(innerSym, Nil, List(named("value", p.Type.IntS32)), Nil)
+    val innerDef  = p.StructDef(innerSym, Nil, List(named("value")), Nil)
     val innerPtr  = p.Type.Ptr(inner, p.Type.Space.Global)
     val holderSym = sym("Holder")
     val holder    = p.Type.Struct(holderSym, Nil)
@@ -696,14 +696,14 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
               )
             ),
             p.Stmt.Mut(
-              p.Term.Select(other, List(p.PathStep.Field("data")), globalPtr).asInstanceOf[p.Term.Select],
+              p.Term.Select(other, List(p.PathStep.Field("data")), globalPtr),
               p.Expr.Alias(selectT(through))
             ),
             p.Stmt.Mut(
-              p.Term.Select(local, List(p.PathStep.Field("storage")), innerPtr).asInstanceOf[p.Term.Select],
+              p.Term.Select(local, List(p.PathStep.Field("storage")), innerPtr),
               p.Expr.Alias(selectT(element))
             ),
-            p.Stmt.Mut(selectT(looping).asInstanceOf[p.Term.Select], p.Expr.Alias(p.Term.Bool1Const(false)))
+            p.Stmt.Mut(selectT(looping), p.Expr.Alias(p.Term.Bool1Const(false)))
           )
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))

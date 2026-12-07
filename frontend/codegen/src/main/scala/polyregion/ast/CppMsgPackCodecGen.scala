@@ -5,36 +5,45 @@ import polyregion.ast.CppStructGen.*
 
 import scala.annotation.tailrec
 
-private[polyregion] case class CppMsgPackCodecGen(
-    namespace: List[String],
-    forwardDecls: List[String],
-    impls: List[String]
-)
-
-private[polyregion] object CppMsgPackCodecGen {
+private object CppMsgPackCodecGen {
 
   enum Schema {
-    case Program, Package, PackageWire, CompileWire
+    case Program, Package, Interface, PackageWire, CompileWire
+
+    def hash: String = this match {
+      case Program             => "ProgramHash"
+      case Package | Interface => "PackageHash"
+      case PackageWire         => "PackageWireHash"
+      case CompileWire         => "CompileWireHash"
+    }
+
+    def label: String = this match {
+      case Program     => "Program"
+      case Package     => "Package"
+      case Interface   => "Interface"
+      case PackageWire => "package-service wire"
+      case CompileWire => "native compile wire"
+    }
   }
 
   enum Envelope {
     case Raw
-    case Versioned(schema: Schema, payloadLabel: String, hashLabel: String)
+    case Versioned(schema: Schema, payloadLabel: String)
+  }
+
+  object Root {
+    inline def raw[T: {ToCppType, MsgPack.Codec}](stem: String): Root =
+      Root(stem, summon[ToCppType[T]](), Envelope.Raw)
+
+    inline def versioned[T: {ToCppType, MsgPack.Codec}](
+        stem: String,
+        schema: Schema,
+        payloadLabel: String
+    ): Root =
+      Root(stem, summon[ToCppType[T]](), Envelope.Versioned(schema, payloadLabel))
   }
 
   case class Root(stem: String, tpe: CppType, envelope: Envelope)
-  object Root {
-    inline def raw[T: ToCppType: MsgPack.Codec](stem: String): Root =
-      Root(stem, summon[ToCppType[T]](), Envelope.Raw)
-
-    inline def versioned[T: ToCppType: MsgPack.Codec](
-        stem: String,
-        schema: Schema,
-        payloadLabel: String,
-        hashLabel: String
-    ): Root =
-      Root(stem, summon[ToCppType[T]](), Envelope.Versioned(schema, payloadLabel, hashLabel))
-  }
 
   case class Reachable(standalone: Set[String], fields: Set[String])
 
@@ -42,7 +51,7 @@ private[polyregion] object CppMsgPackCodecGen {
     def flatten(s: StructNode): List[StructNode] = s :: s.variants.flatMap(flatten(_))
     def refs(t: CppType): List[String] =
       if (t.kind == CppType.Kind.StdLib) t.ctors.flatMap(refs(_)) else t.ref() :: Nil
-    val nodes = structs.flatMap(flatten(_)).map(n => n.tpe.ref() -> n).toMap
+    val nodes = structs.flatMap(s => flatten(s).map(n => n.tpe.ref() -> n)).toMap
     @tailrec def go(pending: List[String], acc: Reachable): Reachable = pending match {
       case Nil                                         => acc
       case key :: rest if acc.standalone.contains(key) => go(rest, acc)
@@ -161,18 +170,16 @@ private[polyregion] object CppMsgPackCodecGen {
     val impls =
       if (s.tpe.kind == CppType.Kind.Base && !standalone) Nil
       else if (s.tpe.kind == CppType.Kind.Base) {
-        val fromCases = s.variants.zipWithIndex.map { case (c, i) =>
-          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, n_ - 1);"
-        }
+        def returnCase(c: StructNode, i: Int, count: String) =
+          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, $count);"
+        val fromCases = s.variants.zipWithIndex.map { case (c, i) => returnCase(c, i, "n_ - 1") }
         val (nullaryVariants, payloadVariants) = s.variants.zipWithIndex.partition { case (c, _) => c.members.isEmpty }
         val payloadCases =
           if (payloadVariants.isEmpty) Nil
           else
             payloadVariants.map { case (_, i) => s"case $i:" } :::
               "  throw std::runtime_error(\"Expected array payload for non-nullary sum ordinal\");" :: Nil
-        val fromNullaryCases = payloadCases ::: nullaryVariants.map { case (c, i) =>
-          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, 0);"
-        }
+        val fromNullaryCases = payloadCases ::: nullaryVariants.map { case (c, i) => returnCase(c, i, "0") }
         val toCases = s.variants.zipWithIndex
           .map { case (c, i) =>
             val body =
@@ -234,7 +241,7 @@ private[polyregion] object CppMsgPackCodecGen {
           (if (standalone) standaloneImpls else Nil)
       }
 
-    s.variants.flatMap(emit(reachable)) :+ CppMsgPackCodecGen(s.tpe.namespace, forwardDecls, impls)
+    s.variants.flatMap(emit(reachable)(_)) :+ CppMsgPackCodecGen(s.tpe.namespace, forwardDecls, impls)
   }
 
   def rootDecls(root: Root): List[String] = {
@@ -244,24 +251,18 @@ private[polyregion] object CppMsgPackCodecGen {
       s"[[nodiscard]] POLYREGION_EXPORT $tpe ${root.stem}_from_msgpack(const std::vector<uint8_t>&);" :: Nil
   }
 
-  private def schemaHash(schema: Schema): String = schema match {
-    case Schema.Program     => "ProgramHash"
-    case Schema.Package     => "PackageHash"
-    case Schema.PackageWire => "PackageWireHash"
-    case Schema.CompileWire => "CompileWireHash"
-  }
-
   def rootImpl(root: Root): List[String] = {
     val tpe = root.tpe.ref()
     val envelopeWrite = root.envelope match {
       case Envelope.Raw => Nil
-      case Envelope.Versioned(schema, _, _) =>
-        "w_.writeArrayHeader(2);" :: s"w_.writeString(std::string(${schemaHash(schema)}));" :: Nil
+      case Envelope.Versioned(schema, _) =>
+        "w_.writeArrayHeader(2);" :: s"w_.writeString(std::string(${schema.hash}));" :: Nil
     }
     val envelopeRead = root.envelope match {
       case Envelope.Raw => Nil
-      case Envelope.Versioned(schema, payloadLabel, hashLabel) =>
-        val hash = schemaHash(schema)
+      case Envelope.Versioned(schema, payloadLabel) =>
+        val hash      = schema.hash
+        val hashLabel = schema.label
         "const auto n_ = r_.readArrayHeader();" ::
           s"if(n_ != 2) throw std::runtime_error(\"Expected versioned $payloadLabel array of size 2\");" ::
           "const auto hash_ = r_.readString();" ::
@@ -285,3 +286,9 @@ private[polyregion] object CppMsgPackCodecGen {
       "}" :: Nil
   }
 }
+
+private case class CppMsgPackCodecGen(
+    namespace: List[String],
+    forwardDecls: List[String],
+    impls: List[String]
+)

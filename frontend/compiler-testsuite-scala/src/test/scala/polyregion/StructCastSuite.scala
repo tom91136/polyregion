@@ -1,10 +1,5 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
-import scala.compiletime.*
-
 class StructCastSuite extends BaseSuite {
 
   private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.StructCastSuite) {
@@ -16,8 +11,8 @@ class StructCastSuite extends BaseSuite {
 
   class Box(var v: Base)
 
-  val box     = new Box(new Base(1))
-  val derived = new Derived(3, 5)
+  val box: Box         = Box(Base(1))
+  val derived: Derived = Derived(3, 5)
 
   testExpr("narrowing struct assignment") {
     val bx = box

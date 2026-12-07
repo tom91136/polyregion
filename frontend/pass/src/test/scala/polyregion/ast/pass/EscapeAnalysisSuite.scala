@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Interpreter, PolyAST as p, *, given}
+import polyregion.ast.{Interpreter, PolyAST as p, *}
 import polyregion.ast.Interpreter.V
 import polyregion.ast.Traversal.*
 import PassTest.*
@@ -28,7 +28,7 @@ class EscapeAnalysisSuite extends munit.FunSuite {
   private def lt(a: p.Term, b: p.Term)                       = p.Expr.IntrOp(p.Intr.LogicLt(a, b))
   private def v(n: p.Named, e: p.Expr, mut: Boolean = false) = p.Stmt.Var(n, Some(e), mut)
   private def mut(n: p.Named, e: p.Expr)                     = p.Stmt.Mut(selectT(n), e)
-  private def field(n: p.Named, f: String, t: p.Type = i32)  = fieldOf(n)(f, t)
+  private def field(n: p.Named, f: String)                   = fieldOf(n)(f, i32)
   private def set(n: p.Named, f: String, e: p.Expr)          = p.Stmt.Mut(field(n, f), e)
   private def ret(e: p.Expr)                                 = p.Stmt.Return(e)
   private def allocOf(comp: p.Type, size: Int)               = p.Expr.Alloc(comp, int(size), g, p.Region.Opaque)
@@ -61,7 +61,7 @@ class EscapeAnalysisSuite extends munit.FunSuite {
     intercept[IllegalStateException](run(body, args, termCaptures, rtn, functions, refuse = true)).getMessage
 
   private def structLocals(f: p.Function): List[p.Named] = f.collectWhere[p.Stmt] {
-    case p.Stmt.Var(n, _, _) if n.tpe.isInstanceOf[p.Type.Struct] => n
+    case p.Stmt.Var(n, _, _) if n.tpe.isStruct => n
   }
 
   private def allocs(f: p.Function): List[p.Expr.Alloc] = f.collectWhere[p.Expr] { case a: p.Expr.Alloc => a }
@@ -265,7 +265,7 @@ class EscapeAnalysisSuite extends munit.FunSuite {
       v(named("s", i32), p.Expr.Index(selectT(a), int(1), i32)),
       ret(add(selectT(r), selectT("s")))
     )
-    val in  = program(withResult(entry(body = body), i32), Nil, Nil)
+    val in  = program(withResult(entry(body = body), i32))
     val out = EscapeAnalysis()(in, NoopLog)
     assertEquals(allocs(out.entry.required), Nil)
     assertEquals(eval(out), 42L)
@@ -429,7 +429,7 @@ class EscapeAnalysisSuite extends munit.FunSuite {
     val a   = named("a", ptrI32)
     val pos = p.SourcePosition("Kernel.scala", 30, None)
     val msg =
-      refused(List(p.Stmt.Annotated(v(a, allocOf(i32, 4)), Some(pos), None), ret(alias(selectT(a)))), rtn = ptrI32)
+      refused(List(p.Stmt.Annotated(v(a, allocOf(i32, 4)), Some(pos)), ret(alias(selectT(a)))), rtn = ptrI32)
     assert(msg.contains("Kernel.scala:30"), msg)
   }
 
@@ -586,6 +586,12 @@ class EscapeAnalysisSuite extends munit.FunSuite {
 
   test("registry builds the pass with its refuse argument") {
     val built = PassRegistry.build(p.Pass.Spec("EscapeAnalysis", List(p.Pass.Arg("refuse", "true"))))
-    assertEquals(built.map(_.asInstanceOf[EscapeAnalysis].refuse), Right(true))
+    assertEquals(
+      built.map {
+        case analysis: EscapeAnalysis => analysis.refuse
+        case other                    => fail(s"expected EscapeAnalysis, got $other")
+      },
+      Right(true)
+    )
   }
 }

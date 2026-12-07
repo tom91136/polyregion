@@ -2,11 +2,11 @@ package polyregion.ast
 
 import polyregion.ast.PolyAST as p
 
-private[ast] object CppRegionCodeGen {
+private object CppRegionCodeGen {
   import InterfaceCodeGenSupport.*
   import CppInterfaceCodeGen.{identifier as cppIdentifier, pascalCase, tpe}
 
-  private def isCallable(arg: p.Arg): Boolean = arg.named.tpe.isInstanceOf[p.Type.Exec]
+  private def isCallable(arg: p.Arg): Boolean = arg.named.tpe.isExec
 
   private def parameter(arg: p.Arg): String =
     if (isCallable(arg)) s"${pascalCase(arg.named.symbol)} ${arg.named.symbol}"
@@ -45,7 +45,7 @@ private[ast] object CppRegionCodeGen {
 
   private def nd(decl: p.FunctionDecl, rank: Int, withContext: Boolean): String = {
     val dims     = extents(rank)
-    val indices  = linearisedIndices(rank, LinearIndex).mkString(", ")
+    val indices  = linearisedIndices(rank).mkString(", ")
     val rest     = decl.args.tail
     val contextP = if (withContext) List(s"const Context &$ContextParameter") else Nil
     val extentP  = dims.map(dim => s"std::int64_t $dim")
@@ -69,6 +69,8 @@ private[ast] object CppRegionCodeGen {
        |  ${decl.name.last}(${context}1, [=](std::int64_t) { return ${callable.named.symbol}(); });
        |}""".stripMargin
   }
+
+  private val StandardIncludes = List("<cstdint>", "<cstdio>", "<stdexcept>", "<string>", "<utility>", "<vector>")
 
   private val extentHelper =
     """namespace detail {
@@ -136,13 +138,14 @@ private[ast] object CppRegionCodeGen {
     val contexts = List(false, true)
     val body = (
       contexts.flatMap(withContext => decls.map(forward(interfaceDef, _, withContext)))
-        ++ decls.filter(isIndexed).flatMap(decl => Ranks.flatMap(rank => contexts.map(nd(decl, rank, _))))
-        ++ decls.filter(isTask).flatMap(decl => contexts.map(task(decl, _)))
+        ++ decls.view
+          .filter(isIndexed(_))
+          .flatMap(decl => Ranks.flatMap(rank => contexts.map(nd(decl, rank, _))))
+          .toList
+        ++ decls.view.filter(isTask(_)).flatMap(decl => contexts.map(task(decl, _))).toList
     ).mkString("\n\n")
     val includes =
-      (List("<cstdint>", "<cstdio>", "<stdexcept>", "<string>", "<utility>", "<vector>") ++ config.includes.map(i =>
-        s"\"$i\""
-      ))
+      (StandardIncludes ++ config.includes.map(i => s"\"$i\""))
         .map(i => s"#include $i")
     s"""#pragma once
        |

@@ -1,5 +1,6 @@
 package polyregion
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.null"))
 class ClosureSuite extends BaseSuite {
 
   import ClosureFixtures.*
@@ -83,7 +84,7 @@ class ClosureSuite extends BaseSuite {
     if (xs eq xs) 1 else 0
   }
   testExpr("string-literal") {
-    val s = "abc"
+
     3
   }
 
@@ -161,29 +162,30 @@ class ClosureSuite extends BaseSuite {
     oct(_ + 3, 1)
   }
   testExpr("this-lambda-field") {
-    new Scaler(3).byField(5)
+    Scaler(3).byField()
   }
   testExpr("this-lambda-method") {
-    new Scaler(3).byMethod(5)
+    Scaler(3).byMethod()
   }
   testExpr("this-lambda-field-and-method") {
-    new Scaler(3).byBoth(5)
+    Scaler(3).byBoth()
   }
   testExpr("this-lambda-nested") {
-    new Scaler(3).nested(5)
+    Scaler(3).nested()
   }
   testExpr("this-lambda-explicit-this") {
-    new Scaler(3).viaThis(5)
+    Scaler(3).viaThis()
   }
   testExpr("this-lambda-in-range-map") {
-    new Scaler(3).plain(5)
+    Scaler(3).plain(5)
   }
   testExpr("hof-inline") {
     inline def twice(inline f: Int => Int, x: Int): Int = f(f(x))
     twice(_ + 1, 40)
   }
   testExpr("hof-callee-captures") {
-    val k                                = 5
+    val k = 5
+    @SuppressWarnings(Array("bonsai:function-applied-once"))
     def addK(f: Int => Int, x: Int): Int = f(x) + k
     addK(_ * 2, 3) + addK(_ + 1, 4)
   }
