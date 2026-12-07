@@ -210,6 +210,58 @@ class FunctionCallSuite extends BaseSuite {
     }
   })
 
+  test("kernel-def-keeps-object-argument-across-capture-write")(assertOffloadValue(offload1 {
+    var o = CallHolder(CallBox(1))
+    def f(i: CallBox): Int = {
+      o.inner = CallBox(9)
+      i.x
+    }
+    f(o.inner)
+  }))
+
+  test("kernel-def-keeps-array-argument-across-capture-write")(assertOffloadValue {
+    val a = CallItems(Array(1))
+    val b = CallItems(Array(9))
+    offload1 {
+      val h = CallItems(a.xs)
+      def f(xs: Array[Int]): Int = {
+        h.xs = b.xs
+        xs(0)
+      }
+      f(h.xs)
+    }
+  })
+
+  test("kernel-def-keeps-object-argument-across-nested-write")(assertOffloadValue(offload1 {
+    var o = CallHolder(CallBox(1))
+    def f(i: CallBox): Int = {
+      def replace(): Unit = o.inner = CallBox(9)
+      replace()
+      i.x
+    }
+    f(o.inner)
+  }))
+
+  test("kernel-def-object-argument-sees-field-write")(assertOffloadValue(offload1 {
+    val o = CallHolder(CallBox(1))
+    def f(i: CallBox): Int = {
+      o.inner.x = 7
+      i.x
+    }
+    f(o.inner)
+  }))
+
+  test("kernel-def-object-argument-write-reaches-caller")(assertOffloadValue(offload1 {
+    var m = 4
+    val o = CallHolder(CallBox(1))
+    def f(i: CallBox): Unit = {
+      m += 1
+      i.x = m
+    }
+    f(o.inner)
+    o.inner.x
+  }))
+
   test("operand-order-block-write")(assertOffloadValue {
     var m = 4
     offload1(m + { m += 1; m })

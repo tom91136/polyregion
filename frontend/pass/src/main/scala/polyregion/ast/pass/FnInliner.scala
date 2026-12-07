@@ -137,15 +137,18 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
     }
     val termCaptureNames   = renamed.termCaptures.map(_.named).toSet
     val (captures, others) = parameters.partition((name, _) => termCaptureNames(name))
-    val sharedCaptures     = captures.collect { case (name, p.Term.Select(_, _, _)) => name }.toSet
-    val capturedRoots      = captures.collect { case (_, p.Term.Select(root, _, _)) => root }.toSet
-    val reassigned = renamed.collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root }.toSet
-    val reassignedRoots = captures.collect {
-      case (name, p.Term.Select(root, Nil, _)) if reassigned(name) => root
-    }.toSet
+    val captureTargets     = captures.collect { case (name, target: p.Term.Select) => name -> target }.toMap
+    val sharedCaptures     = captureTargets.keySet
+    val capturedRoots      = captureTargets.values.map(_.root).toSet
+    val replaced = renamed.collectWhere[p.Stmt] {
+      case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if captureTargets.contains(root) =>
+        val target = captureTargets(root)
+        target.root -> (target.steps ::: steps)
+    }
     val snapshots = others.collect {
-      case (name, value @ p.Term.Select(root, _, _))
-          if reassignedRoots(root) || (value.tpe.isNumeric && capturedRoots(root)) =>
+      case (name, value @ p.Term.Select(root, steps, _))
+          if replaced.exists((to, path) => to == root && steps.startsWith(path)) ||
+            (value.tpe.isNumeric && capturedRoots(root)) =>
         name
     }.toSet
     val mutableParameters    = mutatedRoots(renamed) -- sharedReceivers -- sharedCaptures ++ snapshots
