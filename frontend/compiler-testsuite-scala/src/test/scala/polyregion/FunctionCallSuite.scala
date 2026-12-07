@@ -1,6 +1,7 @@
 package polyregion
 
 // import scala.compiletime.*
+import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
 
 class FunctionCallSuite extends BaseSuite {
@@ -51,10 +52,9 @@ class FunctionCallSuite extends BaseSuite {
   {
     // Local-scope defs, part of this test class.
     // This mainly tests references w.r.t class initialisers (called local dummy).
-    @SuppressWarnings(Array("scalafix:PatternShadow.local-shadow"))
-    val x                         = 42d
+    val seed                      = 42d
     def doubled(x: Double)        = x * 2.0
-    def doubledProduct(y: Double) = x * y * 2.0
+    def doubledProduct(y: Double) = seed * y * 2.0
     def firstOf(a: Int, b: Int)   = a
 
     inline def doubledInline(x: Double)                      = x * 2.0
@@ -62,29 +62,63 @@ class FunctionCallSuite extends BaseSuite {
     inline def timesInlineMixed(inline x: Double, y: Double) = x * y
 
     testExpr("class-init-inline-all-const")(doubledInlineAll(1f))
-    testExpr("class-init-inline-all")(doubledInlineAll(x))
-    testExpr("class-init-inline-all-nest")(doubledInlineAll(doubledInlineAll(doubledInlineAll(x))))
+    testExpr("class-init-inline-all")(doubledInlineAll(seed))
+    testExpr("class-init-inline-all-nest")(doubledInlineAll(doubledInlineAll(doubledInlineAll(seed))))
     testExpr("class-init-inline-all-nest")(doubledInlineAll(doubledInlineAll(doubledInlineAll(1f))))
 
     testExpr("class-init-inline-const")(doubledInline(1f))
-    testExpr("class-init-inline")(doubledInline(x))
-    testExpr("class-init-inline-nest")(doubledInline(doubledInline(doubledInline(x))))
+    testExpr("class-init-inline")(doubledInline(seed))
+    testExpr("class-init-inline-nest")(doubledInline(doubledInline(doubledInline(seed))))
     testExpr("class-init-inline-nest")(doubledInline(doubledInline(doubledInline(1f))))
 
-    testExpr("class-init-inlinemix")(timesInlineMixed(x, 2f))
-    testExpr("class-init-inlinemix-nest")(timesInlineMixed(timesInlineMixed(timesInlineMixed(x, 2f), 3f), 4f))
+    testExpr("class-init-inlinemix")(timesInlineMixed(seed, 2f))
+    testExpr("class-init-inlinemix-nest")(timesInlineMixed(timesInlineMixed(timesInlineMixed(seed, 2f), 3f), 4f))
 
     testExpr("class-init-const-1")(doubled(1.0))
     testExpr("class-init-const-2")(doubledProduct(1.0))
-    testExpr("class-init")(doubled(x))
+    testExpr("class-init")(doubled(seed))
 
-    testExpr("class-init-const-mix")(doubled(1f) * doubled(x))
-    testExpr("class-init-nest")(doubled(doubled(doubled(x))))
+    testExpr("class-init-const-mix")(doubled(1f) * doubled(seed))
+    testExpr("class-init-nest")(doubled(doubled(doubled(seed))))
 
     testExpr("class-init-named-first")(firstOf(a = 1, b = 2))
     testExpr("class-init-named-first-partial")(firstOf(a = 1, 2))
     testExpr("class-init-named-second")(firstOf(b = 1, a = 2))
     testExpr("class-init-named-second-partial")(firstOf(1, b = 2))
+  }
+
+  {
+    @SuppressWarnings(Array("scalafix:PatternShadow.local-shadow"))
+    val x                 = 3d
+    def scaled(y: Double) = x * y
+    testExpr("class-init-capture-shadowing-member")(scaled(2.0))
+  }
+
+  {
+    val offset             = 5d
+    def shifted(y: Double) = offset + y
+    def twice(y: Double)   = shifted(shifted(y))
+    testExpr("class-init-capture-unique-name")(shifted(1.0))
+    testExpr("class-init-capture-through-def")(twice(1.0))
+  }
+
+  private def methodLocalCapture(step: Int): Unit = {
+    val base            = 40
+    def advance(y: Int) = base + step + y
+    assertOffloadValue(offload1(advance(1) * 1000 + step))
+  }
+  test("method-local-capture")(methodLocalCapture(2))
+
+  test("a local def assigning an enclosing var is refused") {
+    val errors = typeCheckErrors("""
+      var total = 0
+      def bump(): Unit = total += 1
+      offload0(using AssertTarget.Offload)(bump())
+    """)
+    assert(
+      errors.exists(_.message.contains("`bump` assigns `total` from an enclosing scope")),
+      errors.map(_.message).mkString("\n")
+    )
   }
 
   // class-scope defs, part of this test class

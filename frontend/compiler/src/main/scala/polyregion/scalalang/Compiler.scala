@@ -164,7 +164,8 @@ object Compiler {
       renameMap: Map[q.Symbol, p.Sym] = Map.empty,
       callers: List[p.Function] = Nil,
       config: LaunchConfig = LaunchConfig.Default,
-      target: String
+      target: String,
+      enclosing: Map[q.Symbol, p.Expr]
   )(
       fnLut: Map[p.Signature, (p.Function, Set[p.StructDef])],
       structDefs: Map[p.Sym, p.StructDef]
@@ -255,15 +256,36 @@ object Compiler {
                             case None =>
                               // see if function is already there
 
+                              val visible = RefOutliner
+                                .enclosingRefs(actualDefDef :: Nil)
+                                .map(_.symbol)
+                                .distinct
+                                .flatMap(s => enclosing.get(s).map(s -> _))
+                              val scope = visible.toMap
+                              val assigned = q.collectTree[String](actualDefDef) {
+                                case q.Assign(lhs, _) =>
+                                  val sym = lhs.symbol
+                                  Option.when(scope.contains(sym))(sym.name).toList
+                                case _ => Nil
+                              }
+
                               for {
+                                _ <-
+                                  if (assigned.isEmpty) ().success
+                                  else
+                                    s"`${actualSym.name}` assigns `${assigned.distinct.mkString("`, `")}` from an enclosing scope, a kernel captures it by value and the write would be lost".fail
                                 log <- log
                                   .subLog(s"Compile (no replacement): ${target.repr} (${actualSym.fullName})")
                                   .success
-                                (fn0Raw, deps) <- compileFn(log, actualDefDef, Map.empty)
-                                fn0 = renameMap.get(actualSym) match {
-                                  case Some(unique) => fn0Raw.copy(decl = fn0Raw.decl.copy(name = unique))
-                                  case None         => fn0Raw
-                                }
+                                (fn0Raw, deps) <- compileFn(log, actualDefDef, scope)
+                                fn0 = fn0Raw.copy(decl =
+                                  fn0Raw.decl.copy(
+                                    name = renameMap.getOrElse(actualSym, fn0Raw.name),
+                                    termCaptures = visible.collect { case (_, p.Expr.Alias(p.Term.Select(n, Nil, _))) =>
+                                      p.Arg(n)
+                                    }
+                                  )
+                                )
                                 (fn1, wit0, clsDeps, moduleDeps) <- compileAndReplaceStructDependencies(log, fn0, deps)(
                                   structDefs
                                 )
@@ -387,7 +409,7 @@ object Compiler {
             sink = log,
             term = rhs,
             root = symbol,
-            scope = scope, // We pass an empty scope table as we are compiling an independent fn.
+            scope = scope,
             tpeArgs = Nil,
             intrinsify = intrinsify,
             names = paramCtx.names
@@ -766,20 +788,24 @@ object Compiler {
     _        = log.info(s"Expr name: `$exprName`")
 
     // And then outline the term.
-    (captures, wit) <- RefOutliner.outline(log, term)
-    (capturedNames, captureScope) = captures.foldMap[(List[(p.Named, q.Ref)], List[(q.Symbol, p.Expr)])] {
-      case (_, ref, value -> tpe) =>
-        (value, tpe) match {
-          case (Some(x), _) => (Nil, (ref.symbol -> x) :: Nil)
-          case (None, t) =>
-            val name = ref match {
-              case s @ q.Select(_, _) => s"_capture_${s.show}_${s.pos.startLine}_"
-              case i @ q.Ident(_)     => s"_capture_${i.name}_${i.pos.startLine}_"
-            }
-            val named = p.Named(name, t)
-            ((named -> ref) :: Nil, (ref.symbol -> p.Expr.Alias(p.Term.Select(named, Nil, t))) :: Nil)
-        }
+    (captures, wit) <- RefOutliner.outline(log, term, RefOutliner.enclosingRefs(RefOutliner.localCallees(term)))
+    (capturedNameSeq, captureScopeSeq) = captures.foldLeft(
+      (Vector.empty[(p.Named, q.Ref)], Vector.empty[(q.Symbol, p.Expr)])
+    ) { case ((names, scope), (_, ref, value -> tpe)) =>
+      value match {
+        case Some(x) => (names, scope :+ (ref.symbol -> x))
+        case None =>
+          val base = ref match {
+            case s @ q.Select(_, _) => s"_capture_${s.show}_${s.pos.startLine}_"
+            case i @ q.Ident(_)     => s"_capture_${i.name}_${i.pos.startLine}_"
+          }
+          val taken = names.count((n, _) => n.symbol.startsWith(base))
+          val named = p.Named(if (taken == 0) base else s"$base$taken", tpe)
+          (names :+ (named -> ref), scope :+ (ref.symbol -> p.Expr.Alias(p.Term.Select(named, Nil, tpe))))
+      }
     }
+    capturedNames = capturedNameSeq.toList
+    captureScope  = captureScopeSeq.toList
 
     // Then compile the term.
     (exprStmts, exprTpe, exprDeps, exprThisCls) <- compileTerm(
@@ -1007,7 +1033,8 @@ object Compiler {
         syntheticOverrideNames,
         rootFn :: Nil,
         config,
-        target
+        target,
+        captureScope.toMap
       )(mirrors.functions, mirrors.structDefs)
 
     _ = log.info("A ", rootDependentFns.map(x => x.toString).toList*)

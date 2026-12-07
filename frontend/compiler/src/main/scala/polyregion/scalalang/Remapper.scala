@@ -786,32 +786,18 @@ object Remapper {
                           s"Unexpected tree $illegal with type $badTpe when resolving local dummy".fail
                       }
 
-                    val symOwner = sym.maybeOwner
-                    if (symOwner.isLocalDummy) {
-                      // We're seeing a def/val defined in the class scope: `class X{ { def a()  } }`.
-                      // Method (or any kind of Def) `a` in this case is owned by a local dummy where the parent is `X`.
-                      // We happen to be referring to `a`  locally (i.e. via ident, and not select) so we're in the same scope as `a`.
-                      // As local dummies don't exist, we need to synthesize the receiver for this invoke to be the owning class of the local dummy, which is `X`.
-                      val classSym = symOwner.maybeOwner // Up two levels to skip over the local dummy.
-                      if (!classSym.isNoSymbol) synthesiseSelectOnMethodWithReceiver(classSym)
-                      else s"The owner of $sym does not contain an implementation ".fail
+                    if (sym.isValDef) { // For ValDef, we can ignore the receiver
+
+                      val (name_, c_) = c.mkName(sym)
+
+                      invokeOrSelect(c_)(sym, None)(selectExpr(Nil, p.Named(name_, local.tpe)).success)
+                    } else if (sym.isDefDef) {
+                      Retyper
+                        .owningClassSymbol(sym)
+                        .failIfEmpty(s"$sym does not contain an implementation")
+                        .flatMap(synthesiseSelectOnMethodWithReceiver(_))
                     } else {
-                      // In any other case, we're probably referencing a local ValDef/DefDef that appeared before this.
-
-                      if (sym.isValDef) { // For ValDef, we can ignore the receiver
-
-                        val (name_, c_) = c.mkName(sym)
-
-                        invokeOrSelect(c_)(sym, None)(selectExpr(Nil, p.Named(name_, local.tpe)).success)
-                      } else if (sym.isDefDef) { // For DefDef, we need to synthesise one like the local dummy case
-                        Retyper
-                          .owningClassSymbol(sym)
-                          .failIfEmpty(s"$sym does not contain an implementation")
-                          .flatMap(synthesiseSelectOnMethodWithReceiver(_))
-                      } else {
-                        throw RuntimeException(s"Unexpected $sym, not a valdef or defdef!")
-                      }
-
+                      throw RuntimeException(s"Unexpected $sym, not a valdef or defdef!")
                     }
                   }
               case select @ q.Select(q.Super(term, _), name) =>

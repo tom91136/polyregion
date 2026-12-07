@@ -24,9 +24,42 @@ object RefOutliner {
     case _ => false
   }
 
+  private def freeLocals(using q: Quoted)(tree: q.Tree): List[q.Ident] = {
+    val declared = q
+      .collectTree[q.Symbol](tree) {
+        case d: q.Definition => d.symbol :: Nil
+        case b: q.Bind       => b.symbol :: Nil
+        case _               => Nil
+      }
+      .toSet
+    q.collectTree[q.Ident](tree) {
+      case i @ q.Ident(_) =>
+        val sym = i.symbol
+        Option.when(!declared(sym) && !sym.maybeOwner.isClassDef && !sym.flags.is(q.Flags.Module))(i).toList
+      case _ => Nil
+    }
+  }
+
+  private def defsOf(using q: Quoted)(refs: List[q.Ident]): List[q.DefDef] =
+    refs.map(_.symbol).filter(_.isDefDef).map(_.tree).collect { case d: q.DefDef => d }
+
+  def localCallees(using q: Quoted)(tree: q.Tree): List[q.DefDef] = defsOf(freeLocals(tree))
+
+  def enclosingRefs(using q: Quoted)(defs: List[q.DefDef]): List[q.Ident] = {
+    @tailrec def visit(pending: List[q.DefDef], seen: Set[q.Symbol], acc: Vector[q.Ident]): List[q.Ident] =
+      pending match {
+        case Nil                                  => acc.toList
+        case d :: rest if seen.contains(d.symbol) => visit(rest, seen, acc)
+        case d :: rest =>
+          val free = freeLocals(d)
+          visit(defsOf(free) ::: rest, seen + d.symbol, acc ++ free.filter(_.symbol.isValDef))
+      }
+    visit(defs, Set.empty, Vector.empty)
+  }
+
   def outline(using
       q: Quoted
-  )(sink: Log, term: q.Term) //
+  )(sink: Log, term: q.Term, reached: List[q.Ref] = Nil) //
       : Result[(List[(q.Ident, q.Ref, q.Retyped)], q.ClsWitnesses)] = for {
 
     log <- sink.subLog("Outline").success
@@ -47,7 +80,7 @@ object RefOutliner {
 
     // Drop anything that isn't a val ref and resolve root ident.
     normalisedForeignValRefs = (for {
-      s <- foreignRefs // .distinctBy(_.symbol)
+      s <- foreignRefs ::: reached // .distinctBy(_.symbol)
       sym   = s.symbol
       flags = sym.flags
       if !flags.is(q.Flags.Module) && (
