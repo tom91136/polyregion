@@ -4,43 +4,9 @@ import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *}
 
 import scala.annotation.tailrec
-import scala.collection.mutable
 import scala.util.Try
 
 object Retyper {
-
-//   def lowerClassType[A: scala.quoted.Type](using q: Quoted): Result[p.StructDef] = lowerClassType(q.TypeRepr.of[A])
-
-//   def lowerClassType(using q: Quoted)(repr: q.TypeRepr): Result[p.StructDef] = lowerClassType0(repr.typeSymbol)
-
-//   def lowerClassType0(using q: Quoted)(tpeSym: q.Symbol): Result[p.StructDef] =
-//     // if ((tpeSym.flags.is(q.Flags.Module) || tpeSym.flags.is(q.Flags.Abstract)) && tpeSym.fieldMembers.nonEmpty) {
-//     //   throw RuntimeException(
-//     //     s"Unsupported combination of flags: ${tpeSym.flags.show} for ${tpeSym}, fields=${tpeSym.fieldMembers}"
-//     //   )
-//     // }
-
-// //    if (tpeSym.typeMembers.exists(_.isTypeParam)) {
-// //      throw RuntimeException(
-// //        s"Encountered generic class ${tpeSym.fullName}, typeCtorArg=${tpeSym.typeMembers.map(t => s"$t(param=${t.isAbstractType} ${t.isType})")}"
-// //      )
-// //    }
-
-//     // XXX there appears to be a bug where an assertion error is thrown if we call the start/end (but not the pos itself)
-//     // of certain type of trees returned from fieldMembers
-//     tpeSym.fieldMembers
-//       .filterNot(_.flags.is(q.Flags.Module))
-//       .filter(_.maybeOwner == tpeSym) // TODO local members for now, need to workout inherited members
-//       .sortBy(_.pos.map(p => (p.startLine, p.startColumn))) // make sure the order follows source code decl. order
-//       .traverse(field =>
-//         (field.tree match {
-//           case d: q.ValDef =>
-//             // TODO we need to work out nested structs
-//             typer0(d.tpt.tpe).flatMap((_, t) => p.Named(field.name, t).success)
-//           case _ => ???
-//         })
-//       )
-//       .map(p.StructDef(p.Sym(tpeSym.fullName), Nil, _))
 
   def isModuleClass(using q: Quoted)(s: q.Symbol): Boolean = !s.isPackageDef && s.flags.is(q.Flags.Module)
 
@@ -249,7 +215,7 @@ object Retyper {
           //   so passing an already widened TypeRepr will end up with an NoDenotation error with the
           //   `repr.termSymbol` call
           (_ -> rtnTpe, wit0) <- typer0(rtn)
-          (argTpes, wit1)     <- typer0N(argTpes) //  args.traverse(typer0(_))
+          (argTpes, wit1)     <- typer0N(argTpes)
           (receiverCtorTpes, wit2) <- repr match {
             case tr @ q.TermRef(_: q.NoPrefix, _) => // this is local function so no prefix
               for {
@@ -267,7 +233,7 @@ object Retyper {
 
           receiverCtorTpeVars = receiverCtorTpes.collect { case variable: p.Type.Var => variable }
 
-          // receiverTpes = clsTypeCtorNames(repr.termSymbol.maybeOwner) // XXX use the not yet widened `repr`, not `m`!
+          // XXX use the not yet widened `repr`, not `m`!
         } yield (None -> p.Type.Exec(receiverCtorTpeVars, argTpes.map(_._2), rtnTpe), wit0 |+| wit1 |+| wit2)
       case andOr: q.AndOrType =>
         for {
@@ -276,7 +242,6 @@ object Retyper {
           term = leftTerm.orElse(rightTerm)
           r <-
             if (leftTpe == rightTpe) (term -> leftTpe, leftWit |+| rightWit).success
-//            else if(leftTpe == p.Type.Unit0 || rightTpe == p.Type.Unit0) (term, p.Type.Unit0).success
             else {
               val sym = andOr match {
                 case _: q.OrType  => p.Sym("#Union")
@@ -284,7 +249,6 @@ object Retyper {
               }
               (term -> p.Type.Struct(sym, leftTpe :: rightTpe :: Nil), leftWit |+| rightWit).success
             }
-          //            else s"Left type `$leftTpe` and right type `$rightTpe` did not unify for ${andOr.widenByName.widen.simplified.show}".fail
         } yield r
       case q.AnnotatedType(underlying, _) => typer0(underlying)
       case q.AppliedType(ctor, args) if lambdaBody(ctor).isDefined =>
@@ -308,15 +272,11 @@ object Retyper {
           (name, tpeVars, symbol, kind) <- resolveClsFromTpeRepr(tpeCtor) // type ctors must be a class
           (tpeCtorArgs, wit)            <- typer0N(args)
 
-          argAppliedSeqLikeTpe = q.TypeRepr.typeConstructorOf(classOf[mutable.Seq[?]]).appliedTo(args)
-
           retyped <- (name, kind, tpeCtorArgs) match {
             case (Symbols.ArrayMirror, q.ClassKind.Class, (_, comp: p.Type) :: Nil) =>
               (None -> p.Type.Ptr(comp, p.Type.Space.Global), wit).success
             case (Symbols.Array, q.ClassKind.Class, (_, comp: p.Type) :: Nil) =>
               (None -> p.Type.Ptr(comp, p.Type.Space.Global), wit).success
-//            case (_, q.ClassKind.Class, (_, comp: p.Type) :: Nil) if tpe <:< argAppliedSeqLikeTpe =>
-//              (None -> p.Type.Array(comp), wit).success
             case (_, _, ys) if tpe.isFunctionType => // FunctionN
               // TODO make sure this works
               ys.map(_._2) match {

@@ -131,8 +131,6 @@ template <typename P> static auto assertCompile(const P &p) {
     REQUIRE_THAT(e.data, !ContainsSubstring(" undef"));
     REQUIRE_THAT(e.data, !ContainsSubstring("unreachable"));
   }
-  //  FAIL("debug");
-  //  INFO(c);
   return c;
 }
 
@@ -486,15 +484,6 @@ TEST_CASE("index sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Arr(tpe, 10))()}, tpe)({
@@ -509,15 +498,6 @@ TEST_CASE("mut sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Arr(tpe, 10))()}, Arr(tpe, 10))({
@@ -532,15 +512,6 @@ TEST_CASE("mut ptr to sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Ptr(Arr(tpe, 10)))()}, tpe)({
@@ -652,7 +623,6 @@ TEST_CASE("index struct array member", "[compiler]") {
 
                          Var(Named("b", Type::IntS32()), {Expr::Alias(Select({Named("a", myStruct)}, defX))}, false),
 
-                         //                  Mut(Select({Named("s",  Ptr(myStruct ))}, defX),  (Term::IntS32Const(42 ),
                          Return(Expr::Alias(Term::IntS32Const(69))),
                      },
                      {FunctionVisibility::Exported()});
@@ -753,16 +723,8 @@ TEST_CASE("mut struct", "[compiler]") {
 
   Function fn = mkFn("foo", {Arg(Named("out", myStruct), {})}, Unit,
                      {
-                         //                  Var(Named("s", myStruct), {}, false),
-                         //                  Var(Named("t", myStruct), {}, false),
-
-                         //                  Mut(Select({}, Named("t", myStruct)),  (Select({}, Named("out", myStruct ),
-
                          MutT(Select({Named("out", myStruct)}, defX), Term::IntS32Const(42)),
                          MutT(Select({Named("out", myStruct)}, defY), Term::IntS32Const(43)),
-                         //                  Mut(Select({}, Named("s", myStruct)),  (Select({}, Named("t", myStruct ),
-
-                         //                  Return( (Term::Unit0Const())),
                          Return(Expr::Alias(Term::Unit0Const())),
                      },
                      {FunctionVisibility::Exported()});
@@ -821,8 +783,6 @@ TEST_CASE("alloc struct", "[compiler]") {
                          MutT(Select({Named("s", myStruct)}, defY), Term::IntS32Const(43)),
                          Var(Named("t", myStruct2), {}, false),
 
-                         //                  Mut(Select({}, Named("out", myStruct)),  (Select({}, Named("s", myStruct))),
-                         //                  true), Return( (Term::Unit0Const())),
                          Return(IntrOp(Add(Select({Named("s", myStruct)}, defX), Select({Named("s", myStruct)}, defY), SInt))),
                      },
                      {FunctionVisibility::Exported()});
@@ -927,9 +887,7 @@ TEST_CASE("cast aggregate value to pointer aliases its storage", "[compiler]") {
 TEST_CASE("cast fp to int expr", "[compiler]") {
   compiler::initialise();
 
-  //  auto from = DoubleConst(0x1.fffffffffffffP+1023);
   const auto from = Term::Float32Const(0x1.fffffeP+127f);
-  //    auto from = Term::IntS32Const( (1<<31)-1);
   const auto to = SInt;
 
   Function fn = mkFn("foo", {}, to,

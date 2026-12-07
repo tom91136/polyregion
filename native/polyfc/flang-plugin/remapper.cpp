@@ -580,8 +580,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
     witness(x.getResult(), Expr::Cast(newVar(handleValueAsScalar(x.getIn())), handleType(x.getType())).widen());
   };
 
-  // push(Term::Unit0Const().widen());
-
   const auto handled = llvm_shared::visitDyn0(
       op, //
       [&](mlir::arith::ConstantOp c) {

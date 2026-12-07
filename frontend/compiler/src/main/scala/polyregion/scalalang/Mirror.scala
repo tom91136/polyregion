@@ -164,44 +164,7 @@ object Mirror {
           rewrittenMirror =
             fn.copy(
               decl = fn.decl.copy(name = sourceSignature.name)
-//              receiver = sourceSignature.receiver.map(p.Named("this", _)),
-//              tpeVars = fn.tpeVars
-//                        ++ fn.receiver.map(_.tpe).fold(Nil){
-//                case p.Type.Struct(_, vars, _) => vars
-//                case _ => Nil
-//              }
-
             ).modifyAll[p.Type](_.mapNode(replaceTypes(mirrorToSourceTable)(_)))
-
-//          _ = pprint.pprintln(rewrittenMirror)
-
-//          rewrittenMirror2 = rewrittenMirror.copy(
-//              body = rewrittenMirror.body.flatMap(_.mapTerm({
-//
-//                case s @ p.Expr.Select(Nil, p.Named("this", tpe))    if fn.receiver.exists(_.tpe == tpe) =>
-//
-//                  sourceSignature.receiver match {
-//                    case Some(x) => p.Expr.Select(Nil, p.Named("this", x))
-//                    case None    => ??? // replacement doesn't have a receiver!?
-//                  }
-//
-//                case s @ p.Expr.Select(p.Named("this", tpe) :: xs, y)  => // if fn.receiver.exists(_.tpe == tpe) =>
-//
-////                  if fn.receiver.exists(_.tpe == tpe)
-//
-//
-//                  // println(fn.receiver)
-//                  // println(tpe)
-//                  // if(sourceSignature.name.toString.contains("length"))
-//                  //   ???
-//
-//                  sourceSignature.receiver match {
-//                    case Some(x) => p.Expr.Select(p.Named("this", x) :: xs, y)
-//                    case None    => ??? // replacement doesn't have a receiver!?
-//                  }
-//                case x =>                   x
-//              }))
-//            )
 
         } yield rewrittenMirror -> fnDeps
 
@@ -297,15 +260,8 @@ object Mirror {
       // thus making this process recursive, which is quite error prone in a macro context.
       // The workaround is to mark dependent functions as inline in the mirror.
       (functions, deps) = mirroredMethods.combineAll
-      // _ <-
-      //   if (deps.functions.nonEmpty)
-      //     (s"${sourceSym.fullName} -> ${mirrorSym.fullName} contains call to dependent functions: ${deps.functions.map(_._1.symbol)}, " +
-      //       s"this is not allowed and dependent methods should be marked inline to avoid this").fail
-      //   else ().success
-      // deps.classes
-      // deps.modules
-      _ = debug("Dependent Classes = " + deps.classes.keys.toList)
-      _ = debug("Dependent Modules = " + deps.modules.keys.map(_.fullName).toList)
+      _                 = debug("Dependent Classes = " + deps.classes.keys.toList)
+      _                 = debug("Dependent Modules = " + deps.modules.keys.map(_.fullName).toList)
 
       // FIXME we're creating a dummy function so that the replacement works,
       //  shouldn't have to do this really.
