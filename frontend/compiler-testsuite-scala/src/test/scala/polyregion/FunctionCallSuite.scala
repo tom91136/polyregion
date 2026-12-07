@@ -314,6 +314,67 @@ class FunctionCallSuite extends BaseSuite {
     m + bump(1)
   }))
 
+  test("operand-order-write-through-local-alias")(assertOffloadValue(offload1 {
+    val o                      = CallBox(1)
+    def f(a: Int, b: Int): Int = a * 100 + b
+    f(o.x, { val h = o; h.x = 5; 0 })
+  }))
+
+  test("operand-order-read-through-local-alias")(assertOffloadValue(offload1 {
+    val o                      = CallBox(1)
+    def f(a: Int, b: Int): Int = a * 100 + b
+    f({ val h = o; h.x }, { o.x = 5; 0 })
+  }))
+
+  test("object-alias-write-after-read")(assertOffloadValue(offload1 {
+    val o = CallBox(1)
+    val h = o
+    val a = o.x
+    h.x = 5
+    a
+  }))
+
+  test("object-alias-read-before-write")(assertOffloadValue(offload1 {
+    val o = CallBox(1)
+    val h = o
+    val a = h.x
+    o.x = 5
+    a
+  }))
+
+  test("object-alias-inner-write-after-read")(assertOffloadValue(offload1 {
+    val o = CallHolder(CallBox(1))
+    val i = o.inner
+    val a = o.inner.x
+    i.x = 5
+    a
+  }))
+
+  test("object-alias-expression-reuse")(assertOffloadValue(offload1 {
+    val o = CallBox(1)
+    val h = o
+    val a = o.x + 1
+    h.x = 5
+    val b = o.x + 1
+    a * 100 + b
+  }))
+
+  test("object-parameter-write-after-read")(assertOffloadValue(offload1 {
+    def set(b: CallBox): Unit = b.x = 5
+    val o                     = CallBox(1)
+    val a                     = o.x
+    set(o)
+    a
+  }))
+
+  test("object-parameter-inner-write-after-read")(assertOffloadValue(offload1 {
+    def set(b: CallHolder): Unit = b.inner.x = 5
+    val o                        = CallHolder(CallBox(1))
+    val a                        = o.inner.x
+    set(o)
+    a
+  }))
+
   test("operand-order-nested")(assertOffloadValue(offload1 {
     var m           = 4
     def next(): Int = { m += 1; m }

@@ -107,8 +107,8 @@ object Remapper {
     stmts.exists { stmt =>
       stmt
         .collectFirst_[p.Stmt] {
-          case p.Stmt.Mut(p.Term.Select(root, _, _), _) if !local(root) => ()
-          case p.Stmt.Update(_, _, _)                                   => ()
+          case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if steps.nonEmpty || !local(root) => ()
+          case p.Stmt.Update(_, _, _)                                                         => ()
         }
         .isDefined ||
       stmt
@@ -327,7 +327,8 @@ object Remapper {
 
     private def preserve(value: p.Expr, own: List[p.Stmt], later: List[p.Stmt]): (p.Expr, q.RemapContext) = {
       val stale = value match {
-        case p.Expr.Alias(read @ p.Term.Select(root, _, tpe)) if later.nonEmpty && !declaredIn(own)(root) =>
+        case p.Expr.Alias(read @ p.Term.Select(root, steps, tpe))
+            if later.nonEmpty && (steps.nonEmpty || !declaredIn(own)(root)) =>
           tpe match {
             case p.Type.Struct(_, _) | p.Type.Arr(_, _, _) | p.Type.Var(_, _) =>
               replaces(later, c.deps.resolvedFunctions, read)

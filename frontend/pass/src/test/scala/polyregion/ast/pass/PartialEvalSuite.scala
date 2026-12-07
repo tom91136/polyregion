@@ -115,6 +115,94 @@ class PartialEvalSuite extends munit.FunSuite {
     )
   }
 
+  test("a field load is not forwarded past a write to that field through another name") {
+    val box = p.Type.Struct(sym("Box"), Nil)
+    val o   = named("o", box)
+    val h   = named("h", box)
+    val a   = named("a")
+    val out = pe(
+      List(
+        p.Stmt.Var(h, Some(p.Expr.Alias(selectT(o)))),
+        p.Stmt.Var(a, Some(p.Expr.Alias(fieldOf(o)("x", p.Type.IntS32)))),
+        p.Stmt.Mut(fieldOf(h)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", box))
+    )
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
+  test("a nested field load is not forwarded past a write to an inner field through another name") {
+    val box    = p.Type.Struct(sym("Box"), Nil)
+    val holder = p.Type.Struct(sym("Holder"), Nil)
+    val o      = named("o", holder)
+    val i      = named("i", box)
+    val a      = named("a")
+    val inner  = fieldOf(o)("inner", box)
+    val out = pe(
+      List(
+        p.Stmt.Var(i, Some(p.Expr.Alias(inner))),
+        p.Stmt
+          .Var(a, Some(p.Expr.Alias(inner.copy(steps = inner.steps :+ p.PathStep.Field("x"), tpe = p.Type.IntS32)))),
+        p.Stmt.Mut(fieldOf(i)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", holder))
+    )
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
+  test("an expression over a field load is not reused past a write to that field through another name") {
+    val box  = p.Type.Struct(sym("Box"), Nil)
+    val o    = named("o", box)
+    val h    = named("h", box)
+    val a    = named("a")
+    val b    = named("b")
+    val c    = named("c")
+    val load = p.Expr.IntrOp(p.Intr.Add(fieldOf(o)("x", p.Type.IntS32), p.Term.IntS32Const(1), p.Type.IntS32))
+    val out = pe(
+      List(
+        p.Stmt.Var(h, Some(p.Expr.Alias(selectT(o)))),
+        p.Stmt.Var(a, Some(load)),
+        p.Stmt.Mut(fieldOf(h)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Var(b, Some(load)),
+        p.Stmt.Var(c, Some(p.Expr.IntrOp(p.Intr.Mul(selectT(a), selectT(b), p.Type.IntS32)))),
+        p.Stmt.Return(p.Expr.Alias(selectT(c)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", box))
+    )
+    assertEquals(out.count { case p.Stmt.Var(_, Some(`load`), _) => true; case _ => false }, 2)
+  }
+
+  test("a field load is not forwarded past a call whose callee writes that field") {
+    val box = p.Type.Struct(sym("Box"), Nil)
+    val o   = named("o", box)
+    val b   = named("b", box)
+    val a   = named("a")
+    val u   = named("u", p.Type.Unit0)
+    val set = fn(
+      "set",
+      args = List(p.Arg(b)),
+      body = List(
+        p.Stmt.Mut(fieldOf(b)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val main = entry(
+      args = List(arg("o", box)),
+      body = List(
+        p.Stmt.Var(a, Some(p.Expr.Alias(fieldOf(o)("x", p.Type.IntS32)))),
+        p.Stmt.Var(u, Some(p.Expr.Invoke(p.Type.FnRef(set.name), Nil, None, List(selectT(o)), p.Type.Unit0))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      )
+    ).modifyDecl(_.copy(rtn = p.Type.IntS32))
+    val out = PartialEval()(program(main, functions = List(set)), NoopLog).entry.body
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
   // --- dead pure-binding elimination ---
 
   test("drop an unreferenced unit alias binding") {
