@@ -578,19 +578,7 @@ object StructuredExit extends ProgramPass {
     private def fresh(tpe: p.Type): p.Named = p.Named(s"#as${temporaries.next()}", tpe)
 
     private def freshCopy(stmts: List[p.Stmt]): List[p.Stmt] = {
-      def localDeclarations(body: List[p.Stmt]): List[p.Named] = body.flatMap {
-        case p.Stmt.Var(n, _, _)                      => List(n)
-        case p.Stmt.While(_, b)                       => localDeclarations(b)
-        case p.Stmt.ForRange(induction = i, body = b) => i :: localDeclarations(b)
-        case p.Stmt.Cond(_, t, f)                     => localDeclarations(t) ::: localDeclarations(f)
-        case p.Stmt.Try(b, hs, fin) =>
-          localDeclarations(b) ::: hs.flatMap(h => h.binder.toList ::: localDeclarations(h.body)) ::: localDeclarations(
-            fin
-          )
-        case p.Stmt.Annotated(inner, _, _) => localDeclarations(List(inner))
-        case _                             => Nil
-      }
-      val names                       = localDeclarations(stmts).distinct.map(n => n -> fresh(n.tpe)).toMap
+      val names                       = declarations(stmts).distinct.map(n => n -> fresh(n.tpe)).toMap
       def rename(n: p.Named): p.Named = names.getOrElse(n, n)
       renameDeclared(stmts, rename(_))
     }

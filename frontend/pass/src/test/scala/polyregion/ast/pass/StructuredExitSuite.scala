@@ -844,6 +844,18 @@ class StructuredExitSuite extends munit.FunSuite {
     assert(!hidden.contains(cleanupLocal.symbol), s"cleanup declaration was not alpha-renamed: $hidden")
   }
 
+  test("copied cleanups rename declarations nested in raise cleanup") {
+    val released = p.Stmt.Var(named("released", i32), Some(p.Expr.Alias(p.Term.IntS32Const(1))))
+    val release = p.Stmt.Try(
+      List(raise(p.Term.IntS64Const(9), "long", List(released))),
+      List(handler(Some(p.Type.IntS64), None, Nil, Some("long"))),
+      Nil
+    )
+    val abrupt = p.Stmt.Try(List(raise(p.Term.IntS32Const(7), "int", List(release))), Nil, List(ret))
+    val out    = lower(List(p.Arg(outArg)), List(abrupt, ret))
+    assertEquals(Verify(out, NoopLog, verifyFunction = true).flatMap(_._2), Nil)
+  }
+
   test("a handled raise in finally cannot overwrite the pending exception payload") {
     val cleanup = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(99), "int")),
