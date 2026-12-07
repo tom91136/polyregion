@@ -121,6 +121,86 @@ class FunctionCallSuite extends BaseSuite {
     )
   }
 
+  test("kernel-def-writes-captured-var")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def bump(): Unit = n += 1
+      bump()
+      n
+    }
+  })
+
+  test("kernel-def-with-param-writes-captured-var")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def add(k: Int): Unit = n += k
+      add(3)
+      n
+    }
+  })
+
+  test("kernel-def-writes-captured-var-twice")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def bump(): Unit = n += 1
+      bump()
+      bump()
+      n
+    }
+  })
+
+  test("kernel-def-writes-kernel-var")(assertOffloadValue(offload1 {
+    var m            = 4
+    def bump(): Unit = m += 1
+    bump()
+    m
+  }))
+
+  test("kernel-def-writes-through-nested-def")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def outer(): Unit = {
+        def inner(): Unit = n += 1
+        inner()
+        inner()
+      }
+      outer()
+      n
+    }
+  })
+
+  test("kernel-def-keeps-argument-read-before-write")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def advance(before: Int): Int = {
+        n += 1
+        before * 100 + n
+      }
+      advance(n)
+    }
+  })
+
+  test("kernel-lambda-writes-captured-var")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      val add = (k: Int) => n += k
+      add(3)
+      n
+    }
+  })
+
+  test("kernel-lambda-argument-writes-captured-var")(assertOffloadValue {
+    var n = 4
+    offload1 {
+      def run(f: Int => Unit): Unit = {
+        f(1)
+        f(2)
+      }
+      run(k => n += k)
+      n
+    }
+  })
+
   // class-scope defs, part of this test class
   val x: Double                  = 42d
   def double(x: Double): Double  = x * 2.0

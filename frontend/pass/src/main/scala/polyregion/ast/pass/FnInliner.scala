@@ -18,6 +18,16 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
       case _                                                => false
     }
 
+  private def mutatedRoots(f: p.Function): Set[p.Named] =
+    f.collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, _, _), _) => root }.toSet
+
+  private def writesCapture(f: p.Function): Boolean = {
+    val mutated = mutatedRoots(f)
+    f.termCaptures.exists(arg => mutated(arg.named))
+  }
+
+  private def requiresInline(f: p.Function): Boolean = takesCallable(f) || writesCapture(f)
+
   private def receiverTypeArgs(ivk: p.Expr.Invoke): List[p.Type] = ivk.receiver.toList.flatMap(_.tpe match {
     case p.Type.Struct(_, args)                => args
     case p.Type.Ptr(p.Type.Struct(_, args), _) => args
@@ -125,11 +135,20 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
         Set(named)
       case _ => Set.empty[p.Named]
     }
-    val mutableParameters = renamed
-      .collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, _, _), _) =>
-        root
-      }
-      .toSet -- sharedReceivers
+    val termCaptureNames   = renamed.termCaptures.map(_.named).toSet
+    val (captures, others) = parameters.partition((name, _) => termCaptureNames(name))
+    val sharedCaptures     = captures.collect { case (name, p.Term.Select(_, _, _)) => name }.toSet
+    val capturedRoots      = captures.collect { case (_, p.Term.Select(root, _, _)) => root }.toSet
+    val reassigned = renamed.collectWhere[p.Stmt] { case p.Stmt.Mut(p.Term.Select(root, Nil, _), _) => root }.toSet
+    val reassignedRoots = captures.collect {
+      case (name, p.Term.Select(root, Nil, _)) if reassigned(name) => root
+    }.toSet
+    val snapshots = others.collect {
+      case (name, value @ p.Term.Select(root, _, _))
+          if reassignedRoots(root) || (value.tpe.isNumeric && capturedRoots(root)) =>
+        name
+    }.toSet
+    val mutableParameters    = mutatedRoots(renamed) -- sharedReceivers -- sharedCaptures ++ snapshots
     val moduleCaptureNames   = renamed.moduleCaptures.map(_.named).toSet
     val mutableLocalsBuilder = List.newBuilder[(p.Named, (p.Named, p.Stmt.Var))]
     parameters.foreach { (name, value) =>
@@ -394,7 +413,7 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
     // is independent of process compile order (the names embed into emitted kernel images)
     val ctr       = java.util.concurrent.atomic.AtomicLong(highestInlineId(program))
     val distinct  = program.functions.distinct
-    val inlinable = if (selective) distinct.filter(takesCallable(_)) else distinct
+    val inlinable = if (selective) distinct.filter(requiresInline(_)) else distinct
     val overloads = inlinable.groupBy(f => (f.name, callParamTypes(f).size))
     val source    = program.entry.getOrElse(throw IllegalArgumentException("FnInline requires a program entry"))
 
@@ -418,12 +437,11 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
     }
 
     val entry = inlineToFixedPoint(source)
-    if (selective)
-      program.copy(
-        entry = Some(entry),
-        functions = distinct.filterNot(takesCallable(_)).map(inlineToFixedPoint(_))
-      )
-    else program.copy(entry = Some(entry), functions = Nil)
+    if (selective) {
+      val functions = distinct.filterNot(requiresInline(_)).map(inlineToFixedPoint(_))
+      val inlined   = program.copy(entry = Some(entry), functions = functions)
+      if (functions.exists(requiresInline(_))) apply(inlined, log) else inlined
+    } else program.copy(entry = Some(entry), functions = Nil)
   }
 
 }
