@@ -6,7 +6,7 @@ runs:
   steps:
     - name: Download the package
       if: ${{ !env.ACT }}
-      uses: actions/download-artifact@v8
+      uses: ./.github/actions/download-artifact
       with:
         name: spectra-package
         path: package

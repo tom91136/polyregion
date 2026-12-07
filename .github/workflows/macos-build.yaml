@@ -162,7 +162,7 @@ jobs:
 
       - name: Download LLVM
         if: ${{ !env.ACT }}
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact
         with:
           name: polyregion-llvm-darwin-${{ matrix.arch }}
           path: .
@@ -299,8 +299,11 @@ jobs:
     outputs:
       shards: ${{ steps.gen.outputs.shards }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
       - name: Download shards
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact
         with:
           name: polyregion-shards-darwin-arm64
           path: .

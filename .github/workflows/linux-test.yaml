@@ -49,7 +49,7 @@ jobs:
       - name: Download just
         # XXX JS setup actions fail in node-less containers; download the host-built musl binary instead.
         if: ${{ !env.ACT }}
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: just-linux-${{ matrix.arch }}
           path: just-bin

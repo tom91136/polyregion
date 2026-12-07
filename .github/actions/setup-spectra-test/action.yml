@@ -57,21 +57,21 @@ runs:
 
     - name: Download Polyregion
       if: ${{ !env.ACT }}
-      uses: actions/download-artifact@v8
+      uses: ./.github/actions/download-artifact
       with:
         name: polyregion-${{ inputs.os }}-${{ inputs.arch }}-Release
         path: ${{ github.workspace }}/dist
 
     - name: Download the package
       if: ${{ !env.ACT }}
-      uses: actions/download-artifact@v8
+      uses: ./.github/actions/download-artifact
       with:
         name: spectra-package
         path: package
 
     - name: Download emulators
       if: ${{ inputs.emulators == 'true' && !env.ACT }}
-      uses: actions/download-artifact@v8
+      uses: ./.github/actions/download-artifact
       with:
         name: polyregion-emulators-${{ inputs.os }}-${{ inputs.arch }}
         path: emulators

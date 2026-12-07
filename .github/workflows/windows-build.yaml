@@ -189,7 +189,7 @@ jobs:
 
       - name: Download LLVM
         if: ${{ !env.ACT }}
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact
         with:
           name: polyregion-llvm-windows-${{ matrix.arch }}
           path: .
@@ -318,8 +318,11 @@ jobs:
     outputs:
       shards: ${{ steps.gen.outputs.shards }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
       - name: Download shards
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact
         with:
           name: polyregion-shards-windows-amd64
           path: .

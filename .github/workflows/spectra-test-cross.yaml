@@ -63,7 +63,7 @@ jobs:
 
       - name: Download Polyregion
         if: ${{ !env.ACT }}
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-linux-${{ matrix.arch }}-Release
           path: ${{ env.POLYREGION_DIST }}
