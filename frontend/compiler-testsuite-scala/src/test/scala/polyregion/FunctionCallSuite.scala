@@ -4,7 +4,16 @@ package polyregion
 import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
 
+object FunctionCallSuite {
+  class CallBox(var x: Int)
+  class CallHolder(var inner: CallBox)
+  @SuppressWarnings(Array("scalafix:MutableExposure.exposed-mutable"))
+  class CallItems(var xs: Array[Int])
+}
+
 class FunctionCallSuite extends BaseSuite {
+
+  import FunctionCallSuite.*
 
   private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.FunctionCallSuite) {
     test(name)(assertOffloadValue(offload1(r)))
@@ -200,6 +209,169 @@ class FunctionCallSuite extends BaseSuite {
       n
     }
   })
+
+  test("operand-order-block-write")(assertOffloadValue {
+    var m = 4
+    offload1(m + { m += 1; m })
+  })
+
+  test("operand-order-def-write")(assertOffloadValue {
+    var m = 4
+    offload1 {
+      def next(): Int = { m += 1; m }
+      m + next()
+    }
+  })
+
+  test("operand-order-two-writing-calls")(assertOffloadValue(offload1 {
+    var m           = 4
+    def next(): Int = { m += 1; m }
+    next() - next()
+  }))
+
+  test("operand-order-writing-receiver")(assertOffloadValue(offload1 {
+    var m           = 4
+    def next(): Int = { m += 1; m }
+    next() - (m + 1)
+  }))
+
+  test("operand-order-read-then-write-args")(assertOffloadValue(offload1 {
+    var m                      = 4
+    def next(): Int            = { m += 1; m }
+    def f(a: Int, b: Int): Int = a * 100 + b
+    f(m, next())
+  }))
+
+  test("operand-order-write-then-read-args")(assertOffloadValue(offload1 {
+    var m                      = 4
+    def next(): Int            = { m += 1; m }
+    def f(a: Int, b: Int): Int = a * 100 + b
+    f(next(), m)
+  }))
+
+  test("operand-order-read-then-writing-call-with-args")(assertOffloadValue(offload1 {
+    var m                      = 5
+    def bump(k: Int): Int      = { m += k; m }
+    def f(a: Int, b: Int): Int = a * 100 + b
+    f(m, bump(1))
+  }))
+
+  test("operand-order-read-plus-writing-call-with-args")(assertOffloadValue(offload1 {
+    var m                 = 5
+    def bump(k: Int): Int = { m += k; m }
+    m + bump(1)
+  }))
+
+  test("operand-order-nested")(assertOffloadValue(offload1 {
+    var m           = 4
+    def next(): Int = { m += 1; m }
+    (m + next()) * 100 + (m * 10 + next())
+  }))
+
+  test("operand-order-curried")(assertOffloadValue(offload1 {
+    var m                      = 4
+    def next(): Int            = { m += 1; m }
+    def f(a: Int)(b: Int): Int = a * 100 + b
+    f(m)(next())
+  }))
+
+  test("operand-order-curried-writes")(assertOffloadValue(offload1 {
+    var m                      = 4
+    def next(): Int            = { m += 1; m }
+    def f(a: Int)(b: Int): Int = a * 100 + b
+    f(next())(next())
+  }))
+
+  test("operand-order-lambda-args")(assertOffloadValue(offload1 {
+    var m           = 4
+    def next(): Int = { m += 1; m }
+    val f           = (a: Int, b: Int) => a * 100 + b
+    f(m, next())
+  }))
+
+  test("operand-order-while-condition")(assertOffloadValue(offload1 {
+    var m           = 0
+    var k           = 0
+    def next(): Int = { m += 1; m }
+    while (m + next() < 10) k += 1
+    k * 100 + m
+  }))
+
+  test("operand-order-callable-parameter")(assertOffloadValue(offload1 {
+    var m                     = 4
+    def g(f: Int => Int): Int = m + f(1)
+    g { k =>
+      m += k; m
+    }
+  }))
+
+  test("operand-order-compound-assign")(assertOffloadValue(offload1 {
+    var m           = 4
+    def next(): Int = { m += 1; m }
+    m += next()
+    m
+  }))
+
+  test("operand-order-array-element")(assertOffloadValue {
+    val h = CallItems(Array(0))
+    offload1 {
+      h.xs(0) = 3
+      h.xs(0) + { h.xs(0) = 5; 1 }
+    }
+  })
+
+  test("operand-order-array-index")(assertOffloadValue {
+    val h = CallItems(Array(0, 0))
+    offload1 {
+      h.xs(0) = 0
+      h.xs(1) = 0
+      var i = 0
+      h.xs(i) = { i += 1; 7 }
+      h.xs(0) * 100 + h.xs(1)
+    }
+  })
+
+  test("operand-order-field-read")(assertOffloadValue(offload1 {
+    val o = CallBox(1)
+    o.x + { o.x = 9; 1 }
+  }))
+
+  test("operand-order-object-argument")(assertOffloadValue(offload1 {
+    val o                          = CallHolder(CallBox(1))
+    def f(i: CallBox, z: Int): Int = i.x + z
+    f(o.inner, { o.inner = CallBox(9); 0 })
+  }))
+
+  test("operand-order-object-argument-def-write")(assertOffloadValue(offload1 {
+    var o                          = CallBox(1)
+    def replace(): Int             = { o = CallBox(9); 0 }
+    def f(i: CallBox, z: Int): Int = i.x + z
+    f(o, replace())
+  }))
+
+  test("operand-order-object-argument-stays-shared")(assertOffloadValue(offload1 {
+    var m                           = 4
+    val o                           = CallHolder(CallBox(1))
+    def next(): Int                 = { m += 1; m }
+    def f(i: CallBox, k: Int): Unit = i.x = k
+    f(o.inner, next())
+    o.inner.x
+  }))
+
+  test("operand-order-assign-target")(assertOffloadValue(offload1 {
+    var o = CallBox(1)
+    o.x = { o = CallBox(9); 5 }
+    o.x
+  }))
+
+  test("operand-order-generic-read")(assertOffloadValue(offload1 {
+    def pick[A](a: A, b: A): A = {
+      var v = a
+      val t = (v, { v = b; 0 })
+      t._1
+    }
+    pick(1, 9)
+  }))
 
   // class-scope defs, part of this test class
   val x: Double                  = 42d

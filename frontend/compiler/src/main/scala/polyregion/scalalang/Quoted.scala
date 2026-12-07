@@ -118,6 +118,7 @@ class Quoted(val underlying: Quotes) {
       fnNames: Map[Symbol, p.Sym] = Map.empty,
       deps: Dependencies = Dependencies(),
       stmts: List[p.Stmt] = List.empty, // fn statements
+      deferred: List[p.Stmt] = Nil,
       thisCls: Option[(ClassDef, p.Type.Struct)] = None,
       tempCount: Int = 0
 //      symbolDefMap: Map[Symbol, Definition] = Map.empty

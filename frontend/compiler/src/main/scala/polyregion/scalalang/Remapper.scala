@@ -2,6 +2,7 @@ package polyregion.scalalang
 
 import cats.syntax.all.*
 import polyregion.ast.{PolyAST as p, *}
+import polyregion.ast.Traversal.*
 import polyregion.intrinsic.IntrinsicTable
 
 import scala.annotation.tailrec
@@ -97,6 +98,42 @@ object Remapper {
         ).success
       case x => s"Illegal receiver: $x".fail
     }
+
+  private def declaredIn(stmts: List[p.Stmt]): Set[p.Named] =
+    stmts.flatMap(_.collectWhere[p.Stmt] { case p.Stmt.Var(named, _, _) => named }).toSet
+
+  private def mayWrite(stmts: List[p.Stmt]): Boolean = {
+    val local = declaredIn(stmts)
+    stmts.exists { stmt =>
+      stmt
+        .collectFirst_[p.Stmt] {
+          case p.Stmt.Mut(p.Term.Select(root, _, _), _) if !local(root) => ()
+          case p.Stmt.Update(_, _, _)                                   => ()
+        }
+        .isDefined ||
+      stmt
+        .collectFirst_[p.Expr] {
+          case p.Expr.SpecOp(_) => ()
+          case p.Expr.Invoke(receiver = receiver, args = args)
+              if (receiver.isEmpty && args.isEmpty) || !(receiver.toList ::: args).forall(_.tpe.isNumeric) =>
+            ()
+        }
+        .isDefined
+    }
+  }
+
+  private def replaces(stmts: List[p.Stmt], functions: List[p.Function], read: p.Term.Select): Boolean = {
+    @tailrec def reached(pending: List[p.Stmt], seen: Set[p.Sym]): Boolean = {
+      def replaced = pending.exists(_.collectFirst_[p.Stmt] {
+        case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if root == read.root && read.steps.startsWith(steps) => ()
+      }.isDefined)
+      val called = pending.flatMap(_.collectWhere[p.Type] { case p.Type.FnRef(name) if !seen(name) => name }).toSet
+      if (replaced) true
+      else if (called.isEmpty) false
+      else reached(functions.filter(f => called(f.name)).flatMap(_.body), seen ++ called)
+    }
+    reached(stmts, Set.empty)
+  }
 
   def deriveModuleStructCaptures(using q: Quoted)(d: q.Dependencies): List[p.Named] =
     d.modules.values.toList.map(t => p.Named(t.name.fqn.mkString("_"), t))
@@ -288,14 +325,36 @@ object Remapper {
     private def typerNAndWitness(reprs: List[q.TypeRepr]): Result[(List[q.Retyped], q.RemapContext)] =
       Retyper.typer0N(reprs).map((xs, wit) => (xs, c.updateDeps(d => d.copy(classes = d.classes |+| wit))))
 
+    private def preserve(value: p.Expr, own: List[p.Stmt], later: List[p.Stmt]): (p.Expr, q.RemapContext) = {
+      val stale = value match {
+        case p.Expr.Alias(read @ p.Term.Select(root, _, tpe)) if later.nonEmpty && !declaredIn(own)(root) =>
+          tpe match {
+            case p.Type.Struct(_, _) | p.Type.Arr(_, _, _) | p.Type.Var(_, _) =>
+              replaces(later, c.deps.resolvedFunctions, read)
+            case t => t.kind != p.Type.Kind.None && mayWrite(later)
+          }
+        case _ => false
+      }
+      if (!stale) (value, c)
+      else {
+        val (named, c0) = c.freshNamed(value.tpe)
+        (selectExpr(Nil, named), c0 ::= p.Stmt.Var(named, Some(value)))
+      }
+    }
+
+    private def settle(since: Int): q.RemapContext =
+      if (c.deferred.isEmpty || !(mayWrite(c.deferred) || mayWrite(c.stmts.drop(since)))) c
+      else c.copy(stmts = c.stmts ++ c.deferred, deferred = Nil)
+
     def mapTrees(args: List[q.Tree]): Result[(p.Expr, q.RemapContext)] = args match {
       case Nil => (p.Expr.Alias(p.Term.Unit0Const), c).pure
       case x :: xs =>
-        c
+        c.copy(deferred = Nil)
           .mapTree(x)
           .flatMap(xs.foldLeftM(_) { case ((_, c0), term) =>
             c0.mapTree(term)
           })
+          .map((ref, c0) => (ref, c0.copy(deferred = c.deferred)))
     }
 
     def mapTree(tree: q.Tree): Result[(p.Expr, q.RemapContext)] = tree match {
@@ -476,15 +535,21 @@ object Remapper {
       )
     } yield (expr, cExpr)
 
-    def mapTerms(args: List[q.Term]): Result[(List[p.Expr], q.RemapContext)] = args match {
-      case Nil => (Nil, c).pure
-      case x :: xs =>
-        c.mapTerm(x)
-          .map((ref, c) => (ref :: Nil, c))
-          .flatMap(xs.foldLeftM(_) { case ((rs, c0), term) =>
-            c0.mapTerm(term).map((r, c) => (rs :+ r, c))
-          })
-    }
+    def mapTerms(args: List[q.Term]): Result[(List[p.Expr], q.RemapContext)] =
+      args
+        .foldLeftM((Vector.empty[(p.Expr, List[p.Stmt])], c)) { case ((operands, c0), term) =>
+          c0.copy(stmts = Nil, deferred = Nil).mapTerm(term).map((ref, c1) => (operands :+ (ref -> c1.stmts), c1))
+        }
+        .map { (operands, mapped) =>
+          val later = operands.scanRight(c.deferred)((operand, rest) => operand._2 ::: rest).tail
+          val start = mapped.copy(stmts = c.stmts, deferred = c.deferred)
+          val (refs, done) =
+            operands.zip(later).foldLeft(Vector.empty[p.Expr] -> start) { case ((refs, c0), ((ref, own), rest)) =>
+              val (kept, c1) = c0.::=(own*).preserve(ref, own, rest)
+              (refs :+ kept) -> c1
+            }
+          (refs.toList, done)
+        }
 
     @SuppressWarnings(Array("bonsai:linear-in-loop"))
     private def mkInvoke(
@@ -853,15 +918,20 @@ object Remapper {
                   )
                   .getOrElse {
                     // Otherwise we go through the usual path of resolution  (nested classes where each instance has an `this` reference to the owning class)
-                    c.mapTerm(root).flatMap {
-                      case (resRoot @ p.Expr.Alias(prev: p.Term.Select), resCtx) =>
-                        val fused: p.Term.Select =
-                          p.Term.Select(prev.root, prev.steps :+ p.PathStep.Field(named.symbol), named.tpe)
-                        invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(p.Expr.Alias(fused).success)
-                      case (resRoot, resCtx) =>
-                        invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(
-                          "illegal selection of a non DefDef symbol from a primitive term (i.e `{ 1.$name }` )".fail
-                        )
+                    c.copy(deferred = Nil).mapTerm(root).flatMap { (receiver, receiverCtx) =>
+                      val (resRoot, keptCtx) =
+                        receiverCtx.preserve(receiver, receiverCtx.stmts.drop(c.stmts.size), c.deferred)
+                      val resCtx = keptCtx.copy(deferred = c.deferred).settle(c.stmts.size)
+                      resRoot match {
+                        case p.Expr.Alias(prev: p.Term.Select) =>
+                          val fused: p.Term.Select =
+                            p.Term.Select(prev.root, prev.steps :+ p.PathStep.Field(named.symbol), named.tpe)
+                          invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(p.Expr.Alias(fused).success)
+                        case _ =>
+                          invokeOrSelect(resCtx)(select.symbol, Some(resRoot))(
+                            "illegal selection of a non DefDef symbol from a primitive term (i.e `{ 1.$name }` )".fail
+                          )
+                      }
                     }
                   }
             }
@@ -1078,16 +1148,18 @@ object Remapper {
               closure match {
                 case Some(dd) =>
                   for {
-                    (_, c)        <- (c1 !! ap).mapTerm(fun)
-                    (args, c)     <- c.down(ap).mapTerms(args)
+                    (_, c)        <- (c1 !! ap).copy(deferred = Nil).mapTerm(fun)
+                    (args, c)     <- c.copy(deferred = c1.deferred).down(ap).mapTerms(args)
                     (_ -> tpe, c) <- c.typerAndWitness(fun.tpe)
-                    (res, c)      <- invokeClosureDef(c, dd, tpe, appliedTpeArgs, args :: termArgs0)
+                    (res, c) <- invokeClosureDef(c.settle(c1.stmts.size), dd, tpe, appliedTpeArgs, args :: termArgs0)
                   } yield (res, c)
                 case None =>
                   for {
-                    (args, c) <- c1.down(ap).mapTerms(args)
-                    (fun, c)  <- (c !! ap).mapTerm(fun, tpeArgs = appliedTpeArgs, termArgss = args :: termArgs0)
-                  } yield (fun, c)
+                    (args, c) <- c1.noStmts.down(ap).mapTerms(args)
+                    (fun, c) <- (c !! ap)
+                      .copy(stmts = Nil, deferred = c.stmts ::: c.deferred)
+                      .mapTerm(fun, tpeArgs = appliedTpeArgs, termArgss = args :: termArgs0)
+                  } yield (fun, c.copy(stmts = c1.stmts ++ c.deferred ++ c.stmts, deferred = Nil))
               }
             case (_, _, q.Block(stat, expr)) => // block expression: `{ $stmts...; $expr }`
               for {
@@ -1096,8 +1168,9 @@ object Remapper {
               } yield (ref, c)
             case (Nil, Nil, q.Assign(lhs, rhs)) => // simple assignment: `$lhs = $rhs`
               for {
-                (lhsRef, c) <- c1.down(term).mapTerm(lhs) // go down here
-                (rhsRef, c) <- (c !! term).mapTerm(rhs)
+                (rhsRef, rhsCtx) <- c1.noStmts.down(term).mapTerm(rhs) // go down here
+                (lhsRef, lhsCtx) <- (rhsCtx !! term).copy(stmts = Nil, deferred = rhsCtx.stmts).mapTerm(lhs)
+                c = lhsCtx.copy(stmts = c1.stmts ++ lhsCtx.deferred ++ lhsCtx.stmts, deferred = Nil)
                 r <- (lhsRef, rhsRef) match {
                   case (s @ p.Expr.Alias(p.Term.Select(_, _, _)), assignedRhs) =>
                     val (xs, c0) = c.mkMut(term, s, assignedRhs)
