@@ -4518,7 +4518,14 @@ TEST_CASE("a union tag narrower than a word selects its arm") {
   layout.tagWidthInBytes = 1;
   layout.tagMask = 1;
   layout.tagValue = 1;
-  const AggregateMember pointers{.name = "p", .offsetInBytes = 8, .sizeInBytes = 8, .ptrIndirection = 1};
+  const AggregateMember pointers{.name = "p",
+                                 .offsetInBytes = 8,
+                                 .sizeInBytes = 8,
+                                 .ptrIndirection = 1,
+                                 .componentSize = 0,
+                                 .type = nullptr,
+                                 .readOnly = 0,
+                                 .resolvePtrSizeInBytes = nullptr};
   const char self[16]{1};
   CHECK(layout.armLive(pointers, self));
 }

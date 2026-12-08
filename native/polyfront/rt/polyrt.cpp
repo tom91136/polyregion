@@ -356,25 +356,32 @@ POLYREGION_EXPORT extern "C" bool polyrt_context_available(void *context, const 
   return context != nullptr;
 }
 
+#if defined(__clang__)
+  // XXX the thread safety analysis cannot model the thread-local depth counter behind the shared mutex
+  #define POLYRT_NO_THREAD_SAFETY_ANALYSIS __attribute__((no_thread_safety_analysis))
+#else
+  #define POLYRT_NO_THREAD_SAFETY_ANALYSIS
+#endif
+
 namespace {
 class RegistryMutex {
   std::shared_mutex mutex;
   static inline thread_local int depth = 0;
 
 public:
-  void lock() {
+  void lock() POLYRT_NO_THREAD_SAFETY_ANALYSIS {
     mutex.lock();
     ++depth;
   }
-  void unlock() {
+  void unlock() POLYRT_NO_THREAD_SAFETY_ANALYSIS {
     --depth;
     mutex.unlock();
   }
-  void lock_shared() {
+  void lock_shared() POLYRT_NO_THREAD_SAFETY_ANALYSIS {
     mutex.lock_shared();
     ++depth;
   }
-  void unlock_shared() {
+  void unlock_shared() POLYRT_NO_THREAD_SAFETY_ANALYSIS {
     --depth;
     mutex.unlock_shared();
   }
@@ -1830,7 +1837,8 @@ static polyregion::runtime::LoadOutcome loadKernelObjectOn(Platform *platform, D
     std::vector<std::string> features;
     for (size_t i = 0; i < object.featureCount; ++i)
       features.emplace_back(object.features[i]);
-    skipReasons().attempt(on, {.module = moduleName,
+    skipReasons().attempt(on, {.device = on,
+                               .module = moduleName,
                                .kind = std::string(magic_enum::enum_name(object.kind)),
                                .format = std::string(magic_enum::enum_name(object.format)),
                                .features = std::move(features),
