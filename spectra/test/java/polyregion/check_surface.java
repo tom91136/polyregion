@@ -15,6 +15,34 @@ public final class check_surface {
     Part7.compile();
     Part8.compile();
     Part9.compile();
+    Part10.compile();
+    Part11.compile();
+    Part12.compile();
+    Part13.compile();
+    Part14.compile();
+    Part15.compile();
+    Part16.compile();
+    Part17.compile();
+    Part18.compile();
+    Part19.compile();
+    Part20.compile();
+    Part21.compile();
+    Part22.compile();
+    Part23.compile();
+    Part24.compile();
+    Part25.compile();
+    Part26.compile();
+    Part27.compile();
+    Part28.compile();
+    Part29.compile();
+    Part30.compile();
+    Part31.compile();
+    Part32.compile();
+    Part33.compile();
+    Part34.compile();
+    Part35.compile();
+    Part36.compile();
+    Part37.compile();
   }
 
   private static final class Part0 {
@@ -73,6 +101,17 @@ public final class check_surface {
 
       // binary_search: T=int
       Spectra.binary_search(ints, n, 0, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part1 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // binary_search: T=long
       Spectra.binary_search(longs, n, 0L, (arg0, arg1) -> false);
@@ -121,6 +160,17 @@ public final class check_surface {
 
       // copy_n: T=long
       Spectra.copy_n(longs, n, longs);
+    }
+  }
+
+  private static final class Part2 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // copy_n: T=float
       Spectra.copy_n(floats, n, floats);
@@ -169,6 +219,17 @@ public final class check_surface {
 
       // equal: T=float
       Spectra.equal(floats, floats, n, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part3 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // equal: T=double
       Spectra.equal(doubles, doubles, n, (arg0, arg1) -> false);
@@ -276,7 +337,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part1 {
+  private static final class Part4 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -388,6 +449,17 @@ public final class check_surface {
 
       // fill_n: T=float
       Spectra.fill_n(floats, n, 0.0f);
+    }
+  }
+
+  private static final class Part5 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // fill_n: T=double
       Spectra.fill_n(doubles, n, 0.0);
@@ -436,6 +508,17 @@ public final class check_surface {
 
       // find_if_not: T=double
       Spectra.find_if_not(doubles, n, (arg0) -> false);
+    }
+  }
+
+  private static final class Part6 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // find_if_not: T=Value
       Spectra.find_if_not(values, n, (arg0) -> false);
@@ -484,6 +567,17 @@ public final class check_surface {
 
       // gather: T=Value
       Spectra.gather(new int[n], n, values, n, values);
+    }
+  }
+
+  private static final class Part7 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // generate: T=int
       Spectra.generate(ints, n, () -> 0);
@@ -535,7 +629,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part2 {
+  private static final class Part8 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -639,6 +733,17 @@ public final class check_surface {
           n,
           (arg0, arg1) -> false,
           (arg0, arg1) -> 0.0);
+    }
+  }
+
+  private static final class Part9 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // inclusive_scan_by_key: K=double: V=int
       Spectra.inclusive_scan_by_key(doubles, ints, ints, n, (arg0, arg1) -> false, (arg0, arg1) -> 0);
@@ -711,6 +816,17 @@ public final class check_surface {
 
       // inner_product: T=int: U=float: V=float
       Spectra.inner_product(ints, floats, n, 0.0f, (arg0, arg1) -> 0.0f, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part10 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // inner_product: T=int: U=float: V=double
       Spectra.inner_product(ints, floats, n, 0.0, (arg0, arg1) -> 0.0, (arg0, arg1) -> 0.0);
@@ -759,6 +875,17 @@ public final class check_surface {
 
       // inner_product: T=long: U=float: V=float
       Spectra.inner_product(longs, floats, n, 0.0f, (arg0, arg1) -> 0.0f, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part11 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // inner_product: T=long: U=float: V=double
       Spectra.inner_product(longs, floats, n, 0.0, (arg0, arg1) -> 0.0, (arg0, arg1) -> 0.0);
@@ -810,7 +937,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part3 {
+  private static final class Part12 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -866,6 +993,17 @@ public final class check_surface {
 
       // inner_product: T=double: U=float: V=float
       Spectra.inner_product(doubles, floats, n, 0.0f, (arg0, arg1) -> 0.0f, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part13 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // inner_product: T=double: U=float: V=double
       Spectra.inner_product(doubles, floats, n, 0.0, (arg0, arg1) -> 0.0, (arg0, arg1) -> 0.0);
@@ -920,6 +1058,17 @@ public final class check_surface {
 
       // is_sorted: T=Value
       Spectra.is_sorted(values, n, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part14 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // is_sorted_until: T=int
       Spectra.is_sorted_until(ints, n, (arg0, arg1) -> false);
@@ -968,6 +1117,17 @@ public final class check_surface {
 
       // merge: T=int
       Spectra.merge(ints, n, ints, n, ints, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part15 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // merge: T=long
       Spectra.merge(longs, n, longs, n, longs, (arg0, arg1) -> false);
@@ -1019,7 +1179,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part4 {
+  private static final class Part16 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -1075,6 +1235,17 @@ public final class check_surface {
 
       // partition_point: T=float
       Spectra.partition_point(floats, n, (arg0) -> false);
+    }
+  }
+
+  private static final class Part17 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // partition_point: T=double
       Spectra.partition_point(doubles, n, (arg0) -> false);
@@ -1151,6 +1322,17 @@ public final class check_surface {
 
       // reduce_by_key: K=float: V=int
       Spectra.reduce_by_key(floats, ints, floats, ints, n, (arg0, arg1) -> false, (arg0, arg1) -> 0);
+    }
+  }
+
+  private static final class Part18 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // reduce_by_key: K=float: V=long
       Spectra.reduce_by_key(
@@ -1255,6 +1437,17 @@ public final class check_surface {
 
       // remove: T=float
       Spectra.remove(floats, n, 0.0f, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part19 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // remove: T=double
       Spectra.remove(doubles, n, 0.0, (arg0, arg1) -> false);
@@ -1306,7 +1499,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part5 {
+  private static final class Part20 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -1362,6 +1555,17 @@ public final class check_surface {
 
       // replace_copy_if: T=Value
       Spectra.replace_copy_if(values, values, n, new Value(), (arg0) -> false);
+    }
+  }
+
+  private static final class Part21 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // replace_if: T=int
       Spectra.replace_if(ints, n, 0, (arg0) -> false);
@@ -1410,6 +1614,17 @@ public final class check_surface {
 
       // scatter: T=int
       Spectra.scatter(ints, n, new int[n], ints, n);
+    }
+  }
+
+  private static final class Part22 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // scatter: T=long
       Spectra.scatter(longs, n, new int[n], longs, n);
@@ -1458,6 +1673,17 @@ public final class check_surface {
 
       // sequence: T=long
       Spectra.sequence(longs, n, 0L, 0L, (arg0, arg1, arg2) -> 0L);
+    }
+  }
+
+  private static final class Part23 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // sequence: T=float
       Spectra.sequence(floats, n, 0.0f, 0.0f, (arg0, arg1, arg2) -> 0.0f);
@@ -1509,7 +1735,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part6 {
+  private static final class Part24 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -1565,6 +1791,17 @@ public final class check_surface {
 
       // sort_by_key: K=float: V=int
       Spectra.sort_by_key(floats, ints, n, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part25 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // sort_by_key: K=float: V=long
       Spectra.sort_by_key(floats, longs, n, (arg0, arg1) -> false);
@@ -1613,6 +1850,17 @@ public final class check_surface {
 
       // stable_sort: T=float
       Spectra.stable_sort(floats, n, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part26 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // stable_sort: T=double
       Spectra.stable_sort(doubles, n, (arg0, arg1) -> false);
@@ -1661,6 +1909,17 @@ public final class check_surface {
 
       // transform: T=int: U=double
       Spectra.transform(ints, doubles, n, (arg0) -> 0.0);
+    }
+  }
+
+  private static final class Part27 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform: T=long: U=int
       Spectra.transform(longs, ints, n, (arg0) -> 0);
@@ -1712,7 +1971,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part7 {
+  private static final class Part28 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -1768,6 +2027,17 @@ public final class check_surface {
 
       // transform_binary: T=long: U=int: V=float
       Spectra.transform_binary(longs, ints, floats, n, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part29 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_binary: T=long: U=int: V=double
       Spectra.transform_binary(longs, ints, doubles, n, (arg0, arg1) -> 0.0);
@@ -1816,6 +2086,17 @@ public final class check_surface {
 
       // transform_binary: T=float: U=int: V=float
       Spectra.transform_binary(floats, ints, floats, n, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part30 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_binary: T=float: U=int: V=double
       Spectra.transform_binary(floats, ints, doubles, n, (arg0, arg1) -> 0.0);
@@ -1864,6 +2145,17 @@ public final class check_surface {
 
       // transform_binary: T=double: U=int: V=float
       Spectra.transform_binary(doubles, ints, floats, n, (arg0, arg1) -> 0.0f);
+    }
+  }
+
+  private static final class Part31 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_binary: T=double: U=int: V=double
       Spectra.transform_binary(doubles, ints, doubles, n, (arg0, arg1) -> 0.0);
@@ -1915,7 +2207,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part8 {
+  private static final class Part32 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -1983,6 +2275,17 @@ public final class check_surface {
 
       // transform_inclusive_scan: T=int: U=int
       Spectra.transform_inclusive_scan(ints, ints, n, (arg0) -> 0, (arg0, arg1) -> 0);
+    }
+  }
+
+  private static final class Part33 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_inclusive_scan: T=int: U=long
       Spectra.transform_inclusive_scan(ints, longs, n, (arg0) -> 0L, (arg0, arg1) -> 0L);
@@ -2031,6 +2334,17 @@ public final class check_surface {
 
       // transform_inclusive_scan: T=Value: U=Value
       Spectra.transform_inclusive_scan(values, values, n, (arg0) -> null, (arg0, arg1) -> null);
+    }
+  }
+
+  private static final class Part34 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_reduce: T=int: U=int
       Spectra.transform_reduce(ints, n, 0, (arg0) -> 0, (arg0, arg1) -> 0);
@@ -2079,6 +2393,17 @@ public final class check_surface {
 
       // transform_reduce: T=double: U=double
       Spectra.transform_reduce(doubles, n, 0.0, (arg0) -> 0.0, (arg0, arg1) -> 0.0);
+    }
+  }
+
+  private static final class Part35 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // transform_reduce: T=Value: U=Value
       Spectra.transform_reduce(values, n, new Value(), (arg0) -> null, (arg0, arg1) -> null);
@@ -2130,7 +2455,7 @@ public final class check_surface {
     }
   }
 
-  private static final class Part9 {
+  private static final class Part36 {
     public static void compile() {
       int n = 4;
       int[] ints = new int[n];
@@ -2191,6 +2516,17 @@ public final class check_surface {
 
       // upper_bound: T=double
       Spectra.upper_bound(doubles, n, 0.0, (arg0, arg1) -> false);
+    }
+  }
+
+  private static final class Part37 {
+    public static void compile() {
+      int n = 4;
+      int[] ints = new int[n];
+      long[] longs = new long[n];
+      float[] floats = new float[n];
+      double[] doubles = new double[n];
+      Value[] values = new Value[n];
 
       // upper_bound: T=Value
       Spectra.upper_bound(values, n, new Value(), (arg0, arg1) -> false);
