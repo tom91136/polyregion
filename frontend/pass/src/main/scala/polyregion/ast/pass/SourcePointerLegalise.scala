@@ -273,7 +273,11 @@ case class SourcePointerLegalise(requiresConcreteSpaces: Boolean = true) extends
           .find(structure => !originalDefs.contains(structure.name))
         specialised match {
           case Some(structure) =>
-            val target     = retypeStruct(targetType, structure)
+            val base = sourceType match {
+              case p.Type.Ptr(_, space) if followSourceType => AddressRefinement.withSpace(targetType, space)
+              case _                                        => targetType
+            }
+            val target     = retypeStruct(base, structure)
             val withTarget = types.updated(name.symbol, target)
             if (source.steps.isEmpty && structOf(sourceType).nonEmpty)
               withTarget.updated(source.root.symbol, retypeStruct(sourceType, structure))

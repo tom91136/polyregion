@@ -392,6 +392,12 @@ private object AddressRefinement {
     case _                       => None
   }
 
+  def withSpace(tpe: p.Type, space: p.Type.Space): p.Type = tpe match {
+    case p.Type.Ptr(component, _)       => p.Type.Ptr(component, space)
+    case p.Type.Arr(component, size, _) => p.Type.Arr(component, size, space)
+    case other                          => other
+  }
+
   /** Whether `prefix` denotes an abstract storage prefix of `path`.
     *
     * A dynamic array subscript is one summary location for address-refinement purposes: RecursionLower's explicit

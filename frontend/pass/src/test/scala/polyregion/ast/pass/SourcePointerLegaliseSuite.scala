@@ -207,6 +207,52 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
     assertEquals(clones.map(_.name).toSet.size, 1, clues(used, out.defs))
   }
 
+  test("a pointer loaded from a specialised aggregate field follows the field's space") {
+    val nodeSym = sym("Node")
+    val node    = p.Type.Struct(nodeSym, Nil)
+    val nodeDef = p.StructDef(nodeSym, Nil, List(named("self", p.Type.Ptr(node, p.Type.Space.Global))), Nil)
+    val storage = named("storage", p.Type.Arr(p.Type.IntU8, 16, p.Type.Space.Global))
+    val erased  = named("erased", p.Type.Ptr(p.Type.Unit0, p.Type.Space.Private))
+    val local   = named("local", p.Type.Ptr(node, p.Type.Space.Private))
+    val alias   = named("alias", p.Type.Ptr(node, p.Type.Space.Global))
+    val owner   = named("owner", p.Type.Ptr(node, p.Type.Space.Global))
+    val view    = named("view", p.Type.Ptr(node, p.Type.Space.Private))
+    val loaded  = named("loaded", p.Type.Ptr(node, p.Type.Space.Global))
+    val casted  = named("casted", p.Type.Ptr(node, p.Type.Space.Global))
+    val kernel = entry(
+      body = List(
+        p.Stmt.Var(storage, None, isMutable = true),
+        p.Stmt.Var(erased, Some(p.Expr.Cast(selectT(storage), erased.tpe))),
+        p.Stmt.Var(local, Some(p.Expr.Cast(selectT(erased), local.tpe))),
+        p.Stmt.Var(alias, Some(p.Expr.Cast(selectT(local), alias.tpe))),
+        p.Stmt.Var(owner, Some(p.Expr.Alias(selectT(alias))), true),
+        p.Stmt.Mut(
+          p.Term.Select(owner, List(p.PathStep.Field("self")), p.Type.Ptr(node, p.Type.Space.Global)),
+          p.Expr.Alias(selectT(owner))
+        ),
+        p.Stmt.Var(view, Some(p.Expr.Alias(selectT(local))), true),
+        p.Stmt.Var(
+          loaded,
+          Some(
+            p.Expr.Alias(p.Term.Select(view, List(p.PathStep.Field("self")), p.Type.Ptr(node, p.Type.Space.Global)))
+          )
+        ),
+        p.Stmt.Var(casted, Some(p.Expr.Cast(selectT(view), casted.tpe))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+
+    val out   = SourcePointerLegalise()(program(kernel, defs = List(nodeDef)), NoopLog)
+    val clone = out.defs.find(_.name != nodeSym).getOrElse(fail("missing private Node specialisation"))
+
+    assertEquals(
+      out.entry.required.collectAll[p.Stmt].collectFirst {
+        case p.Stmt.Var(name, _, _) if name.symbol == loaded.symbol => name.tpe: p.Type
+      },
+      Some[p.Type](p.Type.Ptr(p.Type.Struct(clone.name, Nil), p.Type.Space.Private))
+    )
+  }
+
   test("an address-space-specialised recursive aggregate points to its specialised type") {
     val nodeSym = sym("Node")
     val node    = p.Type.Struct(nodeSym, Nil)

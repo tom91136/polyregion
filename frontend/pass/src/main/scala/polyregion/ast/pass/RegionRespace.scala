@@ -13,11 +13,7 @@ object RegionRespace extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private def withSpace(tpe: p.Type, space: p.Type.Space): p.Type = tpe match {
-    case p.Type.Ptr(component, _)       => p.Type.Ptr(component, space)
-    case p.Type.Arr(component, size, _) => p.Type.Arr(component, size, space)
-    case other                          => other
-  }
+  import AddressRefinement.withSpace
 
   @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def run(
