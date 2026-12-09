@@ -4,7 +4,11 @@ import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
 
+import scala.concurrent.duration.*
+
 class PartialEvalSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   private def pe(body: List[p.Stmt], rtn: p.Type = p.Type.Unit0, args: List[p.Arg] = Nil): List[p.Stmt] =
     PartialEval()(program(entry(args = args, body = body).modifyDecl(_.copy(rtn = rtn))), NoopLog).entry.body

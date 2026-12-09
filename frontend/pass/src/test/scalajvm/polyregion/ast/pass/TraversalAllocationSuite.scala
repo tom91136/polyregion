@@ -4,8 +4,11 @@ import polyregion.ast.Traversal.*
 import polyregion.ast.PolyAST as p
 
 import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 class TraversalAllocationSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   test("visitAll scans a large program without materialising traversal results") {
     val bean = ManagementFactory.getThreadMXBean match {

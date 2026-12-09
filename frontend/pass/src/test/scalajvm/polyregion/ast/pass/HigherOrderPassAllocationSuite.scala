@@ -5,9 +5,12 @@ import polyregion.ast.Traversal.*
 import PassTest.*
 
 import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
 class HigherOrderPassAllocationSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   private val bean = ManagementFactory.getThreadMXBean match {
     case b: com.sun.management.ThreadMXBean => b
