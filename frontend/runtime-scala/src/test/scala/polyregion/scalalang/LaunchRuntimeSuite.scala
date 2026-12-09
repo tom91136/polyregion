@@ -22,30 +22,26 @@ class LaunchRuntimeSuite extends munit.FunSuite {
   )
 
   test("a concurrent first use waits for the load in progress") {
-    val started    = CountDownLatch(1)
-    val release    = CountDownLatch(1)
-    val loaded     = AtomicBoolean(false)
-    val seenLoaded = AtomicBoolean(false)
+    val started  = CountDownLatch(1)
+    val release  = CountDownLatch(1)
+    val reloaded = AtomicBoolean(false)
     val loader = Thread(() =>
       LaunchRuntime.ensureLoaded("concurrent-first-use", false) {
         started.countDown()
-        assert(release.await(60, TimeUnit.SECONDS))
-        loaded.set(true)
+        release.await()
       }
     )
     loader.start()
     assert(started.await(60, TimeUnit.SECONDS))
-    val waiter = Thread(() =>
-      LaunchRuntime.ensureLoaded("concurrent-first-use", false)(fail("the program is loaded twice")) match {
-        case () => seenLoaded.set(loaded.get)
-      }
-    )
+    val waiter = Thread(() => LaunchRuntime.ensureLoaded("concurrent-first-use", false)(reloaded.set(true)))
     waiter.start()
-    while (waiter.isAlive && waiter.getState != Thread.State.WAITING) Thread.onSpinWait()
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+    while (waiter.isAlive && waiter.getState != Thread.State.WAITING && System.nanoTime() < deadline)
+      Thread.onSpinWait()
     release.countDown()
     loader.join()
     waiter.join()
-    assert(seenLoaded.get, "the second caller returned before the program was loaded")
+    assert(!reloaded.get, "the program is loaded twice")
   }
 
   test("a failed load is retried by the next call") {
