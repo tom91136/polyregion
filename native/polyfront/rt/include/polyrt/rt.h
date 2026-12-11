@@ -214,7 +214,7 @@ POLYREGION_RT_PROTECT POLYREGION_EXPORT uint64_t polyrt_device_cuda_architecture
 POLYREGION_RT_PROTECT POLYREGION_EXPORT uint64_t polyrt_device_cuda_architecture_minor(void *context);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT polyregion::polyrt::DeviceKind polyrt_device_kind(void *context);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void *polyrt_host_malloc(uint64_t bytes);
-POLYREGION_RT_PROTECT POLYREGION_EXPORT void *polyrt_host_new(uint64_t bytes);
+POLYREGION_RT_PROTECT POLYREGION_EXPORT void *polyrt_host_new(uint64_t bytes) noexcept(false);
 POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_host_free(void *pointer);
 // Remote operations return false on error; allocation outputs are zeroed before each attempt.
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_remote_malloc(void *context, size_t bytes, uintptr_t *result) noexcept;

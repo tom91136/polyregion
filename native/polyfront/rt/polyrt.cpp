@@ -1002,7 +1002,7 @@ POLYREGION_EXPORT extern "C" void *polyrt_host_malloc(const uint64_t bytes) {
   if (bytes > std::numeric_limits<size_t>::max()) POLYREGION_FATAL("PolyRT", "%s", "Host allocation size exceeds size_t");
   return std::malloc(static_cast<size_t>(bytes));
 }
-POLYREGION_EXPORT extern "C" void *polyrt_host_new(const uint64_t bytes) {
+POLYREGION_EXPORT extern "C" void *polyrt_host_new(const uint64_t bytes) noexcept(false) {
   if (bytes > std::numeric_limits<size_t>::max()) throw std::bad_alloc();
   if (auto *pointer = std::malloc(static_cast<size_t>(bytes))) return pointer;
   throw std::bad_alloc();
