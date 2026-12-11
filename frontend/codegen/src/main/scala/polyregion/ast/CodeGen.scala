@@ -137,7 +137,8 @@ object CodeGen {
     val knownClasses: Set[String] = classes.map(_._1.getName).toSet
     val (headers, impls)          = classes.map(CppJniBindGen.reflectJniSource(knownClasses, _, _, _, _)).unzip
     val header =
-      s"""#include <jni.h>
+      s"""#pragma once
+         |#include <jni.h>
          |#include <optional>
          |#include <memory>
          |#include <stdexcept>
