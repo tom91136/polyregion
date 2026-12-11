@@ -1,6 +1,7 @@
 package polyregion.javalang;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.util.Arrays;
@@ -41,6 +42,11 @@ public class LaunchRefusalTest {
   public void noDeviceIsPlain() {
     assertFalse(
         Launch.refusal("refused", Collections.singletonList(LoadOutcome.NO_DEVICE)) instanceof CapabilityGapException);
+  }
+
+  @Test
+  public void outcomeIsLookedUpByNativeValue() {
+    for (LoadOutcome outcome : LoadOutcome.values()) assertSame(outcome, Launch.outcome(-outcome.value()));
   }
 
   @Test

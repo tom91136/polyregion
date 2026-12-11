@@ -152,12 +152,17 @@ public final class Launch {
         } else {
           int found = context.select(group.modules);
           if (found >= 0) return group;
-          refusals.add(LoadOutcome.VALUES[-found]);
+          refusals.add(outcome(found));
         }
       if (chosen == null)
         throw refusal("No compiled variant of `" + entry + "` accepts " + context, refusals);
       return chosen;
     }
+  }
+
+  static LoadOutcome outcome(int found) {
+    for (LoadOutcome outcome : LoadOutcome.VALUES) if (outcome.value() == -found) return outcome;
+    throw new IllegalStateException("Unknown load outcome " + -found);
   }
 
   private static final ClassValue<Plan> PLANS =
