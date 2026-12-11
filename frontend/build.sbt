@@ -928,6 +928,8 @@ lazy val root = project
     `compiler-testsuite-scala`,
     `compiler-testsuite-cuda`,
     `compiler-testsuite-cuda-host`,
+    `compiler-testsuite-spectra`,
+    `compiler-testsuite-hip`,
     `compiler-testsuite-java`,
     `compiler-testsuite-java21`,
     `examples-scala`,
