@@ -2,6 +2,7 @@ ARG LLVM_REF=llvmorg-21.1.8
 ARG SPIRV_TRANSLATOR_REF=llvm_release_210
 ARG BOOST_VERSION=1.66.0
 ARG MESA_REF=mesa-26.2.4
+ARG MESA_LIBCLC_COMMIT=7e18d1f0215c862f6d6aca5b31d6a2fd9e355066
 ARG GLSLANG_REF=vulkan-sdk-1.4.350.0
 ARG VULKAN_REF=v1.3.280
 ARG OPENCL_HEADERS_REF=v2026.05.29
@@ -57,13 +58,18 @@ RUN git clone -b ${SPIRV_TRANSLATOR_REF} --depth 1 https://github.com/KhronosGro
  && rm -f /opt/llvm/lib/libLLVMSPIRVLib.a \
  && rm -rf /src/spirv-xlat
 
-RUN cmake -S /src/llvm/libclc -B /src/libclc-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DLLVM_CONFIG=/opt/llvm/bin/llvm-config \
+ARG MESA_LIBCLC_COMMIT
+# XXX rusticl warns without __clc_mesa_libclc_version, which only the patched Mesa libclc provides
+RUN git clone --filter=blob:none https://gitlab.freedesktop.org/karolherbst/mesa-libclc /src/mesa-libclc \
+ && git -C /src/mesa-libclc checkout -q ${MESA_LIBCLC_COMMIT} \
+ && cmake -S /src/mesa-libclc -B /src/libclc-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DLLVM_DIR=${LLVM_DIR} \
+      -DPython3_EXECUTABLE=/usr/bin/python3.11 \
       -DLLVM_SPIRV=/opt/llvm/bin/llvm-spirv \
       -DLIBCLC_TARGETS_TO_BUILD="spirv-mesa3d-;spirv64-mesa3d-" \
       -DCMAKE_INSTALL_PREFIX=/opt/llvm \
  && ninja -C /src/libclc-build install \
- && rm -rf /src/llvm /src/libclc-build
+ && rm -rf /src/llvm /src/mesa-libclc /src/libclc-build
 
 COPY spirv-tools.ref /src/spirv-tools.ref
 RUN git clone -b "$(cat /src/spirv-tools.ref)" --depth 1 https://github.com/KhronosGroup/SPIRV-Tools /src/spirv-tools \
