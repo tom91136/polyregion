@@ -281,17 +281,24 @@ list-jvm-rows profile='emulators':
     set -euo pipefail
     dist="{{ env_var_or_default('POLYREGION_DIST', dist_dir) }}"
     exe=; [ "{{ os() }}" = windows ] && exe=.exe
-    served=$(cat "$dist"/lib/polyregion/packages/*/capabilities 2> /dev/null | tr ',' '\n' | sed 's/.*@//' || true)
+    # the launch macros resolve against POLYFRONT_LIBRARY_PATH when set; only the linux-x86_64 dist carries the package
+    root="${POLYFRONT_LIBRARY_PATH:-$dist/lib/polyregion/packages}"
+    served=$(cat "$root"/*/capabilities 2> /dev/null | tr ',' '\n' | sed 's/.*@//' || true)
     objects=$({ "$dist/bin/polyc$exe" --help 2>&1 || true; } | sed -n 's/^[[:space:]]*\([^:]*\):[[:space:]]*Object_.*/\1/p' | tr '|' '\n')
     suite=$(mktemp)
     trap 'rm -f "$suite"' EXIT
     printf 'POLYTEST_DEFAULT_ENV+=:POLYREGION_TEST_PROFILE=%s\n' "{{ profile }}" > "$suite"
-    POLYTEST_SUITE="$suite" "$dist/bin/polytest$exe" --list-targets | while IFS= read -r target; do
+    rows=$(POLYTEST_SUITE="$suite" "$dist/bin/polytest$exe" --list-targets | while IFS= read -r target; do
         target="${target%$'\r'}"
         grep -qx "${target%%@*}" <<< "$served" || continue
         grep -qx "${target%%@*}" <<< "$objects" || continue
         printf '%s\t%s\n' "$(tr -cs '[:alnum:]\n' _ <<< "$target" | sed 's/_*$//')" "$target"
-    done
+    done)
+    if [ -n "$rows" ]; then
+        printf '%s\n' "$rows"
+    else
+        echo "::notice::no jvm rows for {{ os() }}-{{ arch() }}: no profile target is served by the package and compiles to an object" >&2
+    fi
 
 # Run the Scala Spectra launch suite against one profile target; $EMULATORS selects a Polyregion emulator bundle.
 test-jvm-scala target='host@native!host@*': (_test-jvm target "compiler-testsuite-spectra/testOnly polyregion.SpectraLaunchSuite")

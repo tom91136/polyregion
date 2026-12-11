@@ -30,6 +30,7 @@ jobs:
       jvm_rows: ${{ steps.jvm.outputs.rows }}
     env:
       POLYREGION_DIST: ${{ github.workspace }}/dist
+      POLYFRONT_LIBRARY_PATH: ${{ github.workspace }}/package
       SPECTRA_PACKAGE: ${{ github.workspace }}/package/spectra/lib.polyast
     steps:
       - uses: actions/checkout@v6
@@ -111,6 +112,7 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     env:
       POLYREGION_DIST: ${{ github.workspace }}/dist
+      POLYFRONT_LIBRARY_PATH: ${{ github.workspace }}/package
       EMULATORS: ${{ github.workspace }}/emulators/out
       JVM_ROW: ${{ matrix.row.target }}
     steps:
