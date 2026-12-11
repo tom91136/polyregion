@@ -19,6 +19,9 @@ Global / excludeLintKeys += assembly / artifact
 
 Global / localCacheDirectory := (file("target") / "sbt-cache").getAbsoluteFile
 
+// 0.x artefacts: a minor bump may break, a patch bump may not
+ThisBuild / versionScheme := Some("early-semver")
+
 lazy val nativeDir   = (file(".") / ".." / "native").getAbsoluteFile
 lazy val bindingsDir = (nativeDir / "bindings" / "jvm").getAbsoluteFile
 lazy val mavenDir    = (nativeDir / "out" / "maven").getAbsoluteFile
