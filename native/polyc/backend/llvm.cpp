@@ -301,7 +301,7 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
     } else if (auto p = tpe.get<Type::Ptr>(); p) {
       if (auto _s = p->comp.get<Type::Struct>(); _s) return findTy(*_s);
       else
-        throw BackendException("Illegal select path involving pointer to non-struct type " + to_string(s->name) + " in select path"
+        throw BackendException("Illegal select path involving pointer to non-struct type " + to_string(p->comp) + " in select path"
                                + fail());
     } else throw BackendException("Illegal select path involving non-struct type " + to_string(tpe) + fail());
   };

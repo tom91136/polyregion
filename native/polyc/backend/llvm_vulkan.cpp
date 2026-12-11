@@ -395,7 +395,7 @@ bool VulkanLowering::bindEntryArgs(llvm::Function &llvmFn, const std::vector<Arg
     copied | for_each([&](const auto &symbol, const auto &) { scalarSlots.erase(symbol); });
   }
   for (const auto &stmt : fn.body)
-    const auto _ = cg.mkStmt(stmt, llvmFn);
+    if (cg.mkStmt(stmt, llvmFn) == CodeGen::BlockKind::Terminal) break;
   if (auto *bb = B.GetInsertBlock(); bb && (bb->empty() || !bb->back().isTerminator())) B.CreateUnreachable();
   return true;
 }

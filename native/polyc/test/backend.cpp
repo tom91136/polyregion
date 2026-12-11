@@ -6184,3 +6184,40 @@ define void @zero_then_copy(ptr %out) {
   CHECK(ir.find("llvm.memcpy") != std::string::npos);
   CHECK(ir.find("ptr align 8 %s, ptr align 8 %g") != std::string::npos);
 }
+
+TEST_CASE("a field select through a pointer to a non-struct names the pointee in its diagnostic", "[backend][pointer]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto intPtr = Type::Ptr(Type::Ptr(Type::IntS32(), TypeSpace::Global()), TypeSpace::Global()).widen();
+  const Named p("p", intPtr);
+  const Function entry =
+      mkFn("kernel", {Arg(p, {})}, Type::Unit0(),
+           {Mut(Term::Select(p, {PathStep::Field("a").widen()}, Type::IntS32()), Expr::Alias(Term::IntS32Const(1).widen()).widen()).widen(),
+            ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  CHECK_THROWS_WITH(
+      polyregion::compiler::compile(Program(entry, {}, {}, PassPhase::Initial(), {}), {Target::Object_LLVM_HOST, "native"}, OptLevel::O0),
+      Catch::Matchers::ContainsSubstring("pointer to non-struct type " + to_string(Type::IntS32())));
+}
+
+TEST_CASE("Vulkan stops lowering an entry body after a return", "[backend][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Sym pairSym({"Pair"});
+  const auto pair = Type::Struct(pairSym, {}).widen();
+  const StructDef pairDef(pairSym, {}, {Named("a", Type::IntS32()), Named("b", Type::IntS32())}, {}, false);
+  const Named out("out", Type::Ptr(pair, TypeSpace::Global()));
+  const auto store = [&](const char *field, int32_t value) {
+    return Mut(Term::Select(out, {PathStep::Field(field).widen()}, Type::IntS32()), Expr::Alias(Term::IntS32Const(value).widen()).widen())
+        .widen();
+  };
+  const Function entry = mkFn("kernel", {Arg(out, {})}, Type::Unit0(), {store("a", 1), ret(), store("b", 2)},
+                              FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  polyregion::backend::LLVMBackend backend({.target = polyregion::backend::LLVMBackend::Target::SPIRV_GLCompute, .arch = ""});
+  const auto compiled = backend.compileProgram(Program(entry, {}, {pairDef}, PassPhase::Initial(), {}), OptLevel::O0);
+  INFO(repr(compiled));
+  CHECK(compiled.binary);
+}
