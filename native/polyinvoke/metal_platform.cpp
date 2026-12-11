@@ -296,7 +296,7 @@ void MetalDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const s
                                 MTL::Size::Make(local.x, local.y, local.z));
   encoder->endEncoding();
   if (cb) {
-    buffer->addCompletedHandler([&](MTL::CommandBuffer *) -> void { (*cb)(); });
+    buffer->addCompletedHandler([cb](MTL::CommandBuffer *) -> void { (*cb)(); });
   }
   buffer->commit();
   POLYINVOKE_TRACE();
