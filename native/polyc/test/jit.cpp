@@ -1,5 +1,7 @@
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
@@ -15,6 +17,7 @@
 #include "ast.h"
 #include "generated/polyast.h"
 #include "generated/polyast_codec.h"
+#include "generated/polyast_jit.h"
 #include "polyc_jit_cache.h"
 
 using namespace polyregion;
@@ -148,4 +151,27 @@ TEST_CASE("polyc JIT C ABI rejects invalid argument spans", "[jit]") {
                           static_cast<uint32_t>(OptLevel::O0), nullptr, 1, &image, &imageLen)
         == POLYC_JIT_FAILED);
   REQUIRE(polyc_jit_last_error() != nullptr);
+}
+
+TEST_CASE("JIT specialisation constants materialise half floats", "[jit]") {
+  const auto half = [](const uint16_t bits) {
+    const auto term = jitConstFromTypeName("F16", &bits, sizeof(bits));
+    REQUIRE(term);
+    const auto constant = term->get<Term::Float16Const>();
+    REQUIRE(constant);
+    return constant->value;
+  };
+  CHECK(half(0x0000) == 0.0f);
+  CHECK(half(0x3c00) == 1.0f);
+  CHECK(half(0xc000) == -2.0f);
+  CHECK(half(0x3555) == Catch::Approx(0.333251953125f));
+  CHECK(half(0x7bff) == 65504.0f);
+  CHECK(half(0x0400) == std::ldexp(1.0f, -14));
+  CHECK(half(0x0001) == std::ldexp(1.0f, -24));
+  CHECK(half(0x03ff) == std::ldexp(1023.0f, -24));
+  CHECK(half(0x7c00) == std::numeric_limits<float>::infinity());
+  CHECK(std::isnan(half(0x7e00)));
+
+  const uint32_t wide = 0;
+  CHECK_FALSE(jitConstFromTypeName("F16", &wide, sizeof(wide)));
 }

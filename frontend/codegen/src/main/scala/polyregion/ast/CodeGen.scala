@@ -334,6 +334,7 @@ object CodeGen {
       (PolyAST.Type.IntS16, "std::int16_t", "rd(std::int16_t{})"),
       (PolyAST.Type.IntS32, "std::int32_t", "rd(std::int32_t{})"),
       (PolyAST.Type.IntS64, "std::int64_t", "rd(std::int64_t{})"),
+      (PolyAST.Type.Float16, "std::uint16_t", "halfToFloat(rd(std::uint16_t{}))"),
       (PolyAST.Type.Float32, "float", "rd(float{})"),
       (PolyAST.Type.Float64, "double", "rd(double{})")
     )
@@ -353,6 +354,20 @@ object CodeGen {
                         |#include "ast.h"
                         |
                         |namespace $namespace {
+                        |[[nodiscard]] inline float halfToFloat(std::uint16_t h) {
+                        |  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+                        |  std::uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, bits = 0;
+                        |  if (exp == 0 && mant == 0) bits = sign;
+                        |  else if (exp == 0) {
+                        |    exp = 113;
+                        |    while (!(mant & 0x400u)) { mant <<= 1; --exp; }
+                        |    bits = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+                        |  } else if (exp == 0x1fu) bits = sign | 0x7f800000u | (mant << 13);
+                        |  else bits = sign | ((exp + 112) << 23) | (mant << 13);
+                        |  float f;
+                        |  std::memcpy(&f, &bits, sizeof(f));
+                        |  return f;
+                        |}
                         |[[nodiscard]] inline std::optional<Term::Any> jitConstFromTypeName(std::string_view typeName, const void *bytes, size_t n) {
                         |  const auto rd = [&](auto z) { decltype(z) x{}; if (n >= sizeof(x)) std::memcpy(&x, bytes, sizeof(x)); return x; };
                         |$jitCases
