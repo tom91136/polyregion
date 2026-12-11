@@ -128,7 +128,8 @@ object TwinEmitter {
       layout: Layout,
       host: Map[String, HostField],
       constructors: List[List[String]] = Nil,
-      hostPublic: Boolean = true
+      hostPublic: Boolean = true,
+      sourceFile: String = ""
   ): Option[Emitted] =
     Option.when(layout.className.nonEmpty && generatable(layout, host, hostPublic)) {
       val hostInternal = internal(layout.className)
@@ -264,17 +265,19 @@ object TwinEmitter {
           mv.visitInsn(Opcodes.ARETURN)
         }
       }
-      val base = ByteBuddy(ClassFileVersion.JAVA_V8)
+      val named = ByteBuddy(ClassFileVersion.JAVA_V8)
         .subclass(classOf[GeneratedTwin], ConstructorStrategy.Default.NO_CONSTRUCTORS)
         .name(fqcn)
         .modifiers(Visibility.PUBLIC, TypeManifestation.FINAL)
-        .defineConstructor(Visibility.PUBLIC)
-        .withParameters(classOf[Twins])
-        .intercept(Implementation.Simple(constructor))
-        .method(ElementMatchers.named("write"))
-        .intercept(Implementation.Simple(write))
-        .method(ElementMatchers.named("read"))
-        .intercept(Implementation.Simple(read))
+      val base =
+        (if (sourceFile.isEmpty) named else named.visit(Offloader.sourceFileAttribute(sourceFile)))
+          .defineConstructor(Visibility.PUBLIC)
+          .withParameters(classOf[Twins])
+          .intercept(Implementation.Simple(constructor))
+          .method(ElementMatchers.named("write"))
+          .intercept(Implementation.Simple(write))
+          .method(ElementMatchers.named("read"))
+          .intercept(Implementation.Simple(read))
       val withConstruct =
         construct.fold(base)(c => base.method(ElementMatchers.named("construct")).intercept(Implementation.Simple(c)))
       val bytes = withConstruct.make().getBytes

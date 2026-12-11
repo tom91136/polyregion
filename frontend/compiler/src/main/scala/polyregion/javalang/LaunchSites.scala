@@ -352,7 +352,19 @@ object LaunchSites {
         case Argument(_, Kind.Collection(prim)) => p.Program.TypeSize(prim.tpe, prim.size)
       }
       executable <- assemble(
-        Assembly(config, fqcn, identity, rtn, rtnCode, argumentTypes, sizes, specs, lowered.map(_._2), 'V'),
+        Assembly(
+          config,
+          fqcn,
+          identity,
+          rtn,
+          rtnCode,
+          argumentTypes,
+          sizes,
+          specs,
+          lowered.map(_._2),
+          'V',
+          sources.sourceFile
+        ),
         classOf[LaunchSite]
       )
     } yield executable
@@ -486,7 +498,19 @@ object LaunchSites {
         case (Kind.Context, _)          => ""
       }
       executable <- assemble(
-        Assembly(config, name, identity, rtn, rtnCode, argumentTypes, sizes, specs, lowered.map(_._2), 'V'),
+        Assembly(
+          config,
+          name,
+          identity,
+          rtn,
+          rtnCode,
+          argumentTypes,
+          sizes,
+          specs,
+          lowered.map(_._2),
+          'V',
+          sources.sourceFile
+        ),
         classOf[LaunchSite]
       )
     } yield (name, executable)
@@ -497,7 +521,8 @@ object LaunchSites {
       fqcn: String,
       identity: String,
       args: List[StreamProgram.StepArg],
-      result: Option[Prim]
+      result: Option[Prim],
+      sourceFile: String
   ): Result[Offloader.Executable] =
     for {
       parsed <- Identity.parse(identity)
@@ -527,7 +552,8 @@ object LaunchSites {
           sizes,
           specs,
           args.collect { case StreamProgram.StepArg.Fn(callable) => callable },
-          'V'
+          'V',
+          sourceFile
         ),
         classOf[LaunchSite]
       )
@@ -574,9 +600,11 @@ object LaunchSites {
       case decl: JCTree.JCMethodDecl =>
         val impl = decl.sym
         for {
-          _          <- if (config.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
-          callable   <- lowerCallable(sources, config, entryName, 0, entry, impl, impl.params.size, Mode.Region)
-          executable <- regionAssembly(config, fqcn, callable).flatMap(assemble(_, classOf[LaunchRegion]))
+          _        <- if (config.roots.nonEmpty) ().success else "polyregion.library.path is not set".fail
+          callable <- lowerCallable(sources, config, entryName, 0, entry, impl, impl.params.size, Mode.Region)
+          executable <- regionAssembly(config, fqcn, callable, sources.sourceFile).flatMap(
+            assemble(_, classOf[LaunchRegion])
+          )
         } yield executable
       case _ => s"region `$fqcn` is not a method".fail
     }

@@ -362,10 +362,11 @@ object LaunchCore {
       argumentSizes: List[p.Program.TypeSize],
       specs: List[String],
       callables: List[Callable],
-      regionResult: Char
+      regionResult: Char,
+      sourceFile: String
   )
 
-  def regionAssembly(config: LaunchConfig, fqcn: String, callable: Callable): Result[Assembly] =
+  def regionAssembly(config: LaunchConfig, fqcn: String, callable: Callable, sourceFile: String): Result[Assembly] =
     Identity.parse(CoreIdentity).map { core =>
       Assembly(
         config,
@@ -377,14 +378,15 @@ object LaunchCore {
         List(p.Program.TypeSize(p.Type.IntS64, 8)),
         List("LJ1", specOf(callable.environment)),
         List(callable),
-        callable.result
+        callable.result,
+        sourceFile
       )
     }
 
   def assemble(a: Assembly, parent: Class[?]): Result[Offloader.Executable] =
     assembleParts(a).flatMap(assembled =>
       Offloader
-        .emitClass(a.fqcn, assembled.binary, assembled.descriptor, parent)
+        .emitClass(a.fqcn, assembled.binary, assembled.descriptor, parent, a.sourceFile)
         .map(Offloader.Executable(a.fqcn, _, assembled.twins))
     )
 

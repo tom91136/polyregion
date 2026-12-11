@@ -194,7 +194,8 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
         fqcn: String,
         label: String,
         compiled: Result[Offloader.Executable],
-        parent: Class[? <: AnyRef]
+        parent: Class[? <: AnyRef],
+        sourceFile: String
     ): Unit = {
       val at  = fqcn.lastIndexOf('.')
       val pkg = fqcn.take(at)
@@ -203,7 +204,12 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
         case Left(failure) =>
           report(label, failure)
           if (deferErrors)
-            Offloader.unsupported(fqcn, s"[PolyRegion] Cannot $label: ${failure.getMessage}", parent) match {
+            Offloader.unsupported(
+              fqcn,
+              s"[PolyRegion] Cannot $label: ${failure.getMessage}",
+              parent,
+              sourceFile
+            ) match {
               case Right(stub) =>
                 writeClass(processingEnv, pkg, nm, stub.bytes)
                 generated += fqcn
@@ -258,7 +264,9 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
               .mkString("\n")
           )
 
-          val sources = TreeRemapper.Sources(processingEnv, trees, symbolTable.toMap, methodTable.toMap, localTrees)
+          val sourceFile = e.getSourceFile.toUri.getPath.split('/').lastOption.getOrElse("")
+          val sources =
+            TreeRemapper.Sources(processingEnv, trees, symbolTable.toMap, methodTable.toMap, localTrees, sourceFile)
 
           xs.filterNot(x => pool.contains(x._2)).foreach { case (cls: String, x: MethodTree) =>
             pool += x
@@ -274,7 +282,8 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                 guard(
                   launchConfig.leftMap(CompilerException(_)).flatMap(LaunchSites.compileRegion(sources, _, x, fqcn))
                 ),
-                classOf[LaunchRegion]
+                classOf[LaunchRegion],
+                sources.sourceFile
               )
             }
           }
@@ -315,7 +324,8 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                       guard(
                         launchConfig.leftMap(CompilerException(_)).flatMap(LaunchSites.compile(sources, _, site, fqcn))
                       ),
-                      classOf[LaunchSite]
+                      classOf[LaunchSite],
+                      sources.sourceFile
                     )
                 }
               }
@@ -335,7 +345,8 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                       fqcn,
                       label,
                       Right(exe),
-                      classOf[LaunchSite]
+                      classOf[LaunchSite],
+                      sources.sourceFile
                     )
                 }
               }
@@ -383,7 +394,8 @@ class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
                   case Left(failure) => if (par || config.isRight) refuse(label, failure) else debug(failure)
                   case Right(done) =>
                     done.classes.foreach { (fqcn, exe) =>
-                      if (!generated.contains(fqcn)) emit(fqcn, label, Right(exe), classOf[LaunchSite])
+                      if (!generated.contains(fqcn))
+                        emit(fqcn, label, Right(exe), classOf[LaunchSite], sources.sourceFile)
                     }
                     guard(StreamSites.rewrite(sources, site, chain, done)).left.foreach(refuse(label, _))
                 }

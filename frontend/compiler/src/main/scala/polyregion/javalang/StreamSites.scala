@@ -158,7 +158,9 @@ object StreamSites {
             key = finalKey(provisional, lowered)
             classes <- lowered.traverse { (step, args) =>
               val fqcn = Streams.siteName(key, step.role)
-              LaunchSites.compileStep(config, fqcn, step.identity, args, step.result.map(prim(_))).map(fqcn -> _)
+              LaunchSites
+                .compileStep(config, fqcn, step.identity, args, step.result.map(prim(_)), sources.sourceFile)
+                .map(fqcn -> _)
             }
           } yield Compiled(key, shape, classes)
         case _ => "stream chains need the javac processing environment".fail

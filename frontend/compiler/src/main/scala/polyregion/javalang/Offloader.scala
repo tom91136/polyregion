@@ -6,7 +6,12 @@ import net.bytebuddy.{ByteBuddy, ClassFileVersion}
 import net.bytebuddy.description.modifier.{FieldManifestation, Ownership, TypeManifestation, Visibility}
 import net.bytebuddy.implementation.bytecode.ByteCodeAppender
 import net.bytebuddy.implementation.{FieldAccessor, FixedValue, Implementation}
-import net.bytebuddy.jar.asm.{MethodVisitor, Opcodes}
+import net.bytebuddy.asm.AsmVisitorWrapper
+import net.bytebuddy.description.field.{FieldDescription, FieldList}
+import net.bytebuddy.description.method.MethodList
+import net.bytebuddy.description.`type`.TypeDescription
+import net.bytebuddy.pool.TypePool
+import net.bytebuddy.jar.asm.{ClassVisitor, MethodVisitor, Opcodes}
 import net.bytebuddy.matcher.ElementMatchers
 import polyregion.ast.pass.*
 import polyregion.ast.{CodeGen, MsgPack, PolyAST as p, *}
@@ -225,16 +230,49 @@ object Offloader {
     }
   }
 
+  // records the .java file a generated class came from, so zinc can attribute it to a source
+  private final class SourceFileAttribute(name: String) extends AsmVisitorWrapper {
+    override def mergeWriter(flags: Int): Int = flags
+    override def mergeReader(flags: Int): Int = flags
+    override def wrap(
+        instrumentedType: TypeDescription,
+        classVisitor: ClassVisitor,
+        implementationContext: Implementation.Context,
+        typePool: TypePool,
+        fields: FieldList[FieldDescription.InDefinedShape],
+        methods: MethodList[?],
+        writerFlags: Int,
+        readerFlags: Int
+    ): ClassVisitor =
+      new ClassVisitor(Opcodes.ASM9, classVisitor) {
+        override def visit(
+            version: Int,
+            access: Int,
+            className: String,
+            signature: String,
+            superName: String,
+            interfaces: Array[String]
+        ): Unit = {
+          super.visit(version, access, className, signature, superName, interfaces)
+          // bytebuddy never calls visitSource itself, so inject the attribute right after the header
+          super.visitSource(name, null)
+        }
+      }
+  }
+
+  def sourceFileAttribute(name: String): AsmVisitorWrapper = new SourceFileAttribute(name)
+
   def emitClass(
       fqcn: String,
       image: Array[Byte],
       descriptor: String,
-      parent: Class[? <: AnyRef] = classOf[LaunchSite]
+      parent: Class[? <: AnyRef] = classOf[LaunchSite],
+      sourceFile: String = ""
   ): Result[Array[Byte]] =
     Either.catchNonFatal {
       val chunks = polyregion.jvm.Binary.encode(image).toList
       // unpinned, ByteBuddy stamps the build JVM's class-file version
-      ByteBuddy(ClassFileVersion.JAVA_V8)
+      val builder = ByteBuddy(ClassFileVersion.JAVA_V8)
         .subclass(parent)
         .name(fqcn)
         .modifiers(Visibility.PUBLIC, TypeManifestation.FINAL)
@@ -244,8 +282,8 @@ object Offloader {
         .intercept(FieldAccessor.ofField("$BINARY$"))
         .method(ElementMatchers.named("descriptor"))
         .intercept(FixedValue.value(descriptor))
-        .make()
-        .getBytes
+      val visited = if (sourceFile.isEmpty) builder else builder.visit(sourceFileAttribute(sourceFile))
+      visited.make().getBytes
     }
 
   // a descriptor starting with this is a diagnostic thrown at invoke, so one unsupported region fails one test
@@ -255,9 +293,10 @@ object Offloader {
   def unsupported(
       fqcn: String,
       reason: String,
-      parent: Class[? <: AnyRef] = classOf[LaunchSite]
+      parent: Class[? <: AnyRef] = classOf[LaunchSite],
+      sourceFile: String = ""
   ): Result[Executable] =
-    emitClass(fqcn, Array.emptyByteArray, UnsupportedMarker + reason.take(ReasonLimit), parent)
+    emitClass(fqcn, Array.emptyByteArray, UnsupportedMarker + reason.take(ReasonLimit), parent, sourceFile)
       .map(Executable(fqcn, _))
 
   private def refusal[A](f: => A): Result[A] =
@@ -310,7 +349,8 @@ object Offloader {
             if (pkg.isEmpty) name else s"$pkg.$name",
             layout,
             hostFieldsOf(env, host),
-            constructorDescriptors(env, host)
+            constructorDescriptors(env, host),
+            sourceFile = sources.sourceFile
           )
         }
       }

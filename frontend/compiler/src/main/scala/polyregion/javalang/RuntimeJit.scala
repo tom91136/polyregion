@@ -117,7 +117,7 @@ object RuntimeJit {
         Split(envFields, Nil),
         results
       )
-      assembled <- LaunchCore.regionAssembly(hostOnly, fqcn, callable).flatMap(LaunchCore.assembleParts(_))
+      assembled <- LaunchCore.regionAssembly(hostOnly, fqcn, callable, "").flatMap(LaunchCore.assembleParts(_))
     } yield (assembled.descriptor, assembled.binary)
   }
 }

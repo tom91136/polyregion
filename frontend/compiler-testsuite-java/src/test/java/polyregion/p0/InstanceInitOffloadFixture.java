@@ -2,7 +2,7 @@ package polyregion.p0;
 
 import static polyregion.javalang.Runtime.offload;
 
-public class AnotherClass {
+public class InstanceInitOffloadFixture {
 
   public void f0() {
     return;

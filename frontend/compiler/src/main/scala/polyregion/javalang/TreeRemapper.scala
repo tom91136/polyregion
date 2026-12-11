@@ -2572,7 +2572,9 @@ object TreeRemapper {
       trees: Trees,
       classTable: Map[String, TypeElement],
       methodTable: Map[String, MethodTree],
-      localTrees: Map[JSymbol.MethodSymbol, MethodTree]
+      localTrees: Map[JSymbol.MethodSymbol, MethodTree],
+      // the .java file being processed, recorded on generated class files so zinc can attribute them
+      sourceFile: String = ""
   )
 
   // classpath jars through javac's own file manager, the running JDK for everything it ships

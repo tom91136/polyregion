@@ -2,7 +2,7 @@ package polyregion.p0.p1;
 
 import polyregion.javalang.Runtime;
 
-public class AnotherClass {
+public class NestedPackageOffloadFixture {
   {
     Runtime.offload(() -> 42);
   }

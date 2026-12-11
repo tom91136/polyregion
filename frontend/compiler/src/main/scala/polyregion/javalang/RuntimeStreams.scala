@@ -258,7 +258,8 @@ object RuntimeStreams {
               sizes,
               specs,
               args.collect { case StepArg.Fn(c) => c },
-              'V'
+              'V',
+              ""
             )
           )
         } yield CompiledStep(step.role, built.descriptor, built.binary)
