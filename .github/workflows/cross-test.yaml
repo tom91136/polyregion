@@ -103,7 +103,6 @@ jobs:
           label: ctest-misc-${{ matrix.arch }}
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() && !env.ACT }}
         uses: &upload actions/upload-artifact@v7
         with:
@@ -206,7 +205,6 @@ jobs:
           label: ctest-shard-${{ matrix.arch }}-${{ matrix.slice.id }}-${{ matrix.frontend }}
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() && !env.ACT }}
         uses: *upload
         with:

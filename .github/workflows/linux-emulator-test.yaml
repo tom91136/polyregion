@@ -108,7 +108,6 @@ jobs:
           label: ctest-misc
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() && !env.ACT }}
         # v4: nektos/act#6022
         uses: &upload actions/upload-artifact@v7
@@ -194,7 +193,6 @@ jobs:
           label: ctest-emulators-${{ matrix.slice.id }}
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() && !env.ACT }}
         uses: *upload
         with:

@@ -93,7 +93,6 @@ jobs:
           label: ctest-spectra-${{ matrix.slice.id }}
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
@@ -147,7 +146,6 @@ jobs:
           label: jvm-${{ matrix.row.id }}
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
@@ -186,7 +184,6 @@ jobs:
           label: ctest-spectra-misc
 
       - name: Upload test results
-        continue-on-error: true
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:

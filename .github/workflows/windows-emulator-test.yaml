@@ -112,7 +112,6 @@ jobs:
           label: ctest-misc
 
       - name: Upload test results
-        continue-on-error: true
         if: always()
         # v4: nektos/act#6022
         uses: &upload actions/upload-artifact@v7
@@ -204,7 +203,6 @@ jobs:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/emulator-test-results-${{ matrix.slice.id }}.xml
           label: ctest-emulators-${{ matrix.slice.id }}
       - name: Upload test results
-        continue-on-error: true
         if: always()
         uses: *upload
         with:
