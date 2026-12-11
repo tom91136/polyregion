@@ -238,6 +238,7 @@ object future {
 
   lazy val CUDA: LiftedPlatform[Future]   = LiftedPlatform(callback.CUDA, FutureLift)
   lazy val HIP: LiftedPlatform[Future]    = LiftedPlatform(callback.HIP, FutureLift)
+  lazy val HSA: LiftedPlatform[Future]    = LiftedPlatform(callback.HSA, FutureLift)
   lazy val OpenCL: LiftedPlatform[Future] = LiftedPlatform(callback.OpenCL, FutureLift)
   lazy val Host: LiftedDevice[Future]     = LiftedDevice(callback.Host, FutureLift)
 }
