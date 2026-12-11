@@ -405,6 +405,7 @@ struct CreatedContext {
   std::shared_ptr<DeviceLock> lock;
   std::unique_ptr<DeviceQueue> queue;
   std::unique_ptr<polyregion::polyrt::ExecutionContext> context;
+  bool destroying = false;
 };
 
 std::map<uintptr_t, CreatedContext> &createdContexts() {
@@ -777,6 +778,12 @@ POLYREGION_EXPORT extern "C" bool polyrt_context_destroy(void *context) noexcept
     if (!execution) throw std::invalid_argument("not a live context returned by polyrt_context_create");
     if (std::ranges::find(activeTransactions, execution) != activeTransactions.end())
       throw std::logic_error("the context is held by a transaction on this thread");
+    {
+      const std::unique_lock registry(contextRegistryMutex());
+      const auto found = createdContexts().find(handle);
+      if (found == createdContexts().end() || std::exchange(found->second.destroying, true))
+        throw std::invalid_argument("not a live context returned by polyrt_context_create");
+    }
     CreatedContext owned;
     std::exception_ptr failure;
     {

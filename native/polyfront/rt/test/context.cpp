@@ -1,5 +1,6 @@
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <iterator>
@@ -494,6 +495,29 @@ TEST_CASE("a context held by a transaction on this thread cannot be destroyed") 
   CHECK(lastError().find("transaction") != std::string::npos);
   REQUIRE(polyrt_context_release(created.context));
   created.destroy();
+}
+
+TEST_CASE("concurrent destroys of one context succeed exactly once") {
+  const auto host = find(RelocatableBackend);
+  REQUIRE(host);
+  Created created(host);
+  REQUIRE(polyrt_context_acquire(created.context));
+  std::atomic<int> started{0};
+  std::atomic<int> destroyed{0};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 2; ++i)
+    threads.emplace_back([&] {
+      ++started;
+      if (polyrt_context_destroy(created.context)) ++destroyed;
+    });
+  while (started < 2)
+    std::this_thread::yield();
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  REQUIRE(polyrt_context_release(created.context));
+  for (auto &thread : threads)
+    thread.join();
+  CHECK(destroyed == 1);
+  created.context = nullptr;
 }
 
 TEST_CASE("only the acquiring thread can release a transaction") {
