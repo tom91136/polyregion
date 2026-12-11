@@ -21,6 +21,7 @@ jobs:
             llvm_parallel_compile_jobs: "3"
             llvm_parallel_link_jobs: "3"
             flang_parallel_compile_jobs: "1"
+          # x86_64 cross-builds on the arm64 runner on purpose; the test legs use macos-26-intel
           - arch: x86_64
             runs_on: macos-26
             llvm_parallel_compile_jobs: "3"
@@ -114,6 +115,7 @@ jobs:
         include:
           - arch: arm64
             runs_on: macos-26
+          # x86_64 cross-builds on the arm64 runner on purpose; the test legs use macos-26-intel
           - arch: x86_64
             runs_on: macos-26
     outputs:
