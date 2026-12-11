@@ -743,6 +743,64 @@ TEST_CASE("a by-value aggregate is refused only for the host pointers it holds")
   }
 }
 
+TEST_CASE("a capture holding a host pointer the marshal cannot resolve is refused when the device cannot page host memory") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  struct Registered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(+[](polyregion::polyrt::ExecutionContext &ctx) {
+        return polyregion::polyrt::sma::makeStdMarshal(ctx, [](const void *) { return polyregion::polyrt::PtrQuery{0, 0}; });
+      });
+    }
+    ~Registered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } registered;
+  const polyregion::runtime::TypeLayout element{.name = "I32",
+                                                .sizeInBytes = 4,
+                                                .alignmentInBytes = 4,
+                                                .attrs = polyregion::runtime::LayoutAttrs::Primitive,
+                                                .memberCount = 0,
+                                                .members = nullptr};
+  const polyregion::runtime::AggregateMember member{.name = "pointer",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = &element,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+  const polyregion::runtime::TypeLayout layout{.name = "holder",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &member};
+  const std::array<const polyregion::runtime::TypeLayout *, 1> layouts{&layout};
+  std::array<uint8_t, 8> local{};
+  uintptr_t holder = reinterpret_cast<uintptr_t>(local.data());
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&holder};
+  const std::array<size_t, 1> mirrorSizes{sizeof(holder)};
+  const std::array<uint8_t, 1> mirrorKinds{1};
+
+  SECTION("a device without paging refuses the launch") {
+    device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal can mirror") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a device that pages system memory reads the pointer in place") {
+    device.stub->advertised = std::vector<std::string>{"paging:System"};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+}
+
 TEST_CASE("a failed settle after a remote failure joins both messages") {
   WithStubDevice device(false, false);
   WithStubManagedPlatform platform;
@@ -1315,6 +1373,7 @@ public:
   void disassociate(const void *host, const bool releaseRemote) override { sma.disassociate(host, releaseRemote); }
   void releaseAll() override { sma.releaseAll(); }
   uint64_t liveMirrors() const override { return sma.liveMirrors(); }
+  bool takeUnmirroredPointers() override { return sma.takeUnmirroredPointers(); }
 };
 
 void installMarshal(polyregion::polyrt::ExecutionContext &context, std::unique_ptr<polyregion::polyrt::sma::CaptureMarshal> marshal) {
@@ -3618,6 +3677,7 @@ struct RootedMarshal final : polyregion::polyrt::sma::CaptureMarshal {
   void disassociate(const void *host, const bool releaseRemote) override { inner->disassociate(host, releaseRemote); }
   void releaseAll() override { inner->releaseAll(); }
   uint64_t liveMirrors() const override { return inner->liveMirrors(); }
+  bool takeUnmirroredPointers() override { return inner->takeUnmirroredPointers(); }
 };
 
 struct RootLaunch {

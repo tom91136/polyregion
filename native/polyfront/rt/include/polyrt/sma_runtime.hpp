@@ -212,6 +212,8 @@ struct CaptureMarshal {
   virtual void disassociate(const void *host, bool releaseRemote) = 0;
   virtual void releaseAll() = 0;
   virtual uint64_t liveMirrors() const = 0;
+  // true once when the last mirror walk met a pointer it could not resolve and had to skip
+  virtual bool takeUnmirroredPointers() = 0;
 };
 
 template <typename SMA> class CaptureMarshalOf final : public CaptureMarshal {
@@ -246,6 +248,7 @@ public:
   void disassociate(const void *host, const bool releaseRemote) override { sma.disassociate(host, releaseRemote); }
   void releaseAll() override { sma.releaseAll(); }
   uint64_t liveMirrors() const override { return sma.liveMirrors(); }
+  bool takeUnmirroredPointers() override { return sma.takeUnmirroredPointers(); }
 };
 
 using CaptureMarshalFactory = std::unique_ptr<CaptureMarshal> (*)(ExecutionContext &);

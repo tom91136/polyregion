@@ -63,6 +63,7 @@ class SynchronisedMemAllocation {
 
   LocalReflect localReflect;
   std::atomic<uint64_t> liveRemoteMirrors{0};
+  std::atomic<bool> unmirroredPointers{false};
   std::function<uintptr_t(size_t)> remoteAlloc;
   std::function<void(void *, uintptr_t, size_t, size_t)> remoteRead;
   std::function<void(const void *, uintptr_t, size_t, size_t)> remoteWrite;
@@ -201,6 +202,7 @@ class SynchronisedMemAllocation {
       const uintptr_t memberRemotePtr = baseRemotePtr + meta.offsetInBytes;
       writePointer(devicePtr, memberOffsetInBytes, memberRemotePtr);
     } else {
+      unmirroredPointers.store(true, std::memory_order_relaxed);
       static std::atomic<bool> warnedOnce{false};
       bool expected = false;
       if (warnedOnce.compare_exchange_strong(expected, true)) {
@@ -1042,6 +1044,9 @@ public:
   TableLock exclusive() { return TableLock(*this); }
 
   uint64_t liveMirrors() const { return liveRemoteMirrors.load(std::memory_order_relaxed); }
+
+  // true once when the last mirror walk met a pointer it could not resolve and had to skip
+  bool takeUnmirroredPointers() { return unmirroredPointers.exchange(false, std::memory_order_relaxed); }
 
   // the host block [p, p + sizeInBytes) is going away: drop whatever mirrors it, interior keys included.
   // XXX a free can arrive on any thread, so this never waits and never calls the device: the queue is a lock-free stack and

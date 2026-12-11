@@ -477,6 +477,7 @@ void retryPendingCleanups(polyregion::polyrt::ExecutionContext &execution) {
 thread_local char runtimeErrorMessage[512]{};
 thread_local std::vector<polyregion::polyrt::ExecutionContext *> activeTransactions;
 thread_local bool captureRefused = false;
+thread_local bool lastReleaseRefused = false;
 thread_local char refusalMessage[256]{};
 
 constexpr auto unmirroredPointersMessage =
@@ -875,7 +876,10 @@ static bool releaseTransaction(void *context, const bool failed, const char *ope
       }
     }
     if (failure) std::rethrow_exception(failure);
-    if (refused) throw std::runtime_error(refusalMessage);
+    if (refused) {
+      lastReleaseRefused = true;
+      throw std::runtime_error(refusalMessage);
+    }
   });
 }
 
@@ -886,6 +890,8 @@ POLYREGION_EXPORT extern "C" bool polyrt_context_release_failed(void *context) n
 }
 
 POLYREGION_EXPORT extern "C" const char *polyrt_error_message() noexcept { return runtimeErrorMessage; }
+
+POLYREGION_EXPORT extern "C" bool polyrt_take_capture_refusal() noexcept { return std::exchange(lastReleaseRefused, false); }
 
 POLYREGION_EXPORT extern "C" void polyrt_abort() noexcept {
   std::fprintf(stderr, "[PolyRT] %s\n", runtimeErrorMessage[0] ? runtimeErrorMessage : "unknown runtime failure");
@@ -905,7 +911,7 @@ POLYREGION_EXPORT extern "C" bool polyrt_remote_failed() noexcept {
     std::snprintf(runtimeErrorMessage, sizeof(runtimeErrorMessage), "%s", refusalMessage);
   }
   if (!raiseHostFailures) polyrt_abort();
-  captureRefused = false;
+  if (std::exchange(captureRefused, false)) lastReleaseRefused = true;
   if (activeTransactions.empty()) return true;
   char reported[sizeof(runtimeErrorMessage)];
   std::memcpy(reported, runtimeErrorMessage, sizeof(reported));
@@ -1505,6 +1511,13 @@ static void remoteLaunchMarshalled(void *context, const char *moduleName, const 
       execution.remoteAllocations.at(mirrors[i].remote).cleanupPending = true;
       enqueueRemoteMemcpy(context, mirrors[i].remote, source, mirrorSizes[i], 0);
       launchArgPtrs[i] = &mirrors[i].remote;
+    }
+    if (marshal) {
+      const bool unmirrored = marshal->takeUnmirroredPointers();
+      if (unmirrored && !hasFeature(*execution.device, polyregion::runtime::SystemPagingFeature)) {
+        if (!refuseInTransaction(__func__, unmirroredPointersMessage)) throw std::runtime_error(unmirroredPointersMessage);
+        return;
+      }
     }
     remoteLaunch(context, moduleName, kernelName, gridX, gridY, gridZ, blockX, blockY, blockZ, localMemBytes, argCount, argTypes,
                  launchArgPtrs.data(), arena.root);

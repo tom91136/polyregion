@@ -200,6 +200,8 @@ POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_context_acquire(void *contex
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_context_release(void *context) noexcept;
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_context_release_failed(void *context) noexcept;
 POLYREGION_RT_PROTECT POLYREGION_EXPORT const char *polyrt_error_message() noexcept;
+// true once when the last failed release was a refused capture (a device capability gap, not a bug)
+POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_take_capture_refusal() noexcept;
 [[noreturn]] POLYREGION_RT_PROTECT POLYREGION_EXPORT void polyrt_abort() noexcept;
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_remote_failed() noexcept;
 POLYREGION_RT_PROTECT POLYREGION_EXPORT bool polyrt_raise_host_failures(bool enabled) noexcept;

@@ -18,6 +18,11 @@
 
 #include "jni.h"
 
+// a launch the runtime refused for a device capability, not a programming error; surfaces as CapabilityGapException
+struct CapabilityGap : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 static JNIEnv *getEnv(JavaVM *vm) {
   JNIEnv *env{};
   if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_1) != JNI_OK) {
@@ -105,6 +110,8 @@ template <typename T = std::nullptr_t> static T throwGeneric(JNIEnv *env, const 
 template <typename F> static auto wrapException(JNIEnv *env, const std::string &exceptionClass, F &&f) {
   try {
     return f();
+  } catch (const CapabilityGap &e) {
+    return throwGeneric<std::invoke_result_t<F>>(env, "polyregion/jvm/runtime/CapabilityGapException", e.what());
   } catch (const std::exception &e) {
     return throwGeneric<std::invoke_result_t<F>>(env, exceptionClass, e.what());
   }

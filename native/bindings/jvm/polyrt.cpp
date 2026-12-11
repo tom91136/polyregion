@@ -192,9 +192,10 @@ void raiseAssert(JNIEnv *env) {
   else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Arithmetic))
     throwGeneric(env, "java/lang/ArithmeticException", raised.message);
   else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::JvmException)) throwJvmException(env, raised.message);
-  else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Runtime))
+  else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Runtime)) {
+    if (polyrt_take_capture_refusal()) throw CapabilityGap(raised.message);
     throwGeneric(env, EX, raised.message.empty() ? "unknown runtime failure" : raised.message);
-  else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Allocation))
+  } else if (raised.code == static_cast<uint32_t>(polyregion::invoke::AssertCode::Allocation))
     throwGeneric(env, "java/lang/OutOfMemoryError", raised.message);
   else throwGeneric(env, EX, "Device assertion failed (code " + codeName(raised.code) + "): " + raised.message);
 }
@@ -235,7 +236,12 @@ struct Transaction {
   Transaction(const Transaction &) = delete;
   Transaction &operator=(const Transaction &) = delete;
   void end() {
-    if (const auto ended = std::exchange(context, nullptr); ended) check(polyrt_context_release(ended));
+    if (const auto ended = std::exchange(context, nullptr); ended) {
+      if (polyrt_context_release(ended)) return;
+      const std::string message = polyrt_error_message();
+      if (polyrt_take_capture_refusal()) throw CapabilityGap(message);
+      throw std::runtime_error(message);
+    }
   }
   std::string fail() {
     if (const auto ended = std::exchange(context, nullptr); ended && !polyrt_context_release_failed(ended)) return polyrt_error_message();
