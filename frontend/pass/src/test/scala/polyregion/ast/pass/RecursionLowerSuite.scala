@@ -420,6 +420,13 @@ class RecursionLowerSuite extends munit.FunSuite {
     assertEquals(Interpreter.Vm(out).call("fib", List(i32 -> V.I(10))), V.I(55))
   }
 
+  test("repeated runs on one program produce identical output") {
+    val in   = program(entry(), List(fib, ack))
+    val pass = RecursionLower()
+    val runs = List.fill(2)(pass(in, NoopLog))
+    assertEquals(runs.head, runs.last)
+  }
+
   test("ackermann (nested + tail calls) lowers and matches the oracle") {
     val in  = program(entry(), List(ack))
     val out = lower(in)

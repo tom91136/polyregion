@@ -78,8 +78,6 @@ object ArenaLower extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private val ctr = AtomicLong(0L)
-
   private def pointeeSpace(t: p.Type): p.Type.Space = t match {
     case p.Type.Ptr(_, s) => s
     case _                => p.Type.Space.Global
@@ -110,6 +108,7 @@ object ArenaLower extends ProgramPass {
   private def lower(program: p.Program, shared: List[AddressRefinement.Solution]): p.Program = {
     val members  = program.defs.view.map(d => d.name -> d.members).toMap
     val analysis = AddressRefinement.session(program)
+    val ctr      = NameCounter.seeded(program)
     val carried  = (program.entry.toList ::: program.functions).zip(shared)
     def solve(function: p.Function): AddressRefinement.Solution =
       carried
@@ -117,12 +116,13 @@ object ArenaLower extends ProgramPass {
         .flatMap(_.respaced(function))
         .getOrElse(analysis.solve(function))
     program.copy(
-      entry = program.entry.map(run(members, solve(_), _)),
-      functions = program.functions.map(run(members, solve(_), _))
+      entry = program.entry.map(run(ctr, members, solve(_), _)),
+      functions = program.functions.map(run(ctr, members, solve(_), _))
     )
   }
 
   private def run(
+      ctr: AtomicLong,
       members: Map[p.Sym, List[p.Named]],
       solve: p.Function => AddressRefinement.Solution,
       f: p.Function
@@ -137,7 +137,7 @@ object ArenaLower extends ProgramPass {
       solution.requireSolved()
       val state                           = ArenaState(localAggregates, solution)
       val arena8                          = p.Named("#arena_base", BytePtr)
-      val rewritten                       = mapStmtsRec(f.body)(rwLeaf(members, state, arena8)(_))
+      val rewritten                       = mapStmtsRec(f.body)(rwLeaf(ctr, members, state, arena8)(_))
       val capDecl                         = p.Stmt.Var(capN, Some(p.Expr.Cast(sel(arena8), capN.tpe)))
       def replaceCapture(a: p.Arg): p.Arg = if (a.named == capN) a.copy(named = arena8, boundary = None) else a
       f.copy(
@@ -150,6 +150,7 @@ object ArenaLower extends ProgramPass {
   }
 
   private def rwLeaf(
+      ctr: AtomicLong,
       members: Map[p.Sym, List[p.Named]],
       state: ArenaState,
       arena8: p.Named

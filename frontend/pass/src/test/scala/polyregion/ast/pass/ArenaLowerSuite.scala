@@ -63,6 +63,28 @@ class ArenaLowerSuite extends munit.FunSuite {
     })
   }
 
+  test("repeated runs on one program produce identical output") {
+    val capSym  = sym("Cap")
+    val ptrTpe  = p.Type.Ptr(p.Type.IntU32, p.Type.Space.Global)
+    val cap     = named(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(capSym, Nil), p.Type.Space.Global))
+    val pointer = named("pointer", ptrTpe)
+    val capDef  = p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil)
+    val e = entry(
+      args = List(p.Arg(cap)),
+      body = List(
+        p.Stmt.Var(pointer, Some(p.Expr.Alias(p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)))),
+        p.Stmt.Var(
+          named("loaded", p.Type.IntU32),
+          Some(p.Expr.SpecOp(p.Spec.GpuVolatileLoad(p.Term.Select(pointer, Nil, ptrTpe), p.Type.IntU32)))
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val in   = program(e, defs = List(capDef))
+    val runs = List.fill(2)(ArenaLower(in, NoopLog))
+    assertEquals(runs.head, runs.last)
+  }
+
   test("flat arena lowering exposes a byte arena at the function boundary") {
     val capSym    = sym("Cap")
     val capStruct = p.Type.Struct(capSym, Nil)

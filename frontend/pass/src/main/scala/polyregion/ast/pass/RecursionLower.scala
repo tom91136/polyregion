@@ -30,10 +30,9 @@ import polyregion.ast.Traversal.*
 //   mutual with captures              ->  rejected: a merged frame cannot carry per-member captures
 case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives PassArgCodec {
 
-  private val i32                           = p.Type.IntS32
-  private val bool                          = p.Type.Bool1
-  private val ctr                           = AtomicLong(0L)
-  private def fresh(prefix: String): String = s"$prefix${ctr.incrementAndGet()}"
+  private val i32                                                  = p.Type.IntS32
+  private val bool                                                 = p.Type.Bool1
+  private def fresh(prefix: String)(using ctr: AtomicLong): String = s"$prefix${ctr.incrementAndGet()}"
 
   private def i32c(v: Int): p.Term                = p.Term.IntS32Const(v)
   private def alias(t: p.Term): p.Expr            = p.Expr.Alias(t)
@@ -54,7 +53,8 @@ case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives Pass
   private case class Block(stmts: List[p.Stmt], end: Terminator)
 
   override def apply(program: p.Program, log: Log): p.Program = {
-    val byName = program.functions.map(f => f.name -> f).toMap
+    given AtomicLong = NameCounter.seeded(program)
+    val byName       = program.functions.map(f => f.name -> f).toMap
     val edges = program.functions
       .map(f =>
         f.name -> f.body
@@ -139,7 +139,7 @@ case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives Pass
   // merge a mutually-recursive cluster into one self-recursive `__scc(tag, <all members' params>)` whose body
   // dispatches on tag to each member (params/locals alpha-renamed per member), with every intra-cluster call
   // rewritten to `__scc(callee-tag, args-in-callee-slot)`. each member becomes `m(args) = __scc(m-tag, args)`.
-  private def buildMerged(members: List[p.Function]): (p.Function, List[p.Function]) = {
+  private def buildMerged(members: List[p.Function])(using AtomicLong): (p.Function, List[p.Function]) = {
     val sccName = p.Sym(List(fresh("_scc")))
     val idxOf   = members.zipWithIndex.map((m, i) => m.name -> i).toMap
     val rtn     = members.head.rtn
@@ -220,7 +220,7 @@ case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives Pass
   private def hasReturn(stmts: List[p.Stmt]): Boolean =
     stmts.collectWhere[p.Stmt] { case p.Stmt.Return(_) => () }.nonEmpty
 
-  private def transform(f: p.Function): (p.Function, Option[p.StructDef]) =
+  private def transform(f: p.Function)(using AtomicLong): (p.Function, Option[p.StructDef]) =
     if (isTailRecursive(f)) (transformTail(f), None)
     else { val (g, frame) = transformGeneric(f); (g, Some(frame)) }
 
@@ -229,7 +229,7 @@ case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives Pass
   // reads even when the caller is a synthesised wrapper passing constants); the loop mutates the locals.
   // every `return f(args)` snapshots its args and reassigns the locals; every other return stops the loop
   // with the result. no frame stack, no #pc dispatch - a test confirms TCO by the absence of a frame struct
-  private def transformTail(f: p.Function): p.Function = {
+  private def transformTail(f: p.Function)(using AtomicLong): p.Function = {
     val params  = f.args.map(_.named)
     val locals  = params.map(pp => p.Named(fresh("#tco_p"), pp.tpe))
     val toLocal = params.map(_.symbol).zip(locals).toMap
@@ -262,7 +262,7 @@ case class RecursionLower(maxDepth: Int = 1024) extends ProgramPass derives Pass
     f.copy(body = newBody)
   }
 
-  private def transformGeneric(f: p.Function): (p.Function, p.StructDef) = {
+  private def transformGeneric(f: p.Function)(using AtomicLong): (p.Function, p.StructDef) = {
     val retName                             = p.Named(fresh("#rec_ret"), f.rtn)
     val blocks                              = mutable.ArrayBuffer.empty[(Int, Block)]
     val blockIds                            = Iterator.from(0)

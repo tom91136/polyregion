@@ -91,6 +91,12 @@ class ArenaViewSuite extends munit.FunSuite {
     )
   }
 
+  test("repeated runs on one program produce identical output") {
+    val program = PassTest.program(buildEntry(), Nil, defs)
+    val runs    = List.fill(2)(ArenaView(program, NoopLog))
+    assertEquals(runs.head, runs.last)
+  }
+
   test("a cell marker adds no hop to a slot access") {
     val lowered = List(true, false).map(marker =>
       ArenaView(slotCopy(marker), NoopLog).entry.required.body.map(_.repr.replaceAll("(#[a-z]+)[0-9]+", "$1"))

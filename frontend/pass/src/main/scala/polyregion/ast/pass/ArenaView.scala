@@ -34,8 +34,6 @@ object ArenaView extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private val ctr = AtomicLong(0L)
-
   private val Global = p.Type.Space.Global
   // a Global pointer (or array-of-pointer) struct field holds an arena byte offset, so retype to i64
   // (same layout). Private pointer fields belong to stack-local aggregates and remain real pointers.
@@ -938,6 +936,7 @@ object ArenaView extends ProgramPass {
 
   // Scratch slots share the arena encoding with cell slots, so refinement can join their addresses.
   private def homeFreshLocals(
+      ctr: AtomicLong,
       entry: p.Function,
       defs: List[p.StructDef],
       analysis: AddressRefinement.Solution,
@@ -1039,6 +1038,7 @@ object ArenaView extends ProgramPass {
     // ORIGINAL member types drive the offset walk (each pointer field's pointee struct); retyping preserves
     // the layout, so emitted OffsetOf resolves the same against the retyped def
     val members = input.defs.view.map(d => d.name -> d.members).toMap
+    val ctr     = NameCounter.seeded(input)
     val prepared = bindSlotOffsets(
       doUntilNotEq(input.entry.getOrElse(throw IllegalArgumentException("ArenaView requires a program entry"))) {
         (_, current) =>
@@ -1060,7 +1060,7 @@ object ArenaView extends ProgramPass {
         )
         if (analysis.mixed.isEmpty || rounds >= 32) (current, currentDefs, analysis)
         else
-          homeFreshLocals(current, currentDefs, analysis, scratchIndex) match {
+          homeFreshLocals(ctr, current, currentDefs, analysis, scratchIndex) match {
             case Some((next, nextDefs, added)) => settle(next, nextDefs, scratchIndex + added.size, rounds + 1)
             case None                          => (current, currentDefs, analysis)
           }
@@ -1156,6 +1156,7 @@ object ArenaView extends ProgramPass {
       defs = retyped,
       entry = Some(
         run(
+          ctr,
           Layout(analysis, encodedFields, fieldAliases, identityFields, members, unions),
           logicalAddressPlan.localPointerKeys,
           logicalAddressPlan.directLocalPointerKeys,
@@ -1168,7 +1169,7 @@ object ArenaView extends ProgramPass {
 
   // lift a stepped Select (the only term shape that can carry an arena access) out of a ForRange bound or
   // Cond condition into a preceding Var, so the leaf rewriter handles it; bare vars and constants stay
-  private def hoistInlineTerms(stmts: List[p.Stmt]): List[p.Stmt] = {
+  private def hoistInlineTerms(ctr: AtomicLong, stmts: List[p.Stmt]): List[p.Stmt] = {
     def lift(hint: String, t: p.Term): (List[p.Stmt], p.Term) = t match {
       case p.Term.Select(_, steps, _) if steps.nonEmpty =>
         val n = p.Named(s"#$hint${ctr.incrementAndGet()}", t.tpe);
@@ -1178,11 +1179,11 @@ object ArenaView extends ProgramPass {
     stmts.flatMap {
       case p.Stmt.ForRange(i, lb, ub, st, body) =>
         val (lbS, lbT) = lift("flb", lb); val (ubS, ubT) = lift("fub", ub); val (stS, stT) = lift("fst", st)
-        lbS ::: ubS ::: stS ::: List(p.Stmt.ForRange(i, lbT, ubT, stT, hoistInlineTerms(body)))
+        lbS ::: ubS ::: stS ::: List(p.Stmt.ForRange(i, lbT, ubT, stT, hoistInlineTerms(ctr, body)))
       case p.Stmt.Cond(c, t, e) =>
-        val (cS, cT) = lift("cnd", c); cS ::: List(p.Stmt.Cond(cT, hoistInlineTerms(t), hoistInlineTerms(e)))
-      case p.Stmt.While(c, body)           => List(p.Stmt.While(c, hoistInlineTerms(body)))
-      case p.Stmt.Annotated(inner, pos, k) => hoistInlineTerms(List(inner)).map(p.Stmt.Annotated(_, pos, k))
+        val (cS, cT) = lift("cnd", c); cS ::: List(p.Stmt.Cond(cT, hoistInlineTerms(ctr, t), hoistInlineTerms(ctr, e)))
+      case p.Stmt.While(c, body)           => List(p.Stmt.While(c, hoistInlineTerms(ctr, body)))
+      case p.Stmt.Annotated(inner, pos, k) => hoistInlineTerms(ctr, List(inner)).map(p.Stmt.Annotated(_, pos, k))
       case s                               => List(s)
     }
   }
@@ -1197,6 +1198,7 @@ object ArenaView extends ProgramPass {
   )
 
   private def run(
+      ctr: AtomicLong,
       layout: Layout,
       localPointerKeys: Map[p.Named, String],
       directLocalPointerKeys: Set[String],
@@ -1293,8 +1295,9 @@ object ArenaView extends ProgramPass {
         }
         .toSet
       val body =
-        mapStmtsRec(hoistInlineTerms(simplifyStablePointerGuards(f.body)))(
+        mapStmtsRec(hoistInlineTerms(ctr, simplifyStablePointerGuards(f.body)))(
           rewriteLeaf(
+            ctr,
             layout,
             localPointerTokens,
             tokenByKey,
@@ -1339,6 +1342,7 @@ object ArenaView extends ProgramPass {
   }
 
   private def rewriteLeaf(
+      ctr: AtomicLong,
       layout: Layout,
       localPointerTokens: Map[p.Named, Long],
       localReferenceTokens: Map[String, Long],
