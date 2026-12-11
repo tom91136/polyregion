@@ -145,13 +145,11 @@ __RT_ODR int safe_vasprintf(char **buffer, const char *format, va_list args) {
   va_end(args0);
 
   if (size < 0) {
-    va_end(args);
     *buffer = nullptr;
     return -1;
   }
   *buffer = static_cast<char *>(__RT_ALTERNATIVE(calloc)(1, size + 1));
   std::vsnprintf(*buffer, size + 1, format, args);
-  va_end(args);
   return size;
 }
 
