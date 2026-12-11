@@ -734,7 +734,6 @@ static Opt<MatchedCall> syclQueue(const clang::CallExpr &call, const clang::Func
   const auto *member = llvm::dyn_cast<clang::CXXMemberCallExpr>(&call);
   if (!method || !member) return {};
   const auto name = method->getName();
-  const auto owner = method->getParent()->getName();
   const auto qualifiedOwner = method->getParent()->getQualifiedNameAsString();
   const bool queue = syclNameIs(qualifiedOwner, "sycl::queue");
   const bool event = syclNameIs(qualifiedOwner, "sycl::event");

@@ -53,11 +53,11 @@ constexpr bool UnderAsan = false;
   #endif
 
 constexpr uint64_t HoleSpacing = 3ull << 30;
-constexpr uint64_t FragmentedSpan = 64ull << 30;
   #ifdef _WIN32
 constexpr size_t MaxHoles = 64;
 constexpr uint64_t Runway = 1ull << 30;
   #else
+constexpr uint64_t FragmentedSpan = 64ull << 30;
 constexpr size_t MaxHoles = 16;
 
     #if defined(__x86_64__)

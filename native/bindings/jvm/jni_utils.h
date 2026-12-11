@@ -179,6 +179,6 @@ static bool libjsigLoaded() {
 }
 
 template <typename F> static auto wrapBackend(JNIEnv *env, const std::string &exceptionClass, F &&f) {
-  const SignalGuard guard;
+  [[maybe_unused]] const SignalGuard guard;
   return wrapException(env, exceptionClass, std::forward<F>(f));
 }

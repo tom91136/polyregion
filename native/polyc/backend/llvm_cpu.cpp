@@ -21,7 +21,7 @@ using namespace polyregion::backend::details;
 using namespace aspartame;
 
 namespace host_abi {
-#define POLYREGION_HOST_ABI_NAME(name, symbol) constexpr auto name = #symbol;
+#define POLYREGION_HOST_ABI_NAME(name, symbol) [[maybe_unused]] constexpr auto name = #symbol;
 POLYREGION_HOST_ABI(POLYREGION_HOST_ABI_NAME)
 #undef POLYREGION_HOST_ABI_NAME
 } // namespace host_abi

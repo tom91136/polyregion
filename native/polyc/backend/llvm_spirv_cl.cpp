@@ -516,7 +516,6 @@ void SPIRVVulkanTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn
 }
 
 ValPtr SPIRVVulkanTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
-  const auto &ctx = cg.C.actual;
   auto &B = cg.B;
   auto *i32t = cg.C.i32Ty();
   auto dimI32 = [&](const AnyTerm &dim) { return B.CreateIntCast(cg.mkTermVal(dim), i32t, /*isSigned*/ false); };

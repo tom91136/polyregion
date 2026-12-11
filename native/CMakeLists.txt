@@ -185,6 +185,7 @@ endif ()
 if (MSVC)
     set(COMMON_COMPILE_OPTIONS
             /W4
+            /WX
 
             /bigobj
             /nologo
@@ -294,6 +295,7 @@ else ()
             -pedantic
             -Wall
             -Wextra
+            -Werror
             # -Wshadow         # too prevalent in LLVM
             # -Wold-style-cast # too prevalent in LLVM
             # -Wcast-align      # too prevalent in LLVM
