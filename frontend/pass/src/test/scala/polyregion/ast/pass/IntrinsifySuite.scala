@@ -12,6 +12,19 @@ class IntrinsifySuite extends munit.FunSuite {
   private def call(op: String, args: List[p.Term], rtn: p.Type): p.Expr.Invoke =
     p.Expr.Invoke(p.Type.FnRef(sym("polyregion", "scalalang", "intrinsics$", op)), Nil, Some(intrinsicsRecv), args, rtn)
 
+  test("Array.ofDim without a type argument is reported as an unsupported input") {
+    val ofDim = p.Expr.Invoke(
+      p.Type.FnRef(sym("scala", "Array$", "ofDim")),
+      Nil,
+      Some(selectT(named("Array$", p.Type.Struct(sym("scala", "Array$"), Nil)))),
+      List(p.Term.IntS32Const(4)),
+      p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    )
+    val e  = entry(body = List(p.Stmt.Var(named("a", ofDim.tpe), Some(ofDim))))
+    val ex = intercept[IllegalStateException](Intrinsify(program(e), NoopLog))
+    assert(ex.getMessage.contains("Array.ofDim"), ex.getMessage)
+  }
+
   test("intrinsics.sin(x) lowers to a MathOp(Sin)") {
     val xArg = arg("x", p.Type.Float32)
     val e = entry(

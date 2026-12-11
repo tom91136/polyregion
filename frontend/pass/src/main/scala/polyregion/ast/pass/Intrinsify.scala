@@ -380,7 +380,8 @@ object Intrinsify extends ProgramPass {
             tpeArgs.headOption match {
               case Some(elemTpe) =>
                 (p.Expr.Alloc(elemTpe, length, p.Type.Space.Global, p.Region.Opaque), (Nil, inv :: Nil))
-              case None => ???
+              case None =>
+                throw IllegalStateException(s"Array.ofDim requires an element type argument, got ${inv.repr}")
             }
           case _ =>
             (inv, (Nil, Nil))
