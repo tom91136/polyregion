@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -157,22 +158,22 @@ inline std::vector<std::string> loadTestTargets(const std::string &profileDir,
 }
 
 inline const std::vector<std::string> &loadProfileEnv(const std::string &profileDir) {
-  static const std::vector<std::string> cached = [&profileDir] {
-    return profileCandidates(profileDir)                                  //
-           ^ find([](const auto &f) { return llvm::sys::fs::exists(f); }) //
-           ^ map([](const auto &file) {
-               return fileLines(file)         //
-                      | collect(parseEnvLine) //
-                      | collect([](const auto &k, const auto &v) -> std::optional<std::string> {
-                          return k == polyregion::env::PolyregionTestTargets || k == polyregion::env::PolyinvokeTestTargets
-                                     ? std::nullopt
-                                     : std::optional{k + "=" + v};
-                        }) //
-                      | to_vector();
-             }) //
-           ^ get_or_else(std::vector<std::string>{});
-  }();
-  return cached;
+  static std::map<std::string, std::vector<std::string>> cache;
+  if (const auto it = cache.find(profileDir); it != cache.end()) return it->second;
+  return cache[profileDir] =
+             profileCandidates(profileDir)                                  //
+             ^ find([](const auto &f) { return llvm::sys::fs::exists(f); }) //
+             ^ map([](const auto &file) {
+                 return fileLines(file)         //
+                        | collect(parseEnvLine) //
+                        | collect([](const auto &k, const auto &v) -> std::optional<std::string> {
+                            return k == polyregion::env::PolyregionTestTargets || k == polyregion::env::PolyinvokeTestTargets
+                                       ? std::nullopt
+                                       : std::optional{k + "=" + v};
+                          }) //
+                        | to_vector();
+               }) //
+             ^ get_or_else(std::vector<std::string>{});
 }
 
 inline void applyProfileEnvironment(const std::string &profileDir) {
