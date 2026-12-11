@@ -42,7 +42,7 @@ template <typename F> static void waitAll(F f, size_t timeoutMillis = 10000) {
     pending--;
     cv.notify_all();
   };
-  const auto now = std::chrono::system_clock::now();
+  const auto now = std::chrono::steady_clock::now();
   f(countdown);
   std::unique_lock lock(mutex);
   if (!cv.wait_until(lock, now + std::chrono::milliseconds(timeoutMillis), [&] { return pending == 0; }))
@@ -57,7 +57,7 @@ template <typename F> static void waitAllN(F f, size_t timeoutMillis = 10000) {
   timeoutMillis = details::scaledMillis(timeoutMillis);
   std::atomic_size_t pending{0};
   std::condition_variable cv;
-  const auto now = std::chrono::system_clock::now();
+  const auto now = std::chrono::steady_clock::now();
   std::mutex mutex;
 
   f([&] {
