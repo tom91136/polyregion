@@ -117,9 +117,6 @@ object LaunchSites {
 
   def callables(site: SugarSite): List[JSymbol.MethodSymbol] = callablesIn(site.call)
 
-  private def elementPrim(tpe: TypeMirror): Option[Prim] =
-    JavaTyper.reflectedElement(tpe).flatMap(PrimOfType.get(_))
-
   private def classify(tpe: TypeMirror): Result[Kind] = {
     val unsupported = CompilerException(s"launch argument of type `$tpe` is not supported")
     tpe match {
@@ -132,8 +129,9 @@ object LaunchSites {
             val name = elem.getQualifiedName.toString
             if (name == ContextType) Kind.Context.success
             else if (JavaTyper.reflectedArray(declared))
-              declared.getTypeArguments.asScala.headOption
-                .flatMap(elementPrim(_))
+              JavaTyper
+                .reflectedElement(declared)
+                .flatMap(PrimOfType.get)
                 .map(Kind.Collection(_))
                 .toRight(unsupported)
             else
