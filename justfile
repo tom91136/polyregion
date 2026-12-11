@@ -366,7 +366,7 @@ test-native *args='': build-pass-native
         polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests polytest-bin
     # force ctest colour on a terminal; auto (off) when piped to a log so it stays greppable
     junit="$BUILD/Testing/test-native.xml"; rm -f "$junit"
-    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --output-junit Testing/test-native.xml {{ args }} || rc=$?
+    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --output-junit Testing/test-native.xml --no-tests=error {{ args }} || rc=$?
     pt="$BUILD/polytest/polytest"; [ -x "$pt" ] || pt="$pt.exe"
     if [ -f "$junit" ]; then
       "$pt" --skip-report "$junit" || [ "$rc" -ne 0 ] || rc=1
@@ -427,7 +427,7 @@ test-native-with-emulators *args='': _pass-bundle
     export POLYINVOKE_TEST_LOCK="${POLYINVOKE_TEST_LOCK:-0}"
     cmake --build "$BUILD" --target polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
         polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests
-    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 {{ args }}
+    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --no-tests=error {{ args }}
 
 # Run ctest against a relocated dist under QEMU-user.
 test-native-qemu profile='' junit='qemu-test-results' *args='':
@@ -495,7 +495,7 @@ test-native-dist profile='' junit='native-test-results' *args='':
     [ "{{ profile }}" = emulators ] && export POLYTEST_TIMEOUT_SCALE="${POLYTEST_TIMEOUT_SCALE:-4}"
     {{ core_guard }}
     junit="$TESTS/{{ junit }}.xml"; rm -f "$junit"
-    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$TESTS" -j "$j" --timeout "$to" --output-on-failure --output-junit "$junit" ${POLYTEST_SLICE:+-L "$POLYTEST_SLICE"} {{ args }} || rc=$?
+    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$TESTS" -j "$j" --timeout "$to" --output-on-failure --output-junit "$junit" --no-tests=error ${POLYTEST_SLICE:+-L "$POLYTEST_SLICE"} {{ args }} || rc=$?
     if [ -f "$junit" ]; then
       "$DIST/bin/polytest${exe}" --skip-report "$junit" || [ "$rc" -ne 0 ] || rc=1
     fi
@@ -766,7 +766,7 @@ test-native-san *args='':
     export POLYREGION_ASAN=ON
     {{ core_guard }}
     BUILD=$(just _native-build)
-    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" {{ args }}
+    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --no-tests=error {{ args }}
 
 # Run `cmake -DACTION=<action> -P native/build.cmake`. Auto-passes -DCMAKE_SYSROOT if it exists.
 _native action extra='':

@@ -183,7 +183,7 @@ jobs:
           POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'x86_64' && (startsWith(matrix.slice.shard, 'host_') || startsWith(matrix.slice.shard, 'cuda_')) && '1' || '0' }}
         run: |
           ulimit -c unlimited || true
-          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }} --no-tests=error
+          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }}
 
       - name: Annotate ctest results
         if: always()

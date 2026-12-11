@@ -195,7 +195,7 @@ jobs:
           POLYTEST_SLICE: ${{ matrix.slice.labels }}
           POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'amd64' && startsWith(matrix.slice.shard, 'host_') && '1' || '0' }}
         run: |
-          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }} --no-tests=error
+          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }}
       - name: Annotate ctest results
         if: always()
         uses: ./.github/actions/annotate-junit
