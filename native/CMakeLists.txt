@@ -82,6 +82,17 @@ message(STATUS "POLYC_PASS_BUNDLE = ${POLYC_PASS_BUNDLE}")
 
 project(polyregion-native)
 
+set(_POLYREGION_LLVM_DYLIB_DEFAULT ON)
+if (DEFINED ENV{POLYREGION_LLVM_DYLIB} AND "$ENV{POLYREGION_LLVM_DYLIB}" STREQUAL "OFF")
+    set(_POLYREGION_LLVM_DYLIB_DEFAULT OFF)
+endif ()
+option(POLYREGION_LLVM_DYLIB "Link polyregion against libLLVM dylib" ${_POLYREGION_LLVM_DYLIB_DEFAULT})
+if (POLYREGION_LLVM_DYLIB)
+    set(LLVM_VARIANT dylib)
+else ()
+    set(LLVM_VARIANT static)
+endif ()
+
 FetchContent_Declare(
         fire
         URL https://raw.githubusercontent.com/kongaskristjan/fire-hpp/c31b9d6593ee4edfdf9df875d006e26d9a8df879/include/fire-hpp/fire.hpp
@@ -425,12 +436,6 @@ else ()
 endif ()
 
 
-if ((DEFINED ENV{POLYREGION_LLVM_DYLIB} AND "$ENV{POLYREGION_LLVM_DYLIB}" STREQUAL "OFF")
-    OR (DEFINED POLYREGION_LLVM_DYLIB AND NOT POLYREGION_LLVM_DYLIB))
-    set(LLVM_VARIANT static)
-else ()
-    set(LLVM_VARIANT dylib)
-endif ()
 set(LLVM_BUILD_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/out/llvm-${CMAKE_BUILD_TYPE}-${CMAKE_SYSTEM_PROCESSOR}-${LLVM_VARIANT}")
 set(POLYREGION_LLVM_SRC_DIR "${LLVM_BUILD_PREFIX}/llvm-project-${LLVM_SRC_VERSION}.src")
 set(_DIST_SUFFIX "")
@@ -477,8 +482,6 @@ if (NOT EXISTS "${Flang_DIR}/FlangConfig.cmake")
 endif ()
 message(STATUS "POLYREGION_HAS_FLANG = ${POLYREGION_HAS_FLANG}")
 
-# Defaults to whatever LLVM was built with; override via -DPOLYREGION_LLVM_DYLIB=OFF for static linking.
-option(POLYREGION_LLVM_DYLIB "Link polyregion against libLLVM dylib" ${LLVM_LINK_LLVM_DYLIB})
 message(STATUS "POLYREGION_LLVM_DYLIB = ${POLYREGION_LLVM_DYLIB}")
 
 # XXX forced ON on Windows: LLVM_EXPORT_SYMBOLS_FOR_PLUGINS overflows the PE 65535 export limit.
