@@ -34,7 +34,7 @@ target_sources(polycommon-generated
 target_link_libraries(polycommon INTERFACE Aspartame::Aspartame polycommon-generated)
 
 
-add_executable(polycommon-tests test/arith.cpp)
+add_executable(polycommon-tests test/arith.cpp test/show.cpp)
 target_link_libraries(polycommon-tests PRIVATE Catch2::Catch2WithMain Aspartame polycommon)
 polyregion_apply_common_options(polycommon-tests)
 add_test(NAME polycommon-tests COMMAND polycommon-tests)
