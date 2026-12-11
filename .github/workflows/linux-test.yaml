@@ -148,6 +148,69 @@ jobs:
         with:
           save: 'true'
 
+  test-java:
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.archs) }}
+        java: ['17', '21']
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    env: *arch-env
+    steps:
+      - uses: *checkout
+
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - uses: ./.github/actions/sbt-cache
+
+      - *setup-just
+
+      - name: Download dist
+        if: ${{ !env.ACT }}
+        # v4: nektos/act#6022
+        uses: *download
+        with:
+          name: polyregion-linux-${{ matrix.arch }}-Release
+          path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
+
+      - uses: ./.github/actions/setup-spectra-package
+
+      - name: Export package capabilities
+        if: ${{ !env.ACT }}
+        run: echo "POLYFRONT_LIBRARY_CAPABILITIES=$(cat package/spectra/capabilities)" >> "$GITHUB_ENV"
+
+      - name: Run Java compiler suites
+        env:
+          POLYREGION_NATIVE_LIB_DIR: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
+          LD_LIBRARY_PATH: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
+          POLYPASS_PLUGINS: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib/libpolypass.so
+        run: just test-java
+
+      - name: Annotate Java results
+        if: always()
+        uses: ./.github/actions/annotate-junit
+        with:
+          junit: frontend/target/out/**/test-reports/*.xml
+          label: java-${{ matrix.java }}
+
+      - name: Upload test results
+        continue-on-error: true
+        if: ${{ always() && !env.ACT }}
+        uses: *upload
+        with:
+          name: java-test-results-linux-${{ matrix.arch }}-jdk${{ matrix.java }}
+          path: ./frontend/target/out/**/test-reports/*.xml
+          if-no-files-found: warn
+
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
   build-san:
     if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
