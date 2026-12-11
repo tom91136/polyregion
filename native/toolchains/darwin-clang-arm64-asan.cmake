@@ -43,9 +43,9 @@ if (DEFINED ENV{CMAKE_SYSROOT})
 endif ()
 
 set(_SAN_BASE "-fsanitize=address,undefined -fno-sanitize=vptr")
-set(_SAN_FLAGS_EXTRA "-mllvm -asan-globals=0")
-set(_SAN_FLAGS "${_SAN_BASE} ${_SAN_FLAGS_EXTRA} -fno-omit-frame-pointer -g")
+set(_SAN_FLAGS "${_SAN_BASE} -fno-omit-frame-pointer -g")
 set(_SAN_LINK_FLAGS "${_SAN_BASE} -frtlib-add-rpath")
+add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-mllvm;-asan-globals=0>")
 set(CMAKE_C_FLAGS_INIT "${CMAKE_C_FLAGS_INIT} ${_SAN_FLAGS}")
 # XXX the bundled libc++ headers outpace the system libc++.dylib the link resolves against
 execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
