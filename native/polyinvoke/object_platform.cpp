@@ -845,6 +845,7 @@ std::vector<Property> SharedDevice::properties() {
 }
 void SharedDevice::loadModule(const std::string &name, const std::string &image) {
   POLYINVOKE_TRACE();
+  const WriteLock rw(mutex);
   if (const auto it = modules.find(name); it != modules.end())
     POLYINVOKE_FATAL(SHOBJ_PREFIX, "Module named %s was already loaded", name.c_str());
   else {
@@ -909,6 +910,7 @@ void SharedDevice::loadModule(const std::string &name, const std::string &image)
 }
 bool SharedDevice::moduleLoaded(const std::string &name) {
   POLYINVOKE_TRACE();
+  const ReadLock r(mutex);
   return modules.contains(name);
 }
 std::unique_ptr<DeviceQueue> SharedDevice::createQueue(const std::chrono::duration<int64_t> &timeout) {
@@ -920,9 +922,19 @@ SharedDeviceQueue::SharedDeviceQueue(const std::chrono::duration<int64_t> &timeo
     : ObjectDeviceQueue(timeout), modules(modules), mutex(mutex) {
   POLYINVOKE_TRACE();
 }
-static uint64_t sharedSymbolAddress(const std::string &moduleName, polyregion::invoke::object::details::LoadedModule &loaded,
-                                    const std::string &symbol, const bool required) {
-  auto &[image, handle, symbolTable] = loaded;
+static uint64_t sharedSymbolAddress(std::shared_mutex &mutex, polyregion::invoke::object::details::DynamicModules &modules,
+                                    const std::string &moduleName, const std::string &symbol, const bool required) {
+  {
+    const ReadLock r(mutex);
+    const auto moduleIt = modules.find(moduleName);
+    if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
+    const auto &symbolTable = std::get<2>(moduleIt->second);
+    if (const auto it = symbolTable.find(symbol); it != symbolTable.end()) return it->second;
+  }
+  const WriteLock w(mutex);
+  const auto moduleIt = modules.find(moduleName);
+  if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
+  auto &[image, handle, symbolTable] = moduleIt->second;
   if (const auto it = symbolTable.find(symbol); it != symbolTable.end()) return it->second;
   const auto address = reinterpret_cast<uintptr_t>(polyregion_dl_find(handle, symbol.c_str()));
   if (!address && required) {
@@ -938,15 +950,11 @@ void SharedDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const 
   POLYINVOKE_TRACE();
   validatePolicyAndArgs(SHOBJ_PREFIX, types, policy);
 
-  const ReadLock r(mutex);
-  const auto moduleIt = modules.find(moduleName);
-  if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
-
   const auto staticBytesAddr =
-      sharedSymbolAddress(moduleName, moduleIt->second, symbol + polyregion::program_meta::HostStaticLocalBytesSuffix, false);
+      sharedSymbolAddress(mutex, modules, moduleName, symbol + polyregion::program_meta::HostStaticLocalBytesSuffix, false);
   validateLocalStorage(SHOBJ_PREFIX, policy, staticBytesAddr);
-  const auto abiAddr = sharedSymbolAddress(moduleName, moduleIt->second, symbol + polyregion::program_meta::HostAbiSuffix, false);
-  const auto address = sharedSymbolAddress(moduleName, moduleIt->second, symbol, true);
+  const auto abiAddr = sharedSymbolAddress(mutex, modules, moduleName, symbol + polyregion::program_meta::HostAbiSuffix, false);
+  const auto address = sharedSymbolAddress(mutex, modules, moduleName, symbol, true);
 
   const auto done = [cb, token = latch.acquire()] {
     if (cb) (*cb)();
