@@ -124,7 +124,7 @@ std::shared_ptr<invoke::detail::CountingLatch::Token> invoke::detail::CountingLa
 }
 bool invoke::detail::CountingLatch::waitAll() {
   POLYINVOKE_TRACE();
-  const auto now = std::chrono::system_clock::now();
+  const auto now = std::chrono::steady_clock::now();
   std::unique_lock lock(mutex);
   return cv.wait_until(lock, now + timeout, [&] { return pending == 0; });
 }
