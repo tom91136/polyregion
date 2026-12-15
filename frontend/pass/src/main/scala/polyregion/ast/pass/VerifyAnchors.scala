@@ -2,12 +2,14 @@ package polyregion.ast.pass
 
 import polyregion.ast.{PolyAST as p, *}
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // runs address-refinement validation over the program; strict throws on unresolved or inconsistent use
 // examples:
 //   all pointer uses solved, strict       ->  pass through unchanged
 //   unresolved q[i], strict              ->  throw "address refinement check: 1 error(s) ..."
 //   unresolved q[i], non-strict          ->  log.info, program unchanged
 //   p Global rooted at a Local           ->  log.info "region-space drift: ..."
+//   poison value left in the program     ->  log.info "poison reaches backend: ..."
 case class VerifyAnchors(strict: Boolean = false) extends ProgramPass derives PassArgCodec {
   override def apply(program: p.Program, log: Log): p.Program = {
     val poison = Verify.validatePoison(program)

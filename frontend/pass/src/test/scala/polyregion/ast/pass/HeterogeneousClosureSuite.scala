@@ -1,7 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{MsgPack, PolyAST as p, given}
+import polyregion.ast.{MsgPack, PolyAST as p}
 import PassTest.*
+import PluginEntry.NoopLog
 
 class HeterogeneousClosureSuite extends munit.FunSuite {
 
@@ -13,19 +14,8 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
     val zero   = p.Term.IntU32Const(0)
     val bytes  = p.Term.IntU64Const(64)
     val ptr    = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch: p.Spec.RemoteLaunch = p.Spec.RemoteLaunch(
-      context = ptr,
-      kernel = kernel,
-      tpeArgs = List(p.Type.Float32),
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = zero,
-      args = List(ptr)
-    )
+    val launch: p.Spec.RemoteLaunch =
+      remoteLaunch(kernel, tpeArgs = List(p.Type.Float32), args = List(ptr), context = ptr, shmem = zero)
     val operations: List[p.Spec] = List(
       launch,
       p.Spec.RemoteAlloc(ptr, bytes),
@@ -71,21 +61,9 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
   }
 
   test("remote operation operands are verified") {
-    val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    def launch(kernel: p.Term, args: List[p.Term] = Nil) = p.Spec.RemoteLaunch(
-      context,
-      kernel,
-      Nil,
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(0),
-      args
-    )
-    val existingKernel = fn("existing.kernel", args = List(arg("value", p.Type.IntU32)))
+    val context                = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
+    def launch(kernel: p.Term) = remoteLaunch(kernel, context = context)
+    val existingKernel         = fn("existing.kernel", args = List(arg("value", p.Type.IntU32)))
     val badOps: List[p.Spec] = List(
       p.Spec.RemoteLaunch(
         p.Term.Bool1Const(false),
@@ -139,18 +117,10 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
       moduleCaptures = List(arg("module", p.Type.IntU32)),
       termCaptures = List(arg("term", p.Type.IntU64))
     )
-    val launch = p.Spec.RemoteLaunch(
-      context,
+    val launch = remoteLaunch(
       p.Term.Poison(p.Type.FnRef(kernel.name)),
-      Nil,
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(0),
-      List(p.Term.IntU32Const(1), p.Term.IntU64Const(2), p.Term.Float32Const(3))
+      args = List(p.Term.IntU32Const(1), p.Term.IntU64Const(2), p.Term.Float32Const(3)),
+      context = context
     )
     val body = List(
       p.Stmt.Var(p.Named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
@@ -164,19 +134,7 @@ class HeterogeneousClosureSuite extends munit.FunSuite {
   test("launch verification erases generic unit parameters after substitution") {
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val kernel  = fn("generic.kernel", args = List(arg("erased", p.Type.Var("T"))), tpeVars = List("T"))
-    val launch = p.Spec.RemoteLaunch(
-      context,
-      p.Term.Poison(p.Type.FnRef(kernel.name)),
-      List(p.Type.Unit0),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(1),
-      p.Term.IntU32Const(0),
-      Nil
-    )
+    val launch = remoteLaunch(p.Term.Poison(p.Type.FnRef(kernel.name)), tpeArgs = List(p.Type.Unit0), context = context)
     val body = List(
       p.Stmt.Var(p.Named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
       p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))

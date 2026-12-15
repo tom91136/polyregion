@@ -1,13 +1,13 @@
 package polyregion.ast.pass
 
-import java.util.concurrent.atomic.AtomicLong
+import scala.annotation.tailrec
+import scala.collection.mutable
 
-import scala.collection.mutable.ListBuffer
-
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import polyregion.ast.pass.AddressRefinement.{Field, elem, fieldsAt, pointee}
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // generic single-arena lowering for logical SPIR-V (Vulkan glcompute): no flat address space, no int<->ptr
 // cast, no pointer load/store/offset. the capture sits at the arena offset passed as `#aroot` and every pointer is an
 // i64 byte offset; each deref reads/writes through a fixed roster of typed scalar "view" descriptors indexed by
@@ -15,7 +15,7 @@ import polyregion.ast.pass.AddressRefinement.{Field, elem, fieldsAt, pointee}
 // object's `_M_p` and a local iterator's `_M_current` are uniform
 // examples:
 //   cap                         ->  #aroot                                 // capture is the root offset argument
-//   cap.x   (scalar field)      ->  view_i32[offsetof(cap, x) / 4]         // read/write via the typed view
+//   cap.x   (scalar field)      ->  view_i32[(#aroot + offsetof(cap, x)) / 4]  // read/write via the typed view
 //   p[i]    (p arena offset)    ->  view_T[(p + i*sizeof T) / sizeof T]    // arena-relative deref
 //   it._M_current               ->  the i64 offset directly (field retyped)
 //   struct value read           ->  local copy, scalar leaves filled from views (loadAgg)
@@ -23,17 +23,19 @@ import polyregion.ast.pass.AddressRefinement.{Field, elem, fieldsAt, pointee}
 // edge cases:
 //   pointer Rooted at a stack local  ->  stays a real pointer (e.g. inlined std::min over two locals)
 //   local pointer field dereference  ->  not tokenised; only identity-only fields are eligible
+//   native pointer in a dereferenced slot  ->  an error, unless the local is never read and can be dropped
 //   Float16 field                    ->  own f16 view (numeric Cast can't bitcast; i16 view would convert)
 //   ForRange bound / Cond cond       ->  stepped Select hoisted into a Var first (hoistInlineTerms)
 //   reduction scratch arg            ->  kept leading, a real workgroup pointer ahead of the views
+//   capture that is never read       ->  stays the capture argument; no #aroot or views are added
 object ArenaView extends ProgramPass {
+
+  private val ScratchPrefix    = "#scratch_"
+  private val ArenaScratchMeta = p.Conventions.ArenaScratchMeta
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private val ctr = new AtomicLong(0L)
-
-  private val Global                    = p.Type.Space.Global
-  private def isPtr(t: p.Type): Boolean = t match { case p.Type.Ptr(_, _) => true; case _ => false }
+  private val Global = p.Type.Space.Global
   // a Global pointer (or array-of-pointer) struct field holds an arena byte offset, so retype to i64
   // (same layout). Private pointer fields belong to stack-local aggregates and remain real pointers.
   private def i64ify(t: p.Type): p.Type = t match {
@@ -41,6 +43,14 @@ object ArenaView extends ProgramPass {
     case p.Type.Ptr(c, s)                   => p.Type.Ptr(i64ify(c), s)
     case p.Type.Arr(c, n, s)                => p.Type.Arr(i64ify(c), n, s)
     case _                                  => t
+  }
+
+  private def encodedType(t: p.Type): p.Type = t match {
+    case p.Type.Ptr(_, p.Type.Space.Global) => I64
+    case p.Type.Ptr(c, s) if c.isPtr        => p.Type.Ptr(encodedType(c), s)
+    case p.Type.Ptr(_, _)                   => I64
+    case p.Type.Arr(c, n, s)                => p.Type.Arr(encodedType(c), n, s)
+    case other                              => other
   }
 
   private def fieldAt(rootTpe: p.Type, steps: List[p.PathStep], members: Map[p.Sym, List[p.Named]]): Option[Field] =
@@ -55,8 +65,8 @@ object ArenaView extends ProgramPass {
     import AddressRefinement.{Encoding, Query}
 
     val locals = entry.collectAll[p.Stmt].collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
-    analysis.slots.iterator
-      .flatMap { case (Query.Slot(root, path), fact) =>
+    analysis.slots.view
+      .flatMap { case (Query.Slot(root, path), address) =>
         for {
           local <- locals.get(root)
           field <- fieldsAt(local.tpe, path, members).lastOption
@@ -64,7 +74,7 @@ object ArenaView extends ProgramPass {
             case p.Type.Ptr(_, p.Type.Space.Global) => true
             case _                                  => false
           }
-          if fact.encoding.contains(Encoding.Absolute)
+          if address.encoding.contains(Encoding.Absolute)
           if !identityFields(field._1)
         } yield local -> s"$root.${path.mkString(".")}"
       }
@@ -77,7 +87,7 @@ object ArenaView extends ProgramPass {
   private def resolveSelfPointers(entry: p.Function, members: Map[p.Sym, List[p.Named]]): p.Function = {
     val arguments  = entry.args.map(_.named).toSet
     val reassigned = AddressRefinement.reassignedIn(entry)
-    val stmts      = entry.collectAll[p.Stmt].map(core)
+    val stmts      = entry.collectAll[p.Stmt].map(StmtBinders.stripAnnotated(_))
     object AliasOf {
       def unapply(expr: p.Expr): Option[p.Term.Select] = expr match {
         case p.Expr.Alias(select @ p.Term.Select(_, Nil, _))                                 => Some(select)
@@ -127,20 +137,21 @@ object ArenaView extends ProgramPass {
         case other => other
       }
       def drop(stmts: List[p.Stmt]): List[p.Stmt] = stmts.filter(stmt =>
-        core(stmt) match {
+        StmtBinders.stripAnnotated(stmt) match {
           case p.Stmt.Var(name, _, _) => !resolved.contains(name)
           case _                      => true
         }
       )
       val body = drop(entry.body)
-        .modifyAll[p.Stmt](stmt => AddressRefinement.retargetWrites(rewrite)(mapBodies(drop)(stmt)))
-        .modifyAll[p.Term](rewrite)
+        .modifyAll[p.Stmt](stmt => AddressRefinement.retargetWrites(rewrite(_))(mapBodies(drop(_))(stmt)))
+        .modifyAll[p.Term](rewrite(_))
       entry.copy(body = body)
     }
   }
 
   private def typeAt(tpe: p.Type, steps: List[p.PathStep], members: Map[p.Sym, List[p.Named]]): Option[p.Type] =
     steps.foldLeft(Option(tpe)) {
+      case (current, CellPointer.Marker) => current
       case (Some(current), p.PathStep.Field(field)) =>
         pointee(current) match {
           case p.Type.Struct(symbol, _) => members.get(symbol).flatMap(_.find(_.symbol == field).map(_.tpe))
@@ -154,7 +165,7 @@ object ArenaView extends ProgramPass {
   // immutable pointer values nothing reads any more, typically addresses whose every holder was forwarded
   private def dropDeadValues(entry: p.Function): p.Function = doUntilNotEq(entry) { (_, current) =>
     val read = current.collectAll[p.Term].collect { case p.Term.Select(root, _, _) => root }.toSet
-    def dead(stmt: p.Stmt) = core(stmt) match {
+    def dead(stmt: p.Stmt) = StmtBinders.stripAnnotated(stmt) match {
       case p.Stmt.Var(
             name @ p.Named(_, p.Type.Ptr(_, _), _),
             Some(p.Expr.Alias(_) | p.Expr.RefTo(_, _, _, _, _) | p.Expr.Cast(_, _)),
@@ -163,7 +174,7 @@ object ArenaView extends ProgramPass {
         !read(name)
       case _ => false
     }
-    dropStatements(current, dead)
+    dropStatements(current, dead(_))
   }._2
 
   // locals only ever written into their own storage, such as an inlined RAII guard whose destructor became trivial
@@ -175,16 +186,18 @@ object ArenaView extends ProgramPass {
       case _ => false
     }
     val selects   = selectRoots(entry)
-    val stmts     = entry.collectAll[p.Stmt].map(core)
+    val stmts     = entry.collectAll[p.Stmt].map(StmtBinders.stripAnnotated(_))
     val arguments = entry.args.map(_.named).toSet
     def ownStorage(root: p.Named, path: List[p.PathStep]) =
-      path.indices.forall(i => typeAt(root.tpe, path.take(i), members).exists(!_.isInstanceOf[p.Type.Ptr]))
+      path.indices.forall(i => typeAt(root.tpe, path.take(i), members).exists(x => !x.isPtr))
     val writes =
       stmts.collect { case p.Stmt.Mut(p.Term.Select(root, path, _), expr) => root -> (path, expr) }.groupMap(_._1)(_._2)
     val inits = stmts.collect { case p.Stmt.Var(name, init, _) => name -> init }.toMap
     writes.collect {
       case (root, stores)
-          if !arguments(root) && inits.get(root).exists(_.forall(pure)) && selects.getOrElse(root, 0) == stores.size &&
+          if !arguments(root) && inits
+            .get(root)
+            .exists(_.forall(pure(_))) && selects.getOrElse(root, 0) == stores.size &&
             stores.forall((path, expr) => ownStorage(root, path) && pure(expr)) =>
         root
     }.toSet
@@ -201,11 +214,6 @@ object ArenaView extends ProgramPass {
         p.Stmt.Try(drop(b), handlers.map(h => h.copy(body = drop(h.body))), drop(fin))
       case stmt => stmt
     })
-  }
-
-  private def core(stmt: p.Stmt): p.Stmt = stmt match {
-    case p.Stmt.Annotated(inner, _, _) => core(inner)
-    case other                         => other
   }
 
   private def selectRoots(entry: p.Function): Map[p.Named, Int] =
@@ -240,18 +248,23 @@ object ArenaView extends ProgramPass {
       entry: p.Function,
       members: Map[p.Sym, List[p.Named]]
   ): Set[(p.Named, List[p.PathStep])] = {
-    val blocks = entry.body :: entry.collectAll[p.Stmt].map(core).flatMap {
-      case p.Stmt.Cond(_, t, e)         => List(t, e)
-      case p.Stmt.While(_, b)           => List(b)
-      case p.Stmt.ForRange(body = b)    => List(b)
-      case p.Stmt.Try(b, handlers, fin) => b :: fin :: handlers.map(_.body)
-      case p.Stmt.Raise(_, _, cleanup)  => List(cleanup)
-      case _                            => Nil
-    }
+    val blocks = entry.body :: entry
+      .collectAll[p.Stmt]
+      .view
+      .map(StmtBinders.stripAnnotated(_))
+      .flatMap {
+        case p.Stmt.Cond(_, t, e)         => List(t, e)
+        case p.Stmt.While(_, b)           => List(b)
+        case p.Stmt.ForRange(body = b)    => List(b)
+        case p.Stmt.Try(b, handlers, fin) => b :: fin :: handlers.map(_.body)
+        case p.Stmt.Raise(_, _, cleanup)  => List(cleanup)
+        case _                            => Nil
+      }
+      .toList
     blocks.flatMap { block =>
-      block.map(core).tails.flatMap {
+      block.map(StmtBinders.stripAnnotated(_)).tails.flatMap {
         case p.Stmt.Var(root, Some(_), _) :: rest =>
-          val prefixes = rest
+          val prefixes = rest.view
             .takeWhile {
               case p.Stmt.Mut(p.Term.Select(`root`, _, _), expr) =>
                 !expr.collectAll[p.Term].exists {
@@ -261,6 +274,7 @@ object ArenaView extends ProgramPass {
               case _ => false
             }
             .collect { case p.Stmt.Mut(p.Term.Select(_, prefix, _), _) => prefix }
+            .toList
           globalPointerLeaves(root.tpe, members).filter(leaf => prefixes.exists(leaf.startsWith(_))).map(root -> _)
         case _ => Nil
       }
@@ -274,7 +288,7 @@ object ArenaView extends ProgramPass {
   ): Set[(p.Named, List[p.PathStep])] = {
     val arguments = entry.args.map(_.named).toSet
     val capture   = captureRoot(entry).map(_._1)
-    val stmts     = entry.collectAll[p.Stmt].map(core)
+    val stmts     = entry.collectAll[p.Stmt].map(StmtBinders.stripAnnotated(_))
     val locals    = stmts.collect { case p.Stmt.Var(name, _, _) => name }.toSet
     val addressed = entry
       .collectAll[p.Expr]
@@ -313,9 +327,10 @@ object ArenaView extends ProgramPass {
         case (select, uses) if uses > copyUses.getOrElse(select, 0) + targetUses.getOrElse(select, 0) => select.root
       }
       .toSet
-    locals
+    locals.view
       .filterNot(name => arguments(name) || addressed(name) || escaped(name) || updated(name) || capture.contains(name))
       .flatMap(name => globalPointerLeaves(name.tpe, members).map(name -> _))
+      .toSet
   }
 
   // A pointer local chosen inside one conditional and then only loaded (std::min/max by reference) has no single
@@ -325,7 +340,7 @@ object ArenaView extends ProgramPass {
       case p.Term.IntS64Const(0) | p.Term.IntS32Const(0) | p.Term.IntU64Const(0) | p.Term.IntU32Const(0) => true
       case _                                                                                             => false
     }
-    def pure(stmt: p.Stmt) = core(stmt) match {
+    def pure(stmt: p.Stmt) = StmtBinders.stripAnnotated(stmt) match {
       case p.Stmt.Var(_, None, _) => true
       case p.Stmt.Var(
             _,
@@ -342,15 +357,15 @@ object ArenaView extends ProgramPass {
         case _                         => false
       }
     val selects    = selectRoots(entry)
-    val fresh      = AtomicLong()
+    val fresh      = NameSupply()
     val reassigned = AddressRefinement.reassignedIn(entry)
 
     // assignments end their branch apart from pure statements, so loading there reads what the original load would
     def branchAssigns(branch: List[p.Stmt], pointer: p.Named): Option[List[p.Expr]] = {
       val assigned = branch.zipWithIndex.collect {
         case (stmt, i) if mentions(stmt, pointer) =>
-          core(stmt) match {
-            case _ if !branch.drop(i + 1).forall(pure) => None
+          StmtBinders.stripAnnotated(stmt) match {
+            case _ if !branch.drop(i + 1).forall(pure(_)) => None
             case p.Stmt.Mut(
                   p.Term.Select(`pointer`, Nil, _),
                   source @ (_: p.Expr.Alias | _: p.Expr.RefTo | _: p.Expr.Cast)
@@ -363,21 +378,21 @@ object ArenaView extends ProgramPass {
       if (assigned.forall(_.nonEmpty)) Some(assigned.flatten.flatten) else None
     }
     def rewriteBranch(branch: List[p.Stmt], pointer: p.Named, value: p.Named, tpe: p.Type): List[p.Stmt] = {
-      val selected = p.Term.Select(value, Nil, tpe)
-      val out      = List.newBuilder[p.Stmt]
+      val selected: p.Term.Select = p.Term.Select(value, Nil, tpe)
+      val out                     = List.newBuilder[p.Stmt]
       branch.foreach { stmt =>
-        core(stmt) match {
+        StmtBinders.stripAnnotated(stmt) match {
           case p.Stmt.Mut(p.Term.Select(`pointer`, Nil, _), expr) =>
-            val loaded = p.Named(s"#selected_load_${fresh.getAndIncrement()}", tpe)
+            val loaded = p.Named(fresh.fresh(s"#selected_load_${fresh.nextId()}"), tpe)
             val (address, source) = expr match {
               case p.Expr.Alias(source) => Nil -> source
               case other =>
-                val address = p.Named(s"#selected_address_${fresh.getAndIncrement()}", pointer.tpe)
+                val address = p.Named(fresh.fresh(s"#selected_address_${fresh.nextId()}"), pointer.tpe)
                 List(p.Stmt.Var(address, Some(other))) -> p.Term.Select(address, Nil, pointer.tpe)
             }
             out ++= address
             out += p.Stmt.Var(loaded, Some(p.Expr.Index(source, p.Term.IntS64Const(0), tpe)))
-            out += p.Stmt.Mut(selected.asInstanceOf[p.Term.Select], p.Expr.Alias(p.Term.Select(loaded, Nil, tpe)))
+            out += p.Stmt.Mut(selected, p.Expr.Alias(p.Term.Select(loaded, Nil, tpe)))
           case p.Stmt.Cond(c, t, f) if mentions(stmt, pointer) =>
             out += p.Stmt.Cond(c, rewriteBranch(t, pointer, value, tpe), rewriteBranch(f, pointer, value, tpe))
           case _ => out += stmt
@@ -386,68 +401,90 @@ object ArenaView extends ProgramPass {
       out.result()
     }
     def block(stmts: List[p.Stmt]): List[p.Stmt] = {
-      val sunk = stmts.zipWithIndex.iterator
-        .collect { case (p.Stmt.Var(pointer @ p.Named(_, p.Type.Ptr(tpe, _), _), None, true), i) =>
-          val after           = stmts.drop(i + 1)
-          val choiceAt        = after.indexWhere(mentions(_, pointer))
-          val (between, rest) = after.splitAt(math.max(choiceAt, 0))
-          (pointer, tpe, i, choiceAt, between, rest)
-        }
-        .flatMap { (pointer, tpe, i, choiceAt, between, rest) =>
-          rest match {
-            case (choice @ p.Stmt.Cond(_, t, f)) :: tail if choiceAt >= 0 && between.forall(pure) =>
-              val aliases = tail.collect {
-                case p.Stmt.Var(alias, Some(p.Expr.Alias(p.Term.Select(`pointer`, Nil, _))), _)
-                    if !reassigned(alias.symbol) =>
-                  alias
-              }.toSet
-              val roots = aliases + pointer
-              def load(expr: p.Expr) = expr match {
-                case p.Expr.Index(p.Term.Select(root, Nil, _), index, _) => roots(root) && zero(index)
-                case _                                                   => false
-              }
-              val lastLoad = tail.lastIndexWhere(stmt => roots.exists(mentions(stmt, _)))
-              val uses     = tail.take(lastLoad + 1)
-              val shaped = uses.zipWithIndex.forall {
-                case (p.Stmt.Var(alias, Some(p.Expr.Alias(p.Term.Select(`pointer`, Nil, _))), _), _) =>
-                  aliases(alias)
-                case (p.Stmt.Var(_, Some(expr), _), _) if load(expr) => true
-                case (p.Stmt.Mut(p.Term.Select(target, Nil, _), expr), at) if load(expr) =>
-                  at == lastLoad && !roots(target)
-                case (stmt, _) => pure(stmt) && !roots.exists(mentions(stmt, _))
-              }
-              val counted = roots.toList.map(selects.getOrElse(_, 0)).sum ==
-                (choice :: uses)
-                  .map(stmt =>
-                    stmt.collectAll[p.Term].count {
-                      case p.Term.Select(root, _, _) => roots(root)
-                      case _                         => false
-                    }
-                  )
-                  .sum
-              Option.when(
-                lastLoad >= 0 && shaped && counted && branchAssigns(t, pointer).nonEmpty && branchAssigns(
-                  f,
-                  pointer
-                ).nonEmpty
-              ) {
-                val value    = p.Named(s"${pointer.symbol}#selected", tpe)
-                val selected = p.Term.Select(value, Nil, tpe)
-                val rewritten = uses.flatMap {
-                  case p.Stmt.Var(alias, _, _) if aliases(alias) => Nil
-                  case p.Stmt.Var(name, Some(expr), mutable) if load(expr) =>
-                    List(p.Stmt.Var(name, Some(p.Expr.Alias(selected)), mutable))
-                  case p.Stmt.Mut(target, expr) if load(expr) =>
-                    List(p.Stmt.Mut(target, p.Expr.Alias(selected)))
-                  case stmt => List(stmt)
+      val statements: IndexedSeq[p.Stmt] = stmts.toIndexedSeq
+      val selectsAt: IndexedSeq[Map[String, Int]] = statements.map(
+        _.collectAll[p.Term]
+          .collect { case p.Term.Select(root, _, _) => root.symbol }
+          .groupMapReduce(identity)(_ => 1)(_ + _)
+      )
+      val candidates = stmts.zipWithIndex.collect {
+        case (p.Stmt.Var(pointer @ p.Named(_, p.Type.Ptr(_, _), _), None, true), i) => i -> pointer
+      }
+      val candidateRoots = candidates.map(_._2.symbol).toSet
+      val firstAfter = {
+        val selectedAt = stmts.indices
+          .flatMap(i => selectsAt(i).keys.filter(candidateRoots).map(_ -> i))
+          .groupMap(_._1)(_._2)
+        candidates.flatMap { (i, pointer) =>
+          selectedAt.get(pointer.symbol).flatMap(_.find(_ > i)).map(i -> _)
+        }.toMap
+      }
+      val sunk = candidates.view.flatMap { case (i, pointer) =>
+        firstAfter.get(i) match {
+          case None => None
+          case Some(choiceAt) =>
+            val tpe = pointer.tpe match {
+              case p.Type.Ptr(component, _) => component
+              case other                    => other
+            }
+            val between = stmts.slice(i + 1, choiceAt)
+            statements(choiceAt) match {
+              case choice @ p.Stmt.Cond(_, t, f) if between.forall(pure(_)) =>
+                val tail = stmts.drop(choiceAt + 1)
+                val aliases = tail.collect {
+                  case p.Stmt.Var(alias, Some(p.Expr.Alias(p.Term.Select(`pointer`, Nil, _))), _)
+                      if !reassigned(alias.symbol) =>
+                    alias
+                }.toSet
+                val roots       = aliases + pointer
+                val rootSymbols = roots.map(_.symbol)
+                def load(expr: p.Expr) = expr match {
+                  case p.Expr.Index(p.Term.Select(root, Nil, _), index, _) => roots(root) && zero(index)
+                  case _                                                   => false
                 }
-                stmts.take(i) ::: p.Stmt.Var(value, None, isMutable = true) :: between :::
-                  rewriteBranch(List(choice), pointer, value, tpe) ::: rewritten ::: tail.drop(lastLoad + 1)
-              }
-            case _ => None
-          }
+                val lastLoad = tail.indices
+                  .findLast(j => selectsAt(choiceAt + 1 + j).exists((root, _) => rootSymbols(root)))
+                  .getOrElse(-1)
+                val uses = tail.take(lastLoad + 1)
+                val shaped = uses.zipWithIndex.forall {
+                  case (p.Stmt.Var(alias, Some(p.Expr.Alias(p.Term.Select(`pointer`, Nil, _))), _), _) =>
+                    aliases(alias)
+                  case (p.Stmt.Var(_, Some(expr), _), _) if load(expr) => true
+                  case (p.Stmt.Mut(p.Term.Select(target, Nil, _), expr), at) if load(expr) =>
+                    at == lastLoad && !roots(target)
+                  case (stmt, _) => pure(stmt) && !roots.exists(mentions(stmt, _))
+                }
+                val counted = roots.toList.map(selects.getOrElse(_, 0)).sum ==
+                  (choice :: uses).view
+                    .zip(choiceAt to choiceAt + uses.size)
+                    .map { case (_, at) =>
+                      selectsAt(at).view.filter((root, _) => rootSymbols(root)).map(_._2).sum
+                    }
+                    .sum
+                Option.when(
+                  lastLoad >= 0 && shaped && counted && branchAssigns(t, pointer).nonEmpty && branchAssigns(
+                    f,
+                    pointer
+                  ).nonEmpty
+                ) {
+                  val value    = p.Named(s"${pointer.symbol}#selected", tpe)
+                  val selected = p.Term.Select(value, Nil, tpe)
+                  val rewritten = uses.flatMap {
+                    case p.Stmt.Var(alias, _, _) if aliases(alias) => Nil
+                    case p.Stmt.Var(name, Some(expr), mutable) if load(expr) =>
+                      List(p.Stmt.Var(name, Some(p.Expr.Alias(selected)), mutable))
+                    case p.Stmt.Mut(target, expr) if load(expr) =>
+                      List(p.Stmt.Mut(target, p.Expr.Alias(selected)))
+                    case stmt => List(stmt)
+                  }
+                  stmts.take(i) ::: p.Stmt.Var(value, None, isMutable = true) :: between :::
+                    rewriteBranch(List(choice), pointer, value, tpe) ::: rewritten ::: tail.drop(lastLoad + 1)
+                }
+              case _ => None
+            }
         }
-      sunk.nextOption().getOrElse(stmts)
+      }
+      sunk.headOption.getOrElse(stmts)
     }
     entry.copy(body =
       doUntilNotEq(entry.body)((_, body) =>
@@ -464,24 +501,30 @@ object ArenaView extends ProgramPass {
   // A native global pointer stored into a local aggregate is unrepresentable in logical SPIR-V, but a pointer leaf whose
   // every definition is the same never-reassigned argument (directly, or through struct copies of such leaves) always
   // holds that argument: its reads become the argument and its stores are dead.
+  @SuppressWarnings(Array("bonsai:linear-in-loop"))
   private def forwardArgumentSlots(entry: p.Function, members: Map[p.Sym, List[p.Named]]): p.Function = {
     type Key = (p.Named, List[p.PathStep])
     enum Value {
       case Unknown
-      case Argument(argument: p.Named)
+      case Argument(named: p.Named)
       case Reference(root: p.Named, path: List[p.PathStep])
       case Conflict
+
+      def isReference: Boolean = this match {
+        case Reference(_, _) => true
+        case _               => false
+      }
     }
     def meet(lhs: Value, rhs: Value): Value = (lhs, rhs) match {
-      case (Value.Unknown, other)   => other
-      case (other, Value.Unknown)   => other
-      case (lhs, rhs) if lhs == rhs => lhs
-      case _                        => Value.Conflict
+      case (Value.Unknown, other)         => other
+      case (other, Value.Unknown)         => other
+      case (left, right) if left == right => left
+      case _                              => Value.Conflict
     }
     val arguments  = entry.args.map(_.named).toSet
     val capture    = captureRoot(entry).map(_._1)
     val reassigned = AddressRefinement.reassignedIn(entry)
-    val stmts      = entry.collectAll[p.Stmt].map(core)
+    val stmts      = entry.collectAll[p.Stmt].map(StmtBinders.stripAnnotated(_))
     val inits = stmts.collect { case p.Stmt.Var(name, init, _) => name -> init }.groupMapReduce(_._1)(_._2)((a, _) => a)
     val storesByRoot = stmts
       .collect { case p.Stmt.Mut(p.Term.Select(root, prefix, _), expr) => root -> (prefix -> expr) }
@@ -493,7 +536,7 @@ object ArenaView extends ProgramPass {
         Some(Left(Value.Argument(root)))
       else Option.when(candidates(root -> path))(Right(root -> path))
     // each definition is an argument, the address of a local subobject, another candidate leaf, or a conflict (None)
-    val definitions: Map[Key, List[Option[Either[Value, Key]]]] = candidates.iterator.map { case key @ (root, leaf) =>
+    val definitions: Map[Key, List[Option[Either[Value, Key]]]] = candidates.view.map { case key @ (root, leaf) =>
       val fromInit = inits.get(root).flatten.toList.flatMap {
         case _ if overwritten(key)                         => Nil
         case p.Expr.Alias(p.Term.Select(source, steps, _)) => List(slot(source, steps ++ leaf))
@@ -515,10 +558,10 @@ object ArenaView extends ProgramPass {
     // a slot holds a reference only as a pointer to exactly the referenced subobject's type
     def admits(key: Key, value: Value) = value match {
       case Value.Reference(target, path) =>
-        typeAt(key._1.tpe, key._2, members).map(pointee).exists(typeAt(target.tpe, path, members).contains)
+        typeAt(key._1.tpe, key._2, members).map(pointee(_)).exists(typeAt(target.tpe, path, members).contains(_))
       case _ => true
     }
-    val solved = doUntilNotEq(candidates.iterator.map(_ -> (Value.Unknown: Value)).toMap) { (_, known) =>
+    val solved = doUntilNotEq(candidates.view.map(_ -> (Value.Unknown: Value)).toMap) { (_, known) =>
       known.map { case (key, _) =>
         key -> definitions(key).foldLeft(Value.Unknown: Value) {
           case (acc, Some(Left(value))) => meet(acc, if (admits(key, value)) value else Value.Conflict)
@@ -571,14 +614,16 @@ object ArenaView extends ProgramPass {
     }) { (_, known) =>
       val demoted = flows.collect {
         case (target @ (_, path), source)
-            if known.get(source).exists(value => path.nonEmpty || value.isInstanceOf[Value.Reference]) &&
+            if known
+              .get(source)
+              .exists(value => path.nonEmpty || value.isReference) &&
               !known.contains(target) =>
           source
       }.toSet
       // a copied reference whose source keeps its address must keep its own
       val stranded = flows.collect {
         case (target, source)
-            if known.get(target).exists(_.isInstanceOf[Value.Reference]) && !known.contains(source) &&
+            if known.get(target).exists(_.isReference) && !known.contains(source) &&
               candidates(source) =>
           target
       }.toSet
@@ -604,26 +649,27 @@ object ArenaView extends ProgramPass {
             .getOrElse(term)
         case other => other
       }
-      def isStore(stmt: p.Stmt): Boolean = core(stmt) match {
+      def isStore(stmt: p.Stmt): Boolean = StmtBinders.stripAnnotated(stmt) match {
         case p.Stmt.Mut(p.Term.Select(root, steps, _), _) => forwarded.contains(root -> steps)
         case _                                            => false
       }
-      def strip(stmts: List[p.Stmt]): List[p.Stmt] = stmts.filterNot(isStore)
+      def strip(stmts: List[p.Stmt]): List[p.Stmt] = stmts.filterNot(isStore(_))
       val body = strip(entry.body)
-        .modifyAll[p.Stmt](mapBodies(strip))
-        .modifyAll[p.Term](rewrite)
-        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewrite))
+        .modifyAll[p.Stmt](mapBodies(strip(_))(_))
+        .modifyAll[p.Term](rewrite(_))
+        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewrite(_))(_))
       // the logical backend resolves a buffer binding only from the argument itself, so the forwarded reads' aliases
       // fold into it
       val sources = forwarded.values.collect { case Value.Argument(argument) => argument }.toSet
       val aliases = doUntilNotEq(Map.empty[p.Named, p.Named]) { (_, known) =>
         known ++ body
-          .flatMap(_.collectAll[p.Stmt])
-          .collect {
-            case p.Stmt.Var(name, Some(p.Expr.Alias(p.Term.Select(root, Nil, _))), false)
-                if !reassigned(name.symbol) && (sources(root) || known.contains(root)) =>
-              name -> known.getOrElse(root, root)
-          }
+          .flatMap(
+            _.collectAll[p.Stmt].collect {
+              case p.Stmt.Var(name, Some(p.Expr.Alias(p.Term.Select(root, Nil, _))), false)
+                  if !reassigned(name.symbol) && (sources(root) || known.contains(root)) =>
+                name -> known.getOrElse(root, root)
+            }
+          )
           .toMap
       }._2
       def fold(term: p.Term): p.Term = term match {
@@ -631,14 +677,14 @@ object ArenaView extends ProgramPass {
         case other                                                     => other
       }
       def drop(stmts: List[p.Stmt]): List[p.Stmt] = stmts.filter(stmt =>
-        core(stmt) match {
+        StmtBinders.stripAnnotated(stmt) match {
           case p.Stmt.Var(name, _, _) => !aliases.contains(name)
           case _                      => true
         }
       )
       val folded = drop(body)
-        .modifyAll[p.Stmt](stmt => AddressRefinement.retargetWrites(fold)(mapBodies(drop)(stmt)))
-        .modifyAll[p.Term](fold)
+        .modifyAll[p.Stmt](stmt => AddressRefinement.retargetWrites(fold(_))(mapBodies(drop(_))(stmt)))
+        .modifyAll[p.Term](fold(_))
       entry.copy(body = folded)
     }
   }
@@ -646,11 +692,12 @@ object ArenaView extends ProgramPass {
   // A native global pointer slot whose every definition derives from the same argument holds an element offset from it.
   // The offset lives in a companion local, and reads rebuild the pointer from the argument, the only form a logical
   // binding is addressed through. Pointer values on the way to such a slot carry their offset in a companion as well.
+  @SuppressWarnings(Array("bonsai:linear-in-loop"))
   private def bindSlotOffsets(entry: p.Function, members: Map[p.Sym, List[p.Named]]): p.Function = {
     type Key = (p.Named, List[p.PathStep])
     enum Value {
       case Unknown
-      case Argument(argument: p.Named)
+      case Argument(named: p.Named)
       case Conflict
     }
     def meet(lhs: Value, rhs: Value): Value = (lhs, rhs) match {
@@ -663,10 +710,11 @@ object ArenaView extends ProgramPass {
       case p.Type.Ptr(component, p.Type.Space.Global) => Some(component)
       case _                                          => None
     }
-    val capture   = captureRoot(entry).map(_._1)
-    val arguments = entry.args.map(_.named).filterNot(capture.contains).filter(a => globalPointee(a.tpe).nonEmpty).toSet
+    val capture = captureRoot(entry).map(_._1)
+    val arguments =
+      entry.args.view.map(_.named).filterNot(capture.contains(_)).filter(a => globalPointee(a.tpe).nonEmpty).toSet
     val reassigned = AddressRefinement.reassignedIn(entry)
-    val stmts      = entry.collectAll[p.Stmt].map(core)
+    val stmts      = entry.collectAll[p.Stmt].map(StmtBinders.stripAnnotated(_))
     val inits      = stmts.collect { case p.Stmt.Var(name, init, _) => name -> init }.toMap
     val whileReads = stmts.collect { case p.Stmt.While(p.Term.Select(root, _, _), _) => root }.toSet
     val slots = localPointerSlots(entry, members).filter { (root, leaf) =>
@@ -681,6 +729,7 @@ object ArenaView extends ProgramPass {
     }.toMap
 
     // the pointer a term or expression is derived from without changing its element type
+    @tailrec
     def sourceOf(expr: p.Expr): Option[Either[p.Named, Key]] = expr match {
       case p.Expr.Alias(p.Term.Select(root, Nil, _)) if arguments(root) && !reassigned(root.symbol) => Some(Left(root))
       case p.Expr.Alias(p.Term.Select(root, path, _)) if slots(root -> path)  => Some(Right(root -> path))
@@ -700,7 +749,7 @@ object ArenaView extends ProgramPass {
       case _                                       => Nil
     }
     // definitions of a slot: exact stores, and the matching leaf of whole-aggregate copies
-    val definitions: Map[Key, List[Option[p.Expr]]] = slots.iterator.map { case key @ (root, leaf) =>
+    val definitions: Map[Key, List[Option[p.Expr]]] = slots.view.map { case key @ (root, leaf) =>
       val leafTpe = leafType(root, leaf)
       def copied(source: p.Named, steps: List[p.PathStep], rest: List[p.PathStep]) =
         if (capture.contains(source)) Nil else List(Some(p.Expr.Alias(p.Term.Select(source, steps ++ rest, leafTpe))))
@@ -721,7 +770,7 @@ object ArenaView extends ProgramPass {
       }
       key -> (fromInit ::: fromStores)
     }.toMap
-    val solved = doUntilNotEq(slots.iterator.map(_ -> (Value.Unknown: Value)).toMap) { (_, known) =>
+    val solved = doUntilNotEq(slots.view.map(_ -> (Value.Unknown: Value)).toMap) { (_, known) =>
       known.map { case (key @ (root, leaf), _) =>
         val leafPointee = globalPointee(leafType(root, leaf))
         key -> definitions(key).foldLeft(Value.Unknown: Value) {
@@ -756,8 +805,8 @@ object ArenaView extends ProgramPass {
     }._2
     if (bound.isEmpty) entry
     else {
-      val fresh             = AtomicLong()
-      def temp(tpe: p.Type) = p.Named(s"#slot_offset_${fresh.getAndIncrement()}", tpe)
+      val fresh             = NameSupply()
+      def temp(tpe: p.Type) = p.Named(fresh.fresh(s"#slot_offset_${fresh.nextId()}"), tpe)
       val companions        = bound.keys.map((root, leaf) => (root, leaf) -> temp(p.Type.IntS64)).toMap
       val byRoot            = bound.keys.toList.groupMap(_._1)(_._2)
       val reads = stmts.collect {
@@ -765,12 +814,12 @@ object ArenaView extends ProgramPass {
             if !reassigned(name.symbol) && bound.contains(root -> path) =>
           name -> (root -> path)
       }.toMap
-      val derived = bound.keys.iterator
+      val derived = bound.keys.view
         .flatMap(definitions(_).flatten)
-        .flatMap(chain)
-        .filterNot(reads.contains)
+        .flatMap(chain(_))
+        .filterNot(reads.contains(_))
         .toSet
-      val offsets = (derived ++ reads.keySet).iterator.map(name => name -> temp(p.Type.IntS64)).toMap
+      val offsets = (derived ++ reads.keySet).view.map(name => name -> temp(p.Type.IntS64)).toMap
 
       def offsetOf(expr: p.Expr): (List[p.Stmt], p.Term) = expr match {
         case p.Expr.Alias(p.Term.Select(root, Nil, _)) if arguments(root) => Nil -> p.Term.IntS64Const(0)
@@ -809,7 +858,7 @@ object ArenaView extends ProgramPass {
         byRoot.get(root).flatMap(_.find(leaf => path.startsWith(leaf)))
       // reads of a bound slot inside a statement's own terms become a rebuilt pointer defined just before it
       def hoist(stmt: p.Stmt): (List[p.Stmt], p.Stmt) = {
-        val hoisted = ListBuffer.empty[p.Stmt]
+        val hoisted = mutable.ListBuffer.empty[p.Stmt]
         def term(t: p.Term): p.Term = t match {
           case p.Term.Select(root, path, tpe) if boundLeaf(root, path).nonEmpty =>
             val leaf    = boundLeaf(root, path).get
@@ -821,10 +870,10 @@ object ArenaView extends ProgramPass {
             p.Term.Select(pointer, path.drop(leaf.length), tpe)
           case other => other
         }
-        def select(t: p.Term.Select) = term(t).asInstanceOf[p.Term.Select]
-        def expr(e: p.Expr)          = e.modifyAll[p.Term](term)
+        def select(t: p.Term.Select) = TypeOps.selection(term(t))
+        def expr(e: p.Expr)          = e.modifyAll[p.Term](term(_))
         val rewritten = stmt match {
-          case p.Stmt.Var(name, init, mutable)   => p.Stmt.Var(name, init.map(expr), mutable)
+          case p.Stmt.Var(name, init, mutable)   => p.Stmt.Var(name, init.map(expr(_)), mutable)
           case p.Stmt.Mut(target, e)             => p.Stmt.Mut(select(target), expr(e))
           case p.Stmt.Update(target, index, v)   => p.Stmt.Update(select(target), term(index), term(v))
           case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, term(lb), term(ub), term(st), b)
@@ -840,7 +889,7 @@ object ArenaView extends ProgramPass {
         byRoot.getOrElse(root, Nil).filter(_.startsWith(prefix)).flatMap { leaf =>
           companions.get(source -> (steps ++ leaf.drop(depth))).map { from =>
             p.Stmt.Mut(
-              p.Term.Select(companions(root -> leaf), Nil, p.Type.IntS64).asInstanceOf[p.Term.Select],
+              p.Term.Select(companions(root -> leaf), Nil, p.Type.IntS64),
               p.Expr.Alias(p.Term.Select(from, Nil, p.Type.IntS64))
             )
           }
@@ -861,7 +910,7 @@ object ArenaView extends ProgramPass {
         case p.Stmt.Mut(p.Term.Select(root, path, _), value) if companions.contains(root -> path) =>
           val (prefix, offset) = offsetOf(value)
           prefix :+ p.Stmt.Mut(
-            p.Term.Select(companions(root -> path), Nil, p.Type.IntS64).asInstanceOf[p.Term.Select],
+            p.Term.Select(companions(root -> path), Nil, p.Type.IntS64),
             p.Expr.Alias(offset)
           )
         case _ =>
@@ -899,15 +948,109 @@ object ArenaView extends ProgramPass {
           }
           before ::: rewritten :: after
       }
-      def block(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap(statement)
+      def block(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap(statement(_))
       entry.copy(body = block(entry.body))
     }
+  }
+
+  // Scratch slots share the arena encoding with cell slots, so refinement can join their addresses.
+  private def homeFreshLocals(
+      ctr: NameSupply,
+      entry: p.Function,
+      defs: List[p.StructDef],
+      analysis: AddressRefinement.Solution,
+      startIndex: Int
+  ): Option[(p.Function, List[p.StructDef], List[p.Named])] = {
+    val locals      = entry.collectAll[p.Stmt].view.collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
+    val frameFields = defs.view.filter(_.name.fqcn.startsWith("#RecFrame_")).flatMap(_.members.map(_.symbol)).toSet
+    val homed = analysis.mixed.view
+      .filterNot { address =>
+        address.token match {
+          case AddressRefinement.Query.Slot(_, p.PathStep.IndexDyn(_) :: p.PathStep.Field(field) :: _) =>
+            frameFields(field)
+          case _ => false
+        }
+      }
+      .flatMap(_.origins)
+      .collect {
+        case AddressRefinement.Provenance.Local(symbol, Nil) if locals.get(symbol).exists(_.tpe.isStruct) =>
+          symbol
+      }
+      .toList
+      .distinct
+      .sorted
+    if (homed.isEmpty) None
+    else
+      captureRoot(entry).flatMap { case (capN, capTpe) =>
+        val scratch = homed.zipWithIndex.map { case (symbol, i) =>
+          val tpe = locals(symbol).tpe
+          symbol -> p.Named(s"$ScratchPrefix${startIndex + i}", p.Type.Ptr(tpe, Global))
+        }.toMap
+        def ptrOf(symbol: String): p.Named =
+          locals(symbol).copy(tpe = p.Type.Ptr(locals(symbol).tpe, Global))
+        def scratchInit(symbol: String): (List[p.Stmt], p.Expr) = {
+          val tpe            = locals(symbol).tpe
+          val u32            = p.Type.IntU32
+          def idx(dim: Int)  = p.Expr.SpecOp(p.Spec.GpuGlobalIdx(p.Term.IntU32Const(dim)))
+          def size(dim: Int) = p.Expr.SpecOp(p.Spec.GpuGlobalSize(p.Term.IntU32Const(dim)))
+          val out            = List.newBuilder[p.Stmt]
+          def declare(hint: String, e: p.Expr): p.Named = {
+            val n = p.Named(ctr.fresh(s"$ScratchPrefix$hint${ctr.nextId()}"), u32)
+            out += p.Stmt.Var(n, Some(e))
+            n
+          }
+          val x   = declare("x", idx(0))
+          val y   = declare("y", idx(1))
+          val z   = declare("z", idx(2))
+          val wx  = declare("wx", size(0))
+          val wy  = declare("wy", size(1))
+          val tid = declare("tid", LinearIndex.flatten(declare(_, _))(x, y, z, wx, wy))
+          val base = p.Term.Select(
+            capN,
+            List(p.PathStep.Field(scratch(symbol).symbol)),
+            p.Type.Ptr(p.Type.Ptr(tpe, Global), Global)
+          )
+          (out.result(), p.Expr.RefTo(base, Some(sel(tid)), tpe, Global, p.Region.Opaque))
+        }
+        def rewriteExpr(e: p.Expr): p.Expr = e match {
+          case p.Expr.RefTo(p.Term.Select(root, Nil, _), idx, comp, space, region) if scratch.contains(root.symbol) =>
+            p.Expr.RefTo(p.Term.Select(ptrOf(root.symbol), Nil, ptrOf(root.symbol).tpe), idx, comp, space, region)
+          case other => other.modifyAll[p.Term](rewriteTerm(_))
+        }
+        def rewriteTerm(t: p.Term): p.Term = t match {
+          case p.Term.Select(root, steps, tpe)
+              if scratch.contains(root.symbol) && steps.isEmpty && tpe == locals(root.symbol).tpe =>
+            p.Term.Select(ptrOf(root.symbol), List(p.PathStep.Deref), tpe)
+          case p.Term.Select(root, steps, tpe) if scratch.contains(root.symbol) =>
+            p.Term.Select(ptrOf(root.symbol), steps, tpe)
+          case other => other
+        }
+        val body = mapStmtsRec(entry.body) {
+          case p.Stmt.Var(n, _, mutable) if scratch.contains(n.symbol) =>
+            val (prefix, init) = scratchInit(n.symbol)
+            prefix :+ p.Stmt.Var(ptrOf(n.symbol), Some(init), mutable)
+          case p.Stmt.Mut(p.Term.Select(n, Nil, _), value) if scratch.contains(n.symbol) =>
+            List(
+              p.Stmt.Mut(
+                p.Term.Select(ptrOf(n.symbol), List(p.PathStep.Deref), locals(n.symbol).tpe),
+                rewriteExpr(value)
+              )
+            )
+          case other => List(other)
+        }
+          .map(_.modifyAll[p.Expr](rewriteExpr(_)).modifyAll[p.Term](rewriteTerm(_)))
+        val newDefs = defs.map { d =>
+          if (d.name == capTpe.name) d.copy(members = d.members ::: scratch.values.toList) else d
+        }
+        Some((entry.copy(body = body), newDefs, scratch.values.toList))
+      }
   }
 
   override def apply(input: p.Program, log: Log): p.Program = {
     // ORIGINAL member types drive the offset walk (each pointer field's pointee struct); retyping preserves
     // the layout, so emitted OffsetOf resolves the same against the retyped def
-    val members = input.defs.iterator.map(d => d.name -> d.members).toMap
+    val members = input.defs.view.map(d => d.name -> d.members).toMap
+    val ctr     = NameSupply.seeded(input)
     val prepared = bindSlotOffsets(
       doUntilNotEq(input.entry.getOrElse(throw IllegalArgumentException("ArenaView requires a program entry"))) {
         (_, current) =>
@@ -915,47 +1058,94 @@ object ArenaView extends ProgramPass {
       }._2,
       members
     )
-    def plan(entry: p.Function) = {
-      val program  = input.copy(entry = Some(entry))
-      val analysis = AddressRefinement.solve(program, entry, AddressRefinement.AddressModel.Logical).requireSolved
-      val plan     = AddressRefinement.logicalAddressPlan(program, analysis)
-      (entry, program, analysis, plan, unsupportedNativeSlots(entry, members, plan.identityFields, analysis))
-    }
-    val (entry, program, analysis, logicalAddressPlan, unsupported) = plan(prepared) match {
-      case planned @ (_, _, _, _, Nil) => planned
-      case planned @ (entry, _, _, _, slots) =>
-        val unused = writeOnlyLocals(entry, members)
-        if (!slots.forall((root, _) => unused(root))) planned
+    def solveAddresses(entry: p.Function, defs: List[p.StructDef]) = {
+      @tailrec def settle(
+          current: p.Function,
+          currentDefs: List[p.StructDef],
+          scratchIndex: Int,
+          rounds: Int
+      ): (p.Function, List[p.StructDef], AddressRefinement.Solution) = {
+        val analysis = AddressRefinement.solve(
+          input.copy(entry = Some(current), defs = currentDefs),
+          current,
+          AddressRefinement.AddressModel.Logical
+        )
+        if (analysis.mixed.isEmpty || rounds >= 32) (current, currentDefs, analysis)
         else
-          plan(
+          homeFreshLocals(ctr, current, currentDefs, analysis, scratchIndex) match {
+            case Some((next, nextDefs, added)) => settle(next, nextDefs, scratchIndex + added.size, rounds + 1)
+            case None                          => (current, currentDefs, analysis)
+          }
+      }
+      val (current, currentDefs, solved) = settle(entry, defs, 0, 0)
+      solved.requireSolved()
+      val scratchMeta = currentDefs.collect {
+        case d if d.name.fqcn == p.Conventions.TermCaptureStruct =>
+          d.members.collect {
+            case m if m.symbol.startsWith(ScratchPrefix) =>
+              val tpe = m.tpe match {
+                case p.Type.Ptr(p.Type.Struct(sym, _), _) => sym.fqcn
+                case other =>
+                  throw IllegalArgumentException(s"arena scratch ${m.symbol} is not a struct pointer: ${other.repr}")
+              }
+              p.MetaEntry(ArenaScratchMeta + m.symbol, tpe)
+          }
+      }.flatten
+      val program   = input.copy(entry = Some(current), defs = currentDefs, metadata = input.metadata ::: scratchMeta)
+      val encodable = AddressRefinement.encodableAddresses(program, solved)
+      (
+        current,
+        program,
+        solved,
+        encodable,
+        unsupportedNativeSlots(
+          current,
+          currentDefs.view.map(d => d.name -> d.members).toMap,
+          encodable.identityFields,
+          solved
+        )
+      )
+    }
+    val (entry, program, analysis, encodable, unsupported) = solveAddresses(prepared, input.defs) match {
+      case result @ (_, _, _, _, Nil) => result
+      case result @ (entry, _, _, _, slots) =>
+        val unused = writeOnlyLocals(entry, members)
+        if (!slots.forall((root, _) => unused(root))) result
+        else
+          solveAddresses(
             dropStatements(
               entry,
               stmt =>
-                core(stmt) match {
+                StmtBinders.stripAnnotated(stmt) match {
                   case p.Stmt.Var(name, _, _)                   => unused(name)
                   case p.Stmt.Mut(p.Term.Select(root, _, _), _) => unused(root)
                   case _                                        => false
                 }
-            )
+            ),
+            result._2.defs
           )
     }
     if (unsupported.nonEmpty)
       throw IllegalArgumentException(
         s"logical SPIR-V cannot store native global pointers in local aggregate slots: ${unsupported.map(_._2).mkString(", ")}"
       )
-    val arenaDefs      = logicalAddressPlan.arenaStructs
-    val identityFields = logicalAddressPlan.identityFields
-    val fieldAliases   = logicalAddressPlan.fieldAliases
+    val arenaDefs      = encodable.arenaStructs
+    val identityFields = encodable.identityFields
+    val fieldAliases   = encodable.fieldAliases
     val locals         = entry.collectAll[p.Stmt].collect { case p.Stmt.Var(n, _, _) => n.symbol -> n }.toMap
-    val offsetFields = analysis.slots.iterator.flatMap { case (AddressRefinement.Query.Slot(root, path), fact) =>
-      val referencesOffset = fact.references.exists(token =>
-        analysis.facts
+    val offsetFields = analysis.slots.view.flatMap { case (AddressRefinement.Query.Slot(root, path), address) =>
+      val referencesOffset = address.references.exists(token =>
+        analysis.addresses
           .get(token)
           .flatMap(_.encoding)
           .contains(AddressRefinement.Encoding.ArenaRelative)
       )
       Option
-        .when(fact.encoding.contains(AddressRefinement.Encoding.ArenaRelative) || referencesOffset) {
+        .when(
+          address.hasArenaRoot || address.encoding.contains(
+            AddressRefinement.Encoding.ArenaRelative
+          ) || referencesOffset
+        ) {
           locals.get(root).flatMap(n => fieldAt(n.tpe, path, members))
         }
         .flatten
@@ -970,40 +1160,44 @@ object ArenaView extends ProgramPass {
       }
     }
     // union: copy only the canonical (largest, head) member
-    val unions = program.defs.iterator.filter(_.isUnion).map(_.name).toSet
+    val unions = program.defs.view.filter(_.isUnion).map(_.name).toSet
     val retyped = program.defs.map(d =>
-      d.copy(members = d.members.map(m => if (encodedFields(d.name -> m.symbol)) m.copy(tpe = i64ify(m.tpe)) else m))
+      d.copy(members =
+        d.members.map(m => if (encodedFields(d.name -> m.symbol)) m.copy(tpe = encodedType(m.tpe)) else m)
+      )
     )
-    program.copy(
+    val result = program.copy(
       defs = retyped,
       entry = Some(
         run(
+          ctr,
           Layout(analysis, encodedFields, fieldAliases, identityFields, members, unions),
-          logicalAddressPlan.localPointerKeys,
-          logicalAddressPlan.directLocalPointerKeys,
+          encodable.localPointerKeys,
+          encodable.directLocalPointerKeys,
           entry
         )
       )
     )
+    result
   }
 
   // lift a stepped Select (the only term shape that can carry an arena access) out of a ForRange bound or
   // Cond condition into a preceding Var, so the leaf rewriter handles it; bare vars and constants stay
-  private def hoistInlineTerms(stmts: List[p.Stmt]): List[p.Stmt] = {
+  private def hoistInlineTerms(ctr: NameSupply, stmts: List[p.Stmt]): List[p.Stmt] = {
     def lift(hint: String, t: p.Term): (List[p.Stmt], p.Term) = t match {
       case p.Term.Select(_, steps, _) if steps.nonEmpty =>
-        val n = p.Named(s"#$hint${ctr.incrementAndGet()}", t.tpe);
+        val n = p.Named(ctr.fresh(s"#$hint${ctr.nextId()}"), t.tpe);
         (List(p.Stmt.Var(n, Some(p.Expr.Alias(t)))), sel(n))
       case _ => (Nil, t)
     }
     stmts.flatMap {
       case p.Stmt.ForRange(i, lb, ub, st, body) =>
         val (lbS, lbT) = lift("flb", lb); val (ubS, ubT) = lift("fub", ub); val (stS, stT) = lift("fst", st)
-        lbS ::: ubS ::: stS ::: List(p.Stmt.ForRange(i, lbT, ubT, stT, hoistInlineTerms(body)))
+        lbS ::: ubS ::: stS ::: List(p.Stmt.ForRange(i, lbT, ubT, stT, hoistInlineTerms(ctr, body)))
       case p.Stmt.Cond(c, t, e) =>
-        val (cS, cT) = lift("cnd", c); cS ::: List(p.Stmt.Cond(cT, hoistInlineTerms(t), hoistInlineTerms(e)))
-      case p.Stmt.While(c, body)           => List(p.Stmt.While(c, hoistInlineTerms(body)))
-      case p.Stmt.Annotated(inner, pos, k) => hoistInlineTerms(List(inner)).map(p.Stmt.Annotated(_, pos, k))
+        val (cS, cT) = lift("cnd", c); cS ::: List(p.Stmt.Cond(cT, hoistInlineTerms(ctr, t), hoistInlineTerms(ctr, e)))
+      case p.Stmt.While(c, body)           => List(p.Stmt.While(c, hoistInlineTerms(ctr, body)))
+      case p.Stmt.Annotated(inner, pos, k) => hoistInlineTerms(ctr, List(inner)).map(p.Stmt.Annotated(_, pos, k))
       case s                               => List(s)
     }
   }
@@ -1018,6 +1212,7 @@ object ArenaView extends ProgramPass {
   )
 
   private def run(
+      ctr: NameSupply,
       layout: Layout,
       localPointerKeys: Map[p.Named, String],
       directLocalPointerKeys: Set[String],
@@ -1033,7 +1228,7 @@ object ArenaView extends ProgramPass {
       // PolyAST Cast is numeric, so reading f16 bits through the i16 view would convert rather than reinterpret.
       // Unused views are pruned by the backend.
       val views      = LogicalArenaViewAbi.bindings
-      val rootOffset = LogicalArenaViewAbi.rootBinding
+      val rootOffset = p.Named(p.Conventions.ArenaRoot, p.Type.IntS64)
 
       val reassignedPointers = AddressRefinement.reassignedPointersIn(f)
       val tokenByKey = (localPointerKeys.values.toSet ++ directLocalPointerKeys).toList.sorted.zipWithIndex.map {
@@ -1052,10 +1247,10 @@ object ArenaView extends ProgramPass {
       }
       val stableNullPointers = f.collectAll[p.Stmt].foldLeft(Set.empty[p.Named]) {
         case (known, p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.NullPtrConst(_, _, _))), _))
-            if isPtr(n.tpe) && !reassignedPointers(n) =>
+            if n.tpe.isPtr && !reassignedPointers(n) =>
           known + n
         case (known, p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, Nil, _))), _))
-            if isPtr(n.tpe) && !reassignedPointers(n) && known(root) =>
+            if n.tpe.isPtr && !reassignedPointers(n) && known(root) =>
           known + n
         case (known, _) => known
       }
@@ -1089,7 +1284,7 @@ object ArenaView extends ProgramPass {
         case p.Stmt.While(c, body) => List(p.Stmt.While(c, simplifyStablePointerGuards(body)))
         case p.Stmt.ForRange(i, lb, ub, step, body) =>
           List(p.Stmt.ForRange(i, lb, ub, step, simplifyStablePointerGuards(body)))
-        case t: p.Stmt.Try => List(t.mapBlocks(simplifyStablePointerGuards))
+        case t: p.Stmt.Try => List(t.mapBlocks(simplifyStablePointerGuards(_)))
         case p.Stmt.Raise(value, exceptionKind, cleanup) =>
           List(p.Stmt.Raise(value, exceptionKind, simplifyStablePointerGuards(cleanup)))
         case p.Stmt.Annotated(inner, pos, comment) =>
@@ -1097,17 +1292,26 @@ object ArenaView extends ProgramPass {
         case stmt => List(stmt)
       }
 
-      def arenaFact(fact: AddressRefinement.AddressValue): Boolean =
-        fact.hasArenaRoot || fact.encoding.contains(Encoding.ArenaRelative)
+      def isArenaAddress(address: AddressRefinement.AddressValue): Boolean =
+        address.hasArenaRoot || address.encoding.contains(Encoding.ArenaRelative)
 
       def isArena(n: p.Named): Boolean =
-        n == capN || layout.analysis.bindings.get(n.symbol).exists(arenaFact)
+        n == capN || layout.analysis.bindings.get(n.symbol).exists(isArenaAddress(_))
 
       // ForRange bounds / Cond conditions hold terms inline (not in a visited leaf); hoist any stepped Select
       // into a preceding Var. bounds are loop-invariant so hoisting once is sound; While conds are plain vars
+      val retypedI64 = mutable.Set.empty[String]
+      val mutatedRoots = f
+        .collectAll[p.Stmt]
+        .collect {
+          case p.Stmt.Mut(p.Term.Select(root, _, _), _)       => root
+          case p.Stmt.Update(p.Term.Select(root, _, _), _, _) => root
+        }
+        .toSet
       val body =
-        mapStmtsRec(hoistInlineTerms(simplifyStablePointerGuards(f.body)))(
+        mapStmtsRec(hoistInlineTerms(ctr, simplifyStablePointerGuards(f.body)))(
           rewriteLeaf(
+            ctr,
             layout,
             localPointerTokens,
             tokenByKey,
@@ -1115,14 +1319,10 @@ object ArenaView extends ProgramPass {
             capTpe,
             views,
             rootOffset,
-            isArena,
-            f.collectAll[p.Stmt]
-              .collect {
-                case p.Stmt.Mut(p.Term.Select(root, _, _), _)       => root
-                case p.Stmt.Update(p.Term.Select(root, _, _), _, _) => root
-              }
-              .toSet
-          )
+            isArena(_),
+            mutatedRoots,
+            retypedI64
+          )(_)
         )
       // neutralise view binding slots to an i8 view so the slot stays aligned, so we can avoid dragging unused types in
       val usedViews   = body.flatMap(_.collectWhere[p.Term] { case p.Term.Select(r, _, _) => r.symbol }).toSet
@@ -1156,6 +1356,7 @@ object ArenaView extends ProgramPass {
   }
 
   private def rewriteLeaf(
+      ctr: NameSupply,
       layout: Layout,
       localPointerTokens: Map[p.Named, Long],
       localReferenceTokens: Map[String, Long],
@@ -1164,12 +1365,13 @@ object ArenaView extends ProgramPass {
       views: List[p.Named],
       rootOffset: p.Named,
       isArena: p.Named => Boolean,
-      mutatedRoots: Set[p.Named]
+      mutatedRoots: Set[p.Named],
+      retypedI64: mutable.Set[String]
   )(leaf: p.Stmt): List[p.Stmt] = {
     val Layout(analysis, encodedFields, fieldAliases, identityFields, members, unions) = layout
-    val pre                                                                            = ListBuffer.empty[p.Stmt]
+    val pre = mutable.ListBuffer.empty[p.Stmt]
 
-    def fresh(hint: String, t: p.Type): p.Named = p.Named(s"#$hint${ctr.incrementAndGet()}", t)
+    def fresh(hint: String, t: p.Type): p.Named = p.Named(ctr.fresh(s"#$hint${ctr.nextId()}"), t)
     def bind(hint: String, e: p.Expr): p.Term = e match {
       case p.Expr.Alias(t) => t
       case other           => val n = fresh(hint, other.tpe); pre += p.Stmt.Var(n, Some(other)); sel(n)
@@ -1214,15 +1416,13 @@ object ArenaView extends ProgramPass {
     }
     def indexOf(off: p.Term, sh: Int): p.Term =
       if (sh == 0) off else bind("ix", p.Expr.IntrOp(p.Intr.BSR(off, i64(sh.toLong), I64)))
-    def isAgg(t: p.Type): Boolean = t match {
-      case p.Type.Struct(_, _) => true; case p.Type.Arr(_, _, _) => true; case _ => false
-    }
+    def isAgg(t: p.Type): Boolean = t.isStruct || t.isArr
     def loadAt(off: p.Term, t: p.Type): p.Term =
       if (isAgg(t)) loadAgg(off, t)
       else {
         val (v, comp, sh) = viewFor(t)
         val raw           = bind("ld", p.Expr.Index(sel(v), indexOf(off, sh), comp))
-        if (t == comp || isPtr(t)) raw else bind("lc", p.Expr.Cast(raw, t))
+        if (t == comp || t.isPtr) raw else bind("lc", p.Expr.Cast(raw, t))
       }
     // a struct/array read by value cannot go through a scalar view; materialise a local copy, filling each
     // scalar leaf from the arena (pointer fields are i64 offsets in the retyped def, so they copy as i64)
@@ -1235,7 +1435,7 @@ object ArenaView extends ProgramPass {
     }
     def storeAt(off: p.Term, t: p.Type, value: p.Term): p.Stmt = {
       val (v, comp, sh) = viewFor(t)
-      val sv            = if (value.tpe == comp || isPtr(value.tpe)) value else bind("sc", p.Expr.Cast(value, comp))
+      val sv            = if (value.tpe == comp || value.tpe.isPtr) value else bind("sc", p.Expr.Cast(value, comp))
       p.Stmt.Update(sel(v), indexOf(off, sh), sv)
     }
     // store a struct/array value into the arena scalar-leaf by scalar-leaf (the dual of loadAgg); the source
@@ -1243,25 +1443,23 @@ object ArenaView extends ProgramPass {
     def storeAgg(off: p.Term, t: p.Type, src: p.Term): List[p.Stmt] = {
       val srcSel          = src match { case s: p.Term.Select => s; case _ => bindTerm("sv", src) }
       val (sRoot, sSteps) = (srcSel.root, srcSel.steps)
-      val out             = ListBuffer.empty[p.Stmt]
       scalarLeaves(Nil, off, t) { (prefix, o, scalar) =>
-        out += storeAt(o, scalar, rwTerm(p.Term.Select(sRoot, sSteps ::: prefix.reverse, scalar)))
+        storeAt(o, scalar, rwTerm(p.Term.Select(sRoot, sSteps ::: prefix.reverse, scalar)))
       }
-      out.toList
     }
     def storeVal(off: p.Term, t: p.Type, value: p.Term): List[p.Stmt] =
       if (isAgg(t)) storeAgg(off, t, value) else List(storeAt(off, t, value))
-    def byteSize(t: p.Type): p.Term = scalarBytes(t) match {
+    def byteSize(t: p.Type): p.Term = ScalarTypes.bytesOf(t) match {
       case Some(n) => i64(n)
       case None    => asI64(bind("sz", p.Expr.SizeOf(t)))
     }
     def mulBytes(idx: p.Term, comp: p.Type): p.Term =
       if (idx == i64(0)) i64(0) else bind("mo", p.Expr.IntrOp(p.Intr.Mul(asI64(idx), byteSize(comp), I64)))
-    def scalarLeaves(prefix: List[p.PathStep], at: p.Term, tpe: p.Type)(
-        leaf: (List[p.PathStep], p.Term, p.Type) => Unit
-    ): Unit = tpe match {
+    def scalarLeaves[B](prefix: List[p.PathStep], at: p.Term, tpe: p.Type)(
+        leaf: (List[p.PathStep], p.Term, p.Type) => B
+    ): List[B] = tpe match {
       case struct: p.Type.Struct =>
-        canonicalMembers(struct.name).foreach { member =>
+        canonicalMembers(struct.name).flatMap { member =>
           scalarLeaves(
             p.PathStep.Field(member.symbol) :: prefix,
             add(at, asI64(bind("of", p.Expr.OffsetOf(tpe, member.symbol)))),
@@ -1269,14 +1467,14 @@ object ArenaView extends ProgramPass {
           )(leaf)
         }
       case p.Type.Arr(component, size, _) =>
-        (0 until size).foreach(index =>
+        (0 until size).toList.flatMap(index =>
           scalarLeaves(
             p.PathStep.Index(index) :: prefix,
             add(at, mulBytes(i64(index.toLong), component)),
             i64ify(component)
           )(leaf)
         )
-      case scalar => leaf(prefix, at, scalar)
+      case scalar => List(leaf(prefix, at, scalar))
     }
 
     def i64Var(n: p.Named): p.Named = p.Named(n.symbol, I64)
@@ -1326,40 +1524,61 @@ object ArenaView extends ProgramPass {
 
     // arena byte-offset walk from a base offset + pointee type; a Field/Index on a loaded pointer field
     // auto-derefs it (the `ptr->field` idiom carries no explicit Deref), an explicit Deref does its own load
-    def offsetFrom(off0: p.Term, cur0: p.Type, steps: List[p.PathStep]): p.Term = {
+    def offsetFrom(off0: p.Term, cur0: p.Type, steps: List[p.PathStep], atBase: Boolean = true): p.Term = {
       def deref(off: p.Term, cur: p.Type): (p.Term, p.Type) = (loadAt(off, I64), pointee(cur))
+      def indexed(off: p.Term, cur: p.Type, index: p.Term, base: Boolean): (p.Term, p.Type) = {
+        val (o, component) = cur match {
+          case p.Type.Ptr(p.Type.Arr(element, _, _), _) if !base => (loadAt(off, I64), element)
+          case p.Type.Ptr(pointed, _) if !base                   => (loadAt(off, I64), pointed)
+          case p.Type.Arr(element, _, _)                         => (off, element)
+          case _                                                 => (off, cur)
+        }
+        (add(o, mulBytes(index, component)), component)
+      }
       steps
-        .foldLeft((off0, cur0)) {
-          case ((off, cur), p.PathStep.Field(field)) =>
-            val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
+        .foldLeft((off0, cur0, atBase)) {
+          case (at, CellPointer.Marker) => at
+          case ((off, cur, _), p.PathStep.Field(field)) =>
+            val (o, c) = if (cur.isPtr) deref(off, cur) else (off, cur)
             (
               add(o, asI64(bind("of", p.Expr.OffsetOf(c, field)))),
-              structSym(c).fold(c)(s => memberTpe(s, field))
+              structSym(c).fold(c)(s => memberTpe(s, field)),
+              false
             )
-          case ((off, cur), p.PathStep.Deref) => deref(off, cur)
-          case ((off, cur), p.PathStep.Index(k)) =>
-            val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
-            (add(o, mulBytes(i64(k.toLong), elem(c))), elem(c))
-          case ((off, cur), p.PathStep.IndexDyn(idx)) =>
-            val (o, c) = if (isPtr(cur)) deref(off, cur) else (off, cur)
-            (add(o, mulBytes(rwTerm(idx), elem(c))), elem(c))
+          case ((off, cur, _), p.PathStep.Deref) =>
+            val (o, c) = deref(off, cur)
+            (o, c, false)
+          case ((off, cur, base), p.PathStep.Index(k)) =>
+            val (o, c) = indexed(off, cur, i64(k.toLong), base)
+            (o, c, false)
+          case ((off, cur, base), p.PathStep.IndexDyn(idx)) =>
+            val (o, c) = indexed(off, cur, rwTerm(idx), base)
+            (o, c, false)
         }
         ._1
     }
-    def offsetTo(root: p.Named, steps: List[p.PathStep]): p.Term = { val (o, c) = base(root); offsetFrom(o, c, steps) }
+    def offsetTo(root: p.Named, steps: List[p.PathStep]): p.Term = {
+      val (o, c) = base(root)
+      steps match {
+        case p.PathStep.Deref :: rest if retypedI64(root.symbol) => offsetFrom(o, c, rest, atBase = false)
+        case _                                                   => offsetFrom(o, c, steps)
+      }
+    }
 
     // first pointer field a later step dereferences - the local->arena crossing in a Select rooted at a
     // local (an iterator's `_M_node` read off the stack, then chased in). ORIGINAL member types drive this
     def findCrossing(rootTpe: p.Type, steps: List[p.PathStep]): Option[(List[p.PathStep], p.Type, List[p.PathStep])] = {
       val n = steps.length
+      @tailrec
       def go(cur: p.Type, i: Int): Option[(List[p.PathStep], p.Type, List[p.PathStep])] =
         if (i >= n) None
         else
           steps(i) match {
+            case CellPointer.Marker => go(cur, i + 1)
             case p.PathStep.Field(f) =>
-              val c  = if (isPtr(cur)) pointee(cur) else cur
+              val c  = if (cur.isPtr) pointee(cur) else cur
               val ft = structSym(c).fold(c)(s => memberTpe(s, f))
-              if (isPtr(ft) && i < n - 1) Some((steps.take(i + 1), pointee(ft), steps.drop(i + 1)))
+              if (ft.isPtr && i < n - 1) Some((steps.take(i + 1), pointee(ft), steps.drop(i + 1)))
               else go(ft, i + 1)
             case p.PathStep.Deref                             => go(pointee(cur), i + 1)
             case p.PathStep.Index(_) | p.PathStep.IndexDyn(_) => go(elem(cur), i + 1)
@@ -1372,7 +1591,7 @@ object ArenaView extends ProgramPass {
       if (isArena(root)) Some(offsetTo(root, steps))
       else
         findCrossing(root.tpe, steps).map { case (prefix, pointeeT, suffix) =>
-          offsetFrom(bindTerm("lo", p.Term.Select(root, prefix.map(rwStep), I64)), pointeeT, suffix)
+          offsetFrom(bindTerm("lo", p.Term.Select(root, prefix.map(rwStep(_)), I64)), pointeeT, suffix)
         }
 
     // the i64 offset value a pointer-typed term denotes
@@ -1381,23 +1600,25 @@ object ArenaView extends ProgramPass {
       case p.Term.Select(root, steps, _) =>
         lvalueOffset(root, steps) match {
           case Some(off) => loadAt(off, I64)
-          case None      => p.Term.Select(root, steps.map(rwStep), I64) // pure-local pointer field, read directly
+          case None      => p.Term.Select(root, steps.map(rwStep(_)), I64) // pure-local pointer field, read directly
         }
       case _ => asI64(t)
     }
 
+    @tailrec
     def rwTerm(t: p.Term): p.Term = t match {
-      case p.Term.Select(root, Nil, _) if root == capN                     => sel(rootOffset)
-      case p.Term.Select(root, Nil, _) if isArena(root) && isPtr(root.tpe) => sel(i64Var(root))
+      case p.Term.Select(root, Nil, _) if root == capN                    => sel(rootOffset)
+      case p.Term.Select(root, Nil, _) if isArena(root) && root.tpe.isPtr => sel(i64Var(root))
+      case p.Term.Select(root, Nil, _) if retypedI64(root.symbol)         => sel(i64Var(root))
       case p.Term.Select(root, Nil, _) if fieldAliases.get(root).exists(x => identityFields(x._1)) =>
         rwTerm(fieldAliases(root)._2)
       case p.Term.Select(root, steps, resultT) if steps.nonEmpty =>
         lvalueOffset(root, steps) match {
-          case Some(off) => loadAt(off, if (isPtr(resultT)) I64 else resultT)
+          case Some(off) => loadAt(off, if (resultT.isPtr) I64 else resultT)
           case None =>
             val result =
-              if (isPtr(resultT) && (arenaTerm(t) || isEncodedField(root, steps))) i64ify(resultT) else resultT
-            p.Term.Select(root, steps.map(rwStep), result)
+              if (resultT.isPtr && (arenaTerm(t) || isEncodedField(root, steps))) encodedType(resultT) else resultT
+            p.Term.Select(root, steps.map(rwStep(_)), result)
         }
       case x => x
     }
@@ -1406,7 +1627,7 @@ object ArenaView extends ProgramPass {
     // base is loaded (its value is the offset), an array base IS the offset (its lvalue location)
     def derefOffset(base: p.Term): Option[p.Term] =
       if (!arenaTerm(base)) None
-      else if (isPtr(base.tpe)) Some(ptrValue(base))
+      else if (base.tpe.isPtr) Some(ptrValue(base))
       else Some(addrOffset(base))
     def scalarRefAt(off: p.Term, tpe: p.Type): p.Term = {
       val (view, _, sh) = viewFor(tpe)
@@ -1460,6 +1681,12 @@ object ArenaView extends ProgramPass {
         )
       }
     }
+    def arenaSubobject(t: p.Term): Boolean = t match {
+      case p.Term.Select(_, steps, _) => steps.nonEmpty
+      case _                          => false
+    }
+    def arenaAddressTarget(base: p.Term, comp: p.Type): Boolean =
+      arenaTerm(base) && (arenaSubobject(base) || isAgg(comp))
     // offset of an arena data lvalue whose address is taken (`&obj.field`, field non-pointer)
     def addrOffset(base: p.Term): p.Term = base match {
       case p.Term.Select(root, steps, _) => lvalueOffset(root, steps).getOrElse(asI64(rwTerm(base)))
@@ -1502,28 +1729,32 @@ object ArenaView extends ProgramPass {
 
     def rwExpr(e: p.Expr): p.Expr = e match {
       case p.Expr.Alias(t) => p.Expr.Alias(rwTerm(t))
-      case p.Expr.Cast(from, as) if isPtr(from.tpe) && arenaTerm(from) =>
+      case p.Expr.Cast(from, as) if from.tpe.isPtr && arenaTerm(from) =>
         val v = ptrValue(from)
-        if (isPtr(as) || as == I64) p.Expr.Alias(v) else p.Expr.Cast(v, as)
+        if (as.isPtr || as == I64) p.Expr.Alias(v) else p.Expr.Cast(v, as)
       case p.Expr.Cast(from, as) => p.Expr.Cast(rwTerm(from), as)
-      case p.Expr.RefTo(base, idx, comp, p.Type.Space.Private, r) =>
-        p.Expr.RefTo(rwTerm(base), idx.map(rwTerm), i64ify(comp), p.Type.Space.Private, r)
-      case p.Expr.RefTo(base, idx, comp, sp, r) if arenaTerm(base) =>
-        val off0 = if (isPtr(base.tpe)) ptrValue(base) else addrOffset(base)
+      case p.Expr.RefTo(base, idx, comp, p.Type.Space.Private, r) if !arenaAddressTarget(base, comp) =>
+        p.Expr.RefTo(rwTerm(base), idx.map(rwTerm(_)), i64ify(comp), p.Type.Space.Private, r)
+      case p.Expr.RefTo(base, idx, comp, _, _) if arenaTerm(base) =>
+        val off0 = if (base.tpe.isPtr) ptrValue(base) else addrOffset(base)
         p.Expr.Alias(add(off0, idx.fold(i64(0))(i => mulBytes(rwTerm(i), comp))))
-      case p.Expr.RefTo(base, idx, comp, sp, r) => p.Expr.RefTo(rwTerm(base), idx.map(rwTerm), comp, sp, r)
+      case p.Expr.RefTo(base, idx, comp, sp, r) => p.Expr.RefTo(rwTerm(base), idx.map(rwTerm(_)), comp, sp, r)
       case p.Expr.Index(base, idx, comp) =>
-        derefOffset(base) match {
+        val retyped = base match {
+          case p.Term.Select(root, Nil, _) if retypedI64(root.symbol) => Some(sel(i64Var(root)))
+          case _                                                      => None
+        }
+        retyped.orElse(derefOffset(base)) match {
           case Some(off0) => p.Expr.Alias(loadAt(add(off0, mulBytes(rwTerm(idx), comp)), comp))
           case None       => p.Expr.Index(rwTerm(base), rwTerm(idx), i64ify(comp))
         }
       case p.Expr.Alloc(c, sz, sp, r)            => p.Expr.Alloc(c, rwTerm(sz), sp, r)
-      case p.Expr.ForeignCall(n, args, rtn)      => p.Expr.ForeignCall(n, args.map(rwTerm), rtn)
-      case p.Expr.Invoke(n, ts, recv, args, rtn) => p.Expr.Invoke(n, ts, recv.map(rwTerm), args.map(rwTerm), rtn)
-      case p.Expr.IntrOp(p.Intr.LogicEq(x, y))   => equality(x, y, p.Intr.LogicEq.apply)
-      case p.Expr.IntrOp(p.Intr.LogicNeq(x, y))  => equality(x, y, p.Intr.LogicNeq.apply)
-      case op: p.Expr.IntrOp                     => op.modifyAll[p.Term](rwTerm)
-      case op: p.Expr.MathOp                     => op.modifyAll[p.Term](rwTerm)
+      case p.Expr.ForeignCall(n, args, rtn)      => p.Expr.ForeignCall(n, args.map(rwTerm(_)), rtn)
+      case p.Expr.Invoke(n, ts, recv, args, rtn) => p.Expr.Invoke(n, ts, recv.map(rwTerm(_)), args.map(rwTerm(_)), rtn)
+      case p.Expr.IntrOp(p.Intr.LogicEq(x, y))   => equality(x, y, p.Intr.LogicEq.apply(_, _))
+      case p.Expr.IntrOp(p.Intr.LogicNeq(x, y))  => equality(x, y, p.Intr.LogicNeq.apply(_, _))
+      case op: p.Expr.IntrOp                     => op.modifyAll[p.Term](rwTerm(_))
+      case op: p.Expr.MathOp                     => op.modifyAll[p.Term](rwTerm(_))
       case p.Expr.SpecOp(p.Spec.GpuAtomicRMW(op, ptr, value, scope, order, rtn)) if arenaTerm(ptr) =>
         p.Expr.SpecOp(p.Spec.GpuAtomicRMW(op, arenaScalarRef(ptr, rtn), rwTerm(value), scope, order, rtn))
       case p.Expr.SpecOp(p.Spec.GpuAtomicCAS(ptr, expected, desired, scope, order, rtn)) if arenaTerm(ptr) =>
@@ -1548,7 +1779,7 @@ object ArenaView extends ProgramPass {
           )
           p.Expr.Alias(p.Term.Unit0Const)
         } else p.Expr.SpecOp(p.Spec.GpuVolatileStore(arenaScalarRef(ptr, value.tpe), rwTerm(value)))
-      case op: p.Expr.SpecOp => op.modifyAll[p.Term](rwTerm)
+      case op: p.Expr.SpecOp => op.modifyAll[p.Term](rwTerm(_))
       case x                 => x
     }
 
@@ -1558,10 +1789,13 @@ object ArenaView extends ProgramPass {
     }
 
     def rwInit(n: p.Named, e: p.Expr): (p.Named, p.Expr) =
-      if (isArena(n) && isPtr(n.tpe)) i64Var(n) -> rwArenaPointer(e)
-      else {
+      if (isArena(n) && n.tpe.isPtr) {
+        retypedI64 += n.symbol
+        i64Var(n) -> rwArenaPointer(e)
+      } else {
         val rewritten = rwExpr(e)
-        (if (isPtr(n.tpe) && rewritten.tpe == I64) i64Var(n) else n) -> rewritten
+        if (n.tpe.isPtr && rewritten.tpe == I64) retypedI64 += n.symbol
+        (if (retypedI64(n.symbol)) i64Var(n) else n) -> rewritten
       }
 
     val out = leaf match {
@@ -1570,10 +1804,19 @@ object ArenaView extends ProgramPass {
           case Nil     => val (nn, ne) = rwInit(n, e); List(p.Stmt.Var(nn, Some(ne), m))
           case aliases => aliases
         }
-      case p.Stmt.Var(n, None, m) => List(p.Stmt.Var(if (isArena(n) && isPtr(n.tpe)) i64Var(n) else n, None, m))
+      case p.Stmt.Var(n, None, m) =>
+        val retyped = isArena(n) && n.tpe.isPtr
+        if (retyped) retypedI64 += n.symbol
+        List(p.Stmt.Var(if (retyped) i64Var(n) else n, None, m))
       case p.Stmt.Mut(p.Term.Select(n, Nil, t), e) =>
-        if (isArena(n) && isPtr(n.tpe)) List(p.Stmt.Mut(p.Term.Select(i64Var(n), Nil, I64), rwArenaPointer(e)))
-        else List(p.Stmt.Mut(p.Term.Select(n, Nil, t), rwExpr(e)))
+        if (isArena(n) && n.tpe.isPtr) List(p.Stmt.Mut(p.Term.Select(i64Var(n), Nil, I64), rwArenaPointer(e)))
+        else {
+          val value = rwExpr(e)
+          if (n.tpe.isPtr && value.tpe == I64) {
+            retypedI64 += n.symbol
+            List(p.Stmt.Mut(p.Term.Select(i64Var(n), Nil, I64), value))
+          } else List(p.Stmt.Mut(p.Term.Select(n, Nil, t), value))
+        }
       case p.Stmt.Mut(p.Term.Select(n, steps, scalarT), e) =>
         // mirrors rwTerm: a select crossing into arena partway (a stack-local iterator's node pointer
         // chased into the heap) still needs the byte-offset store, not a plain local field write
@@ -1581,27 +1824,27 @@ object ArenaView extends ProgramPass {
           case Some(off) => storeVal(off, scalarT, bind("st", rwExpr(e)))
           case None      =>
             // local struct field write; a pointer field is now i64
-            val identityField = isPtr(scalarT) && isIdentityField(n, steps)
-            val lhsT          = if (isPtr(scalarT) && isEncodedField(n, steps)) i64ify(scalarT) else scalarT
+            val identityField = scalarT.isPtr && isIdentityField(n, steps)
+            val lhsT          = if (scalarT.isPtr && isEncodedField(n, steps)) encodedType(scalarT) else scalarT
             val rhs = e match {
               case p.Expr.Alias(p.Term.NullPtrConst(_, _, _)) if identityField => p.Expr.Alias(i64(0))
               case p.Expr.Alias(p.Term.Select(root, Nil, _)) if identityField && localPointerTokens.contains(root) =>
                 p.Expr.Alias(i64(localPointerTokens(root)))
               case p.Expr.Cast(source, p.Type.Ptr(_, _)) if identityField =>
-                identityComparable(source).fold(rwExpr(e))(p.Expr.Alias.apply)
+                identityComparable(source).fold(rwExpr(e))(p.Expr.Alias.apply(_))
               case p.Expr.RefTo(lhs = base: p.Term.Select, idx = index) if identityField =>
                 AddressRefinement
                   .localReferenceKey(base, index)
-                  .flatMap(localReferenceTokens.get)
+                  .flatMap(localReferenceTokens.get(_))
                   .fold(rwExpr(e))(token => p.Expr.Alias(i64(token)))
               case _ => rwExpr(e)
             }
-            List(p.Stmt.Mut(p.Term.Select(n, steps.map(rwStep), lhsT), rhs))
+            List(p.Stmt.Mut(p.Term.Select(n, steps.map(rwStep(_)), lhsT), rhs))
         }
       case p.Stmt.Update(base @ p.Term.Select(_, _, ptrT), idx, v) =>
         derefOffset(base) match {
           case Some(off0) => storeVal(add(off0, mulBytes(rwTerm(idx), elem(ptrT))), elem(ptrT), rwTerm(v))
-          case None       => List(p.Stmt.Update(rwTerm(base).asInstanceOf[p.Term.Select], rwTerm(idx), rwTerm(v)))
+          case None       => List(p.Stmt.Update(TypeOps.selection(rwTerm(base)), rwTerm(idx), rwTerm(v)))
         }
       case p.Stmt.Return(e) => List(p.Stmt.Return(rwExpr(e)))
       case s                => List(s)

@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{CellPointer, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class RegionRespaceSuite extends munit.FunSuite {
 
@@ -25,7 +26,7 @@ class RegionRespaceSuite extends munit.FunSuite {
     val refTo =
       p.Expr.RefTo(selectT(local), Some(p.Term.IntS64Const(1)), p.Type.IntS32, p.Type.Space.Global, p.Region.Opaque)
     val use =
-      p.Stmt.Var(named("u", p.Type.IntS32), Some(p.Expr.Index(selectT(s), p.Term.IntS64Const(0), p.Type.IntS32)))
+      p.Stmt.Var(named("u"), Some(p.Expr.Index(selectT(s), p.Term.IntS64Const(0), p.Type.IntS32)))
     val e   = entry(body = List(p.Stmt.Var(s, Some(refTo)), use, p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))))
     val out = RegionRespace(program(e), NoopLog)
     assertEquals(ptrSpacesOf(out.entry, "s"), Set[p.Type.Space](p.Type.Space.Local))
@@ -67,7 +68,7 @@ class RegionRespaceSuite extends munit.FunSuite {
     val local     = named("local", ptr(p.Type.Space.Private))
     val condition = named("condition", p.Type.Bool1)
     val merged    = named("merged", ptr(p.Type.Space.Global))
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val e = entry(
       args = List(p.Arg(global), p.Arg(condition)),
       body = List(
@@ -770,5 +771,83 @@ class RegionRespaceSuite extends munit.FunSuite {
       val out   = RegionRespace(program(input, defs = List(holderDef)), NoopLog)
       assertEquals(ptrSpacesOf(out.entry, "result"), Set[p.Type.Space](p.Type.Space.Global))
     }
+  }
+  test("swapping the slots of a captured table keeps the slot addresses resolvable") {
+    val node     = p.Type.Struct(p.Sym("Node"), Nil)
+    val slot     = p.Type.Ptr(node, p.Type.Space.Global)
+    val tableTpe = p.Type.Ptr(slot, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capture  = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val table    = named("t", tableTpe)
+    def read(name: String, i: Int) =
+      p.Stmt.Var(named(name, slot), Some(p.Expr.Alias(CellPointer(selectT(table), p.Term.IntS32Const(i), node))))
+    val body = List(
+      p.Stmt.Var(
+        table,
+        Some(p.Expr.Alias(p.Term.Select(capture.named, List(p.PathStep.Field("slots")), tableTpe))),
+        isMutable = true
+      ),
+      read("a", 0),
+      read("b", 1),
+      p.Stmt.Update(selectT(table), p.Term.IntS32Const(0), selectT(named("b", slot))),
+      p.Stmt.Update(selectT(table), p.Term.IntS32Const(1), selectT(named("a", slot))),
+      read("c", 0),
+      p.Stmt.Mut(
+        p.Term.Select(named("c", slot), List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+        p.Expr.Alias(p.Term.IntS32Const(1))
+      ),
+      p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+    )
+    val defs = List(
+      p.StructDef(p.Sym("Node"), Nil, List(named("val")), Nil),
+      p.StructDef(tableSym, Nil, List(named("slots", tableTpe)), Nil)
+    )
+    val out = RegionRespace(PassTest.program(entry(args = List(capture), body = body), Nil, defs), NoopLog)
+    assert(
+      out.entry.required.body.collect { case m: p.Stmt.Mut => m }.nonEmpty,
+      out.entry.required.body.map(_.repr).mkString("\n")
+    )
+  }
+
+  test("a plain pointer table is tracked when a slot table is captured") {
+    val node     = p.Type.Struct(p.Sym("Node"), Nil)
+    val slot     = p.Type.Ptr(node, p.Type.Space.Global)
+    val tableTpe = p.Type.Ptr(slot, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capture  = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val table    = named("t", tableTpe)
+    val plain    = named("q", tableTpe)
+    val c        = named("c", slot)
+    def read(name: String, i: Int) =
+      p.Stmt.Var(named(name, slot), Some(p.Expr.Alias(CellPointer(selectT(table), p.Term.IntS32Const(i), node))))
+    val body = List(
+      p.Stmt.Var(
+        table,
+        Some(p.Expr.Alias(p.Term.Select(capture.named, List(p.PathStep.Field("slots")), tableTpe))),
+        isMutable = true
+      ),
+      p.Stmt.Var(
+        plain,
+        Some(p.Expr.Alias(p.Term.Select(capture.named, List(p.PathStep.Field("refs")), tableTpe))),
+        isMutable = true
+      ),
+      read("b", 1),
+      p.Stmt.Update(selectT(plain), p.Term.IntS32Const(0), selectT(named("b", slot))),
+      p.Stmt.Var(c, Some(p.Expr.Index(selectT(plain), p.Term.IntS32Const(0), slot))),
+      p.Stmt.Mut(
+        p.Term.Select(c, List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+        p.Expr.Alias(p.Term.IntS32Const(1))
+      ),
+      p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+    )
+    val defs = List(
+      p.StructDef(p.Sym("Node"), Nil, List(named("val")), Nil),
+      p.StructDef(tableSym, Nil, List(named("slots", tableTpe), named("refs", tableTpe)), Nil)
+    )
+    val out = RegionRespace(PassTest.program(entry(args = List(capture), body = body), Nil, defs), NoopLog)
+    assert(
+      out.entry.required.body.collect { case m: p.Stmt.Mut => m }.nonEmpty,
+      out.entry.required.body.map(_.repr).mkString("\n")
+    )
   }
 }

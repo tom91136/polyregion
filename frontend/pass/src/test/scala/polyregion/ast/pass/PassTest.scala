@@ -1,15 +1,21 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import java.nio.charset.StandardCharsets
+
+import polyregion.ast.{PolyAST as p, *}
 
 object PassTest {
 
-  object NoopLog extends Log {
-    override def enabled: Boolean                     = false
-    def info(message: String, details: String*): Unit = ()
-    def subLog(name: String): Log                     = this
-  }
+  def errorMessage(vm: Interpreter.Vm, err: Long, limit: Int = Int.MaxValue): String = String(
+    Iterator
+      .from(4)
+      .take(limit)
+      .map(o => vm.load(err + o, p.Type.IntU8) match { case Interpreter.V.I(v) => v.toInt; case _ => 0 })
+      .takeWhile(_ != 0)
+      .map(_.toByte)
+      .toArray,
+    StandardCharsets.UTF_8
+  )
 
   def sym(parts: String*): p.Sym                                = p.Sym(parts.toList)
   def named(name: String, tpe: p.Type = p.Type.IntS32): p.Named = p.Named(name, tpe)
@@ -18,16 +24,43 @@ object PassTest {
   def raise(value: p.Term, sourceName: String, cleanup: List[p.Stmt] = Nil): p.Stmt.Raise =
     p.Stmt.Raise(value, p.ExceptionKind(value.tpe, sourceName), cleanup)
 
+  def remoteLaunch(
+      kernel: p.Term,
+      args: List[p.Term] = Nil,
+      tpeArgs: List[p.Type] = Nil,
+      context: p.Term = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque),
+      shmem: p.Term = p.Term.IntU32Const(0)
+  ): p.Spec.RemoteLaunch = {
+    val dim = p.Term.IntU32Const(1)
+    p.Spec.RemoteLaunch(
+      context,
+      kernel,
+      tpeArgs,
+      gridX = dim,
+      gridY = dim,
+      gridZ = dim,
+      blockX = dim,
+      blockY = dim,
+      blockZ = dim,
+      shmem,
+      args
+    )
+  }
+
   def handler(
-      tpe: Option[p.Type],
+      caught: Option[p.Type],
       binder: Option[p.Named],
       body: List[p.Stmt],
       sourceName: Option[String]
   ): p.Handler =
-    p.Handler(tpe.zip(sourceName).map(p.ExceptionKind.apply), binder, body)
+    p.Handler(caught.zip(sourceName).map(p.ExceptionKind.apply), binder, body)
 
-  // The old DSL exposed `select(...)` returning an `Expr.Select`. Under the new shape, Select is
-  // a Term variant; for tests that want it as an Expr we wrap with Alias.
+  def intHandler(binder: Option[p.Named], body: List[p.Stmt]): p.Handler =
+    handler(Some(p.Type.IntS32), binder, body, Some("int"))
+
+  def longHandler(body: List[p.Stmt]): p.Handler =
+    handler(Some(p.Type.IntS64), None, body, Some("long"))
+
   def selectT(n: p.Named): p.Term.Select                                = p.Term.Select(n, Nil, n.tpe)
   def selectT(name: String, tpe: p.Type = p.Type.IntS32): p.Term.Select = selectT(named(name, tpe))
   def select(n: p.Named): p.Expr                                        = p.Expr.Alias(selectT(n))
@@ -45,7 +78,6 @@ object PassTest {
       moduleCaptures: List[p.Arg] = Nil,
       termCaptures: List[p.Arg] = Nil,
       visibility: p.Function.Visibility = p.Function.Visibility.Exported,
-      fpMode: p.Function.FpMode = p.Function.FpMode.Relaxed,
       convention: p.CallConvention = p.CallConvention.RegularCall
   ): p.Function =
     p.Function(
@@ -61,7 +93,7 @@ object PassTest {
       ),
       body,
       visibility,
-      fpMode,
+      p.Function.FpMode.Relaxed,
       convention
     )
 

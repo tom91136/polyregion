@@ -538,15 +538,6 @@ def constIntValue(t: p.Term): Option[Long] = t match {
 @SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def isZeroConst(t: p.Term): Boolean = constIntValue(t).contains(0L)
 
-def scalarBytes(t: p.Type): Option[Long] = t match {
-  case p.Type.Bool1 | p.Type.IntU8 | p.Type.IntS8                        => Some(1)
-  case p.Type.IntU16 | p.Type.IntS16 | p.Type.Float16                    => Some(2)
-  case p.Type.IntU32 | p.Type.IntS32 | p.Type.Float32                    => Some(4)
-  case p.Type.IntU64 | p.Type.IntS64 | p.Type.Float64 | p.Type.Ptr(_, _) => Some(8)
-  case _                                                                 => None
-}
-def scalarBytesOr8(t: p.Type): Int = scalarBytes(t).getOrElse(8L).toInt
-
 @SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def captureRoot(entry: p.Function): Option[(p.Named, p.Type.Struct)] =
   (entry.receiver.toList ::: entry.args).map(_.named).collectFirst {

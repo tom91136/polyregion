@@ -1,8 +1,11 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import scala.annotation.tailrec
+
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // online partial evaluator over the ANF IR: one flow-sensitive forward walk per function, iterated to a
 // fixed point, that folds constants, propagates copies and addresses, prunes static control
 // flow and drops dead pure bindings. it threads a store binding each immutable, non-reassigned,
@@ -27,45 +30,60 @@ import polyregion.ast.Traversal.*
 // edge cases:
 //   integral Div/Rem by 0                        ->  not folded (left to trap at runtime)
 //   mutated / address-taken name                 ->  never const/copy-bound; substitution stays sound
+//   load of a field stored anywhere in the program ->  never copy-bound (another name may reach the object)
 //   float x + 0 / x == x                         ->  not simplified (IEEE signed-zero / NaN)
-//   Math/Spec/OffsetOf/SizeOf/Invoke/load/Alloc  ->  left residual, never folded or dropped
+//   Math/OffsetOf/SizeOf                         ->  never folded; dropped when unused, as they are pure
+//   Spec/Invoke/load/Alloc                       ->  never folded or dropped
 //   memory-read operand                          ->  never CSE'd or reassociated (a store/call may change it)
 //
 // `canonicaliseAddresses=true` runs only the address canonicalisation - root-anchoring the derived-pointer
 // temps logical SPIR-V cannot carry (`&x`, `&s.arr[i]`, multi-dim `&a[i][j]`) - with no folding or DCE, so
 // it stays safe PostMono after StructuredExit injects its own derived pointers, leaving the #error writes intact
-final case class PartialEval(canonicaliseAddresses: Boolean = false) extends ProgramPass derives PassArgCodec {
+case class PartialEval(canonicaliseAddresses: Boolean = false) extends ProgramPass derives PassArgCodec {
+
+  private object St { val empty: St = St(Map.empty, Map.empty) }
 
   // vals: name -> constant literal or aliased lvalue Select; addrs: pointer name -> the lvalue it addresses
-  private final case class St(
+  private case class St(
       vals: Map[p.Named, p.Term],
       addrs: Map[p.Named, p.Term.Select],
-      casts: Map[p.Named, (p.Term.Select, p.StructDef, p.StructDef)] = Map.empty
+      casts: Map[p.Named, (p.Term.Select, p.StructDef, p.StructDef)] = Map.empty,
+      stored: Set[String] = Set.empty
   ) {
     def bindVal(n: p.Named, t: p.Term): St         = copy(vals = vals + (n -> t))
     def bindAddr(n: p.Named, s: p.Term.Select): St = copy(addrs = addrs + (n -> s))
   }
-  private object St { val empty: St = St(Map.empty, Map.empty) }
 
   override def apply(program: p.Program, log: Log): p.Program =
     if (canonicaliseAddresses) {
       val (entry, ec) =
         program.entry
-          .map(canonicaliseFn)
+          .map(canonicaliseFn(_))
           .fold[(Option[p.Function], Int)](None -> 0)((function, count) => Some(function) -> count)
-      val (functions, fcs) = program.functions.map(canonicaliseFn).unzip
+      val (functions, fcs) = program.functions.map(canonicaliseFn(_)).unzip
       val total            = ec + fcs.sum
       if (total > 0) log.info(s"canonicalised $total derived-pointer temp(s) to root-anchored accesses")
       program.copy(entry = entry, functions = functions)
     } else {
-      val defs = program.defs.map(d => d.name -> d).toMap
+      val defs   = program.defs.map(d => d.name -> d).toMap
+      val stored = storedFields(program.entry.toList ::: program.functions)
       program.copy(
-        entry = program.entry.map(f => foldFn(f, defs, log.subLog(s"PartialEval on ${f.name}"))),
-        functions = program.functions.map(f => foldFn(f, defs, log.subLog(s"PartialEval on ${f.name}")))
+        entry = program.entry.map(f => foldFn(f, defs, stored, log.subLog(s"PartialEval on ${f.name}"))),
+        functions = program.functions.map(f => foldFn(f, defs, stored, log.subLog(s"PartialEval on ${f.name}")))
       )
     }
 
-  private def foldFn(f: p.Function, defs: Map[p.Sym, p.StructDef], log: Log): p.Function = {
+  private def storedFields(functions: List[p.Function]): Set[String] =
+    functions.flatMap { f =>
+      f.collectAll[p.Stmt].collect { case p.Stmt.Mut(p.Term.Select(_, _ :+ p.PathStep.Field(field), _), _) =>
+        field
+      } :::
+        f.collectAll[p.Expr].collect { case p.Expr.RefTo(lhs = p.Term.Select(_, _ :+ p.PathStep.Field(field), _)) =>
+          field
+        }
+    }.toSet
+
+  private def foldFn(f: p.Function, defs: Map[p.Sym, p.StructDef], stored: Set[String], log: Log): p.Function = {
     val (n, reduced) = doUntilNotEq(f) { (_, f) =>
       // a name is unsafe to substitute if it is ever reassigned (Mut) or address-taken (RefTo) anywhere in
       // the function; whole-function so forward substitution into loop/branch bodies stays sound
@@ -75,10 +93,10 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       val excluded              = mutated ++ addrTaken
       // fold; reassociate constants across integer +/* chains; CSE identical register-arithmetic; drop
       // dead bindings. reassoc/CSE emit aliases that the next fold iteration copy-propagates and drops.
-      val st0     = St.empty.copy(casts = castAliases(statements, defs, reassigned))
+      val st0     = St.empty.copy(casts = castAliases(statements, defs, reassigned), stored = stored)
       val folded  = f.copy(body = evalStmts(f.body, st0, excluded, reassigned, log)._1)
-      val reassoc = folded.copy(body = reassocStmts(folded.body, Map.empty)._1)
-      val cse     = reassoc.copy(body = cseStmts(reassoc.body, Avail.empty, addrTaken)._1)
+      val reassoc = folded.copy(body = reassocStmts(folded.body, Map.empty, stored))
+      val cse     = reassoc.copy(body = cseStmts(reassoc.body, Avail.empty, addrTaken, stored))
       cse.copy(body = dropDeadBindings(cse.body, selectRoots(cse.body)))
     }
     log.info(s"PartialEval stable after $n passes")
@@ -89,7 +107,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
   // invalidate a local reached through an immutable address binding (`p = &x; p[0] = ...`), so propagate the
   // write to that root without excluding `p` itself from ordinary pointer copy propagation.
   private def mutationInfo(statements: List[p.Stmt]): (Set[p.Named], Set[p.Named]) = {
-    val refToRoots = statements.iterator.collect {
+    val refToRoots = statements.view.collect {
       case p.Stmt.Var(name, Some(p.Expr.RefTo(lhs = that: p.Term.Select, idx = None)), false) => name -> that.root
     }.toMap
     statements.foldLeft(Set.empty[p.Named] -> Set.empty[p.Named]) {
@@ -108,7 +126,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       defs: Map[p.Sym, p.StructDef],
       reassigned: Set[p.Named]
   ): Map[p.Named, (p.Term.Select, p.StructDef, p.StructDef)] =
-    statements.iterator.flatMap {
+    statements.view.flatMap {
       case p.Stmt.Var(n, Some(p.Expr.Cast(from: p.Term.Select, p.Type.Struct(to, _))), false)
           if !reassigned.contains(from.root) =>
         (from.tpe, defs.get(to)) match {
@@ -118,16 +136,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       case _ => None
     }.toMap
 
-  private def scalarBytes(t: p.Type): Option[Int] = t match {
-    case p.Type.IntU8 | p.Type.IntS8                    => Some(1)
-    case p.Type.IntU16 | p.Type.IntS16 | p.Type.Float16 => Some(2)
-    case p.Type.IntU32 | p.Type.IntS32 | p.Type.Float32 => Some(4)
-    case p.Type.IntU64 | p.Type.IntS64 | p.Type.Float64 => Some(8)
-    case _                                              => None
+  private def storageBytes(t: p.Type): Option[Int] = t match {
+    case p.Type.Bool1 | p.Type.Ptr(_, _) => None
+    case t                               => ScalarTypes.bytesOf(t)
   }
 
   private def storageCompatible(a: p.Type, b: p.Type): Boolean =
-    a == b || scalarBytes(a).exists(n => scalarBytes(b).contains(n))
+    a == b || storageBytes(a).exists(n => storageBytes(b).contains(n))
 
   // the reinterpreted field is the source member at the same ordinal, but only when everything ahead of it
   // has the same scalar storage width: matching offsets allow CUB's int-vector volatile load to be read as
@@ -144,16 +159,19 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
         Option.when(
           leafCompatible && !fromDef.isUnion && !toDef.isUnion &&
             fromDef.parents == toDef.parents &&
-            fromDef.members.iterator
-              .zip(toDef.members.iterator)
+            fromDef.members.view
+              .zip(toDef.members.view)
               .take(i)
               .forall { case (from, to) => storageCompatible(from.tpe, to.tpe) }
         )(p.Term.Select(src.root, src.steps ::: p.PathStep.Field(fromDef.members(i).symbol) :: rest, tpe))
       case _ => None
     }
 
+  private def loadsStored(sel: p.Term.Select, stored: Set[String]): Boolean =
+    sel.steps.exists { case p.PathStep.Field(field) => stored(field); case _ => false }
+
   private def addressTakenNames(f: p.Function): Set[p.Named] =
-    f.collectAll[p.Expr].iterator.collect { case p.Expr.RefTo(p.Term.Select(name, _, _), _, _, _, _) => name }.toSet
+    f.collectAll[p.Expr].view.collect { case p.Expr.RefTo(p.Term.Select(name, _, _), _, _, _, _) => name }.toSet
 
   // fold-left threading the store; once a statement emits an unconditional terminator the rest of the block
   // is unreachable and dropped
@@ -170,12 +188,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       case s :: rest =>
         val (out, st1) = evalStmt(s, st, excluded, reassigned, log)
         val acc1       = out reverse_::: acc
-        if (out.exists(isTerminator)) (acc1.reverse, st1)
+        if (out.exists(isTerminator(_))) (acc1.reverse, st1)
         else loop(rest, acc1, st1)
     }
     loop(stmts, Nil, st0)
   }
 
+  @tailrec
   private def isTerminator(s: p.Stmt): Boolean = s match {
     case p.Stmt.Return(_) | p.Stmt.Raise(_, _, _) | p.Stmt.Rethrow | p.Stmt.Break | p.Stmt.Cont => true
     case p.Stmt.Annotated(inner, _, _)                                                          => isTerminator(inner)
@@ -201,12 +220,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
         else
           folded match {
             case p.Expr.Alias(c) if !excluded.contains(name) && Fold.isConstTerm(c) => bindAlias("const-bind", c)
-            case p.Expr.Alias(sel: p.Term.Select) if !excluded.contains(name) && !excluded.contains(sel.root) =>
+            case p.Expr.Alias(sel: p.Term.Select)
+                if !excluded.contains(name) && !excluded.contains(sel.root) && !loadsStored(sel, st.stored) =>
               bindAlias("copy-bind", sel)
             // a write through the pointer leaves its slot stable, so only a bare re-aim invalidates the bind
-            case p.Expr.RefTo(lhs = sel: p.Term.Select, idx = None)
-                if !reassigned.contains(name) &&
-                  (!AddressRefinement.isPtr(sel.root.tpe) || !reassigned.contains(sel.root)) =>
+            case p.Expr.RefTo(lhs = sel: p.Term.Select, idx = None, comp = comp)
+                if comp == sel.tpe && !reassigned.contains(name) &&
+                  (!sel.root.tpe.isPtr || !reassigned.contains(sel.root)) =>
               log.info(s"addr-bind ${name.repr} = &${sel.repr}")
               st.bindAddr(name, sel)
             case _ => st
@@ -250,9 +270,9 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       val ub2   = resolveTerm(ub, st)
       val step2 = resolveTerm(step, st)
       val empty = (Fold.asLong(lb2), Fold.asLong(ub2), Fold.asLong(step2)) match {
-        case (Some(l), Some(u), Some(s)) if s > 0 => l >= u
-        case (Some(l), Some(u), Some(s)) if s < 0 => l <= u
-        case _                                    => false
+        case (Some(l), Some(u), Some(stride)) if stride > 0 => l >= u
+        case (Some(l), Some(u), Some(stride)) if stride < 0 => l <= u
+        case _                                              => false
       }
       if (empty) {
         log.info(s"for(${induction.repr} = ${lb2.repr}; < ${ub2.repr}; += ${step2.repr}) is empty -> drop")
@@ -320,7 +340,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       val lhs2 = resolveTerm(lhs, st)
       val idx2 = idx.map(resolveTerm(_, st))
       // Preserve array decay and pointer casts.
-      if (idx2.exists(isZeroConst) && lhs2.tpe == p.Type.Ptr(comp, sp)) p.Expr.Alias(lhs2)
+      if (idx2.exists(isZeroConst(_)) && lhs2.tpe == p.Type.Ptr(comp, sp)) p.Expr.Alias(lhs2)
       else p.Expr.RefTo(lhs2, idx2, comp, sp, r)
     case p.Expr.Alloc(comp, size, sp, r) => p.Expr.Alloc(comp, resolveTerm(size, st), sp, r)
     case p.Expr.Invoke(n, ts, recv, args, rtn) =>
@@ -340,7 +360,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
         case _ =>
           (steps, st.addrs.get(root)) match {
             case (p.PathStep.Deref :: rest, Some(a)) => p.Term.Select(a.root, a.steps ::: rest, tpe)
-            case (rest @ (p.PathStep.Field(_) :: _), Some(a)) if AddressRefinement.isPtr(root.tpe) =>
+            case (rest @ (p.PathStep.Field(_) :: _), Some(a)) if root.tpe.isPtr =>
               p.Term.Select(a.root, a.steps ::: rest, tpe)
             case _ => resolveCast(root, steps, tpe, st).getOrElse(t)
           }
@@ -356,8 +376,8 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
 
   private def dropDeadBindings(body: List[p.Stmt], referenced: Set[p.Named]): List[p.Stmt] =
     mapStmtsRec(body) {
-      case p.Stmt.Var(n, rhs, _) if !referenced.contains(n) && rhs.forall(isPure) => Nil
-      case s                                                                      => List(s)
+      case p.Stmt.Var(n, rhs, _) if !referenced.contains(n) && rhs.forall(isPure(_)) => Nil
+      case s                                                                         => List(s)
     }
 
   private def isPaddingMut(lhs: p.Term.Select): Boolean =
@@ -385,23 +405,29 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
   // otherwise consecutive), which keeps the recorded base's value stable between definition and reuse
   private type Chain = (Boolean, p.Term, Long, p.Type) // (isMul, base, const, tpe)
 
-  private def reassocStmts(stmts: List[p.Stmt], env0: Map[p.Named, Chain]): (List[p.Stmt], Map[p.Named, Chain]) = {
-    val (rev, env) = stmts.foldLeft((List.empty[p.Stmt], env0)) { case ((acc, env), s) =>
-      val (s2, env2) = reassocStmt(s, env)
-      (s2 :: acc, env2)
-    }
-    (rev.reverse, env)
-  }
+  private def reassocStmts(stmts: List[p.Stmt], env0: Map[p.Named, Chain], stored: Set[String]): List[p.Stmt] =
+    stmts
+      .foldLeft((List.empty[p.Stmt], env0)) { case ((acc, env), s) =>
+        val (s2, env2) = reassocStmt(s, env, stored)
+        (s2 :: acc, env2)
+      }
+      ._1
+      .reverse
 
-  private def reassocStmt(s: p.Stmt, env: Map[p.Named, Chain]): (p.Stmt, Map[p.Named, Chain]) = s match {
+  private def reassocStmt(
+      s: p.Stmt,
+      env: Map[p.Named, Chain],
+      stored: Set[String]
+  ): (p.Stmt, Map[p.Named, Chain]) = s match {
     case p.Stmt.Cond(c, t, f) =>
-      (p.Stmt.Cond(c, reassocStmts(t, Map.empty)._1, reassocStmts(f, Map.empty)._1), Map.empty)
-    case p.Stmt.While(c, b)                => (p.Stmt.While(c, reassocStmts(b, Map.empty)._1), Map.empty)
-    case p.Stmt.ForRange(i, lb, ub, st, b) => (p.Stmt.ForRange(i, lb, ub, st, reassocStmts(b, Map.empty)._1), Map.empty)
-    case t: p.Stmt.Try                     => (t.mapBlocks(reassocStmts(_, Map.empty)._1), Map.empty)
+      (p.Stmt.Cond(c, reassocStmts(t, Map.empty, stored), reassocStmts(f, Map.empty, stored)), Map.empty)
+    case p.Stmt.While(c, b) => (p.Stmt.While(c, reassocStmts(b, Map.empty, stored)), Map.empty)
+    case p.Stmt.ForRange(i, lb, ub, st, b) =>
+      (p.Stmt.ForRange(i, lb, ub, st, reassocStmts(b, Map.empty, stored)), Map.empty)
+    case t: p.Stmt.Try => (t.mapBlocks(reassocStmts(_, Map.empty, stored)), Map.empty)
     case p.Stmt.Annotated(inner, pos, c) =>
-      val (i2, e2) = reassocStmt(inner, env); (p.Stmt.Annotated(i2, pos, c), e2)
-    case p.Stmt.Var(n, Some(p.Expr.IntrOp(op)), false) if !op.terms.exists(termReadsMemory) =>
+      val (i2, e2) = reassocStmt(inner, env, stored); (p.Stmt.Annotated(i2, pos, c), e2)
+    case p.Stmt.Var(n, Some(p.Expr.IntrOp(op)), false) if !op.terms.exists(termReadsMemory(_, stored)) =>
       reassocOp(op, env) match {
         case Some(ch @ (isMul, base, k, t)) =>
           val rhs = Fold
@@ -443,6 +469,8 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
       case _ => (isMul, base, c, t)
     }
 
+  private object Avail { val empty: Avail = Avail(Map.empty, Map.empty, Set.empty) }
+
   // ---- common subexpression elimination: dedup identical pure register-arithmetic expressions (no memory
   // reads). the available-expression map is threaded straight-line; a later Var with a structurally-equal
   // RHS aliases the earlier binding (the next fold iteration copy-propagates and drops it). an entry is
@@ -450,7 +478,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
   // pointer-store/call could alias an address-taken operand); control-flow bodies start fresh. `rev` indexes
   // each operand root to its entries and `fragile` buckets the entries over an address-taken root, so a kill
   // costs the entries it affects rather than a scan of the whole available set
-  private final case class Avail(
+  private case class Avail(
       fwd: Map[p.Expr, (p.Named, Set[p.Named])],
       rev: Map[p.Named, Set[p.Expr]],
       fragile: Set[p.Expr]
@@ -478,27 +506,34 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
         Avail(fwd -- dead, rev2, fragile -- dead)
       }
   }
-  private object Avail { val empty: Avail = Avail(Map.empty, Map.empty, Set.empty) }
 
-  private def cseStmts(stmts: List[p.Stmt], avail0: Avail, addrTaken: Set[p.Named]): (List[p.Stmt], Avail) = {
-    val (rev, av) = stmts.foldLeft((List.empty[p.Stmt], avail0)) { case ((acc, avail), s) =>
-      val (s2, avail2) = cseStmt(s, avail, addrTaken)
-      (s2 :: acc, avail2)
-    }
-    (rev.reverse, av)
-  }
+  private def cseStmts(stmts: List[p.Stmt], avail0: Avail, addrTaken: Set[p.Named], stored: Set[String]): List[p.Stmt] =
+    stmts
+      .foldLeft((List.empty[p.Stmt], avail0)) { case ((acc, avail), s) =>
+        val (s2, avail2) = cseStmt(s, avail, addrTaken, stored)
+        (s2 :: acc, avail2)
+      }
+      ._1
+      .reverse
 
-  private def cseStmt(s: p.Stmt, avail: Avail, addrTaken: Set[p.Named]): (p.Stmt, Avail) =
+  private def cseStmt(s: p.Stmt, avail: Avail, addrTaken: Set[p.Named], stored: Set[String]): (p.Stmt, Avail) =
     s match {
       case p.Stmt.Cond(c, t, f) =>
-        (p.Stmt.Cond(c, cseStmts(t, Avail.empty, addrTaken)._1, cseStmts(f, Avail.empty, addrTaken)._1), Avail.empty)
-      case p.Stmt.While(c, b) => (p.Stmt.While(c, cseStmts(b, Avail.empty, addrTaken)._1), Avail.empty)
+        (
+          p.Stmt.Cond(
+            c,
+            cseStmts(t, Avail.empty, addrTaken, stored),
+            cseStmts(f, Avail.empty, addrTaken, stored)
+          ),
+          Avail.empty
+        )
+      case p.Stmt.While(c, b) => (p.Stmt.While(c, cseStmts(b, Avail.empty, addrTaken, stored)), Avail.empty)
       case p.Stmt.ForRange(i, lb, ub, st, b) =>
-        (p.Stmt.ForRange(i, lb, ub, st, cseStmts(b, Avail.empty, addrTaken)._1), Avail.empty)
-      case t: p.Stmt.Try => (t.mapBlocks(cseStmts(_, Avail.empty, addrTaken)._1), Avail.empty)
+        (p.Stmt.ForRange(i, lb, ub, st, cseStmts(b, Avail.empty, addrTaken, stored)), Avail.empty)
+      case t: p.Stmt.Try => (t.mapBlocks(cseStmts(_, Avail.empty, addrTaken, stored)), Avail.empty)
       case p.Stmt.Annotated(inner, pos, c) =>
-        val (i2, av) = cseStmt(inner, avail, addrTaken); (p.Stmt.Annotated(i2, pos, c), av)
-      case p.Stmt.Var(n, Some(e), false) if cseEligible(e) =>
+        val (i2, av) = cseStmt(inner, avail, addrTaken, stored); (p.Stmt.Annotated(i2, pos, c), av)
+      case p.Stmt.Var(n, Some(e), false) if cseEligible(e, stored) =>
         avail.get(e) match {
           case Some((m, _)) =>
             (p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(m, Nil, n.tpe)))), avail)
@@ -509,23 +544,23 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
         (s, avail.kill(root, aliased))
     }
 
-  private def cseEligible(e: p.Expr): Boolean = (e match {
+  private def cseEligible(e: p.Expr, stored: Set[String]): Boolean = (e match {
     case p.Expr.IntrOp(_) | p.Expr.MathOp(_) | p.Expr.Cast(_, _) | p.Expr.BitCast(_, _) | p.Expr.OffsetOf(_, _) |
         p.Expr.SizeOf(_) =>
       true
     case _ => false
-  }) && !readsMemory(e)
+  }) && !readsMemory(e, stored)
 
-  private def readsMemory(e: p.Expr): Boolean =
-    e.collectFirst_[p.Term] { case t if termReadsMemory(t) => t }.isDefined
+  private def readsMemory(e: p.Expr, stored: Set[String]): Boolean =
+    e.collectFirst_[p.Term] { case t if termReadsMemory(t, stored) => t }.isDefined
 
   // a Select reads memory if it dereferences/indexes a pointer, or projects a field off a pointer root
   // (a `ptr->field` load) - the latter only appears PostMono, but classifying it here keeps CSE and reassoc
   // sound wherever the pass is scheduled, rather than relying on running at Initial phase (where every
   // operand is a register value or a struct-value projection and the only memory reads are array Index)
-  private def termReadsMemory(t: p.Term): Boolean = t match {
-    case p.Term.Select(root, steps, _) =>
-      steps.exists(isMemStep) || (AddressRefinement.isPtr(root.tpe) && steps.nonEmpty)
+  private def termReadsMemory(t: p.Term, stored: Set[String]): Boolean = t match {
+    case sel @ p.Term.Select(root, steps, _) =>
+      steps.exists(isMemStep(_)) || (root.tpe.isPtr && steps.nonEmpty) || loadsStored(sel, stored)
     case _ => false
   }
   private def isMemStep(s: p.PathStep): Boolean = s match {
@@ -565,19 +600,38 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
     syms.filter(s => total.getOrElse(s, 0) == cln.getOrElse(s, 0))
   }
 
-  private def isIdentityRef(idx: Option[p.Term], selTpe: p.Type): Boolean = (idx, selTpe) match {
-    case (None, _)                                                               => true
-    case (Some(p.Term.IntS64Const(0) | p.Term.IntU64Const(0)), p.Type.Ptr(_, _)) => true
+  private def isIdentityRef(idx: Option[p.Term], selTpe: p.Type, comp: p.Type): Boolean = (idx, selTpe) match {
+    case (None, _)                                                               => selTpe == comp
+    case (Some(p.Term.IntS64Const(0) | p.Term.IntU64Const(0)), p.Type.Ptr(c, _)) => c == comp
     case _                                                                       => false
   }
 
+  private def stableAlias(
+      root: p.Named,
+      steps: List[p.PathStep],
+      reassigned: Set[String],
+      statements: List[p.Stmt]
+  ): Boolean = {
+    val staleIndex = steps.exists {
+      case p.PathStep.IndexDyn(t) =>
+        t.collectWhere[p.Term] { case s: p.Term.Select => s.root.symbol }.exists(reassigned)
+      case _ => false
+    }
+    val rootUpdated = statements.exists {
+      case p.Stmt.Update(p.Term.Select(n, path, _), _, _) => n.symbol == root.symbol && path.nonEmpty
+      case _                                              => false
+    }
+    !staleIndex && !rootUpdated
+  }
+
   private def resolveFieldAliases(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
-    val aliases = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+    val statements = f.collectAll[p.Stmt]
+    val aliases = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
       s match {
         case p.Stmt.Var(n, Some(p.Expr.RefTo(p.Term.Select(b, path, selTpe), idx, comp, _, _)), false)
-            if isIdentityRef(idx, selTpe) &&
+            if isIdentityRef(idx, selTpe, comp) && stableAlias(b, path, reassigned, statements) &&
               (!reassigned(b.symbol) ||
-                (path.isEmpty && idx.isEmpty && AddressRefinement.isPtr(selTpe) && comp == selTpe)) =>
+                (path.isEmpty && idx.isEmpty && selTpe.isPtr && comp == selTpe)) =>
           val (root, base) = m.getOrElse(b.symbol, (b, Nil))
           m + (n.symbol -> (root, base ++ path))
         case _ => m
@@ -594,7 +648,7 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
           wholeValue(n.symbol, comp).fold(e: p.Expr)(p.Expr.Alias(_))
         case e => e
       }
-      val resolved = derefFolded.modifyAll[p.Term](reroot(aliases.contains, aliases))
+      val resolved = derefFolded.modifyAll[p.Term](reroot(aliases.contains(_), aliases)(_))
       val storeFolded = resolved.copy(body = mapStmtsRec(resolved.body) {
         case s @ p.Stmt.Update(p.Term.Select(n, Nil, _), idx, v) if isZeroConst(idx) =>
           wholeValue(n.symbol, v.tpe).fold(List(s))(w => List(p.Stmt.Mut(w, p.Expr.Alias(v))))
@@ -611,10 +665,10 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
   private def offsetIndex(base: p.Term, offset: p.Term): Option[p.Term] =
     constIntValue(base).zip(constIntValue(offset)).map((b, o) => if (b == 0) offset else p.Term.IntS64Const(b + o))
 
-  private def isArr(t: p.Type): Boolean = t match { case p.Type.Arr(_, _, _) => true; case _ => false }
   private def isArrPtr(t: p.Type): Boolean = t match {
     case p.Type.Ptr(p.Type.Arr(_, _, _), _) => true; case _ => false
   }
+  @tailrec
   private def peelArr(t: p.Type, n: Int): p.Type =
     if (n <= 0) t else t match { case p.Type.Arr(c, _, _) => peelArr(c, n - 1); case _ => t }
 
@@ -699,11 +753,13 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
 
   // re-root `&b.fld[i]` (element address of an array-typed struct field) to the access chain `b.fld[i]`
   private def resolveArrayFieldIndex(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
-    val chain = f.collectAll[p.Stmt].foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+    val statements = f.collectAll[p.Stmt]
+    val chain = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
       s match {
         case p.Stmt
               .Var(n, Some(p.Expr.RefTo(p.Term.Select(b, List(p.PathStep.Field(fld)), selTpe), Some(idx), _, _, _)), _)
-            if isArr(selTpe) && !reassigned(b.symbol) && !reassigned(n.symbol) =>
+            if selTpe.isArr && !reassigned(b.symbol) && !reassigned(n.symbol) &&
+              stableAlias(b, List(p.PathStep.Field(fld), p.PathStep.IndexDyn(idx)), reassigned, statements) =>
           val (root, path) = m.getOrElse(b.symbol, (b, Nil))
           m + (n.symbol -> (root, path ::: List[p.PathStep](p.PathStep.Field(fld), p.PathStep.IndexDyn(idx))))
         case _ => m
@@ -739,12 +795,45 @@ final case class PartialEval(canonicaliseAddresses: Boolean = false) extends Pro
     )
   }
 
+  private def resolveCellAliases(f: p.Function, reassigned: Set[String]): (p.Function, Int) = {
+    val statements = f.collectAll[p.Stmt]
+    val aliases = statements.foldLeft(Map.empty[String, (p.Named, List[p.PathStep])]) { (m, s) =>
+      s match {
+        case p.Stmt.Var(n, Some(p.Expr.Alias(p.Term.Select(root, steps, _))), false)
+            if !reassigned(root.symbol) && !reassigned(n.symbol) &&
+              steps.lastOption.contains(CellPointer.Marker) &&
+              stableAlias(root, steps, reassigned, statements) =>
+          m + (n.symbol -> (root, steps))
+        case _ => m
+      }
+    }
+    if (aliases.isEmpty) (f, 0)
+    else {
+      def resolve(t: p.Term): p.Term = t match {
+        case p.Term.Select(n, steps, tpe)
+            if aliases.contains(n.symbol) && steps.headOption.forall(_ == p.PathStep.Deref) =>
+          val (root, path) = aliases(n.symbol)
+          p.Term.Select(root, path ::: steps, tpe)
+        case other => other
+      }
+      val rewritten  = f.modifyAll[p.Term](resolve(_))
+      val referenced = selectRoots(rewritten.body).map(_.symbol)
+      val gone       = aliases.keySet -- referenced
+      val body = mapStmtsRec(rewritten.body) {
+        case p.Stmt.Var(n, _, _) if gone(n.symbol) => Nil
+        case s                                     => List(s)
+      }
+      (rewritten.copy(body = body), aliases.size - gone.size)
+    }
+  }
+
   private def canonicaliseFn(f: p.Function): (p.Function, Int) = {
     val reassigned    = AddressRefinement.reassignedIn(f)
     val (f1, aliased) = resolveFieldAliases(f, reassigned)
-    val (f2, arrFlds) = resolveArrayFieldIndex(f1, reassigned)
+    val (f1c, cells)  = resolveCellAliases(f1, reassigned)
+    val (f2, arrFlds) = resolveArrayFieldIndex(f1c, reassigned)
     val (f3, locals)  = resolveLocalArray(f2, reassigned)
-    (f3, aliased + arrFlds + locals)
+    (f3, aliased + cells + arrFlds + locals)
   }
 
 }

@@ -1,12 +1,11 @@
 package polyregion.ast.pass
 
-import scala.collection.mutable.ListBuffer
-
 import polyregion.ast.Traversal.*
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.pass.TypeOps.pathType
 import polyregion.ast.pass.TypeOps.width
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // makes the physical type of every source lvalue explicit. a Select is first typed as its declared storage;
 // consumers that intentionally view equal-width scalar bits through another type receive an explicit BitCast.
 // Boolean views use numeric Cast because their source representation is a truth value, not a bit pattern
@@ -14,8 +13,11 @@ import polyregion.ast.pass.TypeOps.width
 //   struct S { i32 bits }; select(s.bits): f32  ->  bitcast(select(s.bits): i32, f32)
 //   select(s.value): i32 = rhs, value: f32     ->  select(s.value): f32 = bitcast(rhs, f32)
 // edge cases:
-//   differently-sized or aggregate views  ->  rejected instead of guessed by the source renderer
-//   reinterpretation in a loop condition  ->  recomputed on every iteration
+//   differently-sized or aggregate views     ->  rejected instead of guessed by the source renderer
+//   reinterpretation in a while condition    ->  recomputed on every iteration
+//   reinterpretation in a for-range bound    ->  an error
+//   erased callable member (FnRef)           ->  left alone, its byte is never read as a value
+@SuppressWarnings(Array("bonsai:duplicate-code"))
 object SourceSelectionLegalise extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
@@ -26,7 +28,7 @@ object SourceSelectionLegalise extends ProgramPass {
     def storageType(select: p.Term.Select): p.Type = pathType(definitions, select.root.tpe, select.steps)
 
     def legalise(function: p.Function): p.Function = {
-      val fresh = Binders.freshNamer(function, "#source_view_")
+      val fresh = StmtBinders.freshNamer(function, "#source_view_")
 
       def sameStorage(storage: p.Type, view: p.Type): Boolean = {
         def erase(t: p.Type): p.Type = t match {
@@ -45,101 +47,96 @@ object SourceSelectionLegalise extends ProgramPass {
         case _ => throw IllegalArgumentException(s"source selection cannot view ${from.repr} as ${to.repr}")
       }
 
-      def lowerTerm(term: p.Term, prefix: ListBuffer[p.Stmt]): p.Term = term.modifyAll[p.Term] {
+      def lowerSelect(term: p.Term): (p.Term, List[p.Stmt]) = term match {
         // SourceStorageLegalise reserves a byte for callable members in physical aggregates, while calls retain the
         // logical FnRef solely to select their statically known callee. The byte is never read as a runtime value.
-        case select: p.Term.Select if select.tpe.isInstanceOf[p.Type.FnRef] => select
+        case select: p.Term.Select if select.tpe.isFnRef => (select, Nil)
         case select: p.Term.Select =>
           val storage = storageType(select)
-          if (storage == select.tpe) select
-          else if (sameStorage(storage, select.tpe)) select.copy(tpe = storage)
+          if (storage == select.tpe) (select, Nil)
+          else if (sameStorage(storage, select.tpe)) (select.copy(tpe = storage), Nil)
           else {
             val result = fresh(select.tpe)
-            prefix += p.Stmt.Var(result, Some(conversion(select.copy(tpe = storage), storage, select.tpe)))
-            p.Term.Select(result, Nil, result.tpe)
+            val view   = conversion(select.copy(tpe = storage), storage, select.tpe)
+            (p.Term.Select(result, Nil, result.tpe), List(p.Stmt.Var(result, Some(view))))
           }
-        case other => other
+        case other => (other, Nil)
       }
 
-      def lowerExpr(expression: p.Expr, prefix: ListBuffer[p.Stmt]): p.Expr =
-        expression.modifyAll[p.Term](lowerTerm(_, prefix))
+      def lowerTerm(term: p.Term): (p.Term, List[p.Stmt]) = {
+        val (lowered, prefix) = term.modifyCollect[p.Term, List[p.Stmt]](lowerSelect(_))
+        (lowered, prefix.flatten)
+      }
 
-      def storeExpr(expression: p.Expr, from: p.Type, to: p.Type, prefix: ListBuffer[p.Stmt]): p.Expr = {
-        val lowered = lowerExpr(expression, prefix)
-        if (from == to) lowered
-        else {
-          val value = lowered match {
-            case p.Expr.Alias(term) => term
-            case other =>
-              val temporary = fresh(from)
-              prefix += p.Stmt.Var(temporary, Some(other))
-              p.Term.Select(temporary, Nil, from)
-          }
-          conversion(value, from, to)
+      def lowerExpr(expression: p.Expr): (p.Expr, List[p.Stmt]) = {
+        val (lowered, prefix) = expression.modifyCollect[p.Term, List[p.Stmt]](lowerSelect(_))
+        (lowered, prefix.flatten)
+      }
+
+      def storeExpr(expression: p.Expr, from: p.Type, to: p.Type): (p.Expr, List[p.Stmt]) =
+        lowerExpr(expression) match {
+          case (lowered, prefix) if from == to => (lowered, prefix)
+          case (p.Expr.Alias(term), prefix)    => (conversion(term, from, to), prefix)
+          case (lowered, prefix) =>
+            val temporary = fresh(from)
+            val value     = p.Term.Select(temporary, Nil, from)
+            (conversion(value, from, to), prefix :+ p.Stmt.Var(temporary, Some(lowered)))
         }
-      }
 
       def lowerBlock(body: List[p.Stmt]): List[p.Stmt] = body.flatMap {
-        case variable @ p.Stmt.Var(_, expression, _) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = expression.map(lowerExpr(_, prefix))
-          prefix.toList :+ variable.copy(expr = lowered)
-        case mutation @ p.Stmt.Mut(name, expression) if name.tpe.isInstanceOf[p.Type.FnRef] =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = lowerExpr(expression, prefix)
-          prefix.toList :+ mutation.copy(expr = lowered)
+        case variable @ p.Stmt.Var(_, Some(expression), _) =>
+          val (lowered, prefix) = lowerExpr(expression)
+          prefix :+ variable.copy(expr = Some(lowered))
+        case mutation @ p.Stmt.Mut(name, expression) if name.tpe.isFnRef =>
+          val (lowered, prefix) = lowerExpr(expression)
+          prefix :+ mutation.copy(expr = lowered)
         case mutation @ p.Stmt.Mut(name, expression) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val storage = storageType(name)
-          val lowered = storeExpr(expression, name.tpe, storage, prefix)
-          prefix.toList :+ mutation.copy(name = name.copy(tpe = storage), expr = lowered)
+          val storage           = storageType(name)
+          val (lowered, prefix) = storeExpr(expression, name.tpe, storage)
+          prefix :+ mutation.copy(name = name.copy(tpe = storage), expr = lowered)
         case update @ p.Stmt.Update(lhs, index, value) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
           val storage = storageType(lhs)
           if (storage != lhs.tpe)
             throw IllegalArgumentException(s"source update target cannot view ${storage.repr} as ${lhs.tpe.repr}")
-          val loweredIndex = lowerTerm(index, prefix)
-          val loweredValue = lowerTerm(value, prefix)
-          prefix.toList :+ update.copy(lhs = lhs.copy(tpe = storage), idx = loweredIndex, value = loweredValue)
-        case loop @ p.Stmt.While(condition, body) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = lowerTerm(condition, prefix)
-          val inner   = lowerBlock(body)
+          val (loweredIndex, indexPrefix) = lowerTerm(index)
+          val (loweredValue, valuePrefix) = lowerTerm(value)
+          indexPrefix ::: valuePrefix :::
+            update.copy(lhs = lhs.copy(tpe = storage), idx = loweredIndex, value = loweredValue) :: Nil
+        case loop @ p.Stmt.While(condition, loopBody) =>
+          val (lowered, prefix) = lowerTerm(condition)
+          val inner             = lowerBlock(loopBody)
           if (prefix.isEmpty) List(loop.copy(cond = lowered, body = inner))
           else
             List(
               loop.copy(
                 cond = p.Term.Bool1Const(true),
-                body = prefix.toList :+ p.Stmt.Cond(lowered, inner, List(p.Stmt.Break))
+                body = prefix :+ p.Stmt.Cond(lowered, inner, List(p.Stmt.Break))
               )
             )
-        case loop @ p.Stmt.ForRange(induction, lb, ub, step, body) =>
-          val prefix      = ListBuffer.empty[p.Stmt]
-          val loweredLb   = lowerTerm(lb, prefix)
-          val loweredUb   = lowerTerm(ub, prefix)
-          val loweredStep = lowerTerm(step, prefix)
-          if (prefix.nonEmpty)
+        case loop @ p.Stmt.ForRange(induction, lb, ub, step, loopBody) =>
+          val (loweredLb, lbPrefix)     = lowerTerm(lb)
+          val (loweredUb, ubPrefix)     = lowerTerm(ub)
+          val (loweredStep, stepPrefix) = lowerTerm(step)
+          if (lbPrefix.nonEmpty || ubPrefix.nonEmpty || stepPrefix.nonEmpty)
             throw IllegalArgumentException("source selection reinterpretation in a for-range bound is unsupported")
-          List(loop.copy(lbIncl = loweredLb, ubExcl = loweredUb, step = loweredStep, body = lowerBlock(body)))
+          List(loop.copy(lbIncl = loweredLb, ubExcl = loweredUb, step = loweredStep, body = lowerBlock(loopBody)))
         case branch @ p.Stmt.Cond(condition, trueBr, falseBr) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = lowerTerm(condition, prefix)
-          prefix.toList :+ branch.copy(cond = lowered, trueBr = lowerBlock(trueBr), falseBr = lowerBlock(falseBr))
+          val (lowered, prefix) = lowerTerm(condition)
+          prefix :+ branch.copy(cond = lowered, trueBr = lowerBlock(trueBr), falseBr = lowerBlock(falseBr))
         case returned @ p.Stmt.Return(value) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = lowerExpr(value, prefix)
-          prefix.toList :+ returned.copy(value = lowered)
-        case nested @ (p.Stmt.Annotated(_, _, _) | p.Stmt.Try(_, _, _)) => Binders.lowerNested(lowerBlock)(nested)
+          val (lowered, prefix) = lowerExpr(value)
+          prefix :+ returned.copy(value = lowered)
+        case nested @ (p.Stmt.Annotated(_, _, _) | p.Stmt.Try(_, _, _)) =>
+          StmtBinders.lowerNested(lowerBlock(_))(nested)
         case raised @ p.Stmt.Raise(value, _, cleanup) =>
-          val prefix  = ListBuffer.empty[p.Stmt]
-          val lowered = lowerTerm(value, prefix)
-          prefix.toList :+ raised.copy(value = lowered, cleanup = lowerBlock(cleanup))
+          val (lowered, prefix) = lowerTerm(value)
+          prefix :+ raised.copy(value = lowered, cleanup = lowerBlock(cleanup))
         case other => List(other)
       }
 
       function.copy(body = lowerBlock(function.body))
     }
 
-    program.copy(entry = program.entry.map(legalise), functions = program.functions.map(legalise))
+    program.copy(entry = program.entry.map(legalise(_)), functions = program.functions.map(legalise(_)))
   }
 }

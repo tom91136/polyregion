@@ -1,18 +1,20 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.Traversal.*
 
+@SuppressWarnings(Array("bonsai:near-duplicate-code"))
 class RecursionLowerSuite extends munit.FunSuite {
   import PassTest.*
+  import PluginEntry.NoopLog
 
   private val i32  = p.Type.IntS32
   private val bool = p.Type.Bool1
 
-  private def vlet(n: String, e: p.Expr, t: p.Type = i32, mut: Boolean = false) =
-    p.Stmt.Var(named(n, t), Some(e), mut)
+  private def vlet(n: String, e: p.Expr, t: p.Type = i32) =
+    p.Stmt.Var(named(n, t), Some(e))
   private def ret(t: p.Term)            = p.Stmt.Return(p.Expr.Alias(t))
   private def lt(a: p.Term, b: p.Term)  = p.Expr.IntrOp(p.Intr.LogicLt(a, b))
   private def lte(a: p.Term, b: p.Term) = p.Expr.IntrOp(p.Intr.LogicLte(a, b))
@@ -48,7 +50,7 @@ class RecursionLowerSuite extends munit.FunSuite {
             vlet("r", call("recursive", List(selectT("n1", i32)))),
             ret(selectT("r", i32))
           ),
-          List(handler(Some(i32), Some(named("e", i32)), List(ret(selectT("e", i32))), Some("int"))),
+          List(intHandler(Some(named("e", i32)), List(ret(selectT("e", i32))))),
           Nil
         )
       )
@@ -90,7 +92,7 @@ class RecursionLowerSuite extends munit.FunSuite {
             vlet("r", call("recursive_cleanup", List(selectT("n1", i32), selectT("out", ptr)))),
             ret(selectT("r", i32))
           ),
-          List(handler(Some(i32), Some(named("e", i32)), List(ret(selectT("e", i32))), Some("int"))),
+          List(intHandler(Some(named("e", i32)), List(ret(selectT("e", i32))))),
           Nil
         )
       )
@@ -401,7 +403,7 @@ class RecursionLowerSuite extends munit.FunSuite {
       )
     )
 
-  private def lower(prog: p.Program): p.Program = RecursionLower()(prog, PassTest.NoopLog)
+  private def lower(prog: p.Program): p.Program = RecursionLower()(prog, NoopLog)
 
   test("fib lowers to a non-recursive driver and matches the recursive oracle") {
     val in      = program(entry(), List(fib))
@@ -417,6 +419,13 @@ class RecursionLowerSuite extends munit.FunSuite {
       assertEquals(got, oracle, s"fib($n)")
     }
     assertEquals(Interpreter.Vm(out).call("fib", List(i32 -> V.I(10))), V.I(55))
+  }
+
+  test("repeated runs on one program produce identical output") {
+    val in   = program(entry(), List(fib, ack))
+    val pass = RecursionLower()
+    val runs = List.fill(2)(pass(in, NoopLog))
+    assertEquals(runs.head, runs.last)
   }
 
   test("ackermann (nested + tail calls) lowers and matches the oracle") {
@@ -461,6 +470,45 @@ class RecursionLowerSuite extends munit.FunSuite {
     }
   }
 
+  test("a self-call forwards captures unchanged on both paths") {
+    def capturing(f: p.Function) = f.copy(decl = f.decl.copy(termCaptures = List(arg("base", i32))))
+    def counting(name: String, last: List[p.Stmt]) = capturing(
+      fn(
+        name,
+        List(arg("n", i32)),
+        i32,
+        List(
+          vlet("c", lte(selectT("n", i32), i(0)), bool),
+          p.Stmt.Cond(
+            selectT("c", bool),
+            List(ret(selectT("base", i32))),
+            vlet("n1", sub(selectT("n", i32), i(1))) :: last
+          )
+        )
+      )
+    )
+    val self = List(selectT("base", i32), selectT("n1", i32))
+    val tail = counting("tail", List(p.Stmt.Return(call("tail", self))))
+    val deep = counting(
+      "deep",
+      List(
+        vlet("t", call("deep", self)),
+        vlet("r", add(selectT("t", i32), selectT("base", i32))),
+        ret(selectT("r", i32))
+      )
+    )
+    val in      = program(entry(), List(tail, deep))
+    val out     = lower(in)
+    val lowered = out.functions.map(f => f.name -> f).toMap
+    for (name <- List("tail", "deep")) {
+      assertEquals(selfCalls(lowered(sym(name))), 0)
+      for (n <- 0 to 5) {
+        val args = List(i32 -> V.I(7), i32 -> V.I(n))
+        assertEquals(Interpreter.Vm(out).call(name, args), Interpreter.Vm(in).call(name, args), s"$name($n)")
+      }
+    }
+  }
+
   test("fib (non-tail binary recursion) takes the generic path (frame struct present)") {
     assert(hasFrame(lower(program(entry(), List(fib)))), "fib must use the generic stack path")
   }
@@ -473,7 +521,7 @@ class RecursionLowerSuite extends munit.FunSuite {
 
   test("the generic driver uses sibling branchless dispatch cases and an overflow sentinel") {
     val maxDepth = 8
-    val out      = RecursionLower(maxDepth)(program(entry(), List(ack)), PassTest.NoopLog)
+    val out      = RecursionLower(maxDepth)(program(entry(), List(ack)), NoopLog)
     val lowered  = out.functions.find(_.name == sym("ack")).get
     val loopBody = lowered.body.collectFirst { case p.Stmt.While(_, body) => body }.get
     val cases    = loopBody.collect { case c: p.Stmt.Cond => c }
@@ -492,7 +540,10 @@ class RecursionLowerSuite extends munit.FunSuite {
     }
     assert(stackLengths.contains(maxDepth + 1), "the private stack must reserve one undispatched overflow frame")
 
-    val loopIndex = lowered.body.indexWhere(_.isInstanceOf[p.Stmt.While])
+    val loopIndex = lowered.body.indexWhere {
+      case p.Stmt.While(_, _) => true
+      case _                  => false
+    }
     assert(
       lowered.body
         .drop(loopIndex + 1)
@@ -596,6 +647,45 @@ class RecursionLowerSuite extends munit.FunSuite {
     }
     assertEquals(run(in), List(1L, 2L, 3L, 4L, 5L))
     assertEquals(run(out), run(in))
+  }
+
+  test("an overload calling another overload is not recursion") {
+    val one = fn("sum", List(arg("a", i32)), i32, List(p.Stmt.Return(add(selectT("a", i32), i(1)))))
+    val two = fn(
+      "sum",
+      List(arg("a", i32), arg("b", i32)),
+      i32,
+      List(
+        vlet("t", call("sum", List(selectT("a", i32)))),
+        p.Stmt.Return(add(selectT("t", i32), selectT("b", i32)))
+      )
+    )
+    val in = program(entry(), List(two, one))
+    assertEquals(lower(in), in)
+  }
+
+  test("a recursive overload leaves the other overload alone") {
+    val start = fn("fact", List(arg("n", i32)), i32, List(p.Stmt.Return(call("fact", List(selectT("n", i32), i(1))))))
+    val loop = fn(
+      "fact",
+      List(arg("n", i32), arg("acc", i32)),
+      i32,
+      List(
+        vlet("c", lte(selectT("n", i32), i(1)), bool),
+        p.Stmt.Cond(
+          selectT("c", bool),
+          List(ret(selectT("acc", i32))),
+          List(
+            vlet("n1", sub(selectT("n", i32), i(1))),
+            vlet("a1", mul(selectT("acc", i32), selectT("n", i32))),
+            p.Stmt.Return(call("fact", List(selectT("n1", i32), selectT("a1", i32))))
+          )
+        )
+      )
+    )
+    val out = lower(program(entry(), List(start, loop)))
+    assertEquals(out.functions.head, start)
+    assertEquals(selfCalls(out.functions(1)), 0)
   }
 
   test("non-recursive programs pass through untouched") {

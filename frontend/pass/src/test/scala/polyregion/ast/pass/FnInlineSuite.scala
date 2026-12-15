@@ -2,15 +2,13 @@ package polyregion.ast.pass
 
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
+@SuppressWarnings(Array("bonsai:repeated-expression"))
 class FnInlineSuite extends munit.FunSuite {
-
-  // Spec: every call from the entry function to a known helper should be inlined into the
-  // entry body. After the pass, no Invoke targeting an inlinable helper should remain reachable
-  // from entry, and the helper's effect/return should appear in entry's body.
 
   test("empty entry with no invokes is unchanged") {
     val prog = program(entry())
@@ -19,26 +17,26 @@ class FnInlineSuite extends munit.FunSuite {
     assertEquals(out.functions, Nil)
   }
 
-  test("entry call to a single-return helper has no Invoke remaining") {
+  test("entry call to a single-return callee has no Invoke remaining") {
     val xArg = arg("x")
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       args = List(xArg),
       rtn = p.Type.IntS32,
       body = List(p.Stmt.Return(select(xArg.named)))
     )
-    val invokeExpr = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(p.Term.IntS32Const(7)), p.Type.IntS32)
+    val invokeExpr = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(p.Term.IntS32Const(7)), p.Type.IntS32)
     val e = entry(body = List(p.Stmt.Var(named("r"), Some(invokeExpr)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))))
 
-    val out = FnInline(program(e, List(helper)), NoopLog)
+    val out = FnInline(program(e, List(callee)), NoopLog)
 
     val invokesLeft = out.entry.body.flatMap(_.collectWhere[p.Expr] { case i: p.Expr.Invoke => i })
     assert(invokesLeft.isEmpty, s"expected no Invoke remaining in entry, got: ${invokesLeft.map(_.repr)}")
   }
 
   test("alpha-renamed locals do not embed callee identities") {
-    val local = named("value", p.Type.IntS32)
-    val helper = fn(
+    val local = named("value")
+    val callee = fn(
       s"vendor.template.${"component" * 128}",
       rtn = p.Type.IntS32,
       body = List(
@@ -46,9 +44,9 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(select(local))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.IntS32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.IntS32)
 
-    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(helper)), NoopLog)
+    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(callee)), NoopLog)
 
     val inlineLocals = out.entry.collectWhere[p.Stmt] {
       case p.Stmt.Var(name, _, _) if name.symbol.startsWith("_inline_") => name.symbol
@@ -59,20 +57,18 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("catch binder companions follow the renamed binder") {
-    val binder = named("e", p.Type.IntS32)
+    val binder = named("e")
     val what   = named(s"e${p.Conventions.ExceptionWhatSuffix}", p.Type.Ptr(p.Type.IntS8, p.Type.Space.Private))
-    val code   = named(s"e${p.Conventions.ExceptionCodeSuffix}", p.Type.IntS32)
-    val helper = fn(
-      "helper",
+    val code   = named(s"e${p.Conventions.ExceptionCodeSuffix}")
+    val callee = fn(
+      "callee",
       body = List(
         p.Stmt.Try(
           List(raise(p.Term.IntS32Const(7), "int")),
           List(
-            handler(
-              Some(p.Type.IntS32),
+            intHandler(
               Some(binder),
-              List(p.Stmt.Var(named("w", what.tpe), Some(select(what))), p.Stmt.Var(named("c"), Some(select(code)))),
-              Some("int")
+              List(p.Stmt.Var(named("w", what.tpe), Some(select(what))), p.Stmt.Var(named("c"), Some(select(code))))
             )
           ),
           Nil
@@ -80,14 +76,14 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
 
     val out = FnInline(
       program(
         entry(body =
           List(p.Stmt.Var(named("r", p.Type.Unit0), Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
         ),
-        List(helper)
+        List(callee)
       ),
       NoopLog
     )
@@ -107,7 +103,7 @@ class FnInlineSuite extends munit.FunSuite {
     val boxInt    = p.Type.Struct(boxName, List(p.Type.IntS32))
     val boxTPtr   = p.Type.Ptr(boxT, p.Type.Space.Private)
     val boxIntPtr = p.Type.Ptr(boxInt, p.Type.Space.Private)
-    val helper = fn(
+    val callee = fn(
       "Box.apply",
       args = List(arg("value", p.Type.Var("T"))),
       rtn = p.Type.Var("T"),
@@ -115,7 +111,7 @@ class FnInlineSuite extends munit.FunSuite {
       tpeVars = List("T")
     ).modifyDecl(_.copy(receiver = Some(arg("self", boxTPtr))))
     val invoke = p.Expr.Invoke(
-      p.Type.FnRef(helper.name),
+      p.Type.FnRef(callee.name),
       Nil,
       Some(p.Term.Poison(boxIntPtr)),
       List(p.Term.IntS32Const(7)),
@@ -123,7 +119,7 @@ class FnInlineSuite extends munit.FunSuite {
     )
     val in = program(
       entry(body = List(p.Stmt.Var(named("result"), Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
-      List(helper)
+      List(callee)
     )
 
     val out = FnInline(in, NoopLog)
@@ -138,7 +134,7 @@ class FnInlineSuite extends munit.FunSuite {
     val boxInt    = p.Type.Struct(boxName, List(p.Type.IntS32))
     val boxTPtr   = p.Type.Ptr(boxT, p.Type.Space.Private)
     val boxIntPtr = p.Type.Ptr(boxInt, p.Type.Space.Private)
-    val helper = fn(
+    val callee = fn(
       "Box.convert",
       args = List(arg("value", p.Type.Var("U"))),
       rtn = p.Type.Var("U"),
@@ -146,13 +142,13 @@ class FnInlineSuite extends munit.FunSuite {
       tpeVars = List("T", "U")
     ).modifyDecl(_.copy(receiver = Some(arg("self", boxTPtr))))
     val invoke = p.Expr.Invoke(
-      p.Type.FnRef(helper.name),
+      p.Type.FnRef(callee.name),
       List(p.Type.Float32),
       Some(p.Term.Poison(boxIntPtr)),
       List(p.Term.Float32Const(3.5f)),
       p.Type.Float32
     )
-    val in = program(entry(body = List(p.Stmt.Return(invoke))), List(helper))
+    val in = program(entry(body = List(p.Stmt.Return(invoke))), List(callee))
 
     val out = FnInline(in, NoopLog)
 
@@ -164,7 +160,7 @@ class FnInlineSuite extends munit.FunSuite {
     val localPointer = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Local)
     val pointer      = arg("pointer", localPointer)
     val localNull    = p.Term.NullPtrConst(p.Type.IntS32, p.Type.Space.Local, p.Region.Opaque)
-    val helper = fn(
+    val callee = fn(
       "local.null",
       args = List(pointer),
       rtn = localPointer,
@@ -174,11 +170,11 @@ class FnInlineSuite extends munit.FunSuite {
       )
     )
     val genericNull = p.Term.NullPtrConst(p.Type.IntS32, p.Type.Space.Global, p.Region.Opaque)
-    val invoke      = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(genericNull), localPointer)
+    val invoke      = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(genericNull), localPointer)
     val result      = named("result", localPointer)
     val in = program(
       entry(body = List(p.Stmt.Var(result, Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
-      List(helper)
+      List(callee)
     )
 
     val out = FnInline(in, NoopLog)
@@ -193,26 +189,13 @@ class FnInlineSuite extends munit.FunSuite {
     val kernel    = fn("erased.kernel")
     val erased    = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val kernelArg = arg("kernel", erased)
-    val one       = p.Term.IntU32Const(1)
     val context   = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val remoteLaunch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = selectT(kernelArg.named),
-      tpeArgs = Nil,
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = Nil
-    )
+    val launch    = remoteLaunch(selectT(kernelArg.named), context = context)
     val launcher = fn(
       "erased.launcher",
       args = List(kernelArg),
       body = List(
-        p.Stmt.Var(named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(remoteLaunch))),
+        p.Stmt.Var(named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
@@ -258,14 +241,14 @@ class FnInlineSuite extends munit.FunSuite {
     assertEquals(out.entry.collectWhere[p.Term] { case value: p.Term.IntS32Const => value.value }, List(2))
   }
 
-  test("recursive helpers fail promptly with a deterministic diagnostic") {
-    val helperName = sym("recursive.helper")
-    val recursive  = p.Expr.Invoke(p.Type.FnRef(helperName), Nil, None, Nil, p.Type.Unit0)
-    val helper     = fn(helperName.fqcn, body = List(p.Stmt.Return(recursive)))
-    val invoke     = p.Expr.Invoke(p.Type.FnRef(helperName), Nil, None, Nil, p.Type.Unit0)
+  test("recursive callees fail promptly with a deterministic diagnostic") {
+    val calleeName = sym("recursive.callee")
+    val recursive  = p.Expr.Invoke(p.Type.FnRef(calleeName), Nil, None, Nil, p.Type.Unit0)
+    val callee     = fn(calleeName.fqcn, body = List(p.Stmt.Return(recursive)))
+    val invoke     = p.Expr.Invoke(p.Type.FnRef(calleeName), Nil, None, Nil, p.Type.Unit0)
 
     val error = intercept[IllegalStateException] {
-      FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(helper)), NoopLog)
+      FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(callee)), NoopLog)
     }
 
     assert(error.getMessage.contains("recursive call cycle"))
@@ -281,7 +264,7 @@ class FnInlineSuite extends munit.FunSuite {
     )
     val delegating = fn(
       name.fqcn,
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(
         p.Stmt.Return(
@@ -305,8 +288,8 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("mutable module captures use a fresh local for each inline") {
-    val capture = arg("capture", p.Type.IntS32)
-    val helper = fn(
+    val capture = arg("capture")
+    val callee = fn(
       "mutable.capture",
       moduleCaptures = List(capture),
       body = List(
@@ -314,7 +297,7 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(selectT(capture.named)), p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(selectT(capture.named)), p.Type.Unit0)
     val in = program(
       entry(
         moduleCaptures = List(capture),
@@ -324,7 +307,7 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     val out    = FnInline(in, NoopLog)
@@ -336,8 +319,8 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("constant return analysis preserves branch scope") {
-    val local = named("branch.local", p.Type.IntS32)
-    val helper = fn(
+    val local = named("branch.local")
+    val callee = fn(
       "constant.scope",
       body = List(
         p.Stmt.Cond(
@@ -348,16 +331,16 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
 
-    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(helper)), NoopLog)
+    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(callee)), NoopLog)
 
     assertEquals(out.entry.body.collect { case cond: p.Stmt.Cond => cond }.size, 1)
   }
 
   test("a branch-local return value is rebound inside its scope") {
-    val local = named("branch.result", p.Type.IntS32)
-    val helper = fn(
+    val local = named("branch.result")
+    val callee = fn(
       "branch.return",
       rtn = p.Type.IntS32,
       body = List(
@@ -372,7 +355,7 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(2)))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.IntS32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.IntS32)
     val in = program(
       entry(
         body = List(
@@ -380,7 +363,7 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     val out = FnInline(in, NoopLog)
@@ -390,7 +373,7 @@ class FnInlineSuite extends munit.FunSuite {
 
   test("inlining preserves type variables shadowed by callable binders") {
     val callable = p.Type.Exec(List(p.Type.Var("T")), List(p.Type.Var("T")), p.Type.Var("T"))
-    val helper = fn(
+    val callee = fn(
       "callable.shadow",
       args = List(arg("value", p.Type.Var("T"))),
       tpeVars = List("T"),
@@ -400,21 +383,21 @@ class FnInlineSuite extends munit.FunSuite {
       )
     )
     val invoke = p.Expr.Invoke(
-      p.Type.FnRef(helper.name),
+      p.Type.FnRef(callee.name),
       List(p.Type.IntS32),
       None,
       List(p.Term.IntS32Const(1)),
       p.Type.Unit0
     )
 
-    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(helper)), NoopLog)
+    val out = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(callee)), NoopLog)
 
     assertEquals(out.entry.collectAll[p.Type].collect { case exec: p.Type.Exec => exec }.distinct, List(callable))
   }
 
   test("inlining drops a poison return after nested constant branches return") {
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       rtn = p.Type.IntS32,
       body = List(
         p.Stmt.Cond(
@@ -431,10 +414,10 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Poison(p.Type.IntS32)))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.IntS32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.IntS32)
     val in = program(
       entry(body = List(p.Stmt.Var(named("result"), Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
-      List(helper)
+      List(callee)
     )
 
     val out = FnInline(in, NoopLog)
@@ -442,22 +425,22 @@ class FnInlineSuite extends munit.FunSuite {
     assertEquals(out.entry.collectWhere[p.Term] { case x: p.Term.IntS32Const => x.value }, List(7))
   }
 
-  private def runTryReturn(helperBody: List[p.Stmt]): (Long, Long) = {
+  private def runTryReturn(calleeBody: List[p.Stmt]): (Long, Long) = {
     val i32  = p.Type.IntS32
     val g    = p.Type.Space.Global
     val out  = named("out", p.Type.Ptr(i32, g))
     val hOut = arg("hOut", out.tpe)
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       args = List(hOut),
       rtn = i32,
-      body = helperBody.map(_.modifyAll[p.Term] {
+      body = calleeBody.map(_.modifyAll[p.Term] {
         case p.Term.Select(root, steps, tpe) if root.symbol == out.symbol =>
           p.Term.Select(hOut.named, steps, tpe)
         case x => x
       })
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(selectT(out)), i32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(selectT(out)), i32)
     val result = named("result", i32)
     val e = entry(
       args = List(p.Arg(out)),
@@ -474,7 +457,7 @@ class FnInlineSuite extends munit.FunSuite {
       def intAt(addr: Long) = vm.load(addr, i32) match { case V.I(v) => v; case _ => Long.MinValue }
       intAt(cell) * 100 + intAt(cell + 4L)
     }
-    val in = program(e, List(helper))
+    val in = program(e, List(callee))
     run(in) -> run(FnInline(in, NoopLog))
   }
 
@@ -499,7 +482,7 @@ class FnInlineSuite extends munit.FunSuite {
       p.Stmt.Try(
         List(raise(p.Term.IntS32Const(1), "int")),
         List(
-          handler(Some(p.Type.IntS32), None, List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(3)))), Some("int"))
+          intHandler(None, List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(3)))))
         ),
         List(p.Stmt.Update(selectT(out), p.Term.IntS32Const(0), p.Term.IntS32Const(7)))
       ),
@@ -551,22 +534,22 @@ class FnInlineSuite extends munit.FunSuite {
   test("a sole handler return remains inside the handler scope after inlining") {
     val i32    = p.Type.IntS32
     val caught = named("caught", i32)
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       rtn = i32,
       body = List(
         p.Stmt.Try(
           List(raise(p.Term.IntS32Const(3), "int")),
-          List(handler(Some(i32), Some(caught), List(p.Stmt.Return(p.Expr.Alias(selectT(caught)))), Some("int"))),
+          List(intHandler(Some(caught), List(p.Stmt.Return(p.Expr.Alias(selectT(caught)))))),
           Nil
         )
       )
     )
     val result = named("result", i32)
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, i32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, i32)
     val in = program(
       entry(body = List(p.Stmt.Var(result, Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
-      List(helper)
+      List(callee)
     )
 
     val out    = FnInline(in, NoopLog)
@@ -575,9 +558,9 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining alpha-renames a range induction variable with its uses") {
-    val i = named("i", p.Type.IntS32)
-    val helper = fn(
-      "helper",
+    val i = named("i")
+    val callee = fn(
+      "callee",
       body = List(
         p.Stmt.ForRange(
           i,
@@ -589,7 +572,7 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
     val in = program(
       entry(
         body = List(
@@ -597,7 +580,7 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     val out    = FnInline(in, NoopLog)
@@ -611,9 +594,9 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining binds a mutable by-value parameter to a local") {
-    val value = arg("value", p.Type.IntS32)
-    val helper = fn(
-      "helper",
+    val value = arg("value")
+    val callee = fn(
+      "callee",
       args = List(value),
       rtn = p.Type.IntS32,
       body = List(
@@ -621,22 +604,61 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(selectT(value.named)))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(p.Term.IntS32Const(1)), p.Type.IntS32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(p.Term.IntS32Const(1)), p.Type.IntS32)
     val in = program(
       entry(body = List(p.Stmt.Var(named("result"), Some(invoke)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
-      List(helper)
+      List(callee)
     )
 
     val out = FnInline(in, NoopLog)
     assertEquals(Verify(out, NoopLog, verifyFunction = true).flatMap(_._2), Nil)
   }
 
+  test("inlining a struct parameter bound to an element copies the value") {
+    val cell = p.Type.Struct(sym("Cell"), Nil)
+    val c    = arg("c", cell)
+    val callee = fn(
+      "bump",
+      args = List(c),
+      body = List(
+        p.Stmt.Mut(
+          p.Term.Select(c.named, List(p.PathStep.Field("x")), p.Type.IntS32),
+          p.Expr.Alias(p.Term.IntS32Const(2))
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val data = arg("data", p.Type.Ptr(cell, p.Type.Space.Private))
+    val elem = p.Term.Select(data.named, List(p.PathStep.IndexDyn(p.Term.IntS32Const(0))), cell)
+    val ivk  = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(elem), p.Type.Unit0)
+    val in = program(
+      entry(
+        args = List(data),
+        body = List(p.Stmt.Var(named("r"), Some(ivk)), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
+      ),
+      List(callee)
+    )
+
+    val out = FnInline(in, NoopLog)
+    val stores = out.entry.collectWhere[p.Stmt] {
+      case m @ p.Stmt.Mut(sel, _) if sel.steps.collectFirst { case p.PathStep.Field(name) => name }.nonEmpty => m
+    }
+    assert(stores.nonEmpty, s"expected a field store, got ${out.entry.map(_.repr)}")
+    val through = stores.collect {
+      case p.Stmt.Mut(sel, _) if sel.steps.collectFirst { case p.PathStep.IndexDyn(index) => index }.nonEmpty => sel
+    }
+    assert(
+      through.isEmpty,
+      s"element writes are not shared through a by-value struct parameter: ${out.entry.map(_.repr)}"
+    )
+  }
+
   test("inlining preserves an early return from a loop") {
     val i32   = p.Type.IntS32
     val limit = arg("limit", i32)
     val i     = named("i", i32)
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       args = List(limit),
       rtn = i32,
       body = List(
@@ -660,7 +682,7 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(9)))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(p.Term.IntS32Const(5)), i32)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(p.Term.IntS32Const(5)), i32)
     val result = named("result", i32)
     val out    = arg("out", p.Type.Ptr(i32, p.Type.Space.Global))
     val in = program(
@@ -676,12 +698,12 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     def run(prog: p.Program): Long = {
       val vm   = Interpreter.Vm(prog)
-      val cell = vm.allocOf(i32, 1)
+      val cell = vm.allocOf(i32)
       vm.call(p.Conventions.EntryName, List(out.named.tpe -> V.I(cell)))
       vm.load(cell, i32) match { case V.I(value) => value; case _ => Long.MinValue }
     }
@@ -694,8 +716,8 @@ class FnInlineSuite extends munit.FunSuite {
     val i32   = p.Type.IntS32
     val index = arg("index", i32)
     val zero  = named("zero", p.Type.Bool1)
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       args = List(index),
       rtn = i32,
       body = List(
@@ -714,7 +736,7 @@ class FnInlineSuite extends munit.FunSuite {
       )
     )
     val out  = arg("out", p.Type.Ptr(i32, p.Type.Space.Global))
-    val call = (index: Int) => p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(p.Term.IntS32Const(index)), i32)
+    val call = (index: Int) => p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(p.Term.IntS32Const(index)), i32)
     val first  = named("first", i32)
     val second = named("second", i32)
     val in = program(
@@ -728,7 +750,7 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     def run(prog: p.Program): List[Long] = {
@@ -745,9 +767,9 @@ class FnInlineSuite extends munit.FunSuite {
   }
 
   test("inlining alpha-renames locals inside raise cleanup") {
-    val local = named("cleanup", p.Type.IntS32)
-    val helper = fn(
-      "helper",
+    val local = named("cleanup")
+    val callee = fn(
+      "callee",
       body = List(
         raise(
           p.Term.IntS32Const(1),
@@ -760,7 +782,7 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
     val in = program(
       entry(
         body = List(
@@ -769,7 +791,7 @@ class FnInlineSuite extends munit.FunSuite {
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
         )
       ),
-      List(helper)
+      List(callee)
     )
 
     val out     = FnInline(in, NoopLog)
@@ -788,7 +810,7 @@ class FnInlineSuite extends munit.FunSuite {
     val refined  = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Private)
     val declared = p.Named("value", erased)
     val used     = p.Named("value", refined)
-    val helper = fn(
+    val callee = fn(
       "refined.symbol",
       rtn = refined,
       body = List(
@@ -796,13 +818,112 @@ class FnInlineSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Select(used, Nil, refined)))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, refined)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, refined)
 
-    val out      = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(helper)), NoopLog)
+    val out      = FnInline(program(entry(body = List(p.Stmt.Return(invoke))), List(callee)), NoopLog)
     val variable = out.entry.collectWhere[p.Stmt] { case p.Stmt.Var(name, _, _) => name }.head
     val selected = out.entry.collectWhere[p.Term] { case value: p.Term.Select => value }.head
 
     assertEquals(selected.root.symbol, variable.symbol)
     assertEquals(selected.root.tpe, refined)
+  }
+
+  test("callable inline only inlines callees that take a callable") {
+    val callback = fn(
+      "callback",
+      args = List(arg("x")),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(1))))
+    )
+    val plain = fn("plain", rtn = p.Type.IntS32, body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(2)))))
+    val taker = fn(
+      "taker",
+      args = List(arg("f", p.Type.FnRef(callback.name))),
+      rtn = p.Type.IntS32,
+      body = List(
+        p.Stmt.Var(named("r"), Some(p.Expr.Invoke(p.Type.FnRef(plain.name), Nil, None, Nil, p.Type.IntS32))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(3)))
+      )
+    )
+    val takerCall = p.Expr.Invoke(
+      p.Type.FnRef(taker.name),
+      Nil,
+      None,
+      List(p.Term.Poison(p.Type.FnRef(callback.name))),
+      p.Type.IntS32
+    )
+    val plainCall = p.Expr.Invoke(p.Type.FnRef(plain.name), Nil, None, Nil, p.Type.IntS32)
+    val e         = entry(body = List(p.Stmt.Var(named("a"), Some(takerCall)), p.Stmt.Return(plainCall)))
+
+    val out = CallableInline(program(e, List(callback, plain, taker)), NoopLog)
+
+    assertEquals(out.functions.map(_.name), List(callback.name, plain.name))
+    val remaining = out.entry.collectWhere[p.Expr] { case i: p.Expr.Invoke => i.calleeName }
+    assertEquals(remaining.distinct, List(plain.name))
+  }
+
+  test("repeated inlining does not reuse names from an earlier run") {
+    val callee = fn(
+      "callee",
+      args = List(arg("x")),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(1))))
+    )
+    val other = fn(
+      "other",
+      args = List(arg("x")),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(2))))
+    )
+    val call =
+      (f: p.Function) => p.Expr.Invoke(p.Type.FnRef(f.name), Nil, None, List(p.Term.IntS32Const(0)), p.Type.IntS32)
+    val first = FnInline(
+      program(
+        entry(body = List(p.Stmt.Var(named("a"), Some(call(callee))), p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))),
+        List(callee)
+      ),
+      NoopLog
+    )
+    val again =
+      first.copy(entry = first.entry.map(e => e.copy(body = p.Stmt.Var(named("b"), Some(call(other))) :: e.body)))
+
+    val out   = FnInline(again.copy(functions = List(other)), NoopLog)
+    val names = out.entry.collectWhere[p.Stmt] { case p.Stmt.Var(name, _, _) => name.symbol }
+    assertEquals(names.distinct, names)
+  }
+
+  test("callable inline leaves a plain call that shares a callable overload's name and arity") {
+    val callback = fn(
+      "callback",
+      args = List(arg("x")),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(1))))
+    )
+    val plain = fn(
+      "overloaded",
+      args = List(arg("x")),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(2))))
+    )
+    val taker = fn(
+      "overloaded",
+      args = List(arg("f", p.Type.FnRef(callback.name))),
+      rtn = p.Type.IntS32,
+      body = List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(3))))
+    )
+    val plainCall = p.Expr.Invoke(p.Type.FnRef(plain.name), Nil, None, List(p.Term.IntS32Const(3)), p.Type.IntS32)
+    val takerCall = p.Expr.Invoke(
+      p.Type.FnRef(taker.name),
+      Nil,
+      None,
+      List(p.Term.Poison(p.Type.FnRef(callback.name))),
+      p.Type.IntS32
+    )
+    val e = entry(body = List(p.Stmt.Var(named("a"), Some(takerCall)), p.Stmt.Return(plainCall)))
+
+    val out = CallableInline(program(e, List(callback, plain, taker)), NoopLog)
+
+    assertEquals(out.functions.map(_.signatureKey).toSet, Set(callback.signatureKey, plain.signatureKey))
+    assertEquals(out.entry.collectWhere[p.Expr] { case i: p.Expr.Invoke => i.calleeName }, List(plain.name))
   }
 }

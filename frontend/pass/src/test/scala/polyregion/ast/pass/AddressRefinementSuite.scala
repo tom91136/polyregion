@@ -1,6 +1,6 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
 
 class AddressRefinementSuite extends munit.FunSuite {
@@ -12,13 +12,14 @@ class AddressRefinementSuite extends munit.FunSuite {
   private val ptrTpe = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
   private val capPtr = p.Type.Ptr(capTpe, p.Type.Space.Global)
 
-  private def analyse(body: List[p.Stmt], args: List[p.Arg], members: List[p.Named] = List(named("data", ptrTpe))) = {
-    val e = entry(args = args, body = body :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
+  private def analyse(body: List[p.Stmt], args: List[p.Arg]) = {
+    val members = List(named("data", ptrTpe))
+    val e       = entry(args = args, body = body :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)))
     AddressRefinement.solve(program(e, defs = List(p.StructDef(capSym, Nil, members, Nil))), e)
   }
 
   private def encoding(analysis: Solution, name: p.Named): Option[Encoding] =
-    analysis.facts.get(Query.Binding(name.symbol)).flatMap(_.encoding)
+    analysis.addresses.get(Query.Binding(name.symbol)).flatMap(_.encoding)
 
   test("abstract address joins preserve provenance and space correlations") {
     val local = AddressValue.absolute(
@@ -49,9 +50,9 @@ class AddressRefinementSuite extends munit.FunSuite {
   }
 
   test("taking a local scalar address refines a stale global pointer to private") {
-    val value   = named("value", p.Type.IntS32)
+    val value   = named("value")
     val pointer = named("pointer", ptrTpe)
-    val out     = named("out", p.Type.IntS32)
+    val out     = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(value, None, isMutable = true),
@@ -107,7 +108,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap = named(p.Conventions.CaptureArg, capPtr)
     val a   = named("a", ptrTpe)
     val b   = named("b", ptrTpe)
-    val out = named("out", p.Type.IntS32)
+    val out = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(
@@ -175,7 +176,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val offset      = named("offset", p.Type.IntS64)
     val address     = named("address", p.Type.IntS64)
     val pointer     = named("pointer", p.Type.Ptr(baseTpe, p.Type.Space.Global))
-    val value       = named("value", p.Type.IntS32)
+    val value       = named("value")
     val e = entry(
       args = views.map(p.Arg(_)),
       body = List(
@@ -193,7 +194,7 @@ class AddressRefinementSuite extends munit.FunSuite {
       program(
         e,
         defs = List(
-          p.StructDef(baseSym, Nil, List(named("value", p.Type.IntS32)), Nil),
+          p.StructDef(baseSym, Nil, List(named("value")), Nil),
           p.StructDef(derivedSym, Nil, List(named("#base_Base", baseTpe)), Nil)
         )
       ),
@@ -208,7 +209,7 @@ class AddressRefinementSuite extends munit.FunSuite {
   test("taking a reference to a materialised value produces a absolute address") {
     val cap     = named(p.Conventions.CaptureArg, capPtr)
     val pointer = named("pointer", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Private))
-    val value   = named("value", p.Type.IntS32)
+    val value   = named("value")
     val analysis = analyse(
       List(
         p.Stmt.Var(
@@ -242,7 +243,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap        = named(p.Conventions.CaptureArg, capPtr)
     val derived    = named("derived", derivedPtr)
     val adjusted   = named("adjusted", basePtr)
-    val value      = named("value", p.Type.IntS32)
+    val value      = named("value")
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -268,7 +269,7 @@ class AddressRefinementSuite extends munit.FunSuite {
         e,
         defs = List(
           p.StructDef(capSym, Nil, List(named("derived", derivedPtr)), Nil),
-          p.StructDef(baseSym, Nil, List(named("value", p.Type.IntS32)), Nil),
+          p.StructDef(baseSym, Nil, List(named("value")), Nil),
           p.StructDef(derivedSym, Nil, List(named("#base_Base", baseTpe)), Nil)
         )
       ),
@@ -356,7 +357,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val condition = named("condition", p.Type.Bool1)
     val pointer   = named("pointer", ptrTpe)
-    val out       = named("out", p.Type.IntS32)
+    val out       = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(
@@ -386,7 +387,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val condition = named("condition", p.Type.Bool1)
     val pointer   = named("pointer", ptrTpe)
-    val out       = named("out", p.Type.IntS32)
+    val out       = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(pointer, None, isMutable = true),
@@ -412,7 +413,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val condition = named("condition", p.Type.Bool1)
     val pointer   = named("pointer", ptrTpe)
-    val out       = named("out", p.Type.IntS32)
+    val out       = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(pointer, None, isMutable = true),
@@ -433,7 +434,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     assert(analysis.diagnostics.exists(_.code == "unresolved-pointer-use"), analysis.diagnostics.mkString("\n"))
   }
 
-  test("mixed arena and external coercions select native local storage and plan one resolution") {
+  test("mixed arena and external coercions select native local storage and find one resolution") {
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val external  = named("external", ptrTpe)
     val condition = named("condition", p.Type.Bool1)
@@ -470,8 +471,8 @@ class AddressRefinementSuite extends munit.FunSuite {
     val holderTpe = p.Type.Struct(holderSym, Nil)
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val holder    = named("holder", holderTpe)
-    val field =
-      p.Term.Select(holder, List(p.PathStep.Field("pointer")), ptrTpe).asInstanceOf[p.Term.Select]
+    val field: p.Term.Select =
+      p.Term.Select(holder, List(p.PathStep.Field("pointer")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -493,7 +494,7 @@ class AddressRefinementSuite extends munit.FunSuite {
 
     val slot = Query.Slot(holder.symbol, List(p.PathStep.Field("pointer")))
     assertEquals(analysis.diagnostics, Nil)
-    assertEquals(analysis.facts.get(slot).flatMap(_.encoding), Some(Encoding.Absolute))
+    assertEquals(analysis.addresses.get(slot).flatMap(_.encoding), Some(Encoding.Absolute))
     assertEquals(
       analysis.coercions.count(x => x.target == slot && x.coercion == Coercion.ResolveRelative),
       1
@@ -506,8 +507,8 @@ class AddressRefinementSuite extends munit.FunSuite {
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val holder    = named("holder", holderTpe)
     val pointer   = named("pointer", ptrTpe)
-    val field =
-      p.Term.Select(holder, List(p.PathStep.Field("pointer")), ptrTpe).asInstanceOf[p.Term.Select]
+    val field: p.Term.Select =
+      p.Term.Select(holder, List(p.PathStep.Field("pointer")), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -549,8 +550,8 @@ class AddressRefinementSuite extends munit.FunSuite {
     val arrayTpe  = p.Type.Arr(holderTpe, 8, p.Type.Space.Private)
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val array     = named("array", arrayTpe)
-    val writeAt   = named("writeAt", p.Type.IntS32)
-    val readAt    = named("readAt", p.Type.IntS32)
+    val writeAt   = named("writeAt")
+    val readAt    = named("readAt")
     val pointer   = named("pointer", ptrTpe)
     def field(index: p.Named): p.Term.Select =
       p.Term.Select(
@@ -656,10 +657,10 @@ class AddressRefinementSuite extends munit.FunSuite {
     val slotTpe   = p.Type.Ptr(ptrTpe, p.Type.Space.Global)
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     def solveLoad(copies: Int) = {
-      val chain  = (0 until copies).toList.map(i => named(s"copy$i", holderTpe))
-      val holder = p.Term.Select(cap, List(p.PathStep.Field("holder")), holderTpe).asInstanceOf[p.Term.Select]
-      val roots  = chain.scanLeft(holder)((_, copy) => selectT(copy))
-      val loaded = named("loaded", ptrTpe)
+      val chain                 = (0 until copies).toList.map(i => named(s"copy$i", holderTpe))
+      val holder: p.Term.Select = p.Term.Select(cap, List(p.PathStep.Field("holder")), holderTpe)
+      val roots                 = chain.scanLeft(holder)((_, copy) => selectT(copy))
+      val loaded                = named("loaded", ptrTpe)
       val e = entry(
         args = List(p.Arg(cap)),
         body =
@@ -745,7 +746,7 @@ class AddressRefinementSuite extends munit.FunSuite {
   test("an unknown pointer result cannot be dereferenced silently") {
     val cap     = named(p.Conventions.CaptureArg, capPtr)
     val pointer = named("pointer", ptrTpe)
-    val out     = named("out", p.Type.IntS32)
+    val out     = named("out")
     val analysis = analyse(
       List(
         p.Stmt.Var(pointer, Some(p.Expr.ForeignCall("unknown_pointer", Nil, ptrTpe))),
@@ -759,12 +760,12 @@ class AddressRefinementSuite extends munit.FunSuite {
     assert(diagnostic.exists(_.message.contains("pointer")))
   }
 
-  test("a helper return preserves the encoding of its pointer argument") {
+  test("a callee return preserves the encoding of its pointer argument") {
     val cap      = named(p.Conventions.CaptureArg, capPtr)
     val input    = named("input", ptrTpe)
     val returned = named("returned", ptrTpe)
-    val out      = named("out", p.Type.IntS32)
-    val helper = fn(
+    val out      = named("out")
+    val callee = fn(
       "identity",
       args = List(p.Arg(input)),
       rtn = ptrTpe,
@@ -778,7 +779,7 @@ class AddressRefinementSuite extends munit.FunSuite {
           returned,
           Some(
             p.Expr.Invoke(
-              p.Type.FnRef(helper.name),
+              p.Type.FnRef(callee.name),
               Nil,
               None,
               List(p.Term.Select(cap, List(p.PathStep.Field("data")), ptrTpe)),
@@ -791,7 +792,7 @@ class AddressRefinementSuite extends munit.FunSuite {
       )
     )
     val analysis = AddressRefinement.solve(
-      program(e, functions = List(helper), defs = List(p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil))),
+      program(e, functions = List(callee), defs = List(p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil))),
       e
     )
 
@@ -799,15 +800,15 @@ class AddressRefinementSuite extends munit.FunSuite {
     assertEquals(encoding(analysis, returned), Some(Encoding.ArenaRelative))
   }
 
-  test("a pointer-returning helper remains polymorphic across arena and native call sites") {
+  test("a pointer-returning callee remains polymorphic across arena and native call sites") {
     val cap          = named(p.Conventions.CaptureArg, capPtr)
     val external     = named("external", ptrTpe)
     val input        = named("input", ptrTpe)
     val arenaResult  = named("arenaResult", ptrTpe)
     val nativeResult = named("nativeResult", ptrTpe)
-    val arenaValue   = named("arenaValue", p.Type.IntS32)
-    val nativeValue  = named("nativeValue", p.Type.IntS32)
-    val helper = fn(
+    val arenaValue   = named("arenaValue")
+    val nativeValue  = named("nativeValue")
+    val callee = fn(
       "identity",
       args = List(p.Arg(input)),
       rtn = ptrTpe,
@@ -815,7 +816,7 @@ class AddressRefinementSuite extends munit.FunSuite {
       visibility = p.Function.Visibility.Internal
     )
     def invoke(argument: p.Term): p.Expr =
-      p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, List(argument), ptrTpe)
+      p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(argument), ptrTpe)
     val e = entry(
       args = List(p.Arg(cap), p.Arg(external)),
       body = List(
@@ -827,7 +828,7 @@ class AddressRefinementSuite extends munit.FunSuite {
       )
     )
     val analysis = AddressRefinement.solve(
-      program(e, functions = List(helper), defs = List(p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil))),
+      program(e, functions = List(callee), defs = List(p.StructDef(capSym, Nil, List(named("data", ptrTpe)), Nil))),
       e
     )
 
@@ -836,12 +837,12 @@ class AddressRefinementSuite extends munit.FunSuite {
     assertEquals(encoding(analysis, nativeResult), Some(Encoding.Absolute))
   }
 
-  test("pointer-return summaries compose through a helper call chain") {
+  test("pointer-return summaries compose through a callee call chain") {
     val cap      = named(p.Conventions.CaptureArg, capPtr)
     val innerArg = named("innerArg", ptrTpe)
     val outerArg = named("outerArg", ptrTpe)
     val returned = named("returned", ptrTpe)
-    val out      = named("out", p.Type.IntS32)
+    val out      = named("out")
     val inner = fn(
       "inner",
       args = List(p.Arg(innerArg)),
@@ -892,15 +893,15 @@ class AddressRefinementSuite extends munit.FunSuite {
     assertEquals(encoding(analysis, returned), Some(Encoding.ArenaRelative))
   }
 
-  test("pointer-return summaries include inherited capture facts in their identity") {
+  test("pointer-return summaries include inherited capture addresses in their identity") {
     val cap          = named(p.Conventions.CaptureArg, capPtr)
     val external     = named("external", ptrTpe)
     val captured     = named("captured", ptrTpe)
     val outerArg     = named("captured", ptrTpe)
     val arenaResult  = named("arenaResult", ptrTpe)
     val nativeResult = named("nativeResult", ptrTpe)
-    val arenaValue   = named("arenaValue", p.Type.IntS32)
-    val nativeValue  = named("nativeValue", p.Type.IntS32)
+    val arenaValue   = named("arenaValue")
+    val nativeValue  = named("nativeValue")
     val inner = fn(
       "capturedIdentity",
       moduleCaptures = List(p.Arg(captured)),
@@ -962,7 +963,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val global    = named("global", ptrTpe)
     val condition = named("condition", p.Type.Bool1)
     val pointer   = named("pointer", ptrTpe)
-    val out       = named("out", p.Type.IntS32)
+    val out       = named("out")
     val e = entry(
       args = List(p.Arg(local), p.Arg(global), p.Arg(condition)),
       body = List(
@@ -992,7 +993,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val holderTpe = p.Type.Struct(holderSym, Nil)
     val cap       = named(p.Conventions.CaptureArg, capPtr)
     val holder    = named("holder", holderTpe)
-    val value     = named("value", p.Type.IntS32)
+    val value     = named("value")
     val e = entry(
       args = List(p.Arg(cap)),
       body = List(
@@ -1018,7 +1019,7 @@ class AddressRefinementSuite extends munit.FunSuite {
         defs = List(
           p.StructDef(capSym, Nil, Nil, Nil),
           p.StructDef(holderSym, Nil, List(named("node", nodePtr)), Nil),
-          p.StructDef(nodeSym, Nil, List(named("value", p.Type.IntS32)), Nil)
+          p.StructDef(nodeSym, Nil, List(named("value")), Nil)
         )
       ),
       e
@@ -1042,7 +1043,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val base                      = named("base", basePtr)
     val derived                   = named("derived", derivedPtr)
     val loaded                    = named("loaded", ptrTpe)
-    val value                     = named("value", p.Type.IntS32)
+    val value                     = named("value")
     val dataPath                  = List(p.PathStep.Field(baseField), p.PathStep.Field("data"))
     val e = entry(
       body = List(
@@ -1109,7 +1110,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val local                     = named("local", localPtr)
     val base                      = named("base", basePtr)
     val loaded                    = named("loaded", ptrTpe)
-    val value                     = named("value", p.Type.IntS32)
+    val value                     = named("value")
     val slotPath                  = List(p.PathStep.Field(baseField), p.PathStep.Field("data"))
     val projected =
       p.Term.Select(base, p.PathStep.Deref :: slotPath, ptrTpe)
@@ -1173,7 +1174,7 @@ class AddressRefinementSuite extends munit.FunSuite {
     val local                     = named("local", localPtr)
     val base                      = named("base", basePtr)
     val loaded                    = named("loaded", ptrTpe)
-    val value                     = named("value", p.Type.IntS32)
+    val value                     = named("value")
     val projected                 = p.Term.Select(base, List(p.PathStep.Deref, p.PathStep.Field("element")), ptrTpe)
     val e = entry(
       body = List(

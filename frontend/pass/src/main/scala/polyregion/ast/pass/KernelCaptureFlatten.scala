@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, *, given}
+import polyregion.ast.{Log, PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // makes global pointer fields embedded in an offload capture explicit kernel arguments, rewriting both the
 // kernel body and every direct or remote launch site to keep the constrained buffer ABI in sync. scalar
 // capture fields stay in the aggregate; an escaped by-value subobject is copied locally and its pointer
@@ -23,10 +24,10 @@ object KernelCaptureFlatten extends ProgramPass {
 
   override def phase: p.Pass.Phase = p.Pass.Phase.PostMono
 
-  private final case class Leaf(path: List[p.PathStep], tpe: p.Type.Ptr)
-  private final case class Binding(leaf: Leaf, arg: p.Arg)
-  private final case class Repair(path: List[p.PathStep], tpe: p.Type.Struct, local: p.Named)
-  private final case class Plan(capture: p.Named, bindings: List[Binding], repairs: List[Repair])
+  private case class Leaf(path: List[p.PathStep], tpe: p.Type.Ptr)
+  private case class PointerArg(leaf: Leaf, arg: p.Arg)
+  private case class EscapingStruct(path: List[p.PathStep], tpe: p.Type.Struct, local: p.Named)
+  private case class FlattenedCapture(capture: p.Named, pointerArgs: List[PointerArg], escaping: List[EscapingStruct])
 
   private def fail(kernel: p.Function, message: String): Nothing =
     throw RuntimeException(s"KernelCaptureFlatten: kernel ${kernel.name.repr}: $message")
@@ -52,23 +53,16 @@ object KernelCaptureFlatten extends ProgramPass {
       case _                 => fail(kernel, s"ambiguous definitions for capture member type ${tpe.repr}")
     }
 
-    def subst(tpe: p.Type, env: Map[String, p.Type]): p.Type =
-      tpe.modifyAll[p.Type] {
-        case variable @ p.Type.Var(name, _) => env.getOrElse(name, variable)
-        case other                          => other
+    def captureMembers(struct: p.Type.Struct): Option[List[p.Type]] =
+      defs.get(struct.name).flatMap(_.headOption).map { definition =>
+        val env = definition.tpeVars.map(_.name).zip(struct.args).toMap
+        definition.members.map(member => Binders.instantiate(member.tpe, env))
       }
 
-    def hasPointers(tpe: p.Type, seen: Set[p.Sym]): Boolean = tpe match {
-      case p.Type.Ptr(_, _)       => true
-      case p.Type.Arr(comp, _, _) => hasPointers(comp, seen)
-      case struct: p.Type.Struct if !seen(struct.name) =>
-        defs.get(struct.name).flatMap(_.headOption).exists { definition =>
-          val env = definition.tpeVars.map(_.name).zip(struct.args).toMap
-          definition.members.exists(member => hasPointers(subst(member.tpe, env), seen + struct.name))
-        }
-      case _ => false
-    }
+    def hasPointers(tpe: p.Type, seen: Set[p.Sym] = Set.empty): Boolean =
+      TypeShape.hasPointer(tpe, captureMembers(_), seen)
 
+    @SuppressWarnings(Array("bonsai:linear-in-loop"))
     def leavesOf(kernel: p.Function, root: p.Type.Struct): List[Leaf] = {
       def walk(tpe: p.Type, path: List[p.PathStep], seen: Set[p.Sym]): List[Leaf] = tpe match {
         case ptr @ p.Type.Ptr(comp, p.Type.Space.Global) =>
@@ -88,11 +82,11 @@ object KernelCaptureFlatten extends ProgramPass {
           val env = definition.tpeVars.map(_.name).zip(struct.args).toMap
           if (
             definition.isUnion && definition.members
-              .exists(member => hasPointers(subst(member.tpe, env), Set(struct.name)))
+              .exists(member => hasPointers(Binders.instantiate(member.tpe, env), Set(struct.name)))
           )
             fail(kernel, s"pointer-bearing capture union ${struct.repr} at field ${pathRepr(path)} is unsupported")
           definition.members.flatMap(member =>
-            walk(subst(member.tpe, env), path :+ p.PathStep.Field(member.symbol), seen + struct.name)
+            walk(Binders.instantiate(member.tpe, env), path :+ p.PathStep.Field(member.symbol), seen + struct.name)
           )
         case variable: p.Type.Var =>
           fail(kernel, s"unresolved type variable ${variable.repr} at capture field ${pathRepr(path)}")
@@ -110,9 +104,7 @@ object KernelCaptureFlatten extends ProgramPass {
 
     def launchParameters(kernel: p.Function, tpeArgs: List[p.Type]): List[p.Arg] = {
       val env = kernel.tpeVars.map(_.name).zip(tpeArgs).toMap
-      (kernel.moduleCaptures ::: kernel.termCaptures ::: kernel.args)
-        .map(arg => arg.copy(named = arg.named.copy(tpe = subst(arg.named.tpe, env))))
-        .filterNot(arg => arg.named.tpe == p.Type.Unit0 || arg.named.tpe == p.Type.Nothing)
+      kernel.decl.runtimeParams(Binders.instantiate(_, env))
     }
 
     def launchTypeMatches(expected: p.Type, actual: p.Type): Boolean = (expected, actual) match {
@@ -139,8 +131,8 @@ object KernelCaptureFlatten extends ProgramPass {
             typesMatch(parameter.named.tpe, argument.tpe)
           }
         }
-        val exact   = matching(launchTypeMatches)
-        val matches = if exact.nonEmpty then exact else matching(launchTypeCompatible)
+        val exact   = matching(launchTypeMatches(_, _))
+        val matches = if (exact.nonEmpty) exact else matching(launchTypeCompatible(_, _))
         matches match {
           case kernel :: Nil => Some(kernel)
           case Nil if candidates.exists(_.affinity == p.Function.Affinity.Offload) =>
@@ -171,7 +163,7 @@ object KernelCaptureFlatten extends ProgramPass {
         Option.when(kernel.convention == p.CallConvention.OffloadEntry && aggregates.size == 1)(aggregates.head)
       }
 
-    def buildPlan(kernel: p.Function): Option[Plan] = kernelCaptureRoot(kernel) match {
+    def flattenedCaptureOf(kernel: p.Function): Option[FlattenedCapture] = kernelCaptureRoot(kernel) match {
       case None => None
       case Some((capture, captureStruct)) =>
         val leaves = leavesOf(kernel, captureStruct)
@@ -180,26 +172,26 @@ object KernelCaptureFlatten extends ProgramPass {
           val captureSelects = kernel.body.flatMap(_.collectWhere[p.Term] {
             case select @ p.Term.Select(root, _, _) if root == capture => select
           })
-          val escaped = captureSelects.filter(select =>
+          val escapes = captureSelects.filter(select =>
             leaves.exists(leaf => select.steps.lengthCompare(leaf.path) < 0 && leaf.path.startsWith(select.steps))
           )
-          escaped
+          escapes
             .find(_.steps.isEmpty)
             .foreach { _ =>
-              if (!capture.tpe.isInstanceOf[p.Type.Struct])
+              if (!capture.tpe.isStruct)
                 fail(
                   kernel,
                   "the entire capture pointer escapes before a pointer leaf; capture identity is unsupported"
                 )
             }
-          val minimalEscapes = escaped
+          val minimalEscapes = escapes
             .sortBy(_.steps.length)
             .foldLeft(List.empty[p.Term.Select]) { (roots, select) =>
               if (roots.exists(root => select.steps.startsWith(root.steps))) roots else select :: roots
             }
             .reverse
           minimalEscapes.foreach { select =>
-            if (!select.tpe.isInstanceOf[p.Type.Struct])
+            if (!select.tpe.isStruct)
               fail(
                 kernel,
                 s"pointer-bearing capture subobject ${pathRepr(select.steps)} has non-struct type ${select.tpe.repr}"
@@ -215,24 +207,27 @@ object KernelCaptureFlatten extends ProgramPass {
             .flatMap(_.collectWhere[p.Expr] {
               case p.Expr.RefTo(p.Term.Select(root, steps, _), None, _, _, _) if root == capture => steps
             })
-            .foreach(rejectSlot("address-taking"))
+            .foreach(rejectSlot("address-taking")(_))
           kernel.body
             .flatMap(_.collectWhere[p.Stmt] {
               case p.Stmt.Mut(p.Term.Select(root, steps, _), _) if root == capture => steps
             })
-            .foreach(rejectSlot("mutation"))
+            .foreach(rejectSlot("mutation")(_))
           val used = leaves.filter(leaf =>
             captureSelects.exists(select => select.steps.startsWith(leaf.path)) ||
               minimalEscapes.exists(select => leaf.path.startsWith(select.steps))
           )
-          val bindings = used.zipWithIndex.map { case (leaf, index) =>
-            Binding(leaf, p.Arg(p.Named(s"#capture_ptr_$index", leaf.tpe)))
+          val pointerArgs = used.zipWithIndex.map { case (leaf, index) =>
+            PointerArg(leaf, p.Arg(p.Named(s"#capture_ptr_$index", leaf.tpe)))
           }
-          val repairs = minimalEscapes.zipWithIndex.map { case (select, index) =>
-            val tpe = select.tpe.asInstanceOf[p.Type.Struct]
-            Repair(select.steps, tpe, p.Named(s"#capture_copy_$index", tpe))
+          val escaping = minimalEscapes.zipWithIndex.map { case (select, index) =>
+            val tpe = select.tpe match {
+              case struct: p.Type.Struct => struct
+              case other                 => throw IllegalStateException(s"capture escape ${other.repr} is not a struct")
+            }
+            EscapingStruct(select.steps, tpe, p.Named(s"#capture_copy_$index", tpe))
           }
-          Option.when(bindings.nonEmpty)(Plan(capture, bindings, repairs))
+          Option.when(pointerArgs.nonEmpty)(FlattenedCapture(capture, pointerArgs, escaping))
         }
     }
 
@@ -248,61 +243,62 @@ object KernelCaptureFlatten extends ProgramPass {
           throw RuntimeException(s"KernelCaptureFlatten: called kernel ${name.repr} has multiple function bodies")
       }
     }
-    val launchTargets = launches.flatMap(launchTarget)
-    val plans: Map[p.FunctionDecl, Plan] =
-      (directlyCalled ++ launchTargets).flatMap(kernel => buildPlan(kernel).map(kernel.decl -> _)).toMap
-    val directPlans: Map[p.Sym, (p.Function, Plan)] =
-      directlyCalled.flatMap(kernel => plans.get(kernel.decl).map(plan => kernel.name -> (kernel, plan))).toMap
+    val launchTargets = launches.flatMap(launchTarget(_))
+    val flattened: Map[p.FunctionDecl, FlattenedCapture] =
+      (directlyCalled ++ launchTargets).flatMap(kernel => flattenedCaptureOf(kernel).map(kernel.decl -> _)).toMap
+    val flattenedCallees: Map[p.Sym, (p.Function, FlattenedCapture)] =
+      directlyCalled.flatMap(kernel => flattened.get(kernel.decl).map(flat => kernel.name -> (kernel, flat))).toMap
 
-    def rewriteKernel(kernel: p.Function, plan: Plan): p.Function = {
+    def rewriteKernel(kernel: p.Function, flat: FlattenedCapture): p.Function = {
       def rewriteTerm(term: p.Term): p.Term = term match {
-        case p.Term.Select(root, steps, resultTpe) if root == plan.capture =>
-          plan.repairs.find(repair => steps.startsWith(repair.path)) match {
-            case Some(repair) => p.Term.Select(repair.local, steps.drop(repair.path.length), resultTpe)
+        case p.Term.Select(root, steps, resultTpe) if root == flat.capture =>
+          flat.escaping.find(escaped => steps.startsWith(escaped.path)) match {
+            case Some(escaped) => p.Term.Select(escaped.local, steps.drop(escaped.path.length), resultTpe)
             case None =>
-              plan.bindings.find(binding => steps.startsWith(binding.leaf.path)) match {
-                case Some(binding) => p.Term.Select(binding.arg.named, steps.drop(binding.leaf.path.length), resultTpe)
-                case None          => term
+              flat.pointerArgs.find(pointerArg => steps.startsWith(pointerArg.leaf.path)) match {
+                case Some(pointerArg) =>
+                  p.Term.Select(pointerArg.arg.named, steps.drop(pointerArg.leaf.path.length), resultTpe)
+                case None => term
               }
           }
         case _ => term
       }
       val rewritten = kernel.body
-        .modifyAll[p.Term](rewriteTerm)
-        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewriteTerm))
+        .modifyAll[p.Term](rewriteTerm(_))
+        .modifyAll[p.Stmt](AddressRefinement.retargetWrites(rewriteTerm(_))(_))
       val stale = rewritten.flatMap(_.collectWhere[p.Term] {
         case select @ p.Term.Select(root, steps, _)
-            if root == plan.capture &&
-              (plan.bindings.exists(binding => steps.startsWith(binding.leaf.path)) ||
-                plan.repairs.exists(repair => steps.startsWith(repair.path))) =>
+            if root == flat.capture &&
+              (flat.pointerArgs.exists(pointerArg => steps.startsWith(pointerArg.leaf.path)) ||
+                flat.escaping.exists(escaped => steps.startsWith(escaped.path))) =>
           select
       })
       if (stale.nonEmpty) fail(kernel, s"internal rewrite left pointer-bearing capture access ${stale.head.repr}")
-      val prelude = plan.repairs.flatMap { repair =>
+      val prelude = flat.escaping.flatMap { escaped =>
         val copy = p.Stmt.Var(
-          repair.local,
-          Some(p.Expr.Alias(p.Term.Select(plan.capture, repair.path, repair.tpe))),
+          escaped.local,
+          Some(p.Expr.Alias(p.Term.Select(flat.capture, escaped.path, escaped.tpe))),
           isMutable = true
         )
-        val depth = repair.path.length
-        val patches = plan.bindings.collect {
-          case binding if binding.leaf.path.startsWith(repair.path) =>
+        val depth = escaped.path.length
+        val patches = flat.pointerArgs.collect {
+          case pointerArg if pointerArg.leaf.path.startsWith(escaped.path) =>
             p.Stmt.Mut(
-              p.Term.Select(repair.local, binding.leaf.path.drop(depth), binding.leaf.tpe),
-              p.Expr.Alias(p.Term.Select(binding.arg.named, Nil, binding.leaf.tpe))
+              p.Term.Select(escaped.local, pointerArg.leaf.path.drop(depth), pointerArg.leaf.tpe),
+              p.Expr.Alias(p.Term.Select(pointerArg.arg.named, Nil, pointerArg.leaf.tpe))
             )
         }
         copy :: patches
       }
       kernel.copy(
-        decl = kernel.decl.remapArgs(kernel.args ::: plan.bindings.map(_.arg)),
+        decl = kernel.decl.remapArgs(kernel.args ::: flat.pointerArgs.map(_.arg)),
         body = prelude ::: rewritten
       )
     }
 
     def extractedArgs(
         kernel: p.Function,
-        plan: Plan,
+        flat: FlattenedCapture,
         parameters: List[p.Arg],
         arguments: List[p.Term],
         transport: String
@@ -310,30 +306,30 @@ object KernelCaptureFlatten extends ProgramPass {
       val expected = parameters.size
       if (arguments.size != expected)
         fail(kernel, s"$transport has ${arguments.size} arguments but kernel has $expected effective parameters")
-      val captureIndex = parameters.indexWhere(_.named == plan.capture)
+      val captureIndex = parameters.indexWhere(_.named == flat.capture)
       if (captureIndex < 0)
-        fail(kernel, s"capture ${plan.capture.symbol} is absent from the effective kernel parameters")
+        fail(kernel, s"capture ${flat.capture.symbol} is absent from the effective kernel parameters")
       val captureArg = arguments(captureIndex) match {
         case select: p.Term.Select => select
         case other                 => fail(kernel, s"$transport capture argument ${other.repr} is not a Select")
       }
-      plan.bindings.map(binding =>
-        p.Term.Select(captureArg.root, captureArg.steps ::: binding.leaf.path, binding.leaf.tpe): p.Term
+      flat.pointerArgs.map(pointerArg =>
+        p.Term.Select(captureArg.root, captureArg.steps ::: pointerArg.leaf.path, pointerArg.leaf.tpe): p.Term
       )
     }
 
     def rewriteCalls(owner: p.Function): p.Function = owner.modifyAll[p.Expr] {
-      case call: p.Expr.Invoke if call.calleeSym.exists(directPlans.contains) =>
-        val (kernel, plan) = directPlans(call.calleeSym.get)
+      case call: p.Expr.Invoke if call.calleeSym.exists(flattenedCallees.contains(_)) =>
+        val (kernel, flat) = flattenedCallees(call.calleeSym.get)
         val params         = call.receiver.toList ::: call.args
-        val parameters     = kernel.receiver.toList ::: kernel.moduleCaptures ::: kernel.termCaptures ::: kernel.args
-        call.copy(args = call.args ::: extractedArgs(kernel, plan, parameters, params, "call"))
+        val parameters     = kernel.decl.invokeParams
+        call.copy(args = call.args ::: extractedArgs(kernel, flat, parameters, params, "call"))
       case p.Expr.SpecOp(launch: p.Spec.RemoteLaunch) =>
-        launchTarget(launch).flatMap(kernel => plans.get(kernel.decl).map(kernel -> _)) match {
-          case Some((kernel, plan)) =>
+        launchTarget(launch).flatMap(kernel => flattened.get(kernel.decl).map(kernel -> _)) match {
+          case Some((kernel, flat)) =>
             val parameters = launchParameters(kernel, launch.tpeArgs)
             p.Expr.SpecOp(
-              launch.copy(args = launch.args ::: extractedArgs(kernel, plan, parameters, launch.args, "launch"))
+              launch.copy(args = launch.args ::: extractedArgs(kernel, flat, parameters, launch.args, "launch"))
             )
           case None => p.Expr.SpecOp(launch)
         }
@@ -341,13 +337,15 @@ object KernelCaptureFlatten extends ProgramPass {
     }
 
     val entry =
-      program.entry.map(function => rewriteCalls(plans.get(function.decl).fold(function)(rewriteKernel(function, _))))
+      program.entry.map(function =>
+        rewriteCalls(flattened.get(function.decl).fold(function)(rewriteKernel(function, _)))
+      )
     val functions = program.functions.map(function =>
-      rewriteCalls(plans.get(function.decl).fold(function)(rewriteKernel(function, _)))
+      rewriteCalls(flattened.get(function.decl).fold(function)(rewriteKernel(function, _)))
     )
-    if (plans.nonEmpty)
+    if (flattened.nonEmpty)
       log.info(
-        s"flattened ${plans.valuesIterator.map(_.bindings.size).sum} capture pointer field(s) across ${plans.size} kernel(s)"
+        s"flattened ${flattened.values.view.map(_.pointerArgs.size).sum} capture pointer field(s) across ${flattened.size} kernel(s)"
       )
     program.copy(entry = entry, functions = functions)
   }

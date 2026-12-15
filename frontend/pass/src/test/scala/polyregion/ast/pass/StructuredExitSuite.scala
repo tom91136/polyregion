@@ -1,10 +1,11 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import PassTest.*
+import PluginEntry.NoopLog
 
 class StructuredExitSuite extends munit.FunSuite {
 
@@ -25,27 +26,13 @@ class StructuredExitSuite extends munit.FunSuite {
   private def lower(args: List[p.Arg], body: List[p.Stmt]): p.Program =
     StructuredExit(program(entry(args = args, body = body)), NoopLog)
 
-  private def byteAt(vm: Interpreter.Vm, addr: Long): Int = vm.load(addr, p.Type.IntU8) match {
-    case V.I(v) => (v & 0xff).toInt
-    case _      => 0
-  }
   private def i32At(vm: Interpreter.Vm, addr: Long): Long = vm.load(addr, i32) match {
     case V.I(v) => v
     case _      => 0
   }
 
-  private def decode(vm: Interpreter.Vm, err: Long): (Int, String) = {
-    val code = i32At(vm, err).toInt
-    val bytes = Iterator
-      .from(4)
-      .take(limit)
-      .map(o => byteAt(vm, err + o))
-      .takeWhile(_ != 0)
-      .map(_.toByte)
-      .toArray
-    val msg = String(bytes, java.nio.charset.StandardCharsets.UTF_8)
-    (code, msg)
-  }
+  private def decode(vm: Interpreter.Vm, err: Long): (Int, String) =
+    i32At(vm, err).toInt -> errorMessage(vm, err, limit)
 
   private def runOutBody(body: List[p.Stmt]): (Long, (Int, String)) = {
     val lowered = lower(List(p.Arg(outArg)), body :+ ret)
@@ -82,16 +69,16 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(StructuredExit(in, NoopLog), in)
   }
 
-  test("non-escaping structured exits are lowered in helper functions") {
-    val helper = fn(
-      "helper",
+  test("non-escaping structured exits are lowered in callee functions") {
+    val callee = fn(
+      "callee",
       body = List(p.Stmt.Try(List(ret), Nil, List(p.Stmt.Var(named("cleanup", p.Type.Unit0), None))), ret)
     )
-    val in  = program(entry(body = List(ret)), functions = List(helper))
+    val in  = program(entry(body = List(ret)), functions = List(callee))
     val out = StructuredExit(in, NoopLog)
     assertEquals(out.functions.size, 1)
     assertEquals(out.functions.head.collectWhere[p.Stmt] { case p.Stmt.Try(_, _, _) => () }, Nil)
-    assertEquals(out.functions.head.args, helper.args)
+    assertEquals(out.functions.head.args, callee.args)
   }
 
   test("a host assert ends one callable invocation and drains its internal callers") {
@@ -109,8 +96,8 @@ class StructuredExitSuite extends munit.FunSuite {
       p.Expr.Invoke(p.Type.FnRef(f.name), Nil, None, args.toList, f.rtn)
     val x        = named("x", i32)
     val negative = named("negative", p.Type.Bool1)
-    val helper = host(
-      "helper",
+    val callee = host(
+      "callee",
       List(p.Arg(x)),
       i32,
       List(
@@ -119,7 +106,7 @@ class StructuredExitSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.IntrOp(p.Intr.Add(selectT(x), p.Term.IntS32Const(1), i32)))
       )
     )
-    val forward   = host("forward", List(p.Arg(x)), i32, List(p.Stmt.Return(invoke(helper, selectT(x)))))
+    val forward   = host("forward", List(p.Arg(x)), i32, List(p.Stmt.Return(invoke(callee, selectT(x)))))
     val (i, v, r) = (named("i", i32), named("v", i32), named("r", i32))
     val body = host(
       "body",
@@ -150,9 +137,10 @@ class StructuredExitSuite extends munit.FunSuite {
       p.Function.Visibility.Exported
     )
     val device    = fn("device", body = List(assertStmt(), ret))
-    val functions = List(driver, body, forward, helper, device)
+    val functions = List(driver, body, forward, callee, device)
     val callable  = p.MetaEntry(p.Conventions.LinkCallableMeta + body.name.fqcn, "root")
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def run(in: p.Program): (List[Long], Int) = {
       val out     = StructuredExit(in, NoopLog)
       val vm      = Interpreter.Vm(out)
@@ -175,9 +163,13 @@ class StructuredExitSuite extends munit.FunSuite {
         driver.name  -> List(outArg.tpe, i32),
         body.name    -> List(outArg.tpe, i32),
         forward.name -> List(i32, flag),
-        helper.name  -> List(i32, flag),
+        callee.name  -> List(i32, flag),
         device.name  -> Nil
       )
+    )
+    assertEquals(
+      out.functions.find(_.name == callee.name).map(_.decl.flatParams.map(_.named.symbol)),
+      Some(List("x", "#raised"))
     )
     assertEquals(out.functions.filter(f => f.name == driver.name || f.name == device.name), List(driver, device))
     assertEquals(
@@ -188,10 +180,182 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(run(p.Program(None, functions, Nil)), (List(2L, -1L, 3L), 1))
   }
 
+  test("a failed remote operation in a host function reports a runtime failure and drains") {
+    val context = named("ctx", p.Spec.ContextType)
+    val memory  = named("mem", p.Spec.ContextType)
+    val bytes   = p.Term.IntU64Const(64)
+    val body = List(
+      p.Stmt.Var(memory, Some(p.Expr.SpecOp(p.Spec.RemoteAlloc(selectT(context), bytes)))),
+      p.Stmt
+        .Var(named("freed", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.RemoteFree(selectT(context), selectT(memory))))),
+      ret
+    )
+    val driver = fn("driver", args = List(p.Arg(context)), body = body)
+    val in     = program(driver.copy(decl = driver.decl.copy(affinity = p.Function.Affinity.Host)))
+    val out    = StructuredExit(in, NoopLog).entry.required
+    val calls  = out.collectWhere[p.Expr] { case p.Expr.ForeignCall(name, _, _) => name }
+    assertEquals(calls.count(_ == "polyrt_remote_failed"), 2)
+    assertEquals(calls.count(_ == "__polyregion_builtin_assert"), 2)
+    assertEquals(out.decl.flatParams.map(_.named.symbol), List("ctx"))
+    val reported = out.collectWhere[p.Expr] { case p.Expr.ForeignCall("__polyregion_builtin_assert", code :: _, _) =>
+      code
+    }
+    assertEquals(reported.toSet, Set[p.Term](p.Term.IntU32Const(p.Enums.AssertCode.Runtime.value)))
+  }
+
+  private def remoteAlloc(context: p.Named, memory: p.Named): p.Stmt =
+    p.Stmt.Var(memory, Some(p.Expr.SpecOp(p.Spec.RemoteAlloc(selectT(context), p.Term.IntU64Const(64)))))
+
+  private def asHost(f: p.Function): p.Function = f.copy(decl = f.decl.copy(affinity = p.Function.Affinity.Host))
+
+  private def foreignCalls(f: p.Function): List[String] =
+    f.collectWhere[p.Expr] { case p.Expr.ForeignCall(name, _, _) => name }
+
+  private def survivingAsserts(f: p.Function): Int =
+    f.collectWhere[p.Expr] { case p.Expr.SpecOp(p.Spec.Assert(_, _)) => () }.size
+
+  test("a remote operation outside a host function is checked and reported through the error buffer") {
+    val context = named("ctx", p.Spec.ContextType)
+    val out =
+      lower(List(p.Arg(context)), List(remoteAlloc(context, named("mem", p.Spec.ContextType)), ret)).entry.required
+    assertEquals(foreignCalls(out).count(_ == "polyrt_remote_failed"), 1)
+    assertEquals(survivingAsserts(out), 0)
+    assertEquals(out.decl.flatParams.headOption.map(_.named.symbol), Some(p.Conventions.ErrorArg))
+  }
+
+  test("a remote sync is checked like the other remote operations") {
+    val context = named("ctx", p.Spec.ContextType)
+    val sync    = p.Stmt.Var(named("synced", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.RemoteSync(selectT(context)))))
+    val out = StructuredExit(
+      program(asHost(fn("driver", List(p.Arg(context)), body = List(sync, ret)))),
+      NoopLog
+    ).entry.required
+    assertEquals(foreignCalls(out).count(_ == "polyrt_remote_failed"), 1)
+    assertEquals(survivingAsserts(out), 0)
+  }
+
+  test("a remote operation wrapped in an annotation is checked") {
+    val context  = named("ctx", p.Spec.ContextType)
+    val position = p.SourcePosition("remote.cpp", 3, Some(1))
+    val body     = List(p.Stmt.Annotated(remoteAlloc(context, named("mem", p.Spec.ContextType)), Some(position)), ret)
+    val out = StructuredExit(program(asHost(fn("driver", List(p.Arg(context)), body = body))), NoopLog).entry.required
+    assertEquals(foreignCalls(out).count(_ == "polyrt_remote_failed"), 1)
+    assertEquals(survivingAsserts(out), 0)
+  }
+
+  test("a host entry with a remote operation and an escaping raise keeps no assert for the backend") {
+    val context = named("ctx", p.Spec.ContextType)
+    val body    = List(remoteAlloc(context, named("mem", p.Spec.ContextType)), raise(p.Term.IntS32Const(7), "int"), ret)
+    val out = StructuredExit(program(asHost(fn("driver", List(p.Arg(context)), body = body))), NoopLog).entry.required
+    assertEquals(foreignCalls(out).count(_ == "polyrt_remote_failed"), 1)
+    assertEquals(survivingAsserts(out), 0)
+    assertEquals(out.collectWhere[p.Stmt] { case r: p.Stmt.Raise => r }, Nil)
+  }
+
+  test("a host function with a remote operation that calls an asserting host callee is lowered") {
+    val context = named("ctx", p.Spec.ContextType)
+    val callee  = asHost(fn("callee", body = List(assertStmt(), ret), visibility = p.Function.Visibility.Internal))
+    val call = p.Stmt.Var(
+      named("called", p.Type.Unit0),
+      Some(p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0))
+    )
+    val body   = List(remoteAlloc(context, named("mem", p.Spec.ContextType)), call, ret)
+    val driver = asHost(fn("driver", List(p.Arg(context)), body = body))
+    val out    = StructuredExit(program(driver, List(callee)), NoopLog)
+    (out.entry.toList ::: out.functions).foreach { f =>
+      assertEquals(survivingAsserts(f), 0, f.name.fqcn)
+    }
+    assertEquals(foreignCalls(out.entry.required).count(_ == "polyrt_remote_failed"), 1)
+  }
+
+  private def survivingRaises(f: p.Function): Int = f.collectWhere[p.Stmt] { case r: p.Stmt.Raise => r }.size
+
+  test("a non-entry host function that raises and has a remote operation is lowered through the runtime report") {
+    val context = named("ctx", p.Spec.ContextType)
+    val calleeBody = List(
+      remoteAlloc(context, named("mem", p.Spec.ContextType)),
+      raise(p.Term.IntS32Const(7), "int"),
+      ret
+    )
+    val callee = asHost(
+      fn("callee", List(p.Arg(context)), body = calleeBody, visibility = p.Function.Visibility.Internal)
+    )
+    val call = p.Stmt.Var(
+      named("called", p.Type.Unit0),
+      Some(p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(selectT(context)), p.Type.Unit0))
+    )
+    val driver = asHost(fn("driver", List(p.Arg(context)), body = List(call, ret)))
+    val out    = StructuredExit(program(driver, List(callee)), NoopLog)
+    (out.entry.toList ::: out.functions).foreach { f =>
+      assertEquals(survivingAsserts(f), 0, f.name.fqcn)
+      assertEquals(survivingRaises(f), 0, f.name.fqcn)
+    }
+    assertEquals(foreignCalls(out.functions.head).count(_ == "polyrt_remote_failed"), 1)
+  }
+
+  private def reportedExceptions(f: p.Function): Int = f
+    .collectWhere[p.Expr] {
+      case p.Expr.ForeignCall("__polyregion_builtin_assert", code :: _, _)
+          if code == p.Term.IntU32Const(p.Enums.AssertCode.Exception.value) =>
+        ()
+    }
+    .size
+
+  test("a raise escaping a host callee after a remote operation is reported to the host") {
+    val context = named("ctx", p.Spec.ContextType)
+    val calleeBody =
+      List(remoteAlloc(context, named("mem", p.Spec.ContextType)), raise(p.Term.IntS32Const(7), "int"), ret)
+    val callee =
+      asHost(fn("callee", List(p.Arg(context)), body = calleeBody, visibility = p.Function.Visibility.Internal))
+    val call = p.Stmt.Var(
+      named("called", p.Type.Unit0),
+      Some(p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, List(selectT(context)), p.Type.Unit0))
+    )
+    val driver = asHost(fn("driver", List(p.Arg(context)), body = List(call, ret)))
+    val out    = StructuredExit(program(driver, List(callee)), NoopLog)
+    assertEquals(reportedExceptions(out.functions.head), 1)
+  }
+
+  test("a raise escaping a host entry after a remote operation is reported to the host") {
+    val context = named("ctx", p.Spec.ContextType)
+    val body    = List(remoteAlloc(context, named("mem", p.Spec.ContextType)), raise(p.Term.IntS32Const(7), "int"), ret)
+    val out = StructuredExit(program(asHost(fn("driver", List(p.Arg(context)), body = body))), NoopLog).entry.required
+    assertEquals(reportedExceptions(out), 1)
+    assertEquals(out.decl.flatParams.map(_.named.symbol), List("ctx"))
+  }
+
+  test("a raise escaping a host entry with no remote operation is reported to the host") {
+    val body = List(raise(p.Term.IntS32Const(7), "int"), ret)
+    val out  = StructuredExit(program(asHost(fn("driver", body = body))), NoopLog).entry.required
+    assertEquals(reportedExceptions(out), 1)
+    assertEquals(out.decl.flatParams.map(_.named.symbol), Nil)
+  }
+
+  test("a host function that catches a raise and has a remote operation is lowered") {
+    val context = named("ctx", p.Spec.ContextType)
+    val body = List(
+      p.Stmt.Try(
+        List(raise(p.Term.IntS32Const(7), "int")),
+        List(intHandler(None, Nil)),
+        Nil
+      ),
+      remoteAlloc(context, named("mem", p.Spec.ContextType)),
+      ret
+    )
+    val out = StructuredExit(program(asHost(fn("driver", List(p.Arg(context)), body = body))), NoopLog).entry.required
+    assertEquals(survivingAsserts(out), 0)
+    assertEquals(survivingRaises(out), 0)
+    assertEquals(out.collectWhere[p.Stmt] { case t: p.Stmt.Try => t }, Nil)
+    assertEquals(foreignCalls(out).count(_ == "polyrt_remote_failed"), 1)
+  }
+
   test("an asserting entry gains a leading error-buffer arg and a drain return") {
     val out = lower(Nil, List(assertStmt(), ret))
     assertEquals(out.entry.args.headOption.map(_.named.tpe), Some(errT)) // the leading Ptr<i8> the dispatch binds
-    assert(out.entry.body.lastOption.exists(_.isInstanceOf[p.Stmt.Return]), "drains to a return")
+    out.entry.body.lastOption match {
+      case Some(p.Stmt.Return(_)) => ()
+      case other                  => fail(s"drains to a return, got $other")
+    }
   }
 
   test("a leading error-buffer arg rebases boundary extents") {
@@ -247,7 +411,7 @@ class StructuredExitSuite extends munit.FunSuite {
     }
     assertEquals(messageLocals.size, 1)
     assert(
-      out.entry.body.take(messageLocals.head).exists(_.isInstanceOf[p.Stmt.Update]),
+      out.entry.body.take(messageLocals.head).collectFirst { case p.Stmt.Update(lhs, _, _) => lhs }.nonEmpty,
       "the message pointer must be materialised at its assertion site, after the error-code writes"
     )
 
@@ -265,12 +429,12 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(StructuredExit(in, NoopLog), StructuredExit(in, NoopLog))
   }
 
-  test("an assertion exposed by helper inlining changes the entry ABI") {
-    val helper = fn("helper", body = List(assertStmt(msg = "from helper"), ret))
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+  test("an assertion exposed by callee inlining changes the entry ABI") {
+    val callee = fn("callee", body = List(assertStmt(msg = "from callee"), ret))
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
     val in = program(
       entry(body = List(p.Stmt.Var(named("result", p.Type.Unit0), Some(invoke)), ret)),
-      functions = List(helper)
+      functions = List(callee)
     )
 
     val out = StructuredExit(FnInline(in, NoopLog), NoopLog)
@@ -282,13 +446,37 @@ class StructuredExitSuite extends munit.FunSuite {
     val vm  = Interpreter.Vm(out)
     val err = vm.alloc(4L + limit)
     vm.call(p.Conventions.EntryName, List(errT -> V.I(err)))
-    assertEquals(decode(vm, err), (p.Enums.AssertCode.Assert.value, "from helper"))
+    assertEquals(decode(vm, err), (p.Enums.AssertCode.Assert.value, "from callee"))
+  }
+
+  test("the error buffer leads the module captures, term captures, and arguments of an entry") {
+    val capture = p.Arg(named("capture", p.Type.Ptr(i32, p.Type.Space.Global)))
+    def order(out: p.Program) =
+      (out.entry.moduleCaptures ::: out.entry.required.termCaptures ::: out.entry.args).map(_.named.symbol)
+    val body       = List(assertStmt(), ret)
+    val withModule = StructuredExit(program(entry(moduleCaptures = List(capture), body = body)), NoopLog)
+    val withTerm   = StructuredExit(program(entry(termCaptures = List(capture), body = body)), NoopLog)
+    val withArgs   = StructuredExit(program(entry(args = List(capture), body = body)), NoopLog)
+    val expected   = List(p.Conventions.ErrorArg, capture.named.symbol)
+    List(withModule, withTerm, withArgs).foreach(out => assertEquals(order(out), expected))
+  }
+
+  test("the error buffer leads the receiver of an entry") {
+    val receiver = p.Arg(named("this", p.Type.Ptr(i32, g)))
+    val capture  = p.Arg(named("capture", p.Type.Ptr(i32, g)))
+    val body     = List(assertStmt(), ret)
+    val bare     = entry(termCaptures = List(capture), body = body)
+    val lowered = List(bare, entry(args = List(capture), body = body)).map { fn =>
+      StructuredExit(program(fn.copy(decl = fn.decl.copy(receiver = Some(receiver)))), NoopLog)
+    }
+    val expected = List(p.Conventions.ErrorArg, receiver.named.symbol, capture.named.symbol)
+    lowered.foreach(out => assertEquals(out.entry.required.decl.flatParams.map(_.named.symbol), expected))
   }
 
   test("an assertion after a handled raise is not caught by an enclosing catch-all") {
     val inner = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(7), "int")),
-      List(handler(Some(i32), None, Nil, Some("int"))),
+      List(intHandler(None, Nil)),
       Nil
     )
     val outer = p.Stmt.Try(
@@ -434,12 +622,7 @@ class StructuredExitSuite extends munit.FunSuite {
     val in = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(7), "int")),
       List(
-        handler(
-          Some(i32),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(1))),
-          Some("int")
-        )
+        intHandler(None, List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(1))))
       ),
       List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(2)))
     )
@@ -455,12 +638,7 @@ class StructuredExitSuite extends munit.FunSuite {
     val outer = p.Stmt.Try(
       List(inner),
       List(
-        handler(
-          Some(i32),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(2))),
-          Some("int")
-        )
+        intHandler(None, List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(2))))
       ),
       Nil
     )
@@ -476,18 +654,8 @@ class StructuredExitSuite extends munit.FunSuite {
     val outer = p.Stmt.Try(
       List(inner),
       List(
-        handler(
-          Some(i32),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(1))),
-          Some("int")
-        ),
-        handler(
-          Some(p.Type.IntS64),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(2))),
-          Some("long")
-        )
+        intHandler(None, List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(1)))),
+        longHandler(List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), p.Term.IntS32Const(2))))
       ),
       Nil
     )
@@ -502,7 +670,7 @@ class StructuredExitSuite extends munit.FunSuite {
     )
     val outer = p.Stmt.Try(
       List(inner),
-      List(handler(Some(p.Type.IntS64), None, Nil, Some("long"))),
+      List(longHandler(Nil)),
       Nil
     )
     assertEquals(runOut(outer), 12L -> (0, ""))
@@ -557,7 +725,7 @@ class StructuredExitSuite extends munit.FunSuite {
     )
     val outer = p.Stmt.Try(
       List(inner),
-      List(handler(Some(p.Type.IntS64), None, Nil, Some("long"))),
+      List(longHandler(Nil)),
       Nil
     )
     assertEquals(runOut(outer), 1L -> (0, ""))
@@ -567,24 +735,14 @@ class StructuredExitSuite extends munit.FunSuite {
     val inner = p.Stmt.Try(
       List(ret),
       List(
-        handler(
-          Some(p.Type.IntS64),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntS32Const(0), p.Term.IntS32Const(9))),
-          Some("long")
-        )
+        longHandler(List(p.Stmt.Update(selectT(outArg), p.Term.IntS32Const(0), p.Term.IntS32Const(9))))
       ),
       List(raise(p.Term.IntS64Const(7), "long"))
     )
     val outer = p.Stmt.Try(
       List(inner),
       List(
-        handler(
-          Some(p.Type.IntS64),
-          None,
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntS32Const(0), p.Term.IntS32Const(1))),
-          Some("long")
-        )
+        longHandler(List(p.Stmt.Update(selectT(outArg), p.Term.IntS32Const(0), p.Term.IntS32Const(1))))
       ),
       Nil
     )
@@ -608,12 +766,12 @@ class StructuredExitSuite extends munit.FunSuite {
   test("nested handled raises run independent cleanup finalizers") {
     val inner = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(9), "int", append(7, "Inner"))),
-      List(handler(Some(i32), None, Nil, Some("int"))),
+      List(intHandler(None, Nil)),
       Nil
     )
     val outer = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(3), "int", append(7, "Outer"))),
-      List(handler(Some(i32), None, List(inner), Some("int"))),
+      List(intHandler(None, List(inner))),
       Nil
     )
     assertEquals(runOut(outer), 77L -> (0, ""))
@@ -634,7 +792,7 @@ class StructuredExitSuite extends munit.FunSuite {
     )
     val outer = p.Stmt.Try(
       List(inner),
-      List(handler(Some(p.Type.IntS64), None, Nil, Some("long"))),
+      List(longHandler(Nil)),
       Nil
     )
     val hidden = lower(List(p.Arg(outArg)), List(outer, ret)).entry.collectWhere[p.Stmt] {
@@ -643,10 +801,22 @@ class StructuredExitSuite extends munit.FunSuite {
     assert(!hidden.contains(cleanupLocal.symbol), s"cleanup declaration was not alpha-renamed: $hidden")
   }
 
+  test("copied cleanups rename declarations nested in raise cleanup") {
+    val released = p.Stmt.Var(named("released", i32), Some(p.Expr.Alias(p.Term.IntS32Const(1))))
+    val release = p.Stmt.Try(
+      List(raise(p.Term.IntS64Const(9), "long", List(released))),
+      List(longHandler(Nil)),
+      Nil
+    )
+    val abrupt = p.Stmt.Try(List(raise(p.Term.IntS32Const(7), "int", List(release))), Nil, List(ret))
+    val out    = lower(List(p.Arg(outArg)), List(abrupt, ret))
+    assertEquals(Verify(out, NoopLog, verifyFunction = true).flatMap(_._2), Nil)
+  }
+
   test("a handled raise in finally cannot overwrite the pending exception payload") {
     val cleanup = p.Stmt.Try(
       List(raise(p.Term.IntS32Const(99), "int")),
-      List(handler(Some(i32), None, Nil, Some("int"))),
+      List(intHandler(None, Nil)),
       Nil
     )
     val inner  = p.Stmt.Try(List(raise(p.Term.IntS32Const(7), "int")), Nil, List(cleanup))
@@ -654,12 +824,7 @@ class StructuredExitSuite extends munit.FunSuite {
     val outer = p.Stmt.Try(
       List(inner),
       List(
-        handler(
-          Some(i32),
-          Some(binder),
-          List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), selectT(binder))),
-          Some("int")
-        )
+        intHandler(Some(binder), List(p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), selectT(binder))))
       ),
       Nil
     )
@@ -702,7 +867,7 @@ class StructuredExitSuite extends munit.FunSuite {
             )
           ),
           p.Stmt.Try(
-            List(p.Stmt.Raise(selectT(thrown), exceptionKind, Nil)),
+            List(p.Stmt.Raise(selectT(thrown), exceptionKind)),
             List(
               p.Handler(
                 Some(p.ExceptionKind(basePtr, "Base *")),
@@ -766,7 +931,7 @@ class StructuredExitSuite extends munit.FunSuite {
 
     val cleanup = p.Stmt.Try(
       List(message("inner"), raise(p.Term.IntS64Const(9), "long")),
-      List(handler(Some(p.Type.IntS64), None, Nil, Some("long"))),
+      List(longHandler(Nil)),
       Nil
     )
     val inner = p.Stmt.Try(
@@ -778,14 +943,12 @@ class StructuredExitSuite extends munit.FunSuite {
     val outer = p.Stmt.Try(
       List(inner),
       List(
-        handler(
-          Some(i32),
+        intHandler(
           None,
           List(
             p.Stmt.Var(first, Some(p.Expr.Index(selectT(what), p.Term.IntU32Const(0), p.Type.IntS8))),
             p.Stmt.Update(selectT(outArg), p.Term.IntU32Const(0), selectT(first))
-          ),
-          Some("int")
+          )
         )
       ),
       Nil
@@ -835,9 +998,9 @@ class StructuredExitSuite extends munit.FunSuite {
     vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(a)))
     assertEquals((0 until 4).map(k => i32At(vm, a + 4L * k)).toList, List(1L, 2L, 0L, 0L))
     val drainBreaks = out.collectWhere[p.Stmt] {
-      case c @ p.Stmt.Cond(p.Term.Select(root, Nil, _), List(p.Stmt.Break), Nil)
+      case guard @ p.Stmt.Cond(p.Term.Select(root, Nil, _), List(p.Stmt.Break), Nil)
           if root.symbol == p.Conventions.AssertedFlag =>
-        c
+        guard
     }
     assertEquals(drainBreaks.size, 2) // loop entry plus the post-assert tail fence
   }
@@ -846,7 +1009,7 @@ class StructuredExitSuite extends munit.FunSuite {
     val i = named("i", i32)
     val handled = p.Stmt.Try(
       List(raise(selectT(i), "int")),
-      List(handler(Some(i32), None, append(1, "Handled"), Some("int"))),
+      List(intHandler(None, append(1, "Handled"))),
       Nil
     )
     val loop = p.Stmt.ForRange(
@@ -870,7 +1033,7 @@ class StructuredExitSuite extends munit.FunSuite {
     )
     val handled = p.Stmt.Try(
       List(loop),
-      List(handler(Some(i32), None, append(1, "Handled"), Some("int"))),
+      List(intHandler(None, append(1, "Handled"))),
       Nil
     )
     val out    = lower(List(p.Arg(outArg)), List(handled, ret))
@@ -926,7 +1089,7 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(barriersWhen(at = 1), barriersWhen(at = -1))
   }
 
-  test("a barrier region's setup runs on an asserting lane too") {
+  test("a barrier region's setup runs on an asserting lane but its store is fenced") {
     val out     = named("out", p.Type.Ptr(i32, g))
     val flag    = named("flag", p.Type.Bool1)
     val base    = named("base", i32)
@@ -948,14 +1111,22 @@ class StructuredExitSuite extends munit.FunSuite {
         ret
       )
     )
-    val vm  = Interpreter.Vm(prog)
-    val o   = vm.alloc(4L)
-    val err = vm.alloc(4L + limit)
-    vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(1L)))
-    assertEquals(i32At(vm, o), 42L) // the asserting lane set base before the barrier region read it
+    def storedWhen(asserts: Boolean): Long = {
+      val vm  = Interpreter.Vm(prog)
+      val o   = vm.alloc(4L)
+      val err = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      i32At(vm, o)
+    }
+    // base is set on both lanes; the store inside the barrier loop is fenced on the asserting lane
+    assertEquals(storedWhen(asserts = false), 42L)
+    assertEquals(storedWhen(asserts = true), 0L)
   }
 
-  test("an assert inside a barrier-bearing loop is rejected") {
+  test("an assert inside a barrier-bearing loop keeps every barrier on every lane") {
     val i       = named("i", i32)
     val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
     val loop = p.Stmt.ForRange(
@@ -965,7 +1136,168 @@ class StructuredExitSuite extends munit.FunSuite {
       p.Term.IntS32Const(1),
       List(barrier, assertStmt())
     )
-    intercept[RuntimeException](StructuredExit(program(entry(body = List(loop, ret))), NoopLog))
+    val out = lower(List.empty, List(loop, ret))
+    val vm  = Interpreter.Vm(out)
+    val err = vm.alloc(4L + limit)
+    vm.call(p.Conventions.EntryName, List(errT -> V.I(err)))
+    assertEquals(vm.barrierCount, 4L)
+    assertEquals(decode(vm, err)._1, p.Enums.AssertCode.Assert.value)
+  }
+
+  test("a store after an assert in a barrier loop is fenced on the asserting lane") {
+    val i       = named("i", i32)
+    val arr     = named("arr", p.Type.Ptr(i32, g))
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7)),
+        barrier
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def storedWhen(asserts: Boolean): Long = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(
+          errT               -> V.I(err),
+          p.Type.Ptr(i32, g) -> V.I(cell),
+          p.Type.Bool1       -> V.I(if (asserts) 1L else 0L)
+        )
+      )
+      i32At(vm, cell)
+    }
+    assertEquals(storedWhen(asserts = false), 7L)
+    assertEquals(storedWhen(asserts = true), 0L)
+  }
+
+  test("induction before a barrier stays unfenced and the while loop terminates") {
+    val i       = named("i", i32)
+    val cond    = named("cond", p.Type.Bool1)
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.While(
+      selectT(cond),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Mut(selectT(i), p.Expr.IntrOp(p.Intr.Add(selectT(i), p.Term.IntS32Const(1), i32))),
+        p.Stmt.Mut(selectT(cond), p.Expr.IntrOp(p.Intr.LogicLt(selectT(i), p.Term.IntS32Const(3)))),
+        barrier
+      )
+    )
+    val out = lower(
+      List(p.Arg(flag)),
+      List(
+        p.Stmt.Var(i, Some(p.Expr.Alias(p.Term.IntS32Const(0))), isMutable = true),
+        p.Stmt.Var(cond, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+        loop,
+        ret
+      )
+    )
+    def barriers(asserts: Boolean): Long = {
+      val vm  = Interpreter.Vm(out)
+      val err = vm.alloc(4L + limit)
+      vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L)))
+      vm.barrierCount
+    }
+    assertEquals(barriers(asserts = false), 3L)
+    assertEquals(barriers(asserts = true), 3L)
+  }
+
+  test("a store after the last barrier is fenced on the asserting lane") {
+    val i       = named("i", i32)
+    val arr     = named("arr", p.Type.Ptr(i32, g))
+    val flag    = named("flag", p.Type.Bool1)
+    val barrier = p.Stmt.Var(named("_b", p.Type.Unit0), Some(p.Expr.SpecOp(p.Spec.GpuBarrierLocal)))
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        barrier,
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7))
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def run(asserts: Boolean): (Long, Long) = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(cell), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      (i32At(vm, cell), vm.barrierCount)
+    }
+    assertEquals(run(asserts = false), 7L -> 2L)
+    assertEquals(run(asserts = true), 0L  -> 2L)
+  }
+
+  test("a store between two barriers is fenced on the asserting lane") {
+    val i    = named("i", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        barrierStmt,
+        p.Stmt.Update(selectT(arr), p.Term.IntS32Const(0), p.Term.IntS32Const(7)),
+        barrierStmt
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    def run(asserts: Boolean): (Long, Long) = {
+      val vm   = Interpreter.Vm(lowered)
+      val cell = vm.alloc(4L)
+      val err  = vm.alloc(4L + limit)
+      vm.call(
+        p.Conventions.EntryName,
+        List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(cell), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L))
+      )
+      (i32At(vm, cell), vm.barrierCount)
+    }
+    assertEquals(run(asserts = false), 7L -> 4L)
+    assertEquals(run(asserts = true), 0L  -> 4L)
+  }
+
+  test("a later raise does not overwrite the first error record") {
+    val i    = named("i", i32)
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt(msg = "first")), Nil),
+        barrierStmt,
+        p.Stmt.Cond(selectT(flag), List(assertStmt(msg = "second")), Nil),
+        barrierStmt
+      )
+    )
+    val out = lower(List(p.Arg(flag)), List(loop, ret))
+    def message(asserts: Boolean): (String, Long) = {
+      val vm  = Interpreter.Vm(out)
+      val err = vm.alloc(4L + limit)
+      vm.call(p.Conventions.EntryName, List(errT -> V.I(err), p.Type.Bool1 -> V.I(if (asserts) 1L else 0L)))
+      decode(vm, err)._2 -> vm.barrierCount
+    }
+    assertEquals(message(asserts = false), ""     -> 4L)
+    assertEquals(message(asserts = true), "first" -> 4L)
   }
 
   private def barrierStmt: p.Stmt =
@@ -1047,6 +1379,80 @@ class StructuredExitSuite extends munit.FunSuite {
     assertEquals(out.entry.args.map(_.named), List(arr))
   }
 
+  test("an escaping scalar raise carries its value in the error message") {
+    val (_, (code, message)) = runOutBody(List(raise(p.Term.IntS32Const(7), "int")))
+    assertEquals(code, p.Enums.AssertCode.Exception.value)
+    assertEquals(message, "int: 00000007")
+  }
+
+  test("an escaping raise carries its what() text in the error message") {
+    val msgTpe  = errT
+    val msg     = named("msg", msgTpe)
+    val whatSym = named(p.Conventions.ExceptionWhat, msgTpe)
+    val body = List(
+      p.Stmt.Mut(p.Term.Select(whatSym, Nil, msgTpe), p.Expr.Alias(selectT(msg))),
+      raise(p.Term.NullPtrConst(i32, g, p.Region.Opaque), "std::runtime_error")
+    )
+    val lowered = lower(List(p.Arg(msg)), body :+ ret)
+    val vm      = Interpreter.Vm(lowered)
+    val text    = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val msgAddr = vm.alloc(text.length.toLong + 1L)
+    text.zipWithIndex.foreach((byte, k) => vm.store(msgAddr + k, V.I(byte & 0xff), p.Type.IntU8))
+    vm.store(msgAddr + text.length, V.I(0), p.Type.IntU8)
+    val err = vm.alloc(4L + limit)
+    val args = lowered.entry.args.map { arg =>
+      if (arg.named.symbol == p.Conventions.ErrorArg) errT -> V.I(err) else errT -> V.I(msgAddr)
+    }
+    vm.call(p.Conventions.EntryName, args)
+    assertEquals(decode(vm, err)._2, "std::runtime_error: boom")
+  }
+
+  test("an escaping bool raise carries its value in the error message") {
+    val (_, (code, message)) = runOutBody(List(raise(p.Term.Bool1Const(true), "bool")))
+    assertEquals(code, p.Enums.AssertCode.Exception.value)
+    assertEquals(message, "bool: 01")
+  }
+
+  test("a user class raised in a what() function keeps the bare name") {
+    val msgTpe  = errT
+    val msg     = named("msg", msgTpe)
+    val pick    = named("pick", i32)
+    val whatSym = named(p.Conventions.ExceptionWhat, msgTpe)
+    val useWhat = named("useWhat", p.Type.Bool1)
+    val body = List(
+      p.Stmt.Var(useWhat, Some(p.Expr.IntrOp(p.Intr.LogicEq(selectT(pick), p.Term.IntS32Const(1))))),
+      p.Stmt.Cond(
+        selectT(useWhat),
+        List(
+          p.Stmt.Mut(p.Term.Select(whatSym, Nil, msgTpe), p.Expr.Alias(selectT(msg))),
+          raise(p.Term.NullPtrConst(p.Type.IntS8, g, p.Region.Opaque), "std::runtime_error")
+        ),
+        List(raise(p.Term.NullPtrConst(p.Type.IntS8, g, p.Region.Opaque), "Err"))
+      ),
+      ret
+    )
+    val lowered = lower(List(p.Arg(outArg), p.Arg(pick), p.Arg(msg)), body)
+    val vm      = Interpreter.Vm(lowered)
+    val text    = "boom".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+    val msgAddr = vm.alloc(text.length.toLong + 1L)
+    text.zipWithIndex.foreach((byte, k) => vm.store(msgAddr + k, V.I(byte & 0xff), p.Type.IntU8))
+    vm.store(msgAddr + text.length, V.I(0), p.Type.IntU8)
+    def run(pickValue: Int): String = {
+      val err = vm.alloc(4L + limit)
+      val out = vm.alloc(4L)
+      val args = lowered.entry.args.map {
+        case arg if arg.named.symbol == p.Conventions.ErrorArg => errT       -> V.I(err)
+        case arg if arg.named.symbol == outArg.symbol          => outArg.tpe -> V.I(out)
+        case arg if arg.named.symbol == pick.symbol            => i32        -> V.I(pickValue.toLong)
+        case _                                                 => errT       -> V.I(msgAddr)
+      }
+      vm.call(p.Conventions.EntryName, args)
+      decode(vm, err)._2
+    }
+    assertEquals(run(1), "std::runtime_error: boom")
+    assertEquals(run(0), "Err")
+  }
+
   test("a raise escaping an element is reported, cleaned up, and the loop continues") {
     val c = named("c", p.Type.Bool1)
     val body = List(
@@ -1061,7 +1467,7 @@ class StructuredExitSuite extends munit.FunSuite {
           )
       )
     )
-    assertEquals(runOutBody(body), 272L -> (p.Enums.AssertCode.Exception.value, "int"))
+    assertEquals(runOutBody(body), 272L -> (p.Enums.AssertCode.Exception.value, "int: 00000001"))
   }
 
   test("a handled raise inside an element stays handled and reports nothing") {
@@ -1069,12 +1475,185 @@ class StructuredExitSuite extends munit.FunSuite {
       StructuredExit.elementBoundary(
         p.Stmt.Try(
           List(raise(p.Term.IntS32Const(5), "int")),
-          List(handler(Some(i32), None, append(1, "Handled"), Some("int"))),
+          List(intHandler(None, append(1, "Handled"))),
           Nil
         ) :: append(2, "Tail")
       )
     )
     assertEquals(runOutBody(body), 12L -> (0, ""))
+  }
+
+  test("a fenced load declares its name outside the guard") {
+    val i    = named("i", i32)
+    val t    = named("t", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), i32))),
+        barrierStmt,
+        p.Stmt.Update(selectT(out), p.Term.IntS32Const(0), selectT(t))
+      )
+    )
+    val stmts = lower(List(p.Arg(arr), p.Arg(out), p.Arg(flag)), List(loop, ret)).collectAll[p.Stmt]
+    val decls = stmts.collect {
+      case p.Stmt.Var(n, init, mutable) if n.symbol == t.symbol => (init, mutable)
+    }
+    assertEquals(decls, List((None, true)))
+    val fenced = stmts.exists {
+      case p.Stmt.Cond(_, Nil, falseBr) =>
+        falseBr.exists {
+          case p.Stmt.Mut(p.Term.Select(n, _, _), _) => n.symbol == t.symbol
+          case _                                     => false
+        }
+      case _ => false
+    }
+    assert(fenced)
+  }
+
+  test("a barrier loop controlled by a fenced load is rejected") {
+    val x    = named("x", p.Type.Bool1)
+    val t    = named("t", p.Type.Bool1)
+    val arr  = named("arr", p.Type.Ptr(p.Type.Bool1, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.While(
+      selectT(x),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), p.Type.Bool1))),
+        barrierStmt,
+        p.Stmt.Mut(selectT(x), p.Expr.Alias(selectT(t)))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(List(p.Arg(x), p.Arg(arr), p.Arg(flag)), List(loop, ret))
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("a scan-shaped barrier loop with pure induction is accepted") {
+    val i    = named("i", i32)
+    val t    = named("t", i32)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(1), i32))),
+        barrierStmt,
+        p.Stmt.Update(selectT(out), p.Term.IntU32Const(0), selectT(t))
+      )
+    )
+    val lowered = lower(List(p.Arg(arr), p.Arg(out), p.Arg(flag)), List(loop, ret))
+    val vm      = Interpreter.Vm(lowered)
+    val a       = vm.alloc(8L)
+    val o       = vm.alloc(4L)
+    val err     = vm.alloc(4L + limit)
+    vm.store(a + 4, V.I(9L), i32)
+    vm.call(
+      p.Conventions.EntryName,
+      List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(a), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(0L))
+    )
+    assertEquals(vm.barrierCount, 2L)
+    assertEquals(i32At(vm, o), 9L)
+  }
+
+  test("a barrier loop reached after an assert with tainted control is rejected") {
+    val c   = named("c", p.Type.Bool1)
+    val t   = named("t", p.Type.Bool1)
+    val arr = named("arr", p.Type.Ptr(p.Type.Bool1, g))
+    val loop = p.Stmt.While(
+      selectT(c),
+      List(
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), p.Type.Bool1))),
+        barrierStmt,
+        p.Stmt.Mut(selectT(c), p.Expr.Alias(selectT(t)))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(
+        List(p.Arg(arr)),
+        List(
+          p.Stmt.Var(c, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+          assertStmt(),
+          loop,
+          ret
+        )
+      )
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("implicit flow from a fenced load into loop control is rejected") {
+    val x    = named("x", i32)
+    val t    = named("t", i32)
+    val go   = named("go", p.Type.Bool1)
+    val gt   = named("gt", p.Type.Bool1)
+    val arr  = named("arr", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.While(
+      selectT(go),
+      List(
+        p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil),
+        p.Stmt.Var(t, Some(p.Expr.Index(selectT(arr), p.Term.IntS32Const(0), i32))),
+        p.Stmt.Mut(selectT(gt), p.Expr.IntrOp(p.Intr.LogicGt(selectT(t), p.Term.IntS32Const(0)))),
+        p.Stmt.Cond(
+          selectT(gt),
+          List(p.Stmt.Mut(selectT(x), p.Expr.Alias(p.Term.IntS32Const(1)))),
+          List(p.Stmt.Mut(selectT(x), p.Expr.Alias(p.Term.IntS32Const(2))))
+        ),
+        barrierStmt,
+        p.Stmt.Mut(selectT(go), p.Expr.IntrOp(p.Intr.LogicNeq(selectT(x), p.Term.IntS32Const(0))))
+      )
+    )
+    val err = intercept[RuntimeException] {
+      lower(
+        List(p.Arg(arr), p.Arg(flag)),
+        List(
+          p.Stmt.Var(x, Some(p.Expr.Alias(p.Term.IntS32Const(1))), isMutable = true),
+          p.Stmt.Var(go, Some(p.Expr.Alias(p.Term.Bool1Const(true))), isMutable = true),
+          p.Stmt.Var(gt, Some(p.Expr.Alias(p.Term.Bool1Const(false))), isMutable = true),
+          loop,
+          ret
+        )
+      )
+    }
+    assert(err.getMessage.contains("raise escaping a loop that also carries a collective barrier is unsupported"))
+  }
+
+  test("a pure-induction barrier loop after an assert is accepted") {
+    val i    = named("i", i32)
+    val out  = named("out", p.Type.Ptr(i32, g))
+    val flag = named("flag", p.Type.Bool1)
+    val loop = p.Stmt.ForRange(
+      i,
+      p.Term.IntS32Const(0),
+      p.Term.IntS32Const(2),
+      p.Term.IntS32Const(1),
+      List(barrierStmt, p.Stmt.Update(selectT(out), p.Term.IntU32Const(0), selectT(i)))
+    )
+    val lowered =
+      lower(List(p.Arg(out), p.Arg(flag)), List(p.Stmt.Cond(selectT(flag), List(assertStmt()), Nil), loop, ret))
+    val vm  = Interpreter.Vm(lowered)
+    val o   = vm.alloc(4L)
+    val err = vm.alloc(4L + limit)
+    vm.call(
+      p.Conventions.EntryName,
+      List(errT -> V.I(err), p.Type.Ptr(i32, g) -> V.I(o), p.Type.Bool1 -> V.I(0L))
+    )
+    assertEquals(vm.barrierCount, 2L)
+    assertEquals(i32At(vm, o), 1L)
   }
 
   test("an element body holding a barrier is not a boundary") {
@@ -1087,7 +1666,11 @@ class StructuredExitSuite extends munit.FunSuite {
       )
     )
     assertEquals(cells, List(0L))
-    val loop = elementLoop(2, _ => List(StructuredExit.elementBoundary(List(assertStmt(), barrierStmt))))
-    intercept[RuntimeException](StructuredExit(program(entry(body = List(loop, ret))), NoopLog))
+    val loop    = elementLoop(2, _ => List(StructuredExit.elementBoundary(List(assertStmt(), barrierStmt))))
+    val lowered = lower(List.empty, List(loop, ret))
+    val vm      = Interpreter.Vm(lowered)
+    val err     = vm.alloc(4L + limit)
+    vm.call(p.Conventions.EntryName, List(errT -> V.I(err)))
+    assertEquals(vm.barrierCount, 2L)
   }
 }

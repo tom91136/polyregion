@@ -1,20 +1,17 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class SpecialisationSuite extends munit.FunSuite {
 
-  // Spec: each generic function (one with non-empty tpeVars) should be cloned per unique
-  // applied type at the call sites; the original generic should be replaced/removed; remaining
-  // call sites should reference the specialised functions with concrete types and no tpeArgs.
-
   test("non-generic program is unchanged") {
-    val helper = fn("h", args = List(arg("a")), rtn = p.Type.IntS32, body = List(p.Stmt.Return(select("a"))))
-    val prog   = program(entry(), List(helper))
+    val callee = fn("h", args = List(arg("a")), rtn = p.Type.IntS32, body = List(p.Stmt.Return(select("a"))))
+    val prog   = program(entry(), List(callee))
     val out    = Specialisation(prog, NoopLog)
-    assertEquals(out.functions.map(_.name), List(helper.name))
+    assertEquals(out.functions.map(_.name), List(callee.name))
   }
 
   test("generic function called with one concrete type produces a specialised function") {
@@ -129,20 +126,12 @@ class SpecialisationSuite extends munit.FunSuite {
       args = List(arg("value", p.Type.Var("T"))),
       tpeVars = List("T")
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
+    val launch = remoteLaunch(
+      p.Term.Poison(p.Type.FnRef(generic.name)),
       tpeArgs = List(p.Type.IntS32),
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.IntS32Const(1))
+      args = List(p.Term.IntS32Const(1)),
+      context = context
     )
     val e = entry(
       body = List(
@@ -167,21 +156,9 @@ class SpecialisationSuite extends munit.FunSuite {
       args = List(arg("value", p.Type.Var("T"))),
       tpeVars = List("T")
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
-      tpeArgs = Nil,
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.IntS32Const(1))
-    )
+    val launch =
+      remoteLaunch(p.Term.Poison(p.Type.FnRef(generic.name)), args = List(p.Term.IntS32Const(1)), context = context)
     val e = entry(body =
       List(
         p.Stmt.Var(named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
@@ -206,20 +183,11 @@ class SpecialisationSuite extends munit.FunSuite {
     val concreteBox = p.Type.Struct(boxName, List(p.Type.IntS32))
     val boxPointer  = p.Type.Ptr(concreteBox, p.Type.Space.Global)
     val storage     = named("storage", boxPointer)
-    val one         = p.Term.IntU32Const(1)
     val context     = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
-      tpeArgs = Nil,
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.Select(storage, Nil, boxPointer))
+    val launch = remoteLaunch(
+      p.Term.Poison(p.Type.FnRef(generic.name)),
+      args = List(p.Term.Select(storage, Nil, boxPointer)),
+      context = context
     )
     val e = entry(
       args = List(p.Arg(storage)),
@@ -242,30 +210,22 @@ class SpecialisationSuite extends munit.FunSuite {
     )
   }
 
-  test("specialises a generic launch reached through an internal monomorphic helper") {
+  test("specialises a generic launch reached through an internal monomorphic callee") {
     val element = p.Type.Var("T")
     val kernel  = fn("nested.kernel", args = List(arg("value", element)), tpeVars = List("T"))
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val helper = fn(
-      "nested.helper",
+    val callee = fn(
+      "nested.callee",
       body = List(
         p.Stmt.Var(
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
+              remoteLaunch(
                 p.Term.Poison(p.Type.FnRef(kernel.name)),
-                List(p.Type.IntS32),
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                List(p.Term.IntS32Const(1))
+                tpeArgs = List(p.Type.IntS32),
+                args = List(p.Term.IntS32Const(1)),
+                context = context
               )
             )
           )
@@ -273,7 +233,7 @@ class SpecialisationSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val invoke = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val invoke = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
     val e = entry(
       body = List(
         p.Stmt.Var(named("invoke", p.Type.Unit0), Some(invoke)),
@@ -281,10 +241,10 @@ class SpecialisationSuite extends munit.FunSuite {
       )
     )
 
-    val out      = Specialisation(program(e, List(helper, kernel)), NoopLog)
+    val out      = Specialisation(program(e, List(callee, kernel)), NoopLog)
     val expected = Specialisation.monomorphicName(kernel.name, List(p.Type.IntS32))
     val launches = out.functions
-      .find(_.name == helper.name)
+      .find(_.name == callee.name)
       .toList
       .flatMap(_.collectAll[p.Expr].collect { case p.Expr.SpecOp(value: p.Spec.RemoteLaunch) => value })
 
@@ -300,20 +260,11 @@ class SpecialisationSuite extends munit.FunSuite {
       args = List(arg("value", element), arg("offset", p.Type.IntS64)),
       tpeVars = List("T")
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context,
+    val launch = remoteLaunch(
       p.Term.Poison(p.Type.FnRef(kernel.name)),
-      Nil,
-      one,
-      one,
-      one,
-      one,
-      one,
-      one,
-      p.Term.IntU32Const(0),
-      List(p.Term.IntS32Const(1), p.Term.IntS32Const(2))
+      args = List(p.Term.IntS32Const(1), p.Term.IntS32Const(2)),
+      context = context
     )
     val e = entry(
       body = List(
@@ -334,21 +285,9 @@ class SpecialisationSuite extends munit.FunSuite {
 
   test("materialises a scalar conversion for a non-generic remote launch in exception cleanup") {
     val kernel  = fn("cleanup.converted.kernel", args = List(arg("offset", p.Type.IntS64)))
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context,
-      p.Term.Poison(p.Type.FnRef(kernel.name)),
-      Nil,
-      one,
-      one,
-      one,
-      one,
-      one,
-      one,
-      p.Term.IntU32Const(0),
-      List(p.Term.IntS32Const(2))
-    )
+    val launch =
+      remoteLaunch(p.Term.Poison(p.Type.FnRef(kernel.name)), args = List(p.Term.IntS32Const(2)), context = context)
     val cleanup = List(p.Stmt.Var(named("cleanupLaunch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))))
     val e = entry(
       body = List(
@@ -377,20 +316,12 @@ class SpecialisationSuite extends munit.FunSuite {
       tpeVars = List("T")
     )
     val concreteCapture = p.Type.Struct(captureName, List(p.Type.IntS32))
-    val one             = p.Term.IntU32Const(1)
     val context         = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
+    val launch = remoteLaunch(
+      p.Term.Poison(p.Type.FnRef(generic.name)),
       tpeArgs = List(p.Type.IntS32),
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.Poison(concreteCapture))
+      args = List(p.Term.Poison(concreteCapture)),
+      context = context
     )
     val e = entry(body =
       List(
@@ -417,23 +348,12 @@ class SpecialisationSuite extends munit.FunSuite {
       tpeVars = List("T", "U"),
       moduleCaptures = List(arg("capture", p.Type.Struct(captureName, List(p.Type.Var("T")))))
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
+    val launch = remoteLaunch(
+      p.Term.Poison(p.Type.FnRef(generic.name)),
       tpeArgs = List(p.Type.IntS32),
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(
-        p.Term.Poison(p.Type.Struct(captureName, List(p.Type.IntS32))),
-        p.Term.Float32Const(1.0f)
-      )
+      args = List(p.Term.Poison(p.Type.Struct(captureName, List(p.Type.IntS32))), p.Term.Float32Const(1.0f)),
+      context = context
     )
     val out = Specialisation(
       program(
@@ -455,7 +375,6 @@ class SpecialisationSuite extends munit.FunSuite {
     val callback = fn("captured.callable.callback")
     val erased   = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val callable = arg("callable", erased)
-    val one      = p.Term.IntU32Const(1)
     val context  = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val launcher = fn(
       "captured.callable.launcher",
@@ -467,37 +386,18 @@ class SpecialisationSuite extends munit.FunSuite {
           named("nested", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
-                selectT(callable.named),
-                Nil,
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                Nil
-              )
+              remoteLaunch(selectT(callable.named), context = context)
             )
           )
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val launch = p.Spec.RemoteLaunch(
-      context,
+    val launch = remoteLaunch(
       p.Term.Poison(p.Type.FnRef(launcher.name)),
-      List(p.Type.IntS32, p.Type.FnRef(callback.name)),
-      one,
-      one,
-      one,
-      one,
-      one,
-      one,
-      p.Term.IntU32Const(0),
-      List(p.Term.Poison(p.Type.FnRef(callback.name)), p.Term.IntS32Const(1))
+      tpeArgs = List(p.Type.IntS32, p.Type.FnRef(callback.name)),
+      args = List(p.Term.Poison(p.Type.FnRef(callback.name)), p.Term.IntS32Const(1)),
+      context = context
     )
     val out = Specialisation(
       program(entry(body = List(p.Stmt.Return(p.Expr.SpecOp(launch)))), List(launcher, callback)),
@@ -513,6 +413,88 @@ class SpecialisationSuite extends munit.FunSuite {
     )
   }
 
+  test("a lambda over a callable parameter is specialised with its enclosing function") {
+    val i32                                = p.Type.IntS32
+    def callable(name: String): p.Type.Var = p.Type.Var(name)
+    def call(callee: p.Type, f: p.Named, x: p.Term): p.Expr =
+      p.Expr.Invoke(callee, Nil, Some(selectT(f)), List(x), i32)
+    def poison(name: p.Sym): p.Term = p.Term.Poison(p.Type.FnRef(name))
+
+    val double = fn(
+      "double",
+      args = List(arg("x")),
+      rtn = i32,
+      body = List(p.Stmt.Return(p.Expr.IntrOp(p.Intr.Mul(selectT("x"), p.Term.IntS32Const(2), i32))))
+    )
+    val g1Var = callable("g#fn")
+    val g1    = named("g", g1Var)
+    val lambda = fn(
+      "lambda$anonfun",
+      args = List(arg("y")),
+      rtn = i32,
+      tpeVars = List("g#fn"),
+      termCaptures = List(p.Arg(g1)),
+      body = List(
+        p.Stmt.Var(named("r"), Some(call(g1Var, g1, selectT("y")))),
+        p.Stmt.Return(p.Expr.IntrOp(p.Intr.Add(selectT("r"), p.Term.IntS32Const(1), i32)))
+      )
+    )
+    val fVar = callable("f#fn")
+    val f    = named("f", fVar)
+    val twice = fn(
+      "twice",
+      args = List(p.Arg(f), arg("x")),
+      rtn = i32,
+      tpeVars = List("f#fn"),
+      body = List(
+        p.Stmt.Var(named("a"), Some(call(fVar, f, selectT("x")))),
+        p.Stmt.Return(call(fVar, f, selectT("a")))
+      )
+    )
+    val quad = fn(
+      "quad",
+      args = List(p.Arg(g1), arg("x")),
+      rtn = i32,
+      tpeVars = List("g#fn"),
+      body = List(
+        p.Stmt.Return(
+          p.Expr.Invoke(
+            p.Type.FnRef(twice.name),
+            List(p.Type.FnRef(lambda.name)),
+            None,
+            List(poison(lambda.name), selectT("x")),
+            i32
+          )
+        )
+      )
+    )
+    val e = entry(body =
+      List(
+        p.Stmt.Var(
+          named("r"),
+          Some(
+            p.Expr.Invoke(
+              p.Type.FnRef(quad.name),
+              List(p.Type.FnRef(double.name)),
+              None,
+              List(poison(double.name), p.Term.IntS32Const(3)),
+              i32
+            )
+          )
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val out     = Specialisation(program(e, List(double, lambda, twice, quad)), NoopLog)
+    val defined = out.functions.map(_.name).toSet
+    val callees = (out.entry.toList ::: out.functions).flatMap(_.collectWhere[p.Expr] {
+      case p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) => name :: Nil
+      case _                                             => Nil
+    }.flatten)
+    assert(callees.forall(defined), s"undefined callees: ${callees.filterNot(defined).map(_.repr)}")
+    assert(out.functions.forall(_.tpeVars.isEmpty), out.functions.map(f => f.name.repr -> f.tpeVars).toString)
+  }
+
   test("remote launch inference selects the matching overloaded kernel") {
     val name = sym("overloaded.kernel")
     val unary = fn(
@@ -525,21 +507,8 @@ class SpecialisationSuite extends munit.FunSuite {
       args = List(arg("left", p.Type.Var("T")), arg("right", p.Type.Var("T"))),
       tpeVars = List("T")
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(name)),
-      tpeArgs = Nil,
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.IntS32Const(1))
-    )
+    val launch  = remoteLaunch(p.Term.Poison(p.Type.FnRef(name)), args = List(p.Term.IntS32Const(1)), context = context)
     val e = entry(body =
       List(
         p.Stmt.Var(named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
@@ -558,7 +527,6 @@ class SpecialisationSuite extends munit.FunSuite {
   test("nested generic launchers retain the inferred specialised kernel") {
     val valueT  = p.Type.Var("T")
     val kernel  = fn("nested.kernel", args = List(arg("value", valueT)), tpeVars = List("T"))
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val launcher = fn(
       "nested.launcher",
@@ -569,18 +537,10 @@ class SpecialisationSuite extends munit.FunSuite {
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context = context,
-                kernel = p.Term.Poison(p.Type.FnRef(kernel.name)),
-                tpeArgs = Nil,
-                gridX = one,
-                gridY = one,
-                gridZ = one,
-                blockX = one,
-                blockY = one,
-                blockZ = one,
-                shmem = p.Term.IntU32Const(0),
-                args = List(selectT("value", valueT))
+              remoteLaunch(
+                p.Term.Poison(p.Type.FnRef(kernel.name)),
+                args = List(selectT("value", valueT)),
+                context = context
               )
             )
           )
@@ -608,43 +568,35 @@ class SpecialisationSuite extends munit.FunSuite {
     assertEquals(launches.map(_.kernel.tpe), List(p.Type.FnRef(expectedKernel)))
   }
 
-  test("generic remote launch in a retained helper produces its specialised function") {
+  test("generic remote launch in a retained callee produces its specialised function") {
     val generic = fn(
-      "helper.generic.kernel",
+      "callee.generic.kernel",
       args = List(arg("value", p.Type.Var("T"))),
       tpeVars = List("T")
     )
-    val one     = p.Term.IntU32Const(1)
     val context = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
-    val launch = p.Spec.RemoteLaunch(
-      context = context,
-      kernel = p.Term.Poison(p.Type.FnRef(generic.name)),
+    val launch = remoteLaunch(
+      p.Term.Poison(p.Type.FnRef(generic.name)),
       tpeArgs = List(p.Type.IntS32),
-      gridX = one,
-      gridY = one,
-      gridZ = one,
-      blockX = one,
-      blockY = one,
-      blockZ = one,
-      shmem = p.Term.IntU32Const(0),
-      args = List(p.Term.IntS32Const(1))
+      args = List(p.Term.IntS32Const(1)),
+      context = context
     )
-    val helper = fn(
-      "helper",
+    val callee = fn(
+      "callee",
       body = List(
         p.Stmt.Var(named("launch", p.Type.Unit0), Some(p.Expr.SpecOp(launch))),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val helperCall = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+    val calleeCall = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
     val e = entry(
       body = List(
-        p.Stmt.Var(named("helperCall", p.Type.Unit0), Some(helperCall)),
+        p.Stmt.Var(named("calleeCall", p.Type.Unit0), Some(calleeCall)),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
 
-    val out          = Specialisation(program(e, List(helper, generic)), NoopLog)
+    val out          = Specialisation(program(e, List(callee, generic)), NoopLog)
     val expectedName = Specialisation.monomorphicName(generic.name, List(p.Type.IntS32))
 
     assert(out.functions.exists(_.name == expectedName), out.functions.map(_.name).mkString(", "))
@@ -653,13 +605,13 @@ class SpecialisationSuite extends munit.FunSuite {
   test("callable type arguments become concrete before their invocation is discovered") {
     val callback = fn(
       "callback",
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(p.Stmt.Return(select("value")))
     )
     val generic = fn(
       "apply",
-      args = List(arg("value", p.Type.IntS32)),
+      args = List(arg("value")),
       rtn = p.Type.IntS32,
       body = List(
         p.Stmt.Return(
@@ -667,7 +619,7 @@ class SpecialisationSuite extends munit.FunSuite {
             p.Type.Var("Callable"),
             Nil,
             None,
-            List(selectT("value", p.Type.IntS32)),
+            List(selectT("value")),
             p.Type.IntS32
           )
         )
@@ -811,7 +763,6 @@ class SpecialisationSuite extends munit.FunSuite {
     val callback    = fn("erased.launch.callback")
     val erased      = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val callableArg = arg("callback", erased)
-    val one         = p.Term.IntU32Const(1)
     val context     = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val generic = fn(
       "erased.launch",
@@ -821,19 +772,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
-                selectT(callableArg.named),
-                Nil,
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                Nil
-              )
+              remoteLaunch(selectT(callableArg.named), context = context)
             )
           )
         ),
@@ -863,7 +802,6 @@ class SpecialisationSuite extends munit.FunSuite {
     val second      = fn(s"erased.launch.second.$longSuffix")
     val erased      = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val callableArg = arg("callback", erased)
-    val one         = p.Term.IntU32Const(1)
     val context     = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val launcher = fn(
       "erased.launch.forward",
@@ -873,19 +811,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
-                selectT(callableArg.named),
-                Nil,
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                Nil
-              )
+              remoteLaunch(selectT(callableArg.named), context = context)
             )
           )
         ),
@@ -929,7 +855,6 @@ class SpecialisationSuite extends munit.FunSuite {
     val kernelName  = sym("erased.generic.kernel")
     val erased      = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val callableArg = arg("kernel", erased)
-    val one         = p.Term.IntU32Const(1)
     val context     = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val launcher = fn(
       "erased.generic.launcher",
@@ -939,19 +864,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
-                selectT(callableArg.named),
-                Nil,
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                Nil
-              )
+              remoteLaunch(selectT(callableArg.named), context = context)
             )
           )
         ),
@@ -988,7 +901,6 @@ class SpecialisationSuite extends munit.FunSuite {
     val erased      = p.Type.Ptr(p.Type.Nothing, p.Type.Space.Global)
     val callableArg = arg("kernel", erased)
     val local       = named("kernel.local", erased)
-    val one         = p.Term.IntU32Const(1)
     val context     = p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque)
     val launcher = fn(
       "erased.alias.launcher",
@@ -999,19 +911,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("launch", p.Type.Unit0),
           Some(
             p.Expr.SpecOp(
-              p.Spec.RemoteLaunch(
-                context,
-                selectT(local),
-                Nil,
-                one,
-                one,
-                one,
-                one,
-                one,
-                one,
-                p.Term.IntU32Const(0),
-                Nil
-              )
+              remoteLaunch(selectT(local), context = context)
             )
           )
         ),
@@ -1040,7 +940,7 @@ class SpecialisationSuite extends munit.FunSuite {
   }
 
   test("captured generic calls match the pre-capture-patching invocation shape") {
-    val capture = arg("captured", p.Type.IntS32)
+    val capture = arg("captured")
     val generic = fn(
       "captured.generic",
       args = List(arg("value", p.Type.Var("T"))),
@@ -1083,7 +983,7 @@ class SpecialisationSuite extends munit.FunSuite {
     val out = Specialisation(program(entry(body = List(p.Stmt.Return(call))), List(generic)), NoopLog)
     val specialised = out.functions
       .find(_.name == Specialisation.monomorphicName(generic.name, List(p.Type.IntS32)))
-      .getOrElse(fail(s"missing specialised callable helper: ${out.functions.map(_.repr).mkString("; ")}"))
+      .getOrElse(fail(s"missing specialised callable callee: ${out.functions.map(_.repr).mkString("; ")}"))
 
     assertEquals(specialised.args.map(_.named.tpe), List(callable, p.Type.IntS32))
   }
@@ -1206,20 +1106,8 @@ class SpecialisationSuite extends munit.FunSuite {
     )
     val converted = kernel(p.Type.IntS64, 1)
     val exact     = kernel(p.Type.IntS32, 2)
-    val one       = p.Term.IntU32Const(1)
-    val launch = p.Spec.RemoteLaunch(
-      p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque),
-      p.Term.Poison(p.Type.FnRef(name)),
-      List(p.Type.IntS32),
-      one,
-      one,
-      one,
-      one,
-      one,
-      one,
-      p.Term.IntU32Const(0),
-      List(p.Term.IntS32Const(7))
-    )
+    val launch =
+      remoteLaunch(p.Term.Poison(p.Type.FnRef(name)), tpeArgs = List(p.Type.IntS32), args = List(p.Term.IntS32Const(7)))
 
     val out =
       Specialisation(program(entry(body = List(p.Stmt.Return(p.Expr.SpecOp(launch)))), List(converted, exact)), NoopLog)
@@ -1255,7 +1143,7 @@ class SpecialisationSuite extends munit.FunSuite {
     )
     val callable = named("op", operation)
     val receiver = named("op_ref", receiverType)
-    val helper = fn(
+    val callee = fn(
       "apply",
       args = List(p.Arg(callable), arg("x")),
       rtn = p.Type.IntS32,
@@ -1278,7 +1166,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("r"),
           Some(
             p.Expr.Invoke(
-              p.Type.FnRef(helper.name),
+              p.Type.FnRef(callee.name),
               List(closure),
               None,
               List(selectT(environment), p.Term.IntS32Const(1)),
@@ -1290,7 +1178,7 @@ class SpecialisationSuite extends munit.FunSuite {
       )
     )
     val out = Specialisation(
-      program(e, List(helper, call), List(p.StructDef(sym("Offset"), Nil, List(named("k")), Nil))),
+      program(e, List(callee, call), List(p.StructDef(sym("Offset"), Nil, List(named("k")), Nil))),
       NoopLog
     )
     val callees = out.functions.flatMap(_.collectAll[p.Expr].collect { case invoke: p.Expr.Invoke => invoke.callee })
@@ -1302,7 +1190,7 @@ class SpecialisationSuite extends munit.FunSuite {
     val call      = fn("add_one", args = List(arg("x")), rtn = p.Type.IntS32, body = List(p.Stmt.Return(select("x"))))
     val callable  = named("op", operation)
     val receiver  = named("op_ref", p.Type.Ptr(operation, p.Type.Space.Global))
-    val helper = fn(
+    val callee = fn(
       "apply",
       args = List(p.Arg(callable), arg("x")),
       rtn = p.Type.IntS32,
@@ -1323,7 +1211,7 @@ class SpecialisationSuite extends munit.FunSuite {
           named("r"),
           Some(
             p.Expr.Invoke(
-              p.Type.FnRef(helper.name),
+              p.Type.FnRef(callee.name),
               List(p.Type.FnRef(call.name)),
               None,
               List(p.Term.Poison(p.Type.FnRef(call.name)), p.Term.IntS32Const(1)),
@@ -1334,7 +1222,7 @@ class SpecialisationSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val out = Specialisation(program(e, List(helper, call)), NoopLog)
+    val out = Specialisation(program(e, List(callee, call)), NoopLog)
     val invokes = out.functions.flatMap(_.collectAll[p.Expr].collect {
       case invoke @ p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) if name == call.name => invoke
     })

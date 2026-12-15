@@ -1,11 +1,10 @@
 package polyregion.ast
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
+import polyregion.ast.pass.*
 
-import scala.collection.mutable
-
-private[polyregion] object PackageLinker {
+private object PackageLinker {
 
   private def symbol(name: p.Sym): String = name.fqn.mkString(".")
 
@@ -24,7 +23,7 @@ private[polyregion] object PackageLinker {
       val args = harvested.args.zipWithIndex.map { case (argument, index) =>
         if (index >= systemArguments && index < systemArguments + publicArgs.size)
           argument.copy(boundary =
-            ProgramLinker.shiftBoundary(publicArgs(index - systemArguments).boundary, systemArguments)
+            LinkRewrites.shiftBoundary(publicArgs(index - systemArguments).boundary, systemArguments)
           )
         else argument
       }.toArray
@@ -51,27 +50,19 @@ private[polyregion] object PackageLinker {
   ): Either[List[String], List[p.Function]] = {
     val errors = List.newBuilder[String]
     val out    = List.newBuilder[p.Function]
-    @annotation.tailrec
-    def loop(frontier: List[p.Sym], reached: Set[p.Sym]): Unit = frontier match {
-      case Nil                           => ()
-      case name :: rest if reached(name) => loop(rest, reached)
-      case name :: rest =>
-        val matches = functionsByName.getOrElse(name, Nil)
-        if (matches.size != 1) {
-          errors +=
-            s"implementation closure references ${if (matches.isEmpty) "absent" else "ambiguous"} function `${symbol(name)}`"
-          loop(rest, reached + name)
-        } else {
-          val function = matches.head
-          function.decl.validate.foreach(error =>
-            errors += s"implementation closure function `${symbol(name)}`: $error"
-          )
-          out += function
-          val next = function.collectAll[p.Type].collect { case p.Type.FnRef(target) => target }
-          loop(next ::: rest, reached + name)
-        }
+    Closure.order(roots) { name =>
+      val matches = functionsByName.getOrElse(name, Nil)
+      if (matches.size != 1) {
+        errors +=
+          s"implementation closure references ${if (matches.isEmpty) "absent" else "ambiguous"} function `${symbol(name)}`"
+        Nil
+      } else {
+        val function = matches.head
+        function.decl.validate.foreach(error => errors += s"implementation closure function `${symbol(name)}`: $error")
+        out += function
+        function.collectAll[p.Type].collect { case p.Type.FnRef(target) => target }
+      }
     }
-    loop(roots, Set.empty)
     val distinct = errors.result().distinct
     Either.cond(distinct.isEmpty, out.result(), distinct)
   }
@@ -80,88 +71,111 @@ private[polyregion] object PackageLinker {
       functions: List[p.Function],
       definitionsByName: Map[p.Sym, List[p.StructDef]]
   ): List[String] = {
-    val errors = List.newBuilder[String]
     @annotation.tailrec
-    def loop(frontier: List[p.Type.Struct], reached: Set[p.Sym]): Unit = frontier match {
-      case Nil => ()
-      case applied :: rest =>
-        val matches = definitionsByName.getOrElse(applied.name, Nil)
-        if (matches.size != 1) {
-          errors += s"struct definition `${symbol(applied.name)}` is ${if (matches.isEmpty) "absent" else "ambiguous"}"
-          loop(rest, reached + applied.name)
-        } else {
-          val definition = matches.head
-          if (definition.tpeVars.size != applied.args.size)
-            errors +=
-              s"struct `${symbol(applied.name)}` type-argument count differs: expected ${definition.tpeVars.size}, got ${applied.args.size}"
-          if (reached(applied.name)) loop(rest, reached)
+    def loop(frontier: List[p.Type.Struct], reached: Set[p.Sym], errors: List[String]): List[String] =
+      frontier match {
+        case Nil => errors
+        case applied :: rest =>
+          val matches = definitionsByName.getOrElse(applied.name, Nil)
+          if (matches.size != 1)
+            loop(
+              rest,
+              reached + applied.name,
+              s"struct definition `${symbol(applied.name)}` is ${
+                  if (matches.isEmpty) "absent" else "ambiguous"
+                }" :: errors
+            )
           else {
-            definition.validate.foreach(error => errors += s"struct definition `${symbol(applied.name)}`: $error")
-            val nested = definition.collectAll[p.Type].collect { case value: p.Type.Struct => value }
-            loop(nested ::: rest, reached + applied.name)
+            val definition = matches.head
+            val sizeErrors =
+              if (definition.tpeVars.size != applied.args.size)
+                List(
+                  s"struct `${symbol(applied.name)}` type-argument count differs: expected ${definition.tpeVars.size}, got ${applied.args.size}"
+                )
+              else Nil
+            if (reached(applied.name)) loop(rest, reached, sizeErrors reverse_::: errors)
+            else {
+              val nested = definition.collectAll[p.Type].collect { case value: p.Type.Struct => value }
+              val definitionErrors =
+                definition.validate.map(error => s"struct definition `${symbol(applied.name)}`: $error")
+              loop(nested ::: rest, reached + applied.name, (sizeErrors ::: definitionErrors) reverse_::: errors)
+            }
           }
-        }
-    }
+      }
     val roots = functions.flatMap(_.collectAll[p.Type].collect { case value: p.Type.Struct => value })
-    loop(roots, Set.empty)
-    errors.result().distinct
+    loop(roots, Set.empty, Nil).reverse.distinct
   }
 
   @SuppressWarnings(Array("bonsai:complexity"))
   private def validate(pkg: p.Package): List[String] = {
-    val errors          = List.newBuilder[String]
     val functionsByName = pkg.program.functions.groupBy(_.name)
-    def validateArchiveSymbol(kind: String, name: p.Sym): Unit = {
-      if (name.fqn.isEmpty || name.fqn.exists(_.isEmpty)) errors += s"$kind contains an empty component"
-      if (name.fqn.exists(_.contains('.'))) errors += s"$kind contains `.` within a component"
+    def archiveSymbolErrors(kind: String, name: p.Sym): List[String] =
+      Option.when(name.fqn.isEmpty || name.fqn.exists(_.isEmpty))(s"$kind contains an empty component").toList :::
+        Option.when(name.fqn.exists(_.contains('.')))(s"$kind contains `.` within a component").toList
+    val headerErrors = archiveSymbolErrors("package identity", pkg.interface.name) :::
+      Option.when(pkg.program.entry.nonEmpty)("package program must be entryless").toList
+    val structErrors = pkg.program.defs.flatMap { definition =>
+      definition.validate.map(error => s"struct definition `${symbol(definition.name)}`: $error")
     }
-    validateArchiveSymbol("package identity", pkg.interface.name)
-    if (pkg.program.entry.nonEmpty) errors += "package program must be entryless"
-    pkg.program.defs.foreach { definition =>
-      definition.validate.foreach(error => errors += s"struct definition `${symbol(definition.name)}`: $error")
-    }
-    pkg.interface.declarations.foreach { declaration =>
-      validateArchiveSymbol(s"public declaration `${symbol(declaration.name)}`", declaration.name)
-      declaration.validate.foreach(error => errors += s"public declaration `${symbol(declaration.name)}`: $error")
+    val declarationErrors = pkg.interface.declarations.flatMap { declaration =>
+      archiveSymbolErrors(s"public declaration `${symbol(declaration.name)}`", declaration.name) :::
+        declaration.validate.map(error => s"public declaration `${symbol(declaration.name)}`: $error")
     }
     val implementations    = pkg.program.functions.filter(_.implements.nonEmpty)
     val declarationsByName = pkg.interface.declarations.groupBy(_.name)
-    implementations.foreach { implementation =>
+    val implementationErrors = implementations.flatMap { implementation =>
       val name = symbol(implementation.name)
-      validateArchiveSymbol(s"implementation `$name`", implementation.name)
-      if (implementation.visibility != p.Function.Visibility.Exported)
-        errors += s"implementation `$name` is not exported"
-      if (implementation.requiredCapabilities.distinct.size != implementation.requiredCapabilities.size)
-        errors += s"implementation `$name` has duplicate capabilities"
+      val capabilityErrors =
+        Option
+          .when(implementation.requiredCapabilities.distinct.size != implementation.requiredCapabilities.size)(
+            s"implementation `$name` has duplicate capabilities"
+          )
+          .toList :::
+          implementation.requiredCapabilities
+            .filter(_.contains('@'))
+            .map(capability => s"implementation `$name` has malformed capability `$capability`")
       val declarations = implementation.implements.toList.flatMap(declarationsByName.getOrElse(_, Nil))
       val compatible =
         declarations.flatMap(decl => ProgramLinker.matchImplementation(implementation.decl, decl).toOption)
-      if (compatible.size != 1)
-        errors += s"implementation `$name` matches ${compatible.size} public declarations"
-      compatible.headOption.foreach { result =>
-        val constraints = implementation.tpeVars.flatMap(v => v.exactSizeInBytes.map(v.name -> _))
-        val names       = constraints.map(_._1)
-        if (names.distinct.size != names.size)
-          errors += s"implementation `$name` has duplicate type-size constraints"
-        val sizeable = result.types.keySet -- result.callables.keySet
-        if (names.nonEmpty && names.toSet != sizeable)
-          errors += s"implementation `$name` type-size constraints must cover all type variables"
-      }
+      val matchErrors =
+        Option
+          .when(compatible.size != 1)(s"implementation `$name` matches ${compatible.size} public declarations")
+          .toList :::
+          compatible.headOption.toList.flatMap { result =>
+            val constraints = implementation.tpeVars.flatMap(v => v.exactSizeInBytes.map(v.name -> _))
+            val names       = constraints.map(_._1)
+            val sizeable    = result.types.keySet -- result.callables.keySet
+            Option
+              .when(names.distinct.size != names.size)(
+                s"implementation `$name` has duplicate type-size constraints"
+              )
+              .toList :::
+              Option
+                .when(names.nonEmpty && names.toSet != sizeable)(
+                  s"implementation `$name` type-size constraints must cover all type variables"
+                )
+                .toList
+          }
+      archiveSymbolErrors(s"implementation `$name`", implementation.name) :::
+        Option
+          .when(implementation.visibility != p.Function.Visibility.Exported)(s"implementation `$name` is not exported")
+          .toList :::
+        capabilityErrors ::: matchErrors
     }
-    implementationClosure(implementations.map(_.name), functionsByName) match {
-      case Left(messages) => errors ++= messages
+    val closureErrors = implementationClosure(implementations.map(_.name), functionsByName) match {
+      case Left(messages) => messages
       case Right(functions) =>
         val definitionsByName = pkg.program.defs.groupBy(_.name)
-        errors ++= validateStructClosure(functions, definitionsByName)
+        validateStructClosure(functions, definitionsByName)
     }
-    pkg.interface.declarations.foreach { declaration =>
+    val coverageErrors = pkg.interface.declarations.flatMap { declaration =>
       val covered = pkg.program.functions.exists { implementation =>
         implementation.implements.contains(declaration.name) &&
         ProgramLinker.matchImplementation(implementation.decl, declaration).isRight
       }
-      if (!covered) errors += s"public declaration `${symbol(declaration.name)}` has no compatible implementation"
+      Option.when(!covered)(s"public declaration `${symbol(declaration.name)}` has no compatible implementation").toList
     }
-    errors.result().distinct
+    (headerErrors ::: structErrors ::: declarationErrors ::: implementationErrors ::: closureErrors ::: coverageErrors).distinct
   }
 
   private def localName(identity: String, name: p.Sym): p.Sym = p.Sym("#fragment" :: identity :: name.fqn)
@@ -192,46 +206,50 @@ private[polyregion] object PackageLinker {
         case definition if !publicDefinitions(definition.name) =>
           definition.name -> localName(fragment.identity, definition.name)
       }.toMap
-      val rewriteType = ProgramLinker.renameTypes(functionNames, definitionNames)
+      val rewriteType = LinkRewrites.renameTypes(functionNames, definitionNames)
       val functions = fragment.program.functions.map { function =>
         val rewritten = function.modifyAll[p.Type](rewriteType)
-        ProgramLinker.renameFunction(functionNames, rewritten)
+        LinkRewrites.renameFunction(functionNames, rewritten)
       }
       val definitions = fragment.program.defs.map { definition =>
-        val rewritten = definition.modifyAll[p.Type](ProgramLinker.renameTypes(Map.empty, definitionNames))
-        ProgramLinker.renameDefinition(definitionNames, rewritten)
+        val rewritten = definition.modifyAll[p.Type](LinkRewrites.renameTypes(Map.empty, definitionNames))
+        LinkRewrites.renameDefinition(definitionNames, rewritten)
       }
       p.Program(None, functions, definitions)
     }
-    val errors             = List.newBuilder[String]
-    val functions          = isolated.flatMap(_.functions).toArray
     val declarationsByName = request.interface.declarations.groupBy(_.name)
-    functions.indices.foreach { index =>
-      val function = functions(index)
-      function.implements.foreach { publicName =>
-        val declarations = declarationsByName.getOrElse(publicName, Nil)
-        val attempts     = declarations.map(composeImplementationDecl(function.decl, _))
-        val matches      = attempts.flatMap(_.toOption)
-        if (matches.size != 1) {
-          errors +=
-            s"implementation `${symbol(function.name)}` matches ${matches.size} public declarations for `${symbol(publicName)}`"
-          if (matches.isEmpty) attempts.flatMap(_.left.toOption.toList.flatten).distinct.foreach(errors += _)
-        } else
-          functions(index) = function.copy(
-            decl = matches.head,
-            visibility = p.Function.Visibility.Exported
-          )
-      }
-    }
-    val mergedFunctions = functions.toList.groupBy(_.name)
-    mergedFunctions.foreach { case (name, values) =>
-      if (!values.forall(_ == values.head)) errors += s"package program contains conflicting function `${symbol(name)}`"
+    val (implementationErrors, functions) = isolated
+      .flatMap(_.functions.map { function =>
+        function.implements.fold(Nil -> function) { publicName =>
+          val attempts =
+            declarationsByName.getOrElse(publicName, Nil).map(composeImplementationDecl(function.decl, _))
+          attempts.flatMap(_.toOption) match {
+            case List(decl) => Nil -> function.copy(decl = decl, visibility = p.Function.Visibility.Exported)
+            case matches =>
+              val mismatch =
+                s"implementation `${symbol(function.name)}` matches ${matches.size} public declarations for `${symbol(publicName)}`"
+              val reasons = if (matches.isEmpty) attempts.flatMap(_.left.toOption.toList.flatten).distinct else Nil
+              (mismatch :: reasons) -> function
+          }
+        }
+      })
+      .unzip
+    val mergedFunctions = functions.groupBy(_.name)
+    val functionConflictErrors = mergedFunctions.toList.flatMap { case (name, values) =>
+      Option
+        .when(!values.forall(_ == values.head))(
+          s"package program contains conflicting function `${symbol(name)}`"
+        )
+        .toList
     }
     val definitions       = isolated.flatMap(_.defs)
     val mergedDefinitions = definitions.groupBy(_.name)
-    mergedDefinitions.foreach { case (name, values) =>
-      if (!values.forall(_ == values.head))
-        errors += s"package program contains conflicting struct definition `${symbol(name)}`"
+    val definitionConflictErrors = mergedDefinitions.toList.flatMap { case (name, values) =>
+      Option
+        .when(!values.forall(_ == values.head))(
+          s"package program contains conflicting struct definition `${symbol(name)}`"
+        )
+        .toList
     }
     val program = p.Program(
       None,
@@ -247,8 +265,11 @@ private[polyregion] object PackageLinker {
             ProgramLinker.matchImplementation(implementation.decl, declaration).isRight
           }
         })
-    val pkg       = p.Package(linkedInterface, program)
-    val allErrors = (identityErrors ::: errors.result() ::: validate(pkg)).distinct
+    val pkg = p.Package(linkedInterface, program)
+    val allErrors =
+      (identityErrors ::: implementationErrors.flatten ::: functionConflictErrors ::: definitionConflictErrors ::: validate(
+        pkg
+      )).distinct
     Either.cond(allErrors.isEmpty, pkg, allErrors)
   }
 }

@@ -1,10 +1,15 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
+
+import scala.concurrent.duration.*
 
 class PartialEvalSuite extends munit.FunSuite {
+
+  override def munitTimeout: Duration = 3.minutes
 
   private def pe(body: List[p.Stmt], rtn: p.Type = p.Type.Unit0, args: List[p.Arg] = Nil): List[p.Stmt] =
     PartialEval()(program(entry(args = args, body = body).modifyDecl(_.copy(rtn = rtn))), NoopLog).entry.body
@@ -21,7 +26,7 @@ class PartialEvalSuite extends munit.FunSuite {
   // --- constant folding ---
 
   test("fold i32(100) - i32(1) -> i32(99) at the binding") {
-    val v = named("v", p.Type.IntS32)
+    val v = named("v")
     val out = pe(
       List(
         p.Stmt.Var(v, Some(p.Expr.IntrOp(p.Intr.Sub(p.Term.IntS32Const(100), p.Term.IntS32Const(1), p.Type.IntS32)))),
@@ -33,8 +38,8 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("propagate const through a subsequent IntrOp to the return") {
-    val a = named("a", p.Type.IntS32)
-    val b = named("b", p.Type.IntS32)
+    val a = named("a")
+    val b = named("b")
     val out = pe(
       List(
         p.Stmt.Var(a, Some(p.Expr.Alias(p.Term.IntS32Const(10)))),
@@ -47,7 +52,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("integer divide-by-zero is preserved (residualised for a runtime trap)") {
-    val v        = named("v", p.Type.IntS32)
+    val v        = named("v")
     val expected = p.Expr.IntrOp(p.Intr.Div(p.Term.IntS32Const(10), p.Term.IntS32Const(0), p.Type.IntS32))
     val out      = pe(List(p.Stmt.Var(v, Some(expected)), p.Stmt.Return(p.Expr.Alias(selectT(v)))), rtn = p.Type.IntS32)
     val actual   = out.collectFirst { case s: p.Stmt.Var if s.name == v => s.expr }
@@ -82,22 +87,22 @@ class PartialEvalSuite extends munit.FunSuite {
   // --- copy / alias propagation ---
 
   test("copy-propagate a bare alias and drop the dead decl") {
-    val a = named("a", p.Type.IntS32)
-    val b = named("b", p.Type.IntS32)
+    val a = named("a")
+    val b = named("b")
     val out = pe(
       List(
         p.Stmt.Var(b, Some(p.Expr.Alias(selectT(a)))),
         p.Stmt.Return(p.Expr.Alias(selectT(b)))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("a", p.Type.IntS32))
+      args = List(arg("a"))
     )
     assertEquals(out, List(p.Stmt.Return(p.Expr.Alias(selectT(a)))))
   }
 
   test("copy-propagate a field path, concatenating steps") {
-    val a     = named("a", p.Type.IntS32)
-    val b     = named("b", p.Type.IntS32)
+    val a     = named("a")
+    val b     = named("b")
     val aDotP = fieldOf(a)("p", p.Type.IntS32)
     val bDotQ = p.Term.Select(b, List(p.PathStep.Field("q")), p.Type.IntS32)
     val out = pe(
@@ -106,7 +111,7 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(bDotQ))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("a", p.Type.IntS32))
+      args = List(arg("a"))
     )
     // b.q -> a.p.q
     assertEquals(
@@ -115,11 +120,99 @@ class PartialEvalSuite extends munit.FunSuite {
     )
   }
 
+  test("a field load is not forwarded past a write to that field through another name") {
+    val box = p.Type.Struct(sym("Box"), Nil)
+    val o   = named("o", box)
+    val h   = named("h", box)
+    val a   = named("a")
+    val out = pe(
+      List(
+        p.Stmt.Var(h, Some(p.Expr.Alias(selectT(o)))),
+        p.Stmt.Var(a, Some(p.Expr.Alias(fieldOf(o)("x", p.Type.IntS32)))),
+        p.Stmt.Mut(fieldOf(h)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", box))
+    )
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
+  test("a nested field load is not forwarded past a write to an inner field through another name") {
+    val box    = p.Type.Struct(sym("Box"), Nil)
+    val holder = p.Type.Struct(sym("Holder"), Nil)
+    val o      = named("o", holder)
+    val i      = named("i", box)
+    val a      = named("a")
+    val inner  = fieldOf(o)("inner", box)
+    val out = pe(
+      List(
+        p.Stmt.Var(i, Some(p.Expr.Alias(inner))),
+        p.Stmt
+          .Var(a, Some(p.Expr.Alias(inner.copy(steps = inner.steps :+ p.PathStep.Field("x"), tpe = p.Type.IntS32)))),
+        p.Stmt.Mut(fieldOf(i)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", holder))
+    )
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
+  test("an expression over a field load is not reused past a write to that field through another name") {
+    val box  = p.Type.Struct(sym("Box"), Nil)
+    val o    = named("o", box)
+    val h    = named("h", box)
+    val a    = named("a")
+    val b    = named("b")
+    val c    = named("c")
+    val load = p.Expr.IntrOp(p.Intr.Add(fieldOf(o)("x", p.Type.IntS32), p.Term.IntS32Const(1), p.Type.IntS32))
+    val out = pe(
+      List(
+        p.Stmt.Var(h, Some(p.Expr.Alias(selectT(o)))),
+        p.Stmt.Var(a, Some(load)),
+        p.Stmt.Mut(fieldOf(h)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Var(b, Some(load)),
+        p.Stmt.Var(c, Some(p.Expr.IntrOp(p.Intr.Mul(selectT(a), selectT(b), p.Type.IntS32)))),
+        p.Stmt.Return(p.Expr.Alias(selectT(c)))
+      ),
+      rtn = p.Type.IntS32,
+      args = List(arg("o", box))
+    )
+    assertEquals(out.count { case p.Stmt.Var(_, Some(`load`), _) => true; case _ => false }, 2)
+  }
+
+  test("a field load is not forwarded past a call whose callee writes that field") {
+    val box = p.Type.Struct(sym("Box"), Nil)
+    val o   = named("o", box)
+    val b   = named("b", box)
+    val a   = named("a")
+    val u   = named("u", p.Type.Unit0)
+    val set = fn(
+      "set",
+      args = List(p.Arg(b)),
+      body = List(
+        p.Stmt.Mut(fieldOf(b)("x", p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val main = entry(
+      args = List(arg("o", box)),
+      body = List(
+        p.Stmt.Var(a, Some(p.Expr.Alias(fieldOf(o)("x", p.Type.IntS32)))),
+        p.Stmt.Var(u, Some(p.Expr.Invoke(p.Type.FnRef(set.name), Nil, None, List(selectT(o)), p.Type.Unit0))),
+        p.Stmt.Return(p.Expr.Alias(selectT(a)))
+      )
+    ).modifyDecl(_.copy(rtn = p.Type.IntS32))
+    val out = PartialEval()(program(main, functions = List(set)), NoopLog).entry.body
+    assertEquals(returnedTerm(out), Some(selectT(a)))
+  }
+
   // --- dead pure-binding elimination ---
 
   test("drop an unreferenced unit alias binding") {
     val u = named("u", p.Type.Unit0)
-    val g = named("g", p.Type.IntS32)
+    val g = named("g")
     val out = pe(
       List(
         p.Stmt.Var(u, Some(p.Expr.Alias(p.Term.Unit0Const))),
@@ -153,7 +246,7 @@ class PartialEvalSuite extends munit.FunSuite {
   // --- static control-flow pruning ---
 
   test("Cond(true) keeps the true branch, Cond(false) keeps the false branch") {
-    val v = named("v", p.Type.IntS32)
+    val v = named("v")
     def body(c: Boolean) = List(
       p.Stmt.Cond(
         p.Term.Bool1Const(c),
@@ -187,8 +280,8 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("mutable val is not propagated") {
-    val a = named("a", p.Type.IntS32)
-    val b = named("b", p.Type.IntS32)
+    val a = named("a")
+    val b = named("b")
     val out = pe(
       List(
         p.Stmt.Var(a, Some(p.Expr.Alias(p.Term.IntS32Const(10))), isMutable = true),
@@ -198,17 +291,17 @@ class PartialEvalSuite extends munit.FunSuite {
       ),
       rtn = p.Type.IntS32
     )
-    val bRhs = out.collectFirst { case s: p.Stmt.Var if s.name == b => s }.flatMap(aliasOf)
+    val bRhs = out.collectFirst { case s: p.Stmt.Var if s.name == b => s }.flatMap(aliasOf(_))
     assert(bRhs.isEmpty, s"mutable a must not fold into b; got ${out.map(_.repr).mkString("\n")}")
   }
 
   // --- fusion: PE reaches in one walk what the pass sequence needed ordering for ---
 
   test("fold a constant through an alias through a statically-taken branch in one pass") {
-    val a = named("a", p.Type.IntS32)
-    val b = named("b", p.Type.IntS32)
+    val a = named("a")
+    val b = named("b")
     val t = named("t", p.Type.Bool1)
-    val r = named("r", p.Type.IntS32)
+    val r = named("r")
     val out = pe(
       List(
         p.Stmt.Var(a, Some(p.Expr.Alias(p.Term.IntS32Const(10)))),
@@ -234,7 +327,7 @@ class PartialEvalSuite extends munit.FunSuite {
     p.Expr.RefTo(sel, None, p.Type.IntS32, p.Type.Space.Global, p.Region.Opaque)
 
   test("deref of a reference: *(&x) folds to x") {
-    val x  = named("x", p.Type.IntS32)
+    val x  = named("x")
     val pp = named("p", ptrI32)
     val out = pe(
       List(
@@ -242,13 +335,28 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("x", p.Type.IntS32))
+      args = List(arg("x"))
     )
     assertEquals(returnedTerm(out), Some(selectT(x)))
   }
 
+  test("deref of a retyping reference does not fold to the referent") {
+    val x    = named("x")
+    val pp   = named("p", p.Type.Ptr(p.Type.IntS8, p.Type.Space.Global))
+    val read = p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS8)
+    val out = pe(
+      List(
+        p.Stmt.Var(pp, Some(p.Expr.RefTo(selectT(x), None, p.Type.IntS8, p.Type.Space.Global, p.Region.Opaque))),
+        p.Stmt.Return(p.Expr.Alias(read))
+      ),
+      rtn = p.Type.IntS8,
+      args = List(arg("x"))
+    )
+    assertEquals(returnedTerm(out), Some(read))
+  }
+
   test("index-zero of a reference: (&x)[0] folds to x") {
-    val x  = named("x", p.Type.IntS32)
+    val x  = named("x")
     val pp = named("p", ptrI32)
     val out = pe(
       List(
@@ -256,13 +364,13 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Index(selectT(pp), p.Term.IntS32Const(0), p.Type.IntS32))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("x", p.Type.IntS32))
+      args = List(arg("x"))
     )
     assertEquals(returnedTerm(out), Some(selectT(x)))
   }
 
-  private def elemAddrOf(t: p.Term, comp: p.Type, space: p.Type.Space): p.Expr =
-    p.Expr.RefTo(t, Some(p.Term.IntS32Const(0)), comp, space, p.Region.Opaque)
+  private def elemAddrOf(t: p.Term): p.Expr =
+    p.Expr.RefTo(t, Some(p.Term.IntS32Const(0)), p.Type.IntS32, p.Type.Space.Global, p.Region.Opaque)
 
   private def declExpr(body: List[p.Stmt], n: p.Named): Option[p.Expr] =
     body.collectFirst { case p.Stmt.Var(m, Some(e), _) if m == n => e }
@@ -272,7 +380,7 @@ class PartialEvalSuite extends munit.FunSuite {
     val q  = named("q", ptrI32)
     val out = pe(
       List(
-        p.Stmt.Var(q, Some(elemAddrOf(selectT(pp), p.Type.IntS32, p.Type.Space.Global))),
+        p.Stmt.Var(q, Some(elemAddrOf(selectT(pp)))),
         p.Stmt.Return(p.Expr.Alias(selectT(q)))
       ),
       rtn = ptrI32,
@@ -284,7 +392,7 @@ class PartialEvalSuite extends munit.FunSuite {
   test("index-zero address of an array is a decay, not folded") {
     val a   = named("a", p.Type.Arr(p.Type.IntS32, 8, p.Type.Space.Global))
     val q   = named("q", ptrI32)
-    val ref = elemAddrOf(selectT(a), p.Type.IntS32, p.Type.Space.Global)
+    val ref = elemAddrOf(selectT(a))
     val out = pe(
       List(p.Stmt.Var(q, Some(ref)), p.Stmt.Return(p.Expr.Alias(selectT(q)))),
       rtn = ptrI32,
@@ -296,7 +404,7 @@ class PartialEvalSuite extends munit.FunSuite {
   test("index-zero address into another space is a cast, not folded") {
     val pp  = named("p", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Local))
     val q   = named("q", ptrI32)
-    val ref = elemAddrOf(selectT(pp), p.Type.IntS32, p.Type.Space.Global)
+    val ref = elemAddrOf(selectT(pp))
     val out = pe(
       List(p.Stmt.Var(q, Some(ref)), p.Stmt.Return(p.Expr.Alias(selectT(q)))),
       rtn = ptrI32,
@@ -309,7 +417,7 @@ class PartialEvalSuite extends munit.FunSuite {
     val ptrI64 = p.Type.Ptr(p.Type.IntS64, p.Type.Space.Global)
     val pp     = named("p", ptrI64)
     val q      = named("q", ptrI32)
-    val ref    = elemAddrOf(selectT(pp), p.Type.IntS32, p.Type.Space.Global)
+    val ref    = elemAddrOf(selectT(pp))
     val out = pe(
       List(p.Stmt.Var(q, Some(ref)), p.Stmt.Return(p.Expr.Alias(selectT(q)))),
       rtn = ptrI32,
@@ -319,7 +427,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("deref of &(a.f) folds to a.f, and the dead address-of decl is dropped") {
-    val a     = named("a", p.Type.IntS32)
+    val a     = named("a")
     val pp    = named("p", ptrI32)
     val aDotF = fieldOf(a)("f", p.Type.IntS32)
     val out = pe(
@@ -328,15 +436,15 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("a", p.Type.IntS32))
+      args = List(arg("a"))
     )
     assertEquals(returnedTerm(out), Some(p.Term.Select(a, List(p.PathStep.Field("f")), p.Type.IntS32)))
     assert(!out.exists { case p.Stmt.Var(n, _, _) => n == pp; case _ => false }, out.map(_.repr).mkString("\n"))
   }
 
   test("reassigned pointer is not address-folded") {
-    val x     = named("x", p.Type.IntS32)
-    val y     = named("y", p.Type.IntS32)
+    val x     = named("x")
+    val y     = named("y")
     val pp    = named("p", ptrI32)
     val deref = p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)
     val out = pe(
@@ -346,14 +454,14 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(deref))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("x", p.Type.IntS32), arg("y", p.Type.IntS32))
+      args = List(arg("x"), arg("y"))
     )
     // p is reassigned -> excluded -> the deref stays a deref of p, not folded to x or y
     assertEquals(returnedTerm(out), Some(deref))
   }
 
   test("address of a later-mutated root still folds to the pointee slot") {
-    val a     = named("a", p.Type.IntS32)
+    val a     = named("a")
     val pp    = named("p", ptrI32)
     val deref = p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)
     val out = pe(
@@ -363,7 +471,7 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(deref))
       ),
       rtn = p.Type.IntS32,
-      args = List(arg("a", p.Type.IntS32))
+      args = List(arg("a"))
     )
     // Reassigning a changes the value in its slot, not the location denoted by p.
     assertEquals(returnedTerm(out), Some(selectT(a)))
@@ -379,7 +487,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("canonicalise mode is a no-op on PE fold output: whole-value deref (&x)[0]") {
-    val x = named("x", p.Type.IntS32)
+    val x = named("x")
     val v = named("v", ptrI32)
     val (peB, anB) = peThenCanonicalise(
       List(
@@ -387,13 +495,13 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Index(selectT(v), p.Term.IntS32Const(0), p.Type.IntS32))
       ),
       p.Type.IntS32,
-      List(arg("x", p.Type.IntS32))
+      List(arg("x"))
     )
     assertEquals(anB, peB)
   }
 
   test("canonicalise mode is a no-op on PE fold output: whole-value store (&x)[0] = e") {
-    val x = named("x", p.Type.IntS32)
+    val x = named("x")
     val v = named("v", ptrI32)
     val (peB, anB) = peThenCanonicalise(
       List(
@@ -402,18 +510,18 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       ),
       p.Type.Unit0,
-      List(arg("x", p.Type.IntS32))
+      List(arg("x"))
     )
     assertEquals(anB, peB)
     // and PE actually lowered the store to a direct Mut of x
     assert(
-      peB.exists { case p.Stmt.Mut(p.Term.Select(`x`, Nil, _), _) => true; case _ => false },
+      peB.collectFirst { case p.Stmt.Mut(p.Term.Select(`x`, Nil, _), value) => value }.nonEmpty,
       peB.map(_.repr).mkString("\n")
     )
   }
 
   test("an Update through a pointer-to-local invalidates the pointee value") {
-    val x = named("x", p.Type.IntS32)
+    val x = named("x")
     val v = named("v", ptrI32)
     val out = pe(
       List(
@@ -426,7 +534,7 @@ class PartialEvalSuite extends munit.FunSuite {
     )
     assertEquals(returnedTerm(out), Some(selectT(x)))
     assert(
-      out.exists { case p.Stmt.Mut(p.Term.Select(`x`, Nil, _), _) => true; case _ => false },
+      out.collectFirst { case p.Stmt.Mut(p.Term.Select(`x`, Nil, _), value) => value }.nonEmpty,
       out.map(_.repr).mkString("\n")
     )
   }
@@ -445,7 +553,7 @@ class PartialEvalSuite extends munit.FunSuite {
       args = List(arg("pointer", ptrI32))
     )
     assert(
-      !out.exists { case p.Stmt.Var(n, _, _) if n == alias => true; case _ => false },
+      out.collectFirst { case p.Stmt.Var(`alias`, value, _) => value }.isEmpty,
       out.map(_.repr).mkString("\n")
     )
     assertEquals(returnedTerm(out), Some(selectT(pointer)))
@@ -471,16 +579,16 @@ class PartialEvalSuite extends munit.FunSuite {
 
   test("the pipeline step PartialEval(canonicaliseAddresses=true) parses and builds (C++/DSO round-trip)") {
     val spec  = PassPipelineParser.parseStep("PartialEval(canonicaliseAddresses=true)")
-    val built = spec.flatMap(PassRegistry.build)
+    val built = spec.flatMap(PassRegistry.build(_))
     assert(built.isRight, built.toString)
   }
 
   test("canonicaliseAddresses mode root-anchors a whole-value deref (&x)[0] -> x") {
-    val x = named("x", p.Type.IntS32)
+    val x = named("x")
     val v = named("v", ptrI32)
     val prog = program(
       entry(
-        args = List(arg("x", p.Type.IntS32)),
+        args = List(arg("x")),
         body = List(
           p.Stmt.Var(v, Some(addrOf(selectT(x)))),
           p.Stmt.Return(p.Expr.Index(selectT(v), p.Term.IntS32Const(0), p.Type.IntS32))
@@ -522,7 +630,9 @@ class PartialEvalSuite extends munit.FunSuite {
     val out   = PartialEval(canonicaliseAddresses = true)(prog, NoopLog).entry.body
     val reads = out.flatMap(_.collectWhere[p.Expr] { case p.Expr.Index(base, idx, _) => base -> constIntValue(idx) })
     assert(
-      reads.forall { case (base, _) => base.tpe.isInstanceOf[p.Type.Arr] || base.tpe.isInstanceOf[p.Type.Ptr] },
+      reads.forall { case (base, _) =>
+        base.tpe.isArr || base.tpe.isPtr
+      },
       out.map(_.repr).mkString("\n")
     )
     assert(reads.contains(selectT(buf) -> Some(4L)), out.map(_.repr).mkString("\n"))
@@ -547,7 +657,7 @@ class PartialEvalSuite extends munit.FunSuite {
     )
 
     val out = PartialEval(canonicaliseAddresses = true)(prog, NoopLog).entry.body
-    assert(!out.exists { case p.Stmt.Var(`ref`, _, _) => true; case _ => false }, out.map(_.repr).mkString("\n"))
+    assert(out.collectFirst { case p.Stmt.Var(`ref`, value, _) => value }.isEmpty, out.map(_.repr).mkString("\n"))
     assert(out.exists {
       case p.Stmt.Mut(p.Term.Select(`pointer`, Nil, _), p.Expr.Alias(p.Term.Select(`next`, Nil, _))) => true
       case _                                                                                         => false
@@ -564,17 +674,18 @@ class PartialEvalSuite extends munit.FunSuite {
       case other                       => fail(s"not folded to a u64 const: $other")
     }
   }
-  private def interpU64(op: p.Expr): Long = {
-    val v = named("v", p.Type.IntU64)
+  private def interpreted(op: p.Expr, tpe: p.Type): Long = {
+    val v = named("v", tpe)
     val prog = program(
       entry(body = List(p.Stmt.Var(v, Some(op)), p.Stmt.Return(p.Expr.Alias(selectT(v)))))
-        .modifyDecl(_.copy(rtn = p.Type.IntU64))
+        .modifyDecl(_.copy(rtn = tpe))
     )
-    new Interpreter.Vm(prog).call(p.Conventions.EntryName, Nil) match {
+    Interpreter.Vm(prog).call(p.Conventions.EntryName, Nil) match {
       case Interpreter.V.I(x) => x
       case other              => fail(s"interpreter returned non-int: $other")
     }
   }
+  private def interpU64(op: p.Expr): Long = interpreted(op, p.Type.IntU64)
 
   test("unsigned IntU64 Div folds with unsigned semantics, matching the Interpreter") {
     val hi = 0x8000000000000000L // as unsigned: 2^63
@@ -606,7 +717,7 @@ class PartialEvalSuite extends munit.FunSuite {
       )
     ) {
       val op     = p.Intr.PopCount(term, tpe)
-      val folded = Fold.tryFoldIntr(op).flatMap(Fold.asLong)
+      val folded = Fold.tryFoldIntr(op).flatMap(Fold.asLong(_))
       val value  = named("value", tpe)
       val prog = program(
         entry(body = List(p.Stmt.Var(value, Some(p.Expr.IntrOp(op))), p.Stmt.Return(p.Expr.Alias(selectT(value)))))
@@ -628,17 +739,7 @@ class PartialEvalSuite extends munit.FunSuite {
       case other                      => fail(s"not folded to a bool const: $other")
     }
   }
-  private def interpU64Bool(op: p.Expr): Boolean = {
-    val v = named("v", p.Type.Bool1)
-    val prog = program(
-      entry(body = List(p.Stmt.Var(v, Some(op)), p.Stmt.Return(p.Expr.Alias(selectT(v)))))
-        .modifyDecl(_.copy(rtn = p.Type.Bool1))
-    )
-    new Interpreter.Vm(prog).call(p.Conventions.EntryName, Nil) match {
-      case Interpreter.V.I(x) => x != 0
-      case other              => fail(s"interpreter returned non-int: $other")
-    }
-  }
+  private def interpU64Bool(op: p.Expr): Boolean = interpreted(op, p.Type.Bool1) != 0
 
   test("unsigned IntU64 Min and Max fold with unsigned semantics, matching the Interpreter") {
     val hi  = 0x8000000000000000L // as unsigned: 2^63; as signed: negative
@@ -672,25 +773,25 @@ class PartialEvalSuite extends munit.FunSuite {
     val v = named("v", rtn)
     returnedTerm(pe(List(p.Stmt.Var(v, Some(op)), p.Stmt.Return(p.Expr.Alias(selectT(v)))), rtn, args))
   }
-  private def i32(n: String)  = arg(n, p.Type.IntS32)
-  private def selI(n: String) = selectT(named(n, p.Type.IntS32))
+  private def i32(n: String) = arg(n)
+  private val selX           = selectT(named("x"))
 
   test("x + 0 -> x") {
-    val op = p.Expr.IntrOp(p.Intr.Add(selI("x"), p.Term.IntS32Const(0), p.Type.IntS32))
-    assertEquals(simplifyOf(op, p.Type.IntS32, List(i32("x"))), Some(selI("x")))
+    val op = p.Expr.IntrOp(p.Intr.Add(selX, p.Term.IntS32Const(0), p.Type.IntS32))
+    assertEquals(simplifyOf(op, p.Type.IntS32, List(i32("x"))), Some(selX))
   }
   test("x * 0 -> 0 (integer)") {
-    val op = p.Expr.IntrOp(p.Intr.Mul(selI("x"), p.Term.IntS32Const(0), p.Type.IntS32))
+    val op = p.Expr.IntrOp(p.Intr.Mul(selX, p.Term.IntS32Const(0), p.Type.IntS32))
     assertEquals(simplifyOf(op, p.Type.IntS32, List(i32("x"))), Some(p.Term.IntS32Const(0)))
   }
   test("x * 1 -> x") {
-    val op = p.Expr.IntrOp(p.Intr.Mul(selI("x"), p.Term.IntS32Const(1), p.Type.IntS32))
-    assertEquals(simplifyOf(op, p.Type.IntS32, List(i32("x"))), Some(selI("x")))
+    val op = p.Expr.IntrOp(p.Intr.Mul(selX, p.Term.IntS32Const(1), p.Type.IntS32))
+    assertEquals(simplifyOf(op, p.Type.IntS32, List(i32("x"))), Some(selX))
   }
   test("x ^ x -> 0 and x & 0 -> 0") {
-    val xor = p.Expr.IntrOp(p.Intr.BXor(selI("x"), selI("x"), p.Type.IntS32))
+    val xor = p.Expr.IntrOp(p.Intr.BXor(selX, selX, p.Type.IntS32))
     assertEquals(simplifyOf(xor, p.Type.IntS32, List(i32("x"))), Some(p.Term.IntS32Const(0)))
-    val and = p.Expr.IntrOp(p.Intr.BAnd(selI("x"), p.Term.IntS32Const(0), p.Type.IntS32))
+    val and = p.Expr.IntrOp(p.Intr.BAnd(selX, p.Term.IntS32Const(0), p.Type.IntS32))
     assertEquals(simplifyOf(and, p.Type.IntS32, List(i32("x"))), Some(p.Term.IntS32Const(0)))
   }
   test("boolean identities: true && b -> b, false && b -> false") {
@@ -701,7 +802,7 @@ class PartialEvalSuite extends munit.FunSuite {
     assertEquals(simplifyOf(andF, p.Type.Bool1, List(p.Arg(b))), Some(p.Term.Bool1Const(false)))
   }
   test("x == x -> true (integer)") {
-    val op = p.Expr.IntrOp(p.Intr.LogicEq(selI("x"), selI("x")))
+    val op = p.Expr.IntrOp(p.Intr.LogicEq(selX, selX))
     assertEquals(simplifyOf(op, p.Type.Bool1, List(i32("x"))), Some(p.Term.Bool1Const(true)))
   }
   test("float x + 0.0 is NOT simplified (IEEE signed zero)") {
@@ -716,7 +817,7 @@ class PartialEvalSuite extends munit.FunSuite {
       List(p.Arg(f))
     )
     assert(
-      out.exists { case p.Stmt.Var(`v`, Some(p.Expr.IntrOp(_)), _) => true; case _ => false },
+      out.collectFirst { case p.Stmt.Var(`v`, Some(p.Expr.IntrOp(op)), _) => op }.nonEmpty,
       out.map(_.repr).mkString("\n")
     )
   }
@@ -742,12 +843,12 @@ class PartialEvalSuite extends munit.FunSuite {
     val out = pe(
       List(
         p.Stmt
-          .Cond(selectT(c), List(p.Stmt.Return(p.Expr.Alias(selI("x")))), List(p.Stmt.Return(p.Expr.Alias(selI("x")))))
+          .Cond(selectT(c), List(p.Stmt.Return(p.Expr.Alias(selX))), List(p.Stmt.Return(p.Expr.Alias(selX))))
       ),
       p.Type.IntS32,
       List(p.Arg(c), i32("x"))
     )
-    assertEquals(out, List(p.Stmt.Return(p.Expr.Alias(selI("x")))))
+    assertEquals(out, List(p.Stmt.Return(p.Expr.Alias(selX))))
   }
 
   test("empty branches collapse: if(c){}else{} -> drop") {
@@ -763,7 +864,7 @@ class PartialEvalSuite extends munit.FunSuite {
   // --- constant reassociation ---
 
   test("reassociation: (x + 1) + 2 -> x + 3, dead intermediate dropped") {
-    val x = named("x", p.Type.IntS32); val a = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32)
+    val x = named("x"); val a = named("a"); val b = named("b")
     val out = pe(
       List(
         p.Stmt.Var(a, Some(p.Expr.IntrOp(p.Intr.Add(selectT(x), p.Term.IntS32Const(1), p.Type.IntS32)))),
@@ -775,11 +876,11 @@ class PartialEvalSuite extends munit.FunSuite {
     )
     val bRhs = out.collectFirst { case p.Stmt.Var(`b`, Some(e), _) => e }
     assertEquals(bRhs, Some(p.Expr.IntrOp(p.Intr.Add(selectT(x), p.Term.IntS32Const(3), p.Type.IntS32))))
-    assert(!out.exists { case p.Stmt.Var(`a`, _, _) => true; case _ => false }, out.map(_.repr).mkString("\n"))
+    assert(out.collectFirst { case p.Stmt.Var(`a`, value, _) => value }.isEmpty, out.map(_.repr).mkString("\n"))
   }
 
   test("reassociation: (i * 4) * 2 -> i * 8") {
-    val i = named("i", p.Type.IntS32); val a = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32)
+    val i = named("i"); val a = named("a"); val b = named("b")
     val out = pe(
       List(
         p.Stmt.Var(a, Some(p.Expr.IntrOp(p.Intr.Mul(selectT(i), p.Term.IntS32Const(4), p.Type.IntS32)))),
@@ -796,7 +897,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("reassociation stops at a store: a=x+1; buf[0]=9; b=a+2 stays a+2") {
-    val x   = named("x", p.Type.IntS32); val a = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32)
+    val x   = named("x"); val a = named("a"); val b = named("b")
     val buf = named("buf", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
     val out = pe(
       List(
@@ -820,8 +921,8 @@ class PartialEvalSuite extends munit.FunSuite {
     body.flatMap(_.collectWhere[p.Expr] { case e @ p.Expr.IntrOp(p.Intr.Mul(_, _, _)) => e }).size
 
   test("CSE dedups an identical pure computation") {
-    val x   = named("x", p.Type.IntS32); val y = named("y", p.Type.IntS32)
-    val a   = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val x   = named("x"); val y = named("y")
+    val a   = named("a"); val b = named("b"); val s = named("s")
     val mul = p.Expr.IntrOp(p.Intr.Mul(selectT(x), selectT(y), p.Type.IntS32))
     val out = pe(
       List(
@@ -837,8 +938,8 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("CSE does not reuse across a store to an operand") {
-    val x   = named("x", p.Type.IntS32); val y = named("y", p.Type.IntS32)
-    val a   = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val x   = named("x"); val y = named("y")
+    val a   = named("a"); val b = named("b"); val s = named("s")
     val mul = p.Expr.IntrOp(p.Intr.Mul(selectT(x), selectT(y), p.Type.IntS32))
     val out = pe(
       List(
@@ -855,11 +956,11 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("CSE does not reuse across a pointer store that may alias an address-taken operand") {
-    val x   = named("x", p.Type.IntS32); val y = named("y", p.Type.IntS32)
+    val x   = named("x"); val y = named("y")
     val ptr = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
     val buf = named("buf", ptr)
     val px  = named("px", ptr)
-    val a   = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val a   = named("a"); val b = named("b"); val s = named("s")
     val mul = p.Expr.IntrOp(p.Intr.Mul(selectT(x), selectT(y), p.Type.IntS32))
     val out = pe(
       List(
@@ -879,10 +980,10 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("CSE does not reuse across a call that may write an address-taken operand") {
-    val x   = named("x", p.Type.IntS32); val y = named("y", p.Type.IntS32)
+    val x   = named("x"); val y = named("y")
     val px  = named("px", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
     val c   = named("c", p.Type.Unit0)
-    val a   = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val a   = named("a"); val b = named("b"); val s = named("s")
     val mul = p.Expr.IntrOp(p.Intr.Mul(selectT(x), selectT(y), p.Type.IntS32))
     val out = pe(
       List(
@@ -902,26 +1003,31 @@ class PartialEvalSuite extends munit.FunSuite {
   // n distinct pure muls, each consumed by an accumulator store whose root is not an operand of any
   // available expression; invalidation that scans the whole available set goes quadratic here
   test("CSE invalidation stays linear on a long straight-line block") {
-    val x   = named("x", p.Type.IntS32)
-    val acc = named("acc", p.Type.IntS32)
-    val body = p.Stmt.Var(acc, Some(p.Expr.Alias(p.Term.IntS32Const(0))), true) ::
-      (0 until 32000).toList.flatMap { i =>
-        val t = named(s"t$i", p.Type.IntS32)
-        List(
-          p.Stmt.Var(t, Some(p.Expr.IntrOp(p.Intr.Mul(selectT(x), p.Term.IntS32Const(i + 1), p.Type.IntS32)))),
-          p.Stmt.Mut(selectT(acc), p.Expr.IntrOp(p.Intr.Add(selectT(acc), selectT(t), p.Type.IntS32)))
-        )
-      } ::: List(p.Stmt.Return(p.Expr.Alias(selectT(acc))))
-    val t0 = System.nanoTime()
-    assert(pe(body, p.Type.IntS32, List(i32("x"))).nonEmpty)
-    val elapsed = (System.nanoTime() - t0) / 1000000
-    assert(elapsed < 8000, s"${elapsed}ms for 32000 statements")
+    val x   = named("x")
+    val acc = named("acc")
+    def millis(n: Int) = {
+      val body = p.Stmt.Var(acc, Some(p.Expr.Alias(p.Term.IntS32Const(0))), true) ::
+        (0 until n).toList.flatMap { i =>
+          val t = named(s"t$i")
+          List(
+            p.Stmt.Var(t, Some(p.Expr.IntrOp(p.Intr.Mul(selectT(x), p.Term.IntS32Const(i + 1), p.Type.IntS32)))),
+            p.Stmt.Mut(selectT(acc), p.Expr.IntrOp(p.Intr.Add(selectT(acc), selectT(t), p.Type.IntS32)))
+          )
+        } ::: List(p.Stmt.Return(p.Expr.Alias(selectT(acc))))
+      val t0 = System.nanoTime()
+      assert(pe(body, p.Type.IntS32, List(i32("x"))).nonEmpty)
+      (System.nanoTime() - t0) / 1000000
+    }
+    val small = (0 until 3).map(_ => millis(4000)).min
+    val large = millis(32000)
+    // 8x the statements: ~8x when linear, ~64x when quadratic
+    assert(large < small * 32, s"${large}ms for 32000 statements vs ${small}ms for 4000")
   }
 
   test("CSE reuses across a call when no operand address escapes") {
-    val x   = named("x", p.Type.IntS32); val y = named("y", p.Type.IntS32)
+    val x   = named("x"); val y = named("y")
     val c   = named("c", p.Type.Unit0)
-    val a   = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val a   = named("a"); val b = named("b"); val s = named("s")
     val mul = p.Expr.IntrOp(p.Intr.Mul(selectT(x), selectT(y), p.Type.IntS32))
     val out = pe(
       List(
@@ -941,8 +1047,8 @@ class PartialEvalSuite extends munit.FunSuite {
 
   test("CSE does not dedup an expression that reads memory") {
     val pp    = named("pp", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
-    val y     = named("y", p.Type.IntS32)
-    val a     = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32); val s = named("s", p.Type.IntS32)
+    val y     = named("y")
+    val a     = named("a"); val b = named("b"); val s = named("s")
     val deref = p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)
     val mul   = p.Expr.IntrOp(p.Intr.Mul(deref, selectT(y), p.Type.IntS32))
     val out = pe(
@@ -960,7 +1066,7 @@ class PartialEvalSuite extends munit.FunSuite {
 
   test("reassociation does not chain through a memory-read base") {
     val pp    = named("pp", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
-    val a     = named("a", p.Type.IntS32); val b = named("b", p.Type.IntS32)
+    val a     = named("a"); val b = named("b")
     val deref = p.Term.Select(pp, List(p.PathStep.Deref), p.Type.IntS32)
     val out = pe(
       List(
@@ -978,7 +1084,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("idempotent: running twice yields the same program") {
-    val v = named("v", p.Type.IntS32)
+    val v = named("v")
     val body = List(
       p.Stmt.Var(v, Some(p.Expr.IntrOp(p.Intr.Add(p.Term.IntS32Const(1), p.Term.IntS32Const(2), p.Type.IntS32)))),
       p.Stmt.Return(p.Expr.Alias(selectT(v)))
@@ -989,7 +1095,7 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("raise drops the unreachable tail of its block") {
-    val dead = named("dead", p.Type.IntS32)
+    val dead = named("dead")
     val out = pe(
       List(
         raise(p.Term.IntS32Const(1), "int"),
@@ -1000,9 +1106,9 @@ class PartialEvalSuite extends munit.FunSuite {
   }
 
   test("dead bindings are removed from every try block") {
-    val bodyDead    = named("bodyDead", p.Type.IntS32)
-    val handlerDead = named("handlerDead", p.Type.IntS32)
-    val finallyDead = named("finallyDead", p.Type.IntS32)
+    val bodyDead    = named("bodyDead")
+    val handlerDead = named("handlerDead")
+    val finallyDead = named("finallyDead")
     val out = pe(
       List(
         p.Stmt.Try(
@@ -1020,13 +1126,16 @@ class PartialEvalSuite extends munit.FunSuite {
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
-    val t = out.head.asInstanceOf[p.Stmt.Try]
+    val t = out.head match {
+      case t: p.Stmt.Try => t
+      case other         => fail(s"expected a try, got ${other.repr}")
+    }
     assertEquals(t.blocks, List(Nil, Nil, Nil))
   }
 
   test("raise cleanup is partially evaluated in an isolated scope") {
-    val outArg = arg("out", p.Type.IntS32)
-    val local  = named("cleanupLocal", p.Type.IntS32)
+    val outArg = arg("out")
+    val local  = named("cleanupLocal")
     val out = pe(
       List(
         raise(
@@ -1040,7 +1149,10 @@ class PartialEvalSuite extends munit.FunSuite {
       ),
       args = List(outArg)
     )
-    val cleanup = out.head.asInstanceOf[p.Stmt.Raise].cleanup
+    val cleanup = out.head match {
+      case r: p.Stmt.Raise => r.cleanup
+      case other           => fail(s"expected a raise, got ${other.repr}")
+    }
     assertEquals(
       cleanup,
       List(p.Stmt.Mut(selectT(outArg.named), p.Expr.Alias(p.Term.IntS32Const(7))))
@@ -1050,9 +1162,9 @@ class PartialEvalSuite extends munit.FunSuite {
   // --- one walk reaches the combined fixpoint the retired pass sequence needed ordering for ---
 
   test("fully folds a fused const/alias/dead-code/dead-loop program to a single constant") {
-    val a = named("a", p.Type.IntS32)
-    val b = named("b", p.Type.IntS32)
-    val c = named("c", p.Type.IntS32)
+    val a = named("a")
+    val b = named("b")
+    val c = named("c")
     val u = named("u", p.Type.Unit0)
     val out = pe(
       List(

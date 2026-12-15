@@ -1,10 +1,11 @@
 package polyregion.ast.pass
 
-import scala.collection.mutable
+import scala.annotation.tailrec
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // lowers a barrier kernel whose barriers every lane reaches together to plain lane loops (loop fission): each barrier-free
 // stretch runs as one lane loop and a construct that holds a barrier runs once per group, outside the lane loops.
 // a construct is lowered this way only if its condition or bounds agree across lanes, so no lane can be anywhere else than
@@ -19,25 +20,21 @@ import polyregion.ast.Traversal.*
 // edge cases:
 //   break or continue of a construct holding a barrier  ->  declined
 //   return before the end of the kernel                 ->  declined
+//   kernel not ending in a plain return                 ->  declined
+//   range loop that writes its own induction variable   ->  declined
 //   a loop with lane-varying exits                      ->  nothing assigned in it agrees
-private[pass] object GroupUniform {
-  import GroupVocabulary.{Lanes, Lid, isBarrier, sel, u32}
+private object GroupUniform {
+  import Barriers.{hasBarrier, isBarrier}
+  import GroupVocabulary.{Lanes, Lid, escapes, u32}
   import GroupState.*
 
   private type Note = (Option[p.SourcePosition], Option[String])
 
-  private enum Piece {
+  private enum Segment {
     case Run(stmts: List[p.Stmt])
-    case If(cond: p.Term, t: List[Piece], f: List[Piece], notes: List[Note])
-    case Loop(cond: p.Term, body: List[Piece], notes: List[Note])
-    case Range(i: p.Named, lb: p.Term, ub: p.Term, step: p.Term, body: List[Piece], notes: List[Note])
-  }
-
-  private def escapes(s: p.Stmt): Boolean = s match {
-    case p.Stmt.Break | p.Stmt.Cont    => true
-    case p.Stmt.Cond(_, t, f)          => t.exists(escapes) || f.exists(escapes)
-    case p.Stmt.Annotated(inner, _, _) => escapes(inner)
-    case _                             => false
+    case If(cond: p.Term, t: List[Segment], f: List[Segment], notes: List[Note])
+    case Loop(cond: p.Term, body: List[Segment], notes: List[Note])
+    case Range(i: p.Named, lb: p.Term, ub: p.Term, step: p.Term, body: List[Segment], notes: List[Note])
   }
 
   private def writes(i: p.Named, body: List[p.Stmt]): Boolean =
@@ -45,64 +42,50 @@ private[pass] object GroupUniform {
 
   // symbols of the variables whose value is the same in every lane at every point
   private def agreeing(prepared: GroupVocabulary.Prepared, defs: List[p.StructDef]): p.Term => Boolean = {
-    val defMap   = defs.map(d => d.name -> d).toMap
-    val fix      = fixed(prepared)
-    val body     = prepared.body
-    val aliased  = addressed(body)
-    val declared = mutable.LinkedHashMap.empty[String, p.Named]
-    body.foreach(_.collectWhere[p.Stmt] {
-      case p.Stmt.Var(n, _, _)            => declared.getOrElseUpdate(n.symbol, n)
-      case p.Stmt.ForRange(induction = i) => declared.getOrElseUpdate(i.symbol, i)
-    })
-    val agree = mutable.Set.from(declared.collect { case (sym, n) if scalar(n.tpe) && !aliased(sym) => sym })
+    val defMap  = defs.map(d => d.name -> d).toMap
+    val fix     = fixed(prepared)
+    val body    = prepared.body
+    val aliased = addressed(body)
+    val declared = body
+      .flatMap(_.collectWhere[p.Stmt] {
+        case p.Stmt.Var(n, _, _)            => n
+        case p.Stmt.ForRange(induction = i) => i
+      })
+      .distinctBy(_.symbol)
 
-    def term(t: p.Term): Boolean = stableTerm(defMap, fix, agree)(t)
-    def expr(e: p.Expr): Boolean = e match {
-      case p.Expr.Alias(t)       => term(t)
-      case p.Expr.IntrOp(op)     => op.terms.forall(term)
-      case p.Expr.MathOp(op)     => op.terms.forall(term)
-      case p.Expr.Cast(t, _)     => term(t)
-      case p.Expr.BitCast(t, _)  => term(t)
-      case p.Expr.SizeOf(_)      => true
-      case p.Expr.OffsetOf(_, _) => true
-      case p.Expr.SpecOp(
-            op @ (_: p.Spec.GpuGroupIdx | _: p.Spec.GpuGroupSize | _: p.Spec.GpuLocalSize | _: p.Spec.GpuGlobalSize)
-          ) =>
-        op.terms.forall(term)
-      case _ => false
-    }
-    def divergentExit(stmts: List[p.Stmt], varying: Boolean): Boolean = stmts.exists {
+    def term(agree: Set[String])(t: p.Term): Boolean = stableTerm(defMap, fix, agree)(t)
+    def expr(agree: Set[String])(e: p.Expr): Boolean = GroupVocabulary.uniformExpr(term(agree)(_))(e)
+    def divergentExit(agree: Set[String])(stmts: List[p.Stmt], varying: Boolean): Boolean = stmts.exists {
       case p.Stmt.Break | p.Stmt.Cont => varying
       case p.Stmt.Cond(c, t, f) =>
-        val next = varying || !term(c)
-        divergentExit(t, next) || divergentExit(f, next)
-      case p.Stmt.Annotated(inner, _, _) => divergentExit(List(inner), varying)
+        val next = varying || !term(agree)(c)
+        divergentExit(agree)(t, next) || divergentExit(agree)(f, next)
+      case p.Stmt.Annotated(inner, _, _) => divergentExit(agree)(List(inner), varying)
       case _                             => false
     }
-    var changed                 = false
-    def drop(sym: String): Unit = if (agree.remove(sym)) changed = true
-    def walk(stmts: List[p.Stmt], ctrl: Boolean): Unit = stmts.foreach {
-      case p.Stmt.Var(n, Some(e), _) => if (!(ctrl && expr(e))) drop(n.symbol)
-      case p.Stmt.Mut(p.Term.Select(root, steps, _), e) if GroupVocabulary.ownStorage(root, steps) =>
-        if (!(ctrl && expr(e))) drop(root.symbol)
-      case p.Stmt.Cond(c, t, f) =>
-        val next = ctrl && term(c)
-        walk(t, next)
-        walk(f, next)
-      case p.Stmt.While(c, b) => walk(b, ctrl && term(c) && !divergentExit(b, varying = false))
-      case p.Stmt.ForRange(i, lb, ub, st, b) =>
-        val next = ctrl && term(lb) && term(ub) && term(st) && !divergentExit(b, varying = false)
-        if (!next) drop(i.symbol)
-        walk(b, next)
-      case p.Stmt.Annotated(inner, _, _) => walk(List(inner), ctrl)
-      case _                             => ()
+    def walk(stmts: List[p.Stmt], ctrl: Boolean, agree: Set[String]): Set[String] = stmts.foldLeft(agree) {
+      case (uniform, p.Stmt.Var(n, Some(e), _)) if !(ctrl && expr(uniform)(e)) => uniform - n.symbol
+      case (uniform, p.Stmt.Mut(p.Term.Select(root, steps, _), e)) if GroupVocabulary.ownStorage(root, steps) =>
+        if (ctrl && expr(uniform)(e)) uniform else uniform - root.symbol
+      case (uniform, p.Stmt.Cond(c, t, f)) =>
+        val next = ctrl && term(uniform)(c)
+        walk(f, next, walk(t, next, uniform))
+      case (uniform, p.Stmt.While(c, b)) =>
+        walk(b, ctrl && term(uniform)(c) && !divergentExit(uniform)(b, varying = false), uniform)
+      case (uniform, p.Stmt.ForRange(i, lb, ub, st, b)) =>
+        val next =
+          ctrl && term(uniform)(lb) && term(uniform)(ub) && term(uniform)(st) &&
+            !divergentExit(uniform)(b, varying = false)
+        walk(b, next, if (next) uniform else uniform - i.symbol)
+      case (uniform, p.Stmt.Annotated(inner, _, _)) => walk(List(inner), ctrl, uniform)
+      case (uniform, _)                             => uniform
     }
-    while ({
-      changed = false
-      walk(body, ctrl = true)
-      changed
-    }) ()
-    term
+    @tailrec
+    def close(agree: Set[String]): Set[String] = {
+      val next = walk(body, ctrl = true, agree)
+      if (next == agree) agree else close(next)
+    }
+    term(close(declared.collect { case n if scalar(n.tpe) && !aliased(n.symbol) => n.symbol }.toSet))
   }
 
   private def peel(s: p.Stmt): (List[Note], p.Stmt) = s match {
@@ -112,18 +95,19 @@ private[pass] object GroupUniform {
     case other => (Nil, other)
   }
 
-  private def plan(stmts: List[p.Stmt], agrees: p.Term => Boolean): Option[List[Piece]] = {
-    val out  = List.newBuilder[Piece]
+  @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+  private def splitAtBarriers(stmts: List[p.Stmt], agrees: p.Term => Boolean): Option[List[Segment]] = {
+    val out  = List.newBuilder[Segment]
     val run  = List.newBuilder[p.Stmt]
     var open = false
     var ok   = true
     def flush(): Unit = if (open) {
-      out += Piece.Run(run.result())
+      out += Segment.Run(run.result())
       run.clear()
       open = false
     }
-    def nested(body: List[p.Stmt]): List[Piece] = plan(body, agrees) match {
-      case Some(pieces) => pieces
+    def nested(body: List[p.Stmt]): List[Segment] = splitAtBarriers(body, agrees) match {
+      case Some(segments) => segments
       case None =>
         ok = false
         Nil
@@ -142,13 +126,13 @@ private[pass] object GroupUniform {
           case p.Stmt.Cond(c, t, f) if agrees(c) =>
             flush()
             val (tp, fp) = (nested(t), nested(f))
-            out += Piece.If(c, tp, fp, notes)
+            out += Segment.If(c, tp, fp, notes)
           case p.Stmt.While(c, b) if agrees(c) =>
             flush()
-            out += Piece.Loop(c, nested(b), notes)
+            out += Segment.Loop(c, nested(b), notes)
           case p.Stmt.ForRange(i, lb, ub, st, b) if agrees(lb) && agrees(ub) && agrees(st) && !writes(i, b) =>
             flush()
-            out += Piece.Range(i, lb, ub, st, nested(b), notes)
+            out += Segment.Range(i, lb, ub, st, nested(b), notes)
           case _ => ok = false
         }
       }
@@ -157,20 +141,20 @@ private[pass] object GroupUniform {
     Option.when(ok)(out.result())
   }
 
-  private def units(pieces: List[Piece]): List[List[p.Stmt]] = pieces.flatMap {
-    case Piece.Run(stmts) => List(stmts)
-    case Piece.If(c, t, f, _) =>
+  private def units(segments: List[Segment]): List[List[p.Stmt]] = segments.flatMap {
+    case Segment.Run(stmts) => List(stmts)
+    case Segment.If(c, t, f, _) =>
       List(p.Stmt.Cond(c, Nil, Nil)) :: units(t) ::: units(f)
-    case Piece.Loop(c, body, _) => List(p.Stmt.While(c, Nil)) :: units(body)
-    case Piece.Range(i, lb, ub, st, body, _) =>
+    case Segment.Loop(c, body, _) => List(p.Stmt.While(c, Nil)) :: units(body)
+    case Segment.Range(i, lb, ub, st, body, _) =>
       List(p.Stmt.ForRange(i, lb, ub, st, Nil)) :: units(body)
   }
 
-  private def runs(pieces: List[Piece]): Int = pieces.map {
-    case Piece.Run(_)           => 1
-    case Piece.If(_, t, f, _)   => runs(t) + runs(f)
-    case Piece.Loop(_, body, _) => runs(body)
-    case Piece.Range(body = b)  => runs(b)
+  private def runs(segments: List[Segment]): Int = segments.map {
+    case Segment.Run(_)           => 1
+    case Segment.If(_, t, f, _)   => runs(t) + runs(f)
+    case Segment.Loop(_, body, _) => runs(body)
+    case Segment.Range(body = b)  => runs(b)
   }.sum
 
   def apply(prepared: GroupVocabulary.Prepared, defs: List[p.StructDef]): Either[String, GroupRegions.Lowered] = {
@@ -179,35 +163,37 @@ private[pass] object GroupUniform {
       case _                                      => Left("the kernel does not end in a plain return")
     }
     for {
-      stmts   <- body
-      pieces  <- plan(stmts, agreeing(prepared, defs)).toRight("a barrier sits under a lane-varying construct")
-      classes <- classify(prepared, defs, units(pieces).toVector, pinned(prepared.body))
+      stmts <- body
+      segments <- splitAtBarriers(stmts, agreeing(prepared, defs)).toRight(
+        "a barrier sits under a lane-varying construct"
+      )
+      classes <- classify(prepared, defs, units(segments).toVector, pinned(prepared.body))
     } yield {
       val access = Access(prepared, classes)
       def annotate(s: p.Stmt, notes: List[Note]): p.Stmt = notes.foldRight(s) { case ((pos, comment), inner) =>
         p.Stmt.Annotated(inner, pos, comment)
       }
-      def emit(pieces: List[Piece]): List[p.Stmt] = pieces.map {
-        case Piece.Run(stmts) =>
-          val scope = access.scope(stmts)
+      def emit(segments: List[Segment]): List[p.Stmt] = segments.map {
+        case Segment.Run(runStmts) =>
+          val scope = access.scope(runStmts)
           p.Stmt.ForRange(
             Lid,
             u32(0),
             sel(Lanes),
             u32(1),
-            scope.prelude ::: access.slots(scope) ::: stmts.flatMap(access.statement(_, scope))
+            scope.prelude ::: access.slots(scope) ::: runStmts.flatMap(access.statement(_, scope))
           )
-        case Piece.If(c, t, f, notes) => annotate(p.Stmt.Cond(access.control(c), emit(t), emit(f)), notes)
-        case Piece.Loop(c, b, notes)  => annotate(p.Stmt.While(access.control(c), emit(b)), notes)
-        case Piece.Range(i, lb, ub, st, b, notes) =>
+        case Segment.If(c, t, f, notes) => annotate(p.Stmt.Cond(access.control(c), emit(t), emit(f)), notes)
+        case Segment.Loop(c, b, notes)  => annotate(p.Stmt.While(access.control(c), emit(b)), notes)
+        case Segment.Range(i, lb, ub, st, b, notes) =>
           annotate(p.Stmt.ForRange(i, access.control(lb), access.control(ub), access.control(st), emit(b)), notes)
       }
       val setup = access.shared ::: (if (access.perLane.isEmpty) Nil else access.state(Nil)._1)
       GroupRegions.Lowered(
         prepared.prologue,
-        setup ::: emit(pieces) ::: List(p.Stmt.Return(alias(p.Term.Unit0Const))),
+        setup ::: emit(segments) ::: List(p.Stmt.Return(alias(p.Term.Unit0Const))),
         classes.wrappers,
-        runs(pieces)
+        runs(segments)
       )
     }
   }

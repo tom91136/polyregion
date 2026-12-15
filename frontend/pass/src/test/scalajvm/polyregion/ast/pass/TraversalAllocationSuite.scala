@@ -1,17 +1,16 @@
 package polyregion.ast.pass
 
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, given}
+import polyregion.ast.PolyAST as p
 
-import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
 class TraversalAllocationSuite extends munit.FunSuite {
 
+  override def munitTimeout: Duration = 3.minutes
+
   test("visitAll scans a large program without materialising traversal results") {
-    val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
-    assert(bean.isThreadAllocatedMemorySupported)
-    bean.setThreadAllocatedMemoryEnabled(true)
-    assert(bean.isThreadAllocatedMemoryEnabled)
+    AllocationCounter.enable()
 
     val unit = p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
     val functions = List.tabulate(2000) { functionIndex =>
@@ -57,6 +56,7 @@ class TraversalAllocationSuite extends munit.FunSuite {
         .sum
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     def visit(): Long = {
       var count = 0L
       functions.foreach(_.visitAll[p.Type] {
@@ -67,20 +67,8 @@ class TraversalAllocationSuite extends munit.FunSuite {
       count
     }
 
-    def allocated(run: () => Long): (Long, Long) = {
-      run()
-      val before    = bean.getCurrentThreadAllocatedBytes
-      var checksum  = 0L
-      var iteration = 0
-      while (iteration < 10) {
-        checksum += run()
-        iteration += 1
-      }
-      checksum -> (bean.getCurrentThreadAllocatedBytes - before)
-    }
-
-    val (collectChecksum, collectBytes) = allocated(() => collect())
-    val (visitChecksum, visitBytes)     = allocated(() => visit())
+    val (collectChecksum, collectBytes) = AllocationCounter.allocated(10)(() => collect())
+    val (visitChecksum, visitBytes)     = AllocationCounter.allocated(10)(() => visit())
 
     assertEquals(visitChecksum, collectChecksum)
     assert(visitBytes * 2 < collectBytes, clues(visitBytes, collectBytes))

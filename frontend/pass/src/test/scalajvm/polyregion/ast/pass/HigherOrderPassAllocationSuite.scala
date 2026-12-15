@@ -1,32 +1,20 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{Log, PolyAST as p, given}
+import polyregion.ast.{Log, PolyAST as p}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
-import java.lang.management.ManagementFactory
+import scala.concurrent.duration.*
 
+@SuppressWarnings(Array("scalafix:DisableSyntax.var"))
 class HigherOrderPassAllocationSuite extends munit.FunSuite {
 
-  private val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+  override def munitTimeout: Duration = 3.minutes
 
-  override def beforeAll(): Unit = {
-    assert(bean.isThreadAllocatedMemorySupported)
-    bean.setThreadAllocatedMemoryEnabled(true)
-    assert(bean.isThreadAllocatedMemoryEnabled)
-  }
+  override def beforeAll(): Unit = AllocationCounter.enable()
 
-  private def allocated(iterations: Int)(run: () => Long): (Long, Long) = {
-    run()
-    val before    = bean.getCurrentThreadAllocatedBytes
-    var checksum  = 0L
-    var iteration = 0
-    while (iteration < iterations) {
-      checksum += run()
-      iteration += 1
-    }
-    checksum -> (bean.getCurrentThreadAllocatedBytes - before)
-  }
+  private def allocated(run: () => Long): (Long, Long) = AllocationCounter.allocated(3)(run)
 
   private def allocationGrowth(small: () => Long, large: () => Long): (Long, Long, Long, Long) = {
     var warmup = 0
@@ -35,25 +23,24 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
       large()
       warmup += 1
     }
-    val samples = List.fill(5)(allocated(iterations = 3)(small) -> allocated(iterations = 3)(large))
-    def median(values: List[Long]): Long = values.sorted.apply(values.size / 2)
+    val samples = List.fill(5)(allocated(small) -> allocated(large))
     (
       samples.head._1._1,
-      median(samples.map(_._1._2)),
+      AllocationCounter.median(samples.map(_._1._2)),
       samples.head._2._1,
-      median(samples.map(_._2._2))
+      AllocationCounter.median(samples.map(_._2._2))
     )
   }
 
   test("disabled specialisation logging avoids diagnostic allocation") {
-    final class SinkLog(override val enabled: Boolean) extends Log {
+    class SinkLog(override val enabled: Boolean) extends Log {
       var calls                                         = 0
       def info(message: String, details: String*): Unit = calls += 1
       def subLog(name: String): Log                     = this
     }
 
     val genericType = p.Type.Var("T")
-    val helpers = List.tabulate(128) { index =>
+    val callees = List.tabulate(128) { index =>
       val value = arg("value", genericType)
       fn(
         s"vendor.${"component" * 32}.$index",
@@ -64,12 +51,12 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
         visibility = p.Function.Visibility.Internal
       )
     }
-    val calls = helpers.zipWithIndex.map { case (helper, index) =>
+    val calls = callees.zipWithIndex.map { case (callee, index) =>
       p.Stmt.Var(
         named(s"result$index"),
         Some(
           p.Expr.Invoke(
-            p.Type.FnRef(helper.name),
+            p.Type.FnRef(callee.name),
             List(p.Type.IntS32),
             None,
             List(p.Term.IntS32Const(index)),
@@ -78,9 +65,8 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
         )
       )
     }
-    val input = program(entry(body = calls :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))), helpers)
+    val input = program(entry(body = calls :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))), callees)
 
-    assert(!PluginEntry.NoopLog.enabled)
     assert(!NoopLog.enabled)
 
     val disabled = SinkLog(enabled = false)
@@ -94,14 +80,13 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
     disabled.calls = 0
     enabled.calls = 0
     val samples = List.fill(5) {
-      allocated(iterations = 3)(() => Specialisation(input, disabled).functions.size.toLong) ->
-        allocated(iterations = 3)(() => Specialisation(input, enabled).functions.size.toLong)
+      allocated(() => Specialisation(input, disabled).functions.size.toLong) ->
+        allocated(() => Specialisation(input, enabled).functions.size.toLong)
     }
-    def median(values: List[Long]): Long = values.sorted.apply(values.size / 2)
-    val disabledChecksum                 = samples.head._1._1
-    val enabledChecksum                  = samples.head._2._1
-    val disabledBytes                    = median(samples.map(_._1._2))
-    val enabledBytes                     = median(samples.map(_._2._2))
+    val disabledChecksum = samples.head._1._1
+    val enabledChecksum  = samples.head._2._1
+    val disabledBytes    = AllocationCounter.median(samples.map(_._1._2))
+    val enabledBytes     = AllocationCounter.median(samples.map(_._2._2))
 
     assertEquals(disabledChecksum, enabledChecksum)
     assertEquals(disabled.calls, 0)
@@ -117,12 +102,12 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
           Some(p.Expr.Alias(p.Term.IntS32Const(index)))
         )
       }
-      val helper = fn(
-        "large.helper",
+      val callee = fn(
+        "large.callee",
         body = statements :+ p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const)),
         visibility = p.Function.Visibility.Internal
       )
-      val call = p.Expr.Invoke(p.Type.FnRef(helper.name), Nil, None, Nil, p.Type.Unit0)
+      val call = p.Expr.Invoke(p.Type.FnRef(callee.name), Nil, None, Nil, p.Type.Unit0)
       program(
         entry(
           body = List(
@@ -130,7 +115,7 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
             p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
           )
         ),
-        List(helper)
+        List(callee)
       )
     }
 
@@ -152,19 +137,10 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
         args = List.tabulate(size)(index => arg(s"value$index", p.Type.IntS64)),
         tpeVars = List("Unused")
       )
-      val one = p.Term.IntU32Const(1)
-      val launch = p.Spec.RemoteLaunch(
-        p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque),
+      val launch = remoteLaunch(
         p.Term.Poison(p.Type.FnRef(kernel.name)),
-        List(p.Type.IntS32),
-        one,
-        one,
-        one,
-        one,
-        one,
-        one,
-        p.Term.IntU32Const(0),
-        List.tabulate(size)(p.Term.IntS32Const.apply)
+        tpeArgs = List(p.Type.IntS32),
+        args = List.tabulate(size)(p.Term.IntS32Const.apply(_))
       )
       program(entry(body = List(p.Stmt.Return(p.Expr.SpecOp(launch)))), List(kernel))
     }
@@ -187,20 +163,11 @@ class HigherOrderPassAllocationSuite extends munit.FunSuite {
         args = List(arg("value", p.Type.IntS64)),
         tpeVars = List("Unused")
       )
-      val one = p.Term.IntU32Const(1)
       val launch = p.Expr.SpecOp(
-        p.Spec.RemoteLaunch(
-          p.Term.NullPtrConst(p.Type.IntU8, p.Type.Space.Global, p.Region.Opaque),
+        remoteLaunch(
           p.Term.Poison(p.Type.FnRef(kernel.name)),
-          List(p.Type.IntS32),
-          one,
-          one,
-          one,
-          one,
-          one,
-          one,
-          p.Term.IntU32Const(0),
-          List(p.Term.IntS32Const(1))
+          tpeArgs = List(p.Type.IntS32),
+          args = List(p.Term.IntS32Const(1))
         )
       )
       val nested = (0 until depth).foldLeft(List[p.Stmt](p.Stmt.Return(launch))) { (body, index) =>

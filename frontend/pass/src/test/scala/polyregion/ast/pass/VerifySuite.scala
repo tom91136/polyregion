@@ -1,20 +1,39 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
+import PluginEntry.NoopLog
 
 class VerifySuite extends munit.FunSuite {
-
-  // Spec: Verify collects per-function error messages. A well-formed program has no errors;
-  // a program with an undeclared identifier reference has at least one error against the function
-  // that contains the bad reference.
 
   test("well-formed entry yields no errors") {
     val a = arg("a")
     val e = entry(args = List(a), body = List(p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))))
       .modifyDecl(_.copy(rtn = p.Type.Unit0))
     val errs = Verify(program(e), NoopLog, verifyFunction = true)
+    assert(errs.forall(_._2.isEmpty), s"expected no errors, got: $errs")
+  }
+
+  test("a cell marker keeps the slot pointer type") {
+    val cell: p.Type.Struct   = p.Type.Struct(sym("Cell"), Nil)
+    val ptr                   = p.Type.Ptr(cell, p.Type.Space.Global)
+    val slots                 = arg("slots", p.Type.Ptr(ptr, p.Type.Space.Global))
+    val marked: p.Term.Select = CellPointer(selectT(slots.named), p.Term.IntS32Const(0), cell)
+    val field: p.Term.Select = p.Term.Select(
+      slots.named,
+      marked.steps ::: List(p.PathStep.Deref, p.PathStep.Field("x")),
+      p.Type.IntS32
+    )
+    val e = entry(
+      args = List(slots),
+      body = List(
+        p.Stmt.Var(named("q", ptr), Some(p.Expr.Alias(marked))),
+        p.Stmt.Mut(field, p.Expr.Alias(p.Term.IntS32Const(1))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+    val defs = List(p.StructDef(cell.name, Nil, List(named("x")), Nil))
+    val errs = Verify(program(e, Nil, defs), NoopLog, verifyFunction = true)
     assert(errs.forall(_._2.isEmpty), s"expected no errors, got: $errs")
   }
 
@@ -26,13 +45,8 @@ class VerifySuite extends munit.FunSuite {
 
   test("handler binders agree with the caught type") {
     val catchAllBinder = handler(None, Some(named("all")), Nil, None)
-    val wrongBinder = handler(
-      Some(p.Type.IntS32),
-      Some(named("caught", p.Type.IntS64)),
-      Nil,
-      Some("int")
-    )
-    val errs = errors(List(p.Stmt.Try(Nil, List(catchAllBinder, wrongBinder), Nil)))
+    val wrongBinder    = intHandler(Some(named("caught", p.Type.IntS64)), Nil)
+    val errs           = errors(List(p.Stmt.Try(Nil, List(catchAllBinder, wrongBinder), Nil)))
     assert(errs.exists(_.contains("catch-all handler cannot bind")), errs.mkString("\n"))
     assert(errs.exists(_.contains("binder type")), errs.mkString("\n"))
   }
@@ -40,8 +54,7 @@ class VerifySuite extends munit.FunSuite {
   test("raise descriptor agrees with the raised value") {
     val invalid = p.Stmt.Raise(
       p.Term.IntS32Const(1),
-      p.ExceptionKind(p.Type.IntS64, "int"),
-      Nil
+      p.ExceptionKind(p.Type.IntS64, "int")
     )
     val errs = errors(List(invalid))
     assert(errs.exists(_.contains("does not match value type")), errs.mkString("\n"))
@@ -69,6 +82,25 @@ class VerifySuite extends munit.FunSuite {
       )
     )
     assert(invalid.exists(_.contains("Cannot bit-cast differently-sized or non-scalar type")), invalid.mkString("\n"))
+  }
+
+  test("a pointer reads as its address but an integer does not make a pointer") {
+    val ptr = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val toInt = errors(
+      List(
+        p.Stmt.Var(named("p", ptr), None, isMutable = true),
+        p.Stmt.Var(named("addr", p.Type.IntS64), Some(p.Expr.Cast(selectT("p", ptr), p.Type.IntS64)))
+      )
+    )
+    assertEquals(toInt, Nil)
+
+    val toPtr = errors(
+      List(
+        p.Stmt.Var(named("i", p.Type.IntS64), None, isMutable = true),
+        p.Stmt.Var(named("q", ptr), Some(p.Expr.Cast(selectT("i", p.Type.IntS64), ptr)))
+      )
+    )
+    assert(toPtr.exists(_.contains("Cannot cast unrelated type")), toPtr.mkString("\n"))
   }
 
   private def errors(body: List[p.Stmt]): List[String] =
@@ -100,7 +132,7 @@ class VerifySuite extends munit.FunSuite {
         p.Stmt.Try(
           Nil,
           List(
-            handler(Some(p.Type.IntS32), Some(caught), Nil, Some("int")),
+            intHandler(Some(caught), Nil),
             handler(None, None, List(p.Stmt.Var(named("use"), Some(select(caught)))), None)
           ),
           Nil

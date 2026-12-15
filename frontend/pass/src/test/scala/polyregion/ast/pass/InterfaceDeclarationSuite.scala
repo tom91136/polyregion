@@ -8,11 +8,11 @@ import polyregion.ast.{
   remapArgs,
   signature,
   validate,
-  validateInterfaceDeclaration,
-  given
+  validateInterfaceDeclaration
 }
 import polyregion.ast.Traversal.*
 
+@SuppressWarnings(Array("bonsai:repeated-expression"))
 class InterfaceDeclarationSuite extends munit.FunSuite {
 
   extension (decl: p.FunctionDecl) {
@@ -77,7 +77,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
 
     assertEquals(MsgPack.decode[p.FunctionDecl](MsgPack.encode(decl)), Right(decl))
 
-    val library = p.Interface(p.Sym(List("foo")), List(decl), Nil)
+    val library = p.Interface(p.Sym(List("foo")), List(decl))
     assertEquals(MsgPack.decode[p.Interface](MsgPack.encode(library)), Right(library))
     assertEquals(library.declarations, List(decl))
     assertNotEquals(
@@ -1063,10 +1063,11 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
       Right(pkg)
     )
 
+    val available = Set("gpu")
     val resolved = pkg.resolve(
       call,
       List(lambda),
-      Set("gpu"),
+      available,
       Map(p.Type.Float32 -> 4, p.Type.Float64 -> 8)
     )
     assertEquals(resolved.map(_.implementation), Right(w4))
@@ -1074,50 +1075,50 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
     val fallback = variant(implementation("transform_fallback", None))
     assertEquals(
       pkgOf(List(fallback, w4))
-        .resolve(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 4))
+        .resolve(call, List(lambda), available, Map(p.Type.Float32 -> 4))
         .map(_.implementation),
       Right(w4)
     )
     assertEquals(
       pkgOf(List(w4, fallback))
-        .resolve(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 2))
+        .resolve(call, List(lambda), available, Map(p.Type.Float32 -> 2))
         .map(_.implementation),
       Right(fallback)
     )
     assert(
       pkgOf(List(w4))
-        .resolve(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 2))
+        .resolve(call, List(lambda), available, Map(p.Type.Float32 -> 2))
         .isLeft
     )
     assertEquals(
-      pkgOf(List(w4, w8)).unfit(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 2)),
+      pkgOf(List(w4, w8)).unfit(call, List(lambda), available, Map(p.Type.Float32 -> 2)),
       Left(Some("no implementation fits `F32` of 2 bytes (sizes: 4, 8)"))
     )
     assertEquals(
       pkgOf(List(w4, variant(implementation("transform_w2", Some(2)), List("cpu"))))
-        .unfit(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 8)),
+        .unfit(call, List(lambda), available, Map(p.Type.Float32 -> 8)),
       Left(Some("no implementation fits `F32` of 8 bytes (sizes: 4)"))
     )
     assertEquals(
       pkg.unfit(call, List(lambda), Set.empty, Map(p.Type.Float32 -> 4)),
       Left(Some("capability not satisfied"))
     )
-    assertEquals(pkgOf(List(w4)).unfit(call, List(lambda), Set("gpu"), Map.empty), Left(None))
+    assertEquals(pkgOf(List(w4)).unfit(call, List(lambda), available, Map.empty), Left(None))
     assertEquals(
       pkgOf(List(variant(implementation("transform_w0", Some(0)))))
-        .unfit(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 0)),
+        .unfit(call, List(lambda), available, Map(p.Type.Float32 -> 0)),
       Left(None)
     )
     assert(
       pkgOf(List(fallback, variant(implementation("transform_fallback_alt", None))))
-        .resolve(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 2))
+        .resolve(call, List(lambda), available, Map(p.Type.Float32 -> 2))
         .left
         .exists(_.exists(_.contains("ambiguous")))
     )
     val nonPositive = variant(implementation("transform_w4", Some(0)))
     assertEquals(
       pkgOf(List(nonPositive, fallback))
-        .resolve(call, List(lambda), Set("gpu"), Map(p.Type.Float32 -> 0))
+        .resolve(call, List(lambda), available, Map(p.Type.Float32 -> 0))
         .map(_.implementation),
       Right(fallback)
     )
@@ -1134,7 +1135,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
       .resolve(
         call,
         List(lambda),
-        Set("gpu"),
+        available,
         Map(p.Type.Float32 -> 4)
       )
     assert(ambiguous.left.exists(_.exists(_.contains("ambiguous"))))
@@ -1143,7 +1144,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
       .resolve(
         call,
         List(lambda),
-        Set("gpu"),
+        available,
         Map(p.Type.Float32 -> 4)
       )
     assertEquals(ambiguousReversed, ambiguous)
@@ -1151,7 +1152,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
     val wrongSymbol = pkg.resolve(
       call.copy(name = p.Sym("foo.other")),
       List(lambda),
-      Set("gpu"),
+      available,
       Map(p.Type.Float32 -> 4)
     )
     assert(wrongSymbol.left.exists(_.exists(_.contains("no public declaration"))))
@@ -1227,8 +1228,7 @@ class InterfaceDeclarationSuite extends munit.FunSuite {
       p.Function.Visibility.Exported,
       p.Function.FpMode.Relaxed,
       p.CallConvention.RegularCall,
-      Some(public.name),
-      Nil
+      Some(public.name)
     )
     val result = p
       .Package(p.Interface(p.Sym("foo"), List(public)), p.Program(None, List(candidate), Nil))

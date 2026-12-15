@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class PartialEvalAliasSuite extends munit.FunSuite {
 
@@ -71,6 +72,23 @@ class PartialEvalAliasSuite extends munit.FunSuite {
       returnedTerm(out),
       Some(p.Term.Select(s, List(p.PathStep.Field("inner"), p.PathStep.Field("y")), p.Type.IntS32))
     )
+  }
+
+  test("retyping pointer to a local is not forwarded into a field read") {
+    val s = named("s", sTpe)
+    val q = named("q", ptrTo(innerTpe))
+    val out = pe(
+      List(
+        p.Stmt.Var(s, None, isMutable = true),
+        p.Stmt.Var(
+          q,
+          Some(p.Expr.RefTo(selectT(s), None, innerTpe, p.Type.Space.Private, p.Region.Rooted(s)))
+        ),
+        p.Stmt.Return(p.Expr.Alias(fieldOf(q)("y", p.Type.IntS32)))
+      ),
+      rtn = p.Type.IntS32
+    )
+    assertEquals(returnedTerm(out), Some(fieldOf(q)("y", p.Type.IntS32)))
   }
 
   test("bare use of a pointer-to-local is left for DCE") {
@@ -266,7 +284,7 @@ class PartialEvalAliasSuite extends munit.FunSuite {
 
   test("a reinterpret does not forward through a union") {
     val srcDef =
-      p.StructDef(sym("Src"), Nil, List(named("a", p.Type.IntS32), named("b", p.Type.IntS32)), Nil, isUnion = true)
+      p.StructDef(sym("Src"), Nil, List(named("a"), named("b")), Nil, isUnion = true)
     val dstDef = structDef("Dst", "x" -> p.Type.IntS32, "y" -> p.Type.IntS32)
     val s      = named("s", p.Type.Struct(sym("Src"), Nil))
     val d      = named("d", p.Type.Struct(sym("Dst"), Nil))
@@ -280,7 +298,7 @@ class PartialEvalAliasSuite extends munit.FunSuite {
     val srcDef = p.StructDef(
       sym("Src"),
       Nil,
-      List(named("a", p.Type.IntS32), named("b", p.Type.IntS32)),
+      List(named("a"), named("b")),
       List(p.Type.Struct(sym("Base"), Nil))
     )
     val dstDef = structDef("Dst", "x" -> p.Type.IntS32, "y" -> p.Type.IntS32)

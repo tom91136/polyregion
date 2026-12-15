@@ -1,8 +1,16 @@
 package polyregion.ast.pass
 
+import polyregion.ast.CellPointer
 import polyregion.ast.PolyAST as p
 
-private[pass] object TypeOps {
+private object TypeOps {
+
+  def selection(term: p.Term): p.Term.Select = term match {
+    case select: p.Term.Select => select
+    case other                 => throw IllegalStateException(s"expected a select, got ${other.repr}")
+  }
+
+  def isHeapAlloc(a: p.Expr.Alloc): Boolean = a.space == p.Type.Space.Global && a.region == p.Region.Opaque
 
   def launchShaped(candidate: p.Function, tpeArgCount: Int, parameters: List[?], argCount: Int): Boolean =
     candidate.affinity == p.Function.Affinity.Offload &&
@@ -53,20 +61,27 @@ private[pass] object TypeOps {
     case _                                              => None
   }
 
-  def fieldType(defs: Map[p.Sym, p.StructDef], owner: p.Type, field: String): p.Type = {
+  private def member(members: List[p.Named], name: String): Option[p.Named] = members.find(_.symbol == name)
+
+  def member(defs: scala.collection.Map[p.Sym, p.StructDef], owner: p.Sym, name: String): Option[p.Named] =
+    defs.get(owner).flatMap(d => member(d.members, name))
+
+  def memberType(defs: scala.collection.Map[p.Sym, p.StructDef], owner: p.Sym, name: String): Option[p.Type] =
+    member(defs, owner, name).map(_.tpe)
+
+  private def fieldType(defs: Map[p.Sym, p.StructDef], owner: p.Type, field: String): p.Type = {
     val structure = owner match {
       case value: p.Type.Struct                => value
       case p.Type.Ptr(value: p.Type.Struct, _) => value
       case other => throw IllegalArgumentException(s"field $field selected on non-struct type ${other.repr}")
     }
-    defs
-      .get(structure.name)
-      .flatMap(_.members.find(_.symbol == field))
-      .map(_.tpe)
-      .getOrElse(throw IllegalArgumentException(s"field $field not found on ${structure.name.fqcn}"))
+    memberType(defs, structure.name, field).getOrElse(
+      throw IllegalArgumentException(s"field $field not found on ${structure.name.fqcn}")
+    )
   }
 
   def pathType(defs: Map[p.Sym, p.StructDef], root: p.Type, steps: List[p.PathStep]): p.Type = steps.foldLeft(root) {
+    case (current, CellPointer.Marker)      => current
     case (current, p.PathStep.Field(field)) => fieldType(defs, current, field)
     case (p.Type.Ptr(component, _), p.PathStep.Deref | p.PathStep.Index(_) | p.PathStep.IndexDyn(_)) => component
     case (p.Type.Arr(component, _, _), p.PathStep.Index(_) | p.PathStep.IndexDyn(_))                 => component

@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class SourcePointerLegaliseSuite extends munit.FunSuite {
 
@@ -157,6 +158,99 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
         as
       },
       Some[p.Type](p.Type.Ptr(p.Type.IntS32, p.Type.Space.Private))
+    )
+  }
+
+  test("equal specialisations reached through different requirements share one clone") {
+    val innerSym = sym("Inner")
+    val inner    = p.Type.Struct(innerSym, Nil)
+    val outerSym = sym("Outer")
+    val outer    = p.Type.Struct(outerSym, Nil)
+    val innerDef = p.StructDef(innerSym, Nil, List(named("k", globalPtr)), Nil)
+    val outerDef = p.StructDef(outerSym, Nil, List(named("rng", globalPtr), named("inner", inner)), Nil)
+    val input    = named("input", globalPtr)
+    val value    = named("value")
+    val source   = named("source", outer)
+    val local    = named("local", outer)
+    val address  = named("address", p.Type.Ptr(outer, p.Type.Space.Private))
+    def rng(owner: p.Named): p.Term.Select = p.Term.Select(owner, List(p.PathStep.Field("rng")), globalPtr)
+    val key: p.Term.Select = p.Term.Select(address, List(p.PathStep.Field("inner"), p.PathStep.Field("k")), globalPtr)
+    val kernel = entry(
+      args = List(p.Arg(input)),
+      body = List(
+        p.Stmt.Var(value, None, isMutable = true),
+        p.Stmt.Var(source, Some(p.Expr.Alias(p.Term.Poison(outer))), isMutable = true),
+        p.Stmt.Mut(
+          rng(source),
+          p.Expr.RefTo(selectT(value), None, p.Type.IntS32, p.Type.Space.Private, p.Region.Opaque)
+        ),
+        p.Stmt.Var(local, Some(p.Expr.Alias(p.Term.Poison(outer))), isMutable = true),
+        p.Stmt.Var(address, Some(p.Expr.RefTo(selectT(local), None, outer, p.Type.Space.Private, p.Region.Opaque))),
+        p.Stmt.Mut(rng(address), p.Expr.Alias(rng(source))),
+        p.Stmt.Mut(key, p.Expr.Alias(selectT(input))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+
+    val out = SourcePointerLegalise()(program(kernel, defs = List(innerDef, outerDef)), NoopLog)
+
+    def structOfVar(named: p.Named): Set[p.Type.Struct] = out.entry.required
+      .collectAll[p.Stmt]
+      .collect { case p.Stmt.Var(name, _, _) if name.symbol == named.symbol => name.tpe }
+      .collect {
+        case structure: p.Type.Struct                => structure
+        case p.Type.Ptr(structure: p.Type.Struct, _) => structure
+      }
+      .toSet
+    val used      = structOfVar(source) ++ structOfVar(local) ++ structOfVar(address)
+    val usedNames = used.map(_.name)
+    val clones    = out.defs.filter(definition => usedNames(definition.name) && definition.name != outerSym)
+    assertEquals(clones.map(_.name).toSet.size, 1, clues(used, out.defs))
+  }
+
+  test("a pointer loaded from a specialised aggregate field follows the field's space") {
+    val nodeSym = sym("Node")
+    val node    = p.Type.Struct(nodeSym, Nil)
+    val nodeDef = p.StructDef(nodeSym, Nil, List(named("self", p.Type.Ptr(node, p.Type.Space.Global))), Nil)
+    val storage = named("storage", p.Type.Arr(p.Type.IntU8, 16, p.Type.Space.Global))
+    val erased  = named("erased", p.Type.Ptr(p.Type.Unit0, p.Type.Space.Private))
+    val local   = named("local", p.Type.Ptr(node, p.Type.Space.Private))
+    val alias   = named("alias", p.Type.Ptr(node, p.Type.Space.Global))
+    val owner   = named("owner", p.Type.Ptr(node, p.Type.Space.Global))
+    val view    = named("view", p.Type.Ptr(node, p.Type.Space.Private))
+    val loaded  = named("loaded", p.Type.Ptr(node, p.Type.Space.Global))
+    val casted  = named("casted", p.Type.Ptr(node, p.Type.Space.Global))
+    val kernel = entry(
+      body = List(
+        p.Stmt.Var(storage, None, isMutable = true),
+        p.Stmt.Var(erased, Some(p.Expr.Cast(selectT(storage), erased.tpe))),
+        p.Stmt.Var(local, Some(p.Expr.Cast(selectT(erased), local.tpe))),
+        p.Stmt.Var(alias, Some(p.Expr.Cast(selectT(local), alias.tpe))),
+        p.Stmt.Var(owner, Some(p.Expr.Alias(selectT(alias))), true),
+        p.Stmt.Mut(
+          p.Term.Select(owner, List(p.PathStep.Field("self")), p.Type.Ptr(node, p.Type.Space.Global)),
+          p.Expr.Alias(selectT(owner))
+        ),
+        p.Stmt.Var(view, Some(p.Expr.Alias(selectT(local))), true),
+        p.Stmt.Var(
+          loaded,
+          Some(
+            p.Expr.Alias(p.Term.Select(view, List(p.PathStep.Field("self")), p.Type.Ptr(node, p.Type.Space.Global)))
+          )
+        ),
+        p.Stmt.Var(casted, Some(p.Expr.Cast(selectT(view), casted.tpe))),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+
+    val out   = SourcePointerLegalise()(program(kernel, defs = List(nodeDef)), NoopLog)
+    val clone = out.defs.find(_.name != nodeSym).getOrElse(fail("missing private Node specialisation"))
+
+    assertEquals(
+      out.entry.required.collectAll[p.Stmt].collectFirst {
+        case p.Stmt.Var(name, _, _) if name.symbol == loaded.symbol => name.tpe: p.Type
+      },
+      Some[p.Type](p.Type.Ptr(p.Type.Struct(clone.name, Nil), p.Type.Space.Private))
     )
   }
 
@@ -343,9 +437,8 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
     val input     = named("input", globalPtr)
     val iter      = named("iter", iterTpe)
     val advanced  = named("advanced", globalPtr)
-    val stored = p.Term
-      .Select(iter, List(p.PathStep.Field(baseField), p.PathStep.Field("ptr")), globalPtr)
-      .asInstanceOf[p.Term.Select]
+    val stored: p.Term.Select =
+      p.Term.Select(iter, List(p.PathStep.Field(baseField), p.PathStep.Field("ptr")), globalPtr)
     val kernel = entry(
       args = List(p.Arg(input)),
       body = List(
@@ -569,7 +662,7 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
           )
         ),
         p.Stmt.Mut(
-          p.Term.Select(self, List(p.PathStep.Field("storage")), globalPtr).asInstanceOf[p.Term.Select],
+          p.Term.Select(self, List(p.PathStep.Field("storage")), globalPtr),
           p.Expr.Alias(selectT(element))
         ),
         p.Stmt.Var(loaded, Some(p.Expr.Alias(p.Term.Select(local, List(p.PathStep.Field("storage")), globalPtr)))),
@@ -602,7 +695,7 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
   test("an address through a stored pointer field takes the stored pointer's space") {
     val innerSym  = sym("Inner")
     val inner     = p.Type.Struct(innerSym, Nil)
-    val innerDef  = p.StructDef(innerSym, Nil, List(named("value", p.Type.IntS32)), Nil)
+    val innerDef  = p.StructDef(innerSym, Nil, List(named("value")), Nil)
     val innerPtr  = p.Type.Ptr(inner, p.Type.Space.Global)
     val holderSym = sym("Holder")
     val holder    = p.Type.Struct(holderSym, Nil)
@@ -650,14 +743,14 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
               )
             ),
             p.Stmt.Mut(
-              p.Term.Select(other, List(p.PathStep.Field("data")), globalPtr).asInstanceOf[p.Term.Select],
+              p.Term.Select(other, List(p.PathStep.Field("data")), globalPtr),
               p.Expr.Alias(selectT(through))
             ),
             p.Stmt.Mut(
-              p.Term.Select(local, List(p.PathStep.Field("storage")), innerPtr).asInstanceOf[p.Term.Select],
+              p.Term.Select(local, List(p.PathStep.Field("storage")), innerPtr),
               p.Expr.Alias(selectT(element))
             ),
-            p.Stmt.Mut(selectT(looping).asInstanceOf[p.Term.Select], p.Expr.Alias(p.Term.Bool1Const(false)))
+            p.Stmt.Mut(selectT(looping), p.Expr.Alias(p.Term.Bool1Const(false)))
           )
         ),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
@@ -668,6 +761,40 @@ class SourcePointerLegaliseSuite extends munit.FunSuite {
     assertEquals(
       out.collectAll[p.Stmt].collect { case p.Stmt.Var(name, _, _) if name.symbol == through.symbol => name.tpe },
       List[p.Type](p.Type.Ptr(p.Type.IntS32, p.Type.Space.Local))
+    )
+  }
+
+  test("a specialisation name does not reuse an existing qualified definition") {
+    val boxSym      = sym("ns", "Box")
+    val box         = p.Type.Struct(boxSym, Nil)
+    val boxDef      = p.StructDef(boxSym, Nil, List(named("ptr", globalPtr)), Nil)
+    val existingSym = sym("ns", "Box_asp")
+    val existingDef = p.StructDef(existingSym, Nil, List(named("other")), Nil)
+    val value       = named("value")
+    val privateBox  = named("privateBox", box)
+    val kernel = entry(
+      body = List(
+        p.Stmt.Var(value, None, isMutable = true),
+        p.Stmt.Var(privateBox, Some(p.Expr.Alias(p.Term.Poison(box))), isMutable = true),
+        p.Stmt.Mut(
+          p.Term.Select(privateBox, List(p.PathStep.Field("ptr")), globalPtr),
+          p.Expr.RefTo(selectT(value), None, p.Type.IntS32, p.Type.Space.Private, p.Region.Opaque)
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+    )
+
+    val out = SourcePointerLegalise()(program(kernel, defs = List(boxDef, existingDef)), NoopLog)
+    val privateClone = out.defs.filter(_.members.exists {
+      case p.Named("ptr", p.Type.Ptr(_, p.Type.Space.Private), _) => true
+      case _                                                      => false
+    })
+    assert(privateClone.nonEmpty, clues(out.defs))
+    assert(privateClone.forall(_.name != existingSym), clues(out.defs.map(_.name)))
+    assertEquals(
+      out.defs.find(_.name == existingSym).map(_.members.map(_.symbol)),
+      Some(List("other")),
+      clues(out.defs)
     )
   }
 }

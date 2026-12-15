@@ -1,8 +1,9 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class ArenaViewSuite extends munit.FunSuite {
 
@@ -18,7 +19,7 @@ class ArenaViewSuite extends munit.FunSuite {
   private val viewSymbols = LogicalArenaViewAbi.bindings.map(_.symbol)
 
   private val defs = List(
-    p.StructDef(nodeSym, Nil, List(named("val", p.Type.IntS32)), Nil),
+    p.StructDef(nodeSym, Nil, List(named("val")), Nil),
     p.StructDef(iterSym, Nil, List(named("ptr", p.Type.Ptr(nodeTpe, p.Type.Space.Global))), Nil),
     p.StructDef(capSym, Nil, List(named("node", p.Type.Ptr(nodeTpe, p.Type.Space.Global))), Nil)
   )
@@ -35,7 +36,7 @@ class ArenaViewSuite extends munit.FunSuite {
       body = List(
         p.Stmt.Var(itVal, None, isMutable = true),
         p.Stmt.Mut(
-          p.Term.Select(itVal, List(p.PathStep.Field("ptr")), ptrTpe).asInstanceOf[p.Term.Select],
+          p.Term.Select(itVal, List(p.PathStep.Field("ptr")), ptrTpe),
           p.Expr.Alias(p.Term.Select(capArg.named, List(p.PathStep.Field("node")), ptrTpe))
         ),
         p.Stmt.Var(
@@ -61,12 +62,85 @@ class ArenaViewSuite extends munit.FunSuite {
     assertEquals(staleFieldSelects, Nil, result.entry.body.map(_.repr).mkString("\n"))
   }
 
+  private def slotCopy(marker: Boolean): p.Program = {
+    val ptr      = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val table: p.Term.Select =
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), p.Type.Ptr(ptr, p.Type.Space.Global))
+    def slot(tail: List[p.PathStep], tpe: p.Type): p.Term.Select = {
+      val marked = CellPointer(table, p.Term.IntS32Const(1), nodeTpe)
+      val steps  = if (marker) marked.steps else marked.steps.init
+      p.Term.Select(marked.root, steps ::: tail, tpe)
+    }
+    val q = named("q", ptr)
+    PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(q, Some(p.Expr.Alias(slot(Nil, ptr)))),
+          p.Stmt.Update(table, p.Term.IntS32Const(0), selectT(q)),
+          p.Stmt.Mut(
+            slot(List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(42))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      p.StructDef(tableSym, Nil, List(named("slots", p.Type.Ptr(ptr, p.Type.Space.Global))), Nil) :: defs
+    )
+  }
+
+  test("repeated runs on one program produce identical output") {
+    val program = PassTest.program(buildEntry(), Nil, defs)
+    val runs    = List.fill(2)(ArenaView(program, NoopLog))
+    assertEquals(runs.head, runs.last)
+  }
+
+  test("a cell marker adds no hop to a slot access") {
+    val lowered = List(true, false).map(marker =>
+      ArenaView(slotCopy(marker), NoopLog).entry.required.body.map(_.repr.replaceAll("(#[a-z]+)[0-9]+", "$1"))
+    )
+    assertEquals(lowered.head, lowered.last)
+  }
+
+  test("a slot access loads the slot at pointer stride, from the capture or from a local table") {
+    val ptr      = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val tableTpe = p.Type.Ptr(ptr, p.Type.Space.Global)
+    val tableSym = p.Sym("Table")
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(p.Type.Struct(tableSym, Nil), p.Type.Space.Global))
+    val field: p.Term.Select = p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), tableTpe)
+    val local                = named("t", tableTpe)
+    List(field, selectT(local)).foreach { table =>
+      val body = List(
+        p.Stmt.Var(local, Some(p.Expr.Alias(field))),
+        p.Stmt.Var(named("q", ptr), Some(p.Expr.Alias(CellPointer(table, p.Term.IntS32Const(1), nodeTpe)))),
+        p.Stmt.Mut(
+          p.Term.Select(named("q", ptr), List(p.PathStep.Deref, p.PathStep.Field("val")), p.Type.IntS32),
+          p.Expr.Alias(p.Term.IntS32Const(42))
+        ),
+        p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+      )
+      val program = PassTest.program(
+        entry(args = List(capArg), body = body),
+        Nil,
+        p.StructDef(tableSym, Nil, List(named("slots", tableTpe)), Nil) :: defs
+      )
+      val lowered = ArenaView(program, NoopLog).entry.required
+      val reprs   = lowered.body.map(_.repr).mkString("\n")
+      val strides = lowered.collectAll[p.Expr].collect { case p.Expr.SizeOf(t) => t }
+      assert(!strides.contains(nodeTpe), reprs)
+      assertEquals(lowered.collectAll[p.Expr].count { case p.Expr.Index(_, _, _) => true; case _ => false }, 2, reprs)
+    }
+  }
+
   test("removing the capture argument rebases boundary extents") {
     val base = buildEntry()
     val output = arg("output", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)).copy(
       boundary = Some(p.Arg.Boundary(p.Arg.Access.Write, p.Arg.Extent.Elements(p.Arg.SizeExpr.Param(2))))
     )
-    val count  = arg("count", p.Type.IntS32)
+    val count  = arg("count")
     val entry  = base.copy(decl = base.decl.copy(args = base.args ::: List(output, count)))
     val result = ArenaView(PassTest.program(entry, Nil, defs), NoopLog)
 
@@ -78,7 +152,7 @@ class ArenaViewSuite extends munit.FunSuite {
 
   test("the typed views take the capture argument's position") {
     val base   = buildEntry()
-    val before = arg("before", p.Type.IntS32)
+    val before = arg("before")
     val after  = arg("after", p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global))
     val entry  = base.copy(decl = base.decl.copy(args = before :: base.args ::: List(after)))
     val result = ArenaView(PassTest.program(entry, Nil, defs), NoopLog)
@@ -89,20 +163,20 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   private def scalarCapture(): p.Function = {
-    val scalarSym = sym("Scalar")
-    val scalarTpe = p.Type.Struct(scalarSym, Nil)
-    val capArg    = arg(p.Conventions.CaptureArg, p.Type.Ptr(scalarTpe, p.Type.Space.Global))
-    val field     = p.Term.Select(capArg.named, List(p.PathStep.Field("count")), p.Type.IntS32)
+    val scalarSym            = sym("Scalar")
+    val scalarTpe            = p.Type.Struct(scalarSym, Nil)
+    val capArg               = arg(p.Conventions.CaptureArg, p.Type.Ptr(scalarTpe, p.Type.Space.Global))
+    val field: p.Term.Select = p.Term.Select(capArg.named, List(p.PathStep.Field("count")), p.Type.IntS32)
     entry(
       args = List(capArg),
       body = List(
-        p.Stmt.Mut(field.asInstanceOf[p.Term.Select], p.Expr.Alias(p.Term.IntS32Const(5))),
+        p.Stmt.Mut(field, p.Expr.Alias(p.Term.IntS32Const(5))),
         p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
       )
     )
   }
 
-  private val scalarDefs = List(p.StructDef(sym("Scalar"), Nil, List(named("count", p.Type.IntS32)), Nil))
+  private val scalarDefs = List(p.StructDef(sym("Scalar"), Nil, List(named("count")), Nil))
 
   test("the capture's arena offset is the leading root argument") {
     val result = ArenaView(PassTest.program(scalarCapture(), Nil, scalarDefs), NoopLog)
@@ -118,7 +192,7 @@ class ArenaViewSuite extends munit.FunSuite {
     val index = stores.head
     val defs  = result.entry.collectAll[p.Stmt].collect { case p.Stmt.Var(n, Some(e), _) => n -> e }.toMap
     def reachesRoot(term: p.Term): Boolean = term match {
-      case p.Term.Select(n, Nil, _) => n == root || defs.get(n).exists(_.collectAll[p.Term].exists(reachesRoot))
+      case p.Term.Select(n, Nil, _) => n == root || defs.get(n).exists(_.collectAll[p.Term].exists(reachesRoot(_)))
       case _                        => false
     }
     assert(reachesRoot(index), s"store index ${index.repr} does not depend on ${root.symbol}")
@@ -174,7 +248,7 @@ class ArenaViewSuite extends munit.FunSuite {
     val privatePtrPtr = p.Type.Ptr(privatePtr, p.Type.Space.Private)
     val closureTpe    = p.Type.Struct(closureSym, Nil)
     val closure       = named("closure", closureTpe)
-    val value         = named("value", p.Type.IntS32)
+    val value         = named("value")
     val pointer       = named("pointer", privatePtr)
     val loaded        = named("loaded", privatePtr)
     val capArg        = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
@@ -224,6 +298,175 @@ class ArenaViewSuite extends munit.FunSuite {
       result.entry.collectAll[p.Stmt].collectFirst { case v: p.Stmt.Var if v.name.symbol == loaded.symbol => v }
     assertEquals(loadedVar.map(_.name.tpe), Some(privatePtr))
     assertEquals(loadedVar.flatMap(_.expr).map(_.tpe), Some(privatePtr))
+  }
+
+  test("a local pointer retyped to an arena offset keeps its later dereferences well-typed") {
+    val ptrTpe  = p.Type.Ptr(p.Type.IntS64, p.Type.Space.Global)
+    val field   = named("ptr", ptrTpe)
+    val carrier = named("carrier", p.Type.IntS64)
+    val local   = named("local", ptrTpe)
+    val value   = named("value", p.Type.IntS64)
+    val cap     = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val program = PassTest.program(
+      entry(
+        args = List(cap),
+        body = List(
+          p.Stmt.Var(
+            carrier,
+            Some(p.Expr.Cast(p.Term.Select(cap.named, List(p.PathStep.Field("ptr")), ptrTpe), p.Type.IntS64))
+          ),
+          p.Stmt.Var(
+            local,
+            Some(p.Expr.RefTo(selectT(carrier), None, p.Type.IntS64, p.Type.Space.Global, p.Region.Opaque))
+          ),
+          p.Stmt.Var(value, Some(p.Expr.Index(selectT(local), p.Term.IntS64Const(0), p.Type.IntS64))),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(p.StructDef(capSym, Nil, List(field), Nil))
+    )
+
+    val result = ArenaView(program, NoopLog)
+    val body   = result.entry.body.map(_.repr).mkString("\n")
+    val stale = result.entry.collectAll[p.Term].collect {
+      case s @ p.Term.Select(root, Nil, tpe) if root.symbol == local.symbol && tpe != p.Type.IntS64 => s
+    }
+    assertEquals(stale, Nil, body)
+    val loads = result.entry.collectAll[p.Expr].collect {
+      case e @ p.Expr.Index(p.Term.Select(root, Nil, _), _, _) if root.symbol == local.symbol => e
+    }
+    assertEquals(loads, Nil, body)
+  }
+
+  test("a private reference to an arena struct is bound as an i64 offset") {
+    val pointSym = sym("Point")
+    val pointTpe = p.Type.Struct(pointSym, Nil)
+    val refTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val ref      = named("pointRef", refTpe)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(
+            ref,
+            Some(
+              p.Expr.RefTo(
+                p.Term.Select(capArg.named, List(p.PathStep.Field("point")), pointTpe),
+                None,
+                pointTpe,
+                p.Type.Space.Private,
+                p.Region.Rooted(capArg.named)
+              )
+            )
+          ),
+          p.Stmt.Mut(
+            p.Term.Select(ref, List(p.PathStep.Deref, p.PathStep.Field("x")), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(2))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("point", pointTpe)), Nil),
+        p.StructDef(pointSym, Nil, List(named("x")), Nil)
+      )
+    )
+    val result = ArenaView(program, NoopLog)
+    val binding = result.entry.collectAll[p.Stmt].collectFirst {
+      case p.Stmt.Var(n, Some(e), _) if n.symbol == ref.symbol => n -> e
+    }
+    val body = result.entry.body.map(_.repr).mkString("\n")
+    assertEquals(binding.map(_._1.tpe), Some(p.Type.IntS64), body)
+    assertEquals(binding.map(_._2.tpe), Some(p.Type.IntS64), body)
+    val addressView = LogicalArenaViewAbi.addressBinding.symbol
+    val redundantDerefs = result.entry
+      .collectAll[p.Expr]
+      .collect {
+        case p.Expr.Index(p.Term.Select(v, Nil, _), idx, _) if v.symbol == addressView =>
+          val fromRef = idx.collectAll[p.Term].exists {
+            case p.Term.Select(root, _, _) => root.symbol == ref.symbol
+            case _                         => false
+          }
+          Option.when(fromRef)(idx)
+      }
+      .flatten
+    assertEquals(redundantDerefs, Nil, body)
+  }
+
+  test("a retyped pointer-to-pointer binding keeps the inner dereference of a double deref") {
+    val innerPtr = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val outerPtr = p.Type.Ptr(innerPtr, p.Type.Space.Global)
+    val field    = named("ptr", outerPtr)
+    val q        = named("q", outerPtr)
+    val cap      = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val program = PassTest.program(
+      entry(
+        args = List(cap),
+        body = List(
+          p.Stmt.Var(q, Some(p.Expr.Alias(p.Term.Select(cap.named, List(p.PathStep.Field("ptr")), outerPtr)))),
+          p.Stmt.Mut(
+            p.Term.Select(q, List(p.PathStep.Deref, p.PathStep.Deref), p.Type.IntS32),
+            p.Expr.Alias(p.Term.IntS32Const(7))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(p.StructDef(capSym, Nil, List(field), Nil))
+    )
+    val result      = ArenaView(program, NoopLog)
+    val body        = result.entry.body.map(_.repr).mkString("\n")
+    val addressView = LogicalArenaViewAbi.addressBinding.symbol
+    val pointerLoads = result.entry.collectAll[p.Expr].collect {
+      case p.Expr.Index(p.Term.Select(v, Nil, _), _, p.Type.IntS64) if v.symbol == addressView => v
+    }
+    assertEquals(pointerLoads.size, 2, body)
+  }
+
+  test("a private reference to an arena-backed object binding becomes an i64 offset") {
+    val pointSym = sym("BarePoint")
+    val pointTpe = p.Type.Struct(pointSym, Nil)
+    val ptrTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Global)
+    val refTpe   = p.Type.Ptr(pointTpe, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val obj      = named("obj", ptrTpe)
+    val ref      = named("bareRef", refTpe)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(
+            obj,
+            Some(p.Expr.Alias(p.Term.Select(capArg.named, List(p.PathStep.Field("point")), ptrTpe)))
+          ),
+          p.Stmt.Var(
+            ref,
+            Some(
+              p.Expr
+                .RefTo(p.Term.Select(obj, Nil, pointTpe), None, pointTpe, p.Type.Space.Private, p.Region.Rooted(obj))
+            )
+          ),
+          p.Stmt
+            .Mut(p.Term.Select(ref, List(p.PathStep.Field("x")), p.Type.IntS32), p.Expr.Alias(p.Term.IntS32Const(2))),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("point", ptrTpe)), Nil),
+        p.StructDef(pointSym, Nil, List(named("x")), Nil)
+      )
+    )
+    val result = ArenaView(program, NoopLog)
+    val body   = result.entry.body.map(_.repr).mkString("\n")
+    val binding = result.entry.collectAll[p.Stmt].collectFirst {
+      case p.Stmt.Var(n, Some(e), _) if n.symbol == ref.symbol => n -> e
+    }
+    assertEquals(binding.map(_._1.tpe), Some(p.Type.IntS64), body)
+    assertEquals(binding.map(_._2.tpe), Some(p.Type.IntS64), body)
   }
 
   test("a pointer cast from stack array storage keeps identity through a pointer field") {
@@ -278,15 +521,15 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a direct reference to stack array storage uses the same identity token as a pointer local") {
-    val holderSym     = p.Sym("DirectPointerHolder")
-    val holderTpe     = p.Type.Struct(holderSym, Nil)
-    val pointerTpe    = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
-    val pointerMember = named("pointer", pointerTpe)
+    val holderSymbol  = p.Sym("DirectPointerHolder")
+    val holderType    = p.Type.Struct(holderSymbol, Nil)
+    val pointerType   = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val pointerMember = named("pointer", pointerType)
     val storage       = named("storage", p.Type.Arr(p.Type.IntS32, 2, p.Type.Space.Global))
-    val pointer       = named("pointer", pointerTpe)
-    val loaded        = named("loaded", pointerTpe)
-    val holder        = named("holder", holderTpe)
-    val copied        = named("copied", holderTpe)
+    val pointer       = named("pointer", pointerType)
+    val loaded        = named("loaded", pointerType)
+    val holder        = named("holder", holderType)
+    val copied        = named("copied", holderType)
     val same          = named("same", p.Type.Bool1)
     val capArg        = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val direct = p.Expr.RefTo(
@@ -304,16 +547,16 @@ class ArenaViewSuite extends munit.FunSuite {
           p.Stmt.Var(pointer, Some(direct)),
           p.Stmt.Var(holder, None, isMutable = true),
           p.Stmt.Mut(
-            p.Term.Select(holder, List(p.PathStep.Field(pointerMember.symbol)), pointerTpe),
+            p.Term.Select(holder, List(p.PathStep.Field(pointerMember.symbol)), pointerType),
             direct
           ),
           p.Stmt.Var(
             loaded,
-            Some(p.Expr.Alias(p.Term.Select(holder, List(p.PathStep.Field(pointerMember.symbol)), pointerTpe)))
+            Some(p.Expr.Alias(p.Term.Select(holder, List(p.PathStep.Field(pointerMember.symbol)), pointerType)))
           ),
           p.Stmt.Var(copied, None, isMutable = true),
           p.Stmt.Mut(
-            p.Term.Select(copied, List(p.PathStep.Field(pointerMember.symbol)), pointerTpe),
+            p.Term.Select(copied, List(p.PathStep.Field(pointerMember.symbol)), pointerType),
             p.Expr.Alias(selectT(loaded))
           ),
           p.Stmt.Var(
@@ -331,11 +574,11 @@ class ArenaViewSuite extends munit.FunSuite {
         )
       ),
       Nil,
-      List(p.StructDef(capSym, Nil, Nil, Nil), p.StructDef(holderSym, Nil, List(pointerMember), Nil))
+      List(p.StructDef(capSym, Nil, Nil, Nil), p.StructDef(holderSymbol, Nil, List(pointerMember), Nil))
     )
 
     val result = ArenaView(program, NoopLog)
-    assertEquals(result.defs.find(_.name == holderSym).flatMap(_.members.headOption).map(_.tpe), Some(p.Type.IntS64))
+    assertEquals(result.defs.find(_.name == holderSymbol).flatMap(_.members.headOption).map(_.tpe), Some(p.Type.IntS64))
     val fieldMut = result.entry.collectAll[p.Stmt].collectFirst {
       case m @ p.Stmt.Mut(p.Term.Select(_, List(p.PathStep.Field("pointer")), _), _) => m
     }
@@ -371,7 +614,7 @@ class ArenaViewSuite extends munit.FunSuite {
     val nonNull                   = named("nonNull", p.Type.Bool1)
     val nullSource                = named("nullSource", derivedPtr)
     val isNull                    = named("isNull", p.Type.Bool1)
-    val flag                      = named("flag", p.Type.IntS32)
+    val flag                      = named("flag")
     val capArg                    = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val program = p.Program(
       Some(
@@ -439,8 +682,8 @@ class ArenaViewSuite extends munit.FunSuite {
       Nil,
       List(
         p.StructDef(capSym, Nil, Nil, Nil),
-        p.StructDef(baseSym, Nil, List(named("value", p.Type.IntS32)), Nil),
-        p.StructDef(derivedSym, Nil, List(named("padding", p.Type.IntS32), named("base", baseTpe)), List(baseTpe))
+        p.StructDef(baseSym, Nil, List(named("value")), Nil),
+        p.StructDef(derivedSym, Nil, List(named("padding"), named("base", baseTpe)), List(baseTpe))
       )
     )
 
@@ -508,7 +751,7 @@ class ArenaViewSuite extends munit.FunSuite {
       ),
       Nil,
       List(
-        p.StructDef(capSym, Nil, List(named("value", p.Type.IntS32)), Nil),
+        p.StructDef(capSym, Nil, List(named("value")), Nil),
         p.StructDef(closureSym, Nil, List(named("ref", mixedPtr)), Nil)
       )
     )
@@ -829,13 +1072,13 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("arena aggregate volatile access expands into typed scalar leaves") {
-    val pairSym = sym("Pair")
-    val pairTpe = p.Type.Struct(pairSym, Nil)
-    val pairPtr = p.Type.Ptr(pairTpe, p.Type.Space.Global)
-    val pairDef = p.StructDef(pairSym, Nil, List(named("first", p.Type.IntU32), named("second", p.Type.IntU32)), Nil)
+    val pairSymbol = sym("Pair")
+    val pairType   = p.Type.Struct(pairSymbol, Nil)
+    val pairPtr    = p.Type.Ptr(pairType, p.Type.Space.Global)
+    val pairDef = p.StructDef(pairSymbol, Nil, List(named("first", p.Type.IntU32), named("second", p.Type.IntU32)), Nil)
     val capArg  = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
     val pointer = named("pointer", pairPtr)
-    val loaded  = named("loaded", pairTpe)
+    val loaded  = named("loaded", pairType)
     val stored  = named("stored", p.Type.Unit0)
     val program = PassTest.program(
       entry(
@@ -847,7 +1090,7 @@ class ArenaViewSuite extends munit.FunSuite {
           ),
           p.Stmt.Var(
             loaded,
-            Some(p.Expr.SpecOp(p.Spec.GpuVolatileLoad(selectT(pointer), pairTpe)))
+            Some(p.Expr.SpecOp(p.Spec.GpuVolatileLoad(selectT(pointer), pairType)))
           ),
           p.Stmt.Var(
             stored,
@@ -880,7 +1123,7 @@ class ArenaViewSuite extends munit.FunSuite {
   private val pointerTpe = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
 
   private def holderField(holder: p.Named): p.Term.Select =
-    p.Term.Select(holder, List(p.PathStep.Field("pointer")), pointerTpe).asInstanceOf[p.Term.Select]
+    p.Term.Select(holder, List(p.PathStep.Field("pointer")), pointerTpe)
 
   private def holderProgram(args: List[p.Arg], body: List[p.Stmt]): p.Program = PassTest.program(
     entry(args = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global)) :: args, body = body),
@@ -891,7 +1134,7 @@ class ArenaViewSuite extends munit.FunSuite {
   private def loadAndIndex(source: p.Term, loaded: p.Named): List[p.Stmt] = List(
     p.Stmt.Var(loaded, Some(p.Expr.Alias(source))),
     p.Stmt.Var(
-      named("value", p.Type.IntS32),
+      named("value"),
       Some(p.Expr.Index(selectT(loaded), p.Term.IntS64Const(0), p.Type.IntS32))
     ),
     p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
@@ -924,15 +1167,15 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a capture copy patched from its explicit pointer argument forwards to that argument") {
-    val viewSym   = sym("View")
-    val viewTpe   = p.Type.Struct(viewSym, Nil)
-    val outerSym  = sym("Outer")
-    val outerTpe  = p.Type.Struct(outerSym, Nil)
-    val capArg    = arg(p.Conventions.CaptureArg, p.Type.Ptr(outerTpe, p.Type.Space.Global))
-    val explicit  = arg("#capture_ptr_0", pointerTpe)
-    val copy      = named("#capture_copy_0", viewTpe)
-    val loaded    = named("loaded", pointerTpe)
-    val copyField = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe).asInstanceOf[p.Term.Select]
+    val viewSym                  = sym("View")
+    val viewTpe                  = p.Type.Struct(viewSym, Nil)
+    val outerSym                 = sym("Outer")
+    val outerTpe                 = p.Type.Struct(outerSym, Nil)
+    val capArg                   = arg(p.Conventions.CaptureArg, p.Type.Ptr(outerTpe, p.Type.Space.Global))
+    val explicit                 = arg("#capture_ptr_0", pointerTpe)
+    val copy                     = named("#capture_copy_0", viewTpe)
+    val loaded                   = named("loaded", pointerTpe)
+    val copyField: p.Term.Select = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe)
     val program = PassTest.program(
       entry(
         args = List(capArg, explicit),
@@ -953,14 +1196,14 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a plain-data pointer in an aggregate copied from the capture reads as an arena offset") {
-    val viewSym   = sym("View")
-    val viewTpe   = p.Type.Struct(viewSym, Nil)
-    val outerSym  = sym("Outer")
-    val outerTpe  = p.Type.Struct(outerSym, Nil)
-    val capArg    = arg(p.Conventions.CaptureArg, p.Type.Ptr(outerTpe, p.Type.Space.Global))
-    val copy      = named("copy", viewTpe)
-    val loaded    = named("loaded", pointerTpe)
-    val copyField = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe).asInstanceOf[p.Term.Select]
+    val viewSym                  = sym("View")
+    val viewTpe                  = p.Type.Struct(viewSym, Nil)
+    val outerSym                 = sym("Outer")
+    val outerTpe                 = p.Type.Struct(outerSym, Nil)
+    val capArg                   = arg(p.Conventions.CaptureArg, p.Type.Ptr(outerTpe, p.Type.Space.Global))
+    val copy                     = named("copy", viewTpe)
+    val loaded                   = named("loaded", pointerTpe)
+    val copyField: p.Term.Select = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe)
     val program = PassTest.program(
       entry(
         args = List(capArg),
@@ -990,13 +1233,13 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a copy of a by-value aggregate argument patched right after its definition forwards to the patch") {
-    val viewSym   = sym("View")
-    val viewTpe   = p.Type.Struct(viewSym, Nil)
-    val byValue   = arg("functor", viewTpe)
-    val explicit  = arg("#capture_ptr_0", pointerTpe)
-    val copy      = named("#capture_copy_0", viewTpe)
-    val loaded    = named("loaded", pointerTpe)
-    val copyField = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe).asInstanceOf[p.Term.Select]
+    val viewSym                  = sym("View")
+    val viewTpe                  = p.Type.Struct(viewSym, Nil)
+    val byValue                  = arg("functor", viewTpe)
+    val explicit                 = arg("#capture_ptr_0", pointerTpe)
+    val copy                     = named("#capture_copy_0", viewTpe)
+    val loaded                   = named("loaded", pointerTpe)
+    val copyField: p.Term.Select = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe)
     val program = PassTest.program(
       entry(
         args = List(byValue, explicit),
@@ -1013,19 +1256,19 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a copy of a by-value aggregate argument read before its patch stays rejected") {
-    val viewSym   = sym("View")
-    val viewTpe   = p.Type.Struct(viewSym, Nil)
-    val byValue   = arg("functor", viewTpe)
-    val explicit  = arg("#capture_ptr_0", pointerTpe)
-    val copy      = named("#capture_copy_0", viewTpe)
-    val copyField = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe).asInstanceOf[p.Term.Select]
+    val viewSym                  = sym("View")
+    val viewTpe                  = p.Type.Struct(viewSym, Nil)
+    val byValue                  = arg("functor", viewTpe)
+    val explicit                 = arg("#capture_ptr_0", pointerTpe)
+    val copy                     = named("#capture_copy_0", viewTpe)
+    val copyField: p.Term.Select = p.Term.Select(copy, List(p.PathStep.Field("m_p")), pointerTpe)
     val program = PassTest.program(
       entry(
         args = List(byValue, explicit),
         body = List(
           p.Stmt.Var(copy, Some(p.Expr.Alias(selectT(byValue.named))), true),
           p.Stmt
-            .Var(named("early", p.Type.IntS32), Some(p.Expr.Index(copyField, p.Term.IntS64Const(0), p.Type.IntS32))),
+            .Var(named("early"), Some(p.Expr.Index(copyField, p.Term.IntS64Const(0), p.Type.IntS32))),
           p.Stmt.Mut(copyField, p.Expr.Alias(selectT(explicit.named)))
         ) ::: loadAndIndex(copyField, named("loaded", pointerTpe))
       ),
@@ -1052,13 +1295,12 @@ class ArenaViewSuite extends munit.FunSuite {
     result.entry.collectAll[p.Expr].collect { case p.Expr.Index(pointer, _, _) => pointer }
 
   test("every patched leaf of one local aggregate forwards to its own argument") {
-    val left  = arg("left", pointerTpe)
-    val right = arg("right", pointerTpe)
-    val pair  = named("pair", pairTpe)
-    val first = p.Term.Select(pair, List(p.PathStep.Field("first")), pointerTpe).asInstanceOf[p.Term.Select]
-    val second = p.Term
-      .Select(pair, List(p.PathStep.Field("second"), p.PathStep.Field("pointer")), pointerTpe)
-      .asInstanceOf[p.Term.Select]
+    val left                 = arg("left", pointerTpe)
+    val right                = arg("right", pointerTpe)
+    val pair                 = named("pair", pairTpe)
+    val first: p.Term.Select = p.Term.Select(pair, List(p.PathStep.Field("first")), pointerTpe)
+    val second: p.Term.Select =
+      p.Term.Select(pair, List(p.PathStep.Field("second"), p.PathStep.Field("pointer")), pointerTpe)
     val result = ArenaView(
       pairProgram(
         List(left, right),
@@ -1067,12 +1309,12 @@ class ArenaViewSuite extends munit.FunSuite {
           p.Stmt.Mut(first, p.Expr.Alias(selectT(left.named))),
           p.Stmt.Mut(second, p.Expr.Alias(selectT(right.named))),
           p.Stmt.Var(
-            named("a", p.Type.IntS32),
+            named("a"),
             Some(p.Expr.Index(first, p.Term.IntS64Const(0), p.Type.IntS32))
           ),
           p.Stmt
             .Var(
-              named("b", p.Type.IntS32),
+              named("b"),
               Some(p.Expr.Index(second, p.Term.IntS64Const(0), p.Type.IntS32))
             ),
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
@@ -1117,7 +1359,7 @@ class ArenaViewSuite extends munit.FunSuite {
             Some(p.Expr.RefTo(selectT(loaded), None, pointerTpe, p.Type.Space.Private, p.Region.Opaque))
           ),
           p.Stmt.Var(
-            named("value", p.Type.IntS32),
+            named("value"),
             Some(p.Expr.Index(selectT(loaded), p.Term.IntS64Const(0), p.Type.IntS32))
           ),
           p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
@@ -1144,7 +1386,7 @@ class ArenaViewSuite extends munit.FunSuite {
           p.Stmt.Var(self, Some(p.Expr.RefTo(selectT(holder), None, holderTpe, p.Type.Space.Private, p.Region.Opaque))),
           p.Stmt.Var(alias, Some(p.Expr.Alias(selectT(self))), isMutable = true),
           p.Stmt.Mut(
-            p.Term.Select(alias, List(p.PathStep.Field("pointer")), pointerTpe).asInstanceOf[p.Term.Select],
+            p.Term.Select(alias, List(p.PathStep.Field("pointer")), pointerTpe),
             p.Expr.Alias(selectT(external.named))
           )
         ) ::: loadAndIndex(holderField(holder), named("loaded", pointerTpe))
@@ -1313,7 +1555,7 @@ class ArenaViewSuite extends munit.FunSuite {
             ),
             p.Stmt.Var(wrapper, None, isMutable = true),
             p.Stmt.Mut(
-              p.Term.Select(wrapper, List(p.PathStep.Field("inner")), holderRef).asInstanceOf[p.Term.Select],
+              p.Term.Select(wrapper, List(p.PathStep.Field("inner")), holderRef),
               p.Expr.Alias(selectT(reference))
             ),
             p.Stmt.Var(copy, Some(p.Expr.Alias(selectT(wrapper))), isMutable = true)
@@ -1362,11 +1604,11 @@ class ArenaViewSuite extends munit.FunSuite {
             ),
             p.Stmt.Var(cell, None, isMutable = true),
             p.Stmt.Mut(
-              p.Term.Select(cell, List(p.PathStep.Field("target")), pointerTpe).asInstanceOf[p.Term.Select],
+              p.Term.Select(cell, List(p.PathStep.Field("target")), pointerTpe),
               p.Expr.Alias(selectT(reference))
             ),
             p.Stmt.Var(
-              named("value", p.Type.IntS32),
+              named("value"),
               Some(
                 p.Expr.Alias(p.Term.Select(cell, List(p.PathStep.Field("target"), p.PathStep.Deref), p.Type.IntS32))
               )
@@ -1377,7 +1619,7 @@ class ArenaViewSuite extends munit.FunSuite {
         Nil,
         List(
           p.StructDef(capSym, Nil, Nil, Nil),
-          p.StructDef(counterSym, Nil, List(named("count", p.Type.IntS32)), Nil),
+          p.StructDef(counterSym, Nil, List(named("count")), Nil),
           p.StructDef(cellSym, Nil, List(named("target", pointerTpe)), Nil)
         )
       ),
@@ -1502,13 +1744,13 @@ class ArenaViewSuite extends munit.FunSuite {
   }
 
   test("a reference stored after its declaration and copied into an indexed local keeps its store") {
-    val pairSym   = sym("Pair")
-    val pairTpe   = p.Type.Struct(pairSym, Nil)
-    val pair      = named("pair", pairTpe)
-    val first     = p.Term.Select(pair, List(p.PathStep.Field("first")), p.Type.IntS32).asInstanceOf[p.Term.Select]
-    val field     = named("field", pointerTpe)
-    val reference = named("reference", pointerTpe)
-    val copy      = named("copy", pointerTpe)
+    val pairSymbol           = sym("Pair")
+    val pairType             = p.Type.Struct(pairSymbol, Nil)
+    val pair                 = named("pair", pairType)
+    val first: p.Term.Select = p.Term.Select(pair, List(p.PathStep.Field("first")), p.Type.IntS32)
+    val field                = named("field", pointerTpe)
+    val reference            = named("reference", pointerTpe)
+    val copy                 = named("copy", pointerTpe)
     val result = ArenaView(
       PassTest.program(
         entry(
@@ -1524,7 +1766,7 @@ class ArenaViewSuite extends munit.FunSuite {
           ) ::: loadAndIndex(selectT(copy), named("loaded", pointerTpe))
         ),
         Nil,
-        List(p.StructDef(capSym, Nil, Nil, Nil), p.StructDef(pairSym, Nil, List(named("first", p.Type.IntS32)), Nil))
+        List(p.StructDef(capSym, Nil, Nil, Nil), p.StructDef(pairSymbol, Nil, List(named("first")), Nil))
       ),
       NoopLog
     )
@@ -1600,5 +1842,165 @@ class ArenaViewSuite extends munit.FunSuite {
     )
     val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
     assert(error.getMessage.contains("native global pointers in local aggregate slots"))
+  }
+
+  test("a fresh struct local joined with an arena slot is homed into launch scratch") {
+    val nodePtr  = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val slotsTpe = p.Type.Ptr(nodePtr, p.Type.Space.Global)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val fresh    = named("fresh", nodeTpe)
+    val picked   = named("picked", nodePtr)
+    val value    = named("value")
+    val slot = CellPointer(
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), slotsTpe),
+      p.Term.IntS32Const(0),
+      nodeTpe
+    )
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(fresh, None, isMutable = true),
+          p.Stmt.Var(picked, None, isMutable = true),
+          p.Stmt.Cond(
+            p.Term.Bool1Const(true),
+            List(p.Stmt.Mut(selectT(picked), p.Expr.Alias(slot))),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.RefTo(selectT(fresh), None, nodeTpe, p.Type.Space.Private, p.Region.Opaque)
+              )
+            )
+          ),
+          p.Stmt.Var(
+            value,
+            Some(p.Expr.Alias(p.Term.Select(picked, List(p.PathStep.Field("val")), p.Type.IntS32)))
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slots", slotsTpe)), Nil),
+        p.StructDef(nodeSym, Nil, List(named("val")), Nil)
+      )
+    )
+    val result     = ArenaView(program, NoopLog)
+    val captureDef = result.defs.find(_.name == capSym).get
+    val scratch    = captureDef.members.find(m => m.symbol.startsWith("#scratch"))
+    assert(scratch.exists(_.tpe == nodePtr), result.defs.map(_.repr).mkString("\n"))
+    assert(
+      !result.entry.toList.exists(_.collectAll[p.Expr].exists {
+        case p.Expr.RefTo(lhs = select) =>
+          select match {
+            case p.Term.Select(root, Nil, _) => root == fresh
+            case _                           => false
+          }
+        case _ => false
+      }),
+      result.entry.toList.map(_.repr).mkString("\n")
+    )
+  }
+
+  test("a recursion-frame origin keeps the mixed-address refusal") {
+    val nodePtr  = p.Type.Ptr(nodeTpe, p.Type.Space.Global)
+    val slotsTpe = p.Type.Ptr(nodePtr, p.Type.Space.Global)
+    val frameSym = p.Sym("#RecFrame_Test")
+    val frameTpe = p.Type.Struct(frameSym, Nil)
+    val stackTpe = p.Type.Arr(frameTpe, 2, p.Type.Space.Private)
+    val capArg   = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val fresh    = named("fresh", nodeTpe)
+    val stack    = named("stack", stackTpe)
+    val index    = named("index")
+    val value    = named("value")
+    val frameField: p.Term.Select = p.Term.Select(
+      stack,
+      List(p.PathStep.IndexDyn(p.Term.Select(index, Nil, p.Type.IntS32)), p.PathStep.Field("a")),
+      nodePtr
+    )
+    val slot = CellPointer(
+      p.Term.Select(capArg.named, List(p.PathStep.Field("slots")), slotsTpe),
+      p.Term.IntS32Const(0),
+      nodeTpe
+    )
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(fresh, None, isMutable = true),
+          p.Stmt.Var(stack, None, isMutable = true),
+          p.Stmt.Var(index, Some(p.Expr.Alias(p.Term.IntS32Const(0)))),
+          p.Stmt.Mut(frameField, p.Expr.Alias(slot)),
+          p.Stmt.Mut(
+            frameField,
+            p.Expr.RefTo(p.Term.Select(fresh, Nil, nodeTpe), None, nodeTpe, p.Type.Space.Private, p.Region.Opaque)
+          ),
+          p.Stmt.Var(
+            value,
+            Some(
+              p.Expr.Alias(p.Term.Select(frameField.root, frameField.steps :+ p.PathStep.Field("val"), p.Type.IntS32))
+            )
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slots", slotsTpe)), Nil),
+        p.StructDef(nodeSym, Nil, List(named("val")), Nil),
+        p.StructDef(frameSym, Nil, List(named("a", nodePtr)), Nil)
+      )
+    )
+    val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
+    assert(error.getMessage.contains("logical-mixed-encoding"), error.getMessage)
+    assert(error.getMessage.contains("origin: Local(fresh"), error.getMessage)
+    assert(error.getMessage.contains("IndexDyn"), error.getMessage)
+  }
+
+  test("a mixed field address keeps the diagnostic and names its storage") {
+    val holderSymbol = p.Sym("Holder")
+    val intPtr       = p.Type.Ptr(p.Type.IntS32, p.Type.Space.Global)
+    val capArg       = arg(p.Conventions.CaptureArg, p.Type.Ptr(capTpe, p.Type.Space.Global))
+    val holder       = named("holder", p.Type.Struct(holderSymbol, Nil))
+    val picked       = named("picked", intPtr)
+    val program = PassTest.program(
+      entry(
+        args = List(capArg),
+        body = List(
+          p.Stmt.Var(holder, None, isMutable = true),
+          p.Stmt.Var(picked, None, isMutable = true),
+          p.Stmt.Cond(
+            p.Term.Bool1Const(true),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.Alias(p.Term.Select(capArg.named, List(p.PathStep.Field("slot")), intPtr))
+              )
+            ),
+            List(
+              p.Stmt.Mut(
+                selectT(picked),
+                p.Expr.RefTo(
+                  p.Term.Select(holder, List(p.PathStep.Field("value")), p.Type.IntS32),
+                  None,
+                  p.Type.IntS32,
+                  p.Type.Space.Private,
+                  p.Region.Opaque
+                )
+              )
+            )
+          ),
+          p.Stmt.Return(p.Expr.Alias(p.Term.Unit0Const))
+        )
+      ),
+      Nil,
+      List(
+        p.StructDef(capSym, Nil, List(named("slot", intPtr)), Nil),
+        p.StructDef(holderSymbol, Nil, List(named("value")), Nil)
+      )
+    )
+    val error = intercept[IllegalArgumentException](ArenaView(program, NoopLog))
+    assert(error.getMessage.contains("logical-mixed-encoding"), error.getMessage)
+    assert(error.getMessage.contains("origin: Local("), error.getMessage)
   }
 }

@@ -1,17 +1,18 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.Traversal.*
 import PassTest.*
+import PluginEntry.NoopLog
 
 class OffloadEntryInlineSuite extends munit.FunSuite {
 
   private def call(name: String): p.Expr =
     p.Expr.Invoke(p.Type.FnRef(sym(name)), Nil, None, Nil, p.Type.IntS32)
 
-  private def helper(name: String, value: Int): p.Function =
+  private def callee(name: String, value: Int): p.Function =
     fn(
       name,
       rtn = p.Type.IntS32,
@@ -28,11 +29,11 @@ class OffloadEntryInlineSuite extends munit.FunSuite {
     )
 
   test("each offload entry is inlined from its own reachable call graph") {
-    val first  = offload("first", "first.helper")
-    val second = offload("second", "second.helper")
+    val first  = offload("first", "first.callee")
+    val second = offload("second", "second.callee")
     val in = program(
       entry(),
-      List(first, second, helper("first.helper", 11), helper("second.helper", 22), helper("orphan", 33))
+      List(first, second, callee("first.callee", 11), callee("second.callee", 22), callee("orphan", 33))
     )
 
     val out       = OffloadEntryInline()(in, NoopLog)

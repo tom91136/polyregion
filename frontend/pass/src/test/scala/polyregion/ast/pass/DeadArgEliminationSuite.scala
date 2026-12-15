@@ -1,8 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.ast.Traversal.*
+import polyregion.ast.{PolyAST as p, *}
 import PassTest.*
+import PluginEntry.NoopLog
 
 class DeadArgEliminationSuite extends munit.FunSuite {
 
@@ -14,12 +14,11 @@ class DeadArgEliminationSuite extends munit.FunSuite {
     assertEquals(out.entry.args.map(_.named.symbol), List("x", "y"))
   }
 
-  // the entry's params are the kernel ABI the JVM macro packs before this pass runs; pruning them
-  // would desync host mirroring from the kernel
+  // entry params are the kernel ABI the JVM macro packs; pruning them desyncs host mirroring
   test("entry function: module captures are kept even when unused") {
     val used   = arg("a")
     val unused = arg("u")
-    val e      = entry(args = Nil, moduleCaptures = List(used, unused), body = List(p.Stmt.Return(select(used.named))))
+    val e      = entry(moduleCaptures = List(used, unused), body = List(p.Stmt.Return(select(used.named))))
     val out    = DeadArgElimination(program(e), NoopLog)
     assertEquals(out.entry.moduleCaptures.map(_.named.symbol), List("a", "u"))
   }
@@ -27,8 +26,8 @@ class DeadArgEliminationSuite extends munit.FunSuite {
   test("non-entry function: receiver and args are not swept") {
     val recv   = arg("self")
     val unused = arg("p")
-    val helper = fn("h", args = List(unused)).modifyDecl(_.copy(receiver = Some(recv)))
-    val out    = DeadArgElimination(program(entry(), List(helper)), NoopLog)
+    val callee = fn("h", args = List(unused)).modifyDecl(_.copy(receiver = Some(recv)))
+    val out    = DeadArgElimination(program(entry(), List(callee)), NoopLog)
     val h      = out.functions.head
     assertEquals(h.args.map(_.named.symbol), List("p"))
     assertEquals(h.receiver.map(_.named.symbol), Some("self"))

@@ -1,8 +1,8 @@
 package polyregion.ast.pass
 
-import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
+import polyregion.ast.{PolyAST as p, *}
 
+// XXX keep this header when editing the pass: update it, do not remove it
 // drops moduleCaptures never used as the root of a Select in the body
 // examples:
 //   fn f(cap m, cap n) { m.x }  ->  fn f(cap m) { m.x }     // n unreferenced
@@ -19,6 +19,6 @@ object DeadArgElimination extends ProgramPass {
   // XXX The entry's params are the kernel ABI seen by the JVM macro, which packs fnValues
   // before this pass runs. Dropping captures here desyncs host mirroring from the kernel.
   override def apply(program: p.Program, log: Log): p.Program =
-    program.copy(functions = program.functions.map(cleanModuleCaptures))
+    program.copy(functions = program.functions.map(cleanModuleCaptures(_)))
 
 }

@@ -1,11 +1,14 @@
 package polyregion.ast.pass
 
+import polyregion.ast.{PolyAST as p, *}
 import polyregion.ast.Traversal.*
-import polyregion.ast.{PolyAST as p, *, given}
 
-private[pass] object Binders {
+@SuppressWarnings(Array("scalafix:NoPackagePrivate.package-private"))
+private[ast] object Binders {
 
-  def substVars[A](t: p.Type, env: Map[String, A])(bound: (p.Type.Var, A) => p.Type): p.Type = t match {
+  private inline val ExecPrefix = "#binders_exec#"
+
+  private def substVars[A](t: p.Type, env: Map[String, A])(bound: (p.Type.Var, A) => p.Type): p.Type = t match {
     case variable @ p.Type.Var(name, _)  => env.get(name).fold(variable)(bound(variable, _))
     case p.Type.Struct(name, args)       => p.Type.Struct(name, args.map(substVars(_, env)(bound)))
     case p.Type.Ptr(comp, space)         => p.Type.Ptr(substVars(comp, env)(bound), space)
@@ -16,68 +19,81 @@ private[pass] object Binders {
     case other => other
   }
 
-  def substType(t: p.Type, env: Map[String, p.Type]): p.Type = substVars(t, env)((_, bound) => bound)
+  def instantiate(t: p.Type, env: Map[String, p.Type]): p.Type = substVars(t, env)((_, value) => value)
+
+  def instantiateIn[A](a: A, env: Map[String, p.Type])(using Traversal[A, p.Type]): A =
+    a.modifyAll[p.Type](protectExec(_))
+      .modifyAll[p.Type] {
+        case variable @ p.Type.Var(name, _) => env.getOrElse(name, variable)
+        case other                          => other
+      }
+      .modifyAll[p.Type](unprotectExec(_))
 
   def renameVars(t: p.Type, env: Map[String, String]): p.Type =
     substVars(t, env)((variable, name) => variable.copy(name = name))
 
-  def protectExec(prefix: String)(tpe: p.Type): p.Type = tpe match {
-    case p.Type.Exec(vars, args, rtn) if !vars.forall(_.name.startsWith(prefix)) =>
+  private def protectExec(tpe: p.Type): p.Type = tpe match {
+    case p.Type.Exec(vars, args, rtn) if !vars.forall(_.name.startsWith(ExecPrefix)) =>
       val renamed: List[p.Type.Var] =
-        vars.map(variable => p.Type.Var(prefix + variable.name, variable.exactSizeInBytes))
+        vars.map(variable => p.Type.Var(ExecPrefix + variable.name, variable.exactSizeInBytes))
       val env = vars.map(_.name).zip(renamed.map(_.name)).toMap
       p.Type.Exec(renamed, args.map(renameVars(_, env)), renameVars(rtn, env))
     case other => other
   }
 
-  def unprotectExec(prefix: String)(tpe: p.Type): p.Type = tpe match {
-    case variable @ p.Type.Var(name, _) if name.startsWith(prefix) =>
-      variable.copy(name = name.stripPrefix(prefix))
+  private def unprotectExec(tpe: p.Type): p.Type = tpe match {
+    case variable @ p.Type.Var(name, _) if name.startsWith(ExecPrefix) =>
+      variable.copy(name = name.stripPrefix(ExecPrefix))
     case p.Type.Exec(vars, args, rtn) =>
-      p.Type.Exec(vars.map(variable => variable.copy(name = variable.name.stripPrefix(prefix))), args, rtn)
+      p.Type.Exec(vars.map(variable => variable.copy(name = variable.name.stripPrefix(ExecPrefix))), args, rtn)
     case other => other
   }
 
-  def renameBinders(rename: p.Named => p.Named)(stmt: p.Stmt): p.Stmt = stmt match {
-    case p.Stmt.Var(n, expr, isMutable)         => p.Stmt.Var(rename(n), expr, isMutable)
-    case p.Stmt.ForRange(i, lb, ub, step, body) => p.Stmt.ForRange(rename(i), lb, ub, step, body)
-    case p.Stmt.Try(b, hs, fin) => p.Stmt.Try(b, hs.map(h => h.copy(binder = h.binder.map(rename))), fin)
-    case other                  => other
-  }
-
-  def lowerNested(lower: List[p.Stmt] => List[p.Stmt])(stmt: p.Stmt): List[p.Stmt] = stmt match {
-    case annotated @ p.Stmt.Annotated(inner, _, _) =>
-      lower(List(inner)) match {
-        case init :+ last => init :+ annotated.copy(inner = last)
-        case Nil          => Nil
-        case other        => other
+  private def resolveVars(
+      t: p.Type,
+      env: Map[String, p.Type],
+      bound: Set[String],
+      resolving: Set[String],
+      missing: p.Type.Var => Either[String, p.Type]
+  ): Either[String, p.Type] = t match {
+    case variable @ p.Type.Var(name, _) if bound(name) => Right(variable)
+    case p.Type.Var(name, _) if resolving(name)        => Left(s"cyclic reference to `$name`")
+    case variable @ p.Type.Var(name, _) =>
+      env.get(name) match {
+        case Some(value) => resolveVars(value, env, bound, resolving + name, missing)
+        case None        => missing(variable)
       }
-    case tried @ p.Stmt.Try(body, handlers, fin) =>
-      List(
-        tried.copy(
-          body = lower(body),
-          handlers = handlers.map(h => h.copy(body = lower(h.body))),
-          fin = lower(fin)
-        )
-      )
-    case other => List(other)
+    case p.Type.Struct(name, args) => resolveAll(args, env, bound, resolving, missing).map(p.Type.Struct(name, _))
+    case p.Type.Ptr(component, space) =>
+      resolveVars(component, env, bound, resolving, missing).map(p.Type.Ptr(_, space))
+    case p.Type.Arr(component, length, space) =>
+      resolveVars(component, env, bound, resolving, missing).map(p.Type.Arr(_, length, space))
+    case p.Type.Exec(typeVariables, args, rtn) =>
+      val nested = bound ++ typeVariables.map(_.name)
+      for {
+        resolvedArgs <- resolveAll(args, env, nested, resolving, missing)
+        resolvedRtn  <- resolveVars(rtn, env, nested, resolving, missing)
+      } yield p.Type.Exec(typeVariables, resolvedArgs, resolvedRtn)
+    case other => Right(other)
   }
 
-  def freshNamer(function: p.Function, prefix: String): p.Type => p.Named = {
-    val occupied = scala.collection.mutable.Set.from(
-      (function.receiver.toList ::: function.args ::: function.moduleCaptures ::: function.termCaptures)
-        .map(_.named.symbol) :::
-        function.collectAll[p.Stmt].flatMap {
-          case p.Stmt.Var(name, _, _)                 => List(name.symbol)
-          case p.Stmt.ForRange(induction = induction) => List(induction.symbol)
-          case _                                      => Nil
-        }
-    )
-    val candidates = Iterator.from(0).map(index => s"$prefix$index")
-    tpe => {
-      var symbol = candidates.next()
-      while (!occupied.add(symbol)) symbol = candidates.next()
-      p.Named(symbol, tpe)
+  private def resolveAll(
+      values: List[p.Type],
+      env: Map[String, p.Type],
+      bound: Set[String],
+      resolving: Set[String],
+      missing: p.Type.Var => Either[String, p.Type]
+  ): Either[String, List[p.Type]] =
+    values.foldRight[Either[String, List[p.Type]]](Right(Nil)) { (value, result) =>
+      for {
+        head <- resolveVars(value, env, bound, resolving, missing)
+        tail <- result
+      } yield head :: tail
     }
-  }
+
+  def resolve(t: p.Type, env: Map[String, p.Type]): Either[String, p.Type] =
+    resolveVars(t, env, Set.empty, Set.empty, variable => Left(s"unresolved type variable `${variable.name}`"))
+
+  def substitute(t: p.Type, env: Map[String, p.Type]): p.Type =
+    resolveVars(t, env, Set.empty, Set.empty, Right(_)).getOrElse(t)
 }
