@@ -2,6 +2,10 @@ name: Linux test
 
 on:
   workflow_call:
+    inputs:
+      archs:
+        type: string
+        required: true
 
 defaults:
   run:
@@ -10,34 +14,29 @@ defaults:
 env:
   # AL8 = glibc 2.28, gcc-toolset-12 libstdc++. Cross-only archs (riscv64, arm) live in cross-build.yaml.
   SYSROOT_VARIANT: al8
-  APT_OPTIONS: -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
 
 jobs:
   check-dist:
-    # Run for whichever arch built; the leg whose build failed has no artifact and goes red on download.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
+        arch: ${{ fromJSON(inputs.archs) }}
         distro:
           - { image: 'almalinux:8',  pkg: 'dnf install -y --setopt=retries=5 --setopt=timeout=30 --setopt=strict=0 git cmake findutils tar gzip gcc-c++ python3 $([ "$POLYREGION_ARCH" = x86_64 ] && echo libquadmath)' }
           - { image: 'almalinux:9',  pkg: 'dnf install -y --setopt=retries=5 --setopt=timeout=30 --setopt=strict=0 git cmake findutils tar gzip gcc-c++ python3 $([ "$POLYREGION_ARCH" = x86_64 ] && echo libquadmath)' }
           - { image: 'almalinux:10', pkg: 'dnf install -y --setopt=retries=5 --setopt=timeout=30 --setopt=strict=0 git cmake findutils tar gzip gcc-c++ python3 $([ "$POLYREGION_ARCH" = x86_64 ] && echo libquadmath)' }
           - { image: 'ubuntu:22.04', pkg: 'apt-get $APT_OPTIONS update && DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTIONS install -y git cmake findutils curl g++ python3 $([ "$POLYREGION_ARCH" = x86_64 ] && echo libquadmath0)' }
           - { image: 'ubuntu:24.04', pkg: 'apt-get $APT_OPTIONS update && DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTIONS install -y git cmake findutils curl g++ python3 $([ "$POLYREGION_ARCH" = x86_64 ] && echo libquadmath0)' }
-        include: &simple-matrix
-          - arch: x86_64
-            runs_on: ubuntu-24.04
-          - arch: aarch64
-            runs_on: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.distro.image }}
     env: &arch-env
       POLYREGION_ARCH: ${{ matrix.arch }}
     steps:
       - name: Install container dependencies
         # XXX runs before checkout (no git yet), so it cannot use ci/dnf_retry.sh
+        env:
+          APT_OPTIONS: &apt-options -qq -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
         run: |
           for attempt in 1 2 3; do
             ${{ matrix.distro.pkg }} && exit 0
@@ -50,7 +49,7 @@ jobs:
       - name: Download just
         # XXX JS setup actions fail in node-less containers; download the host-built musl binary instead.
         if: ${{ !env.ACT }}
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: just-linux-${{ matrix.arch }}
           path: just-bin
@@ -75,32 +74,32 @@ jobs:
       - name: Run check-dist
         run: just check-dist
 
-      - name: Annotate dist-check results
+      - name: Annotate and upload dist-check results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/build-dist-check-${{ matrix.arch }}-dylib/dist-check-results.xml
           label: dist-check
+          artifact: dist-check-test-results-linux-${{ matrix.arch }}-Release
+          continue-on-error: 'true'
 
   test-scala:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: *simple-matrix
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(inputs.archs) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env: *arch-env
     steps:
       - uses: *checkout
       - &setup-java
-        name: Setup JDK + sbt cache
+        name: Setup JDK
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-          cache: sbt
-      - name: Setup sbt
-        uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/sbt-cache
       - &setup-just
         name: Setup just
         uses: ./.github/actions/setup-just
@@ -113,6 +112,8 @@ jobs:
           name: polyregion-linux-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
 
+      - uses: ./.github/actions/setup-spectra-package
+
       - name: Run munit suite
         env:
           POLYREGION_NATIVE_LIB_DIR: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
@@ -120,41 +121,88 @@ jobs:
           POLYPASS_PLUGINS: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib/libpolypass.so
         run: just test-scala
 
-      - name: Annotate scala results
+      - name: Annotate and upload scala results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
-          junit: frontend/target/out/**/compiler-testsuite-scala/test-reports/*.xml
+          junit: frontend/target/out/**/test-reports/*.xml
           label: scala
+          artifact: scala-test-results-linux-${{ matrix.arch }}-Release
+          upload: ${{ !env.ACT }}
 
-      - name: Upload test results
-        continue-on-error: true
-        if: ${{ always() && !env.ACT }}
-        # v4: nektos/act#6022
-        uses: &upload actions/upload-artifact@v7
+      - uses: ./.github/actions/sbt-cache
         with:
-          name: scala-test-results-linux-${{ matrix.arch }}-Release
-          path: ./frontend/target/out/**/compiler-testsuite-scala/test-reports/*.xml
-          if-no-files-found: warn
+          save: 'true'
 
-  build-san:
-    if: ${{ !cancelled() }}
+  test-java:
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: &san-matrix
-          - arch: x86_64
-            runs_on: ubuntu-24.04
-            triple: x86_64-unknown-linux-gnu
-          - arch: aarch64
-            runs_on: ubuntu-24.04-arm
-            triple: aarch64-unknown-linux-gnu
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(inputs.archs) }}
+        java: ['17', '21']
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    env: *arch-env
+    steps:
+      - uses: *checkout
+
+      - name: Setup JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - uses: ./.github/actions/sbt-cache
+
+      - *setup-just
+
+      - name: Download dist
+        if: ${{ !env.ACT }}
+        # v4: nektos/act#6022
+        uses: *download
+        with:
+          name: polyregion-linux-${{ matrix.arch }}-Release
+          path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
+
+      - uses: ./.github/actions/setup-spectra-package
+
+      - name: Export package capabilities
+        if: ${{ !env.ACT }}
+        run: echo "POLYFRONT_LIBRARY_CAPABILITIES=$(cat package/spectra/capabilities)" >> "$GITHUB_ENV"
+
+      - name: Run Java compiler suites
+        env:
+          POLYREGION_NATIVE_LIB_DIR: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
+          LD_LIBRARY_PATH: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
+          POLYPASS_PLUGINS: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib/libpolypass.so
+        run: just test-java
+
+      - name: Annotate and upload java-${{ matrix.java }} results
+        if: always()
+        uses: ./.github/actions/annotate-and-upload
+        with:
+          junit: frontend/target/out/**/test-reports/*.xml
+          label: java-${{ matrix.java }}
+          artifact: java-test-results-linux-${{ matrix.arch }}-jdk${{ matrix.java }}
+          continue-on-error: 'true'
+          upload: ${{ !env.ACT }}
+
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
+  build-san:
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.archs) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
       POLYREGION_ASAN: "ON"
       ASAN_OPTIONS: detect_leaks=0
-      LD_LIBRARY_PATH: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-asan-dist/lib/${{ matrix.triple }}
+      LD_LIBRARY_PATH: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-asan-dist/lib/${{ matrix.arch }}-unknown-linux-gnu
     steps:
       - name: Free up disk space
         if: ${{ !env.ACT }}
@@ -169,11 +217,14 @@ jobs:
       - uses: *checkout
 
       - name: Install dependencies
+        env:
+          APT_OPTIONS: *apt-options
         run: |
           sudo apt-get ${{ env.APT_OPTIONS }} update
           sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake ninja-build clang clang-tools lld llvm g++ libcrypt-dev libltdl-dev zlib1g-dev python3-requests ccache
 
       - *setup-java
+      - uses: ./.github/actions/sbt-cache
 
       - name: Dotenv
         id: dotenv
@@ -188,16 +239,14 @@ jobs:
 
       - *setup-just
 
-      - name: Restore sysroot cache
-        if: ${{ !env.ACT }}
-        uses: &cache-restore actions/cache/restore@v5
+      - name: Sysroot cache
+        uses: ./.github/actions/sysroot-cache
         with:
           path: ./sysroot/out/sysroot-${{ env.SYSROOT_VARIANT }}-${{ matrix.arch }}.tar.xz
-          key: sysroot-${{ env.SYSROOT_VARIANT }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./sysroot/Dockerfile', './justfile') }}
+          key: sysroot-${{ env.SYSROOT_VARIANT }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./sysroot/Dockerfile', './sysroot/build.sh') }}
 
       - name: Prepare sysroot
         run: |
-          [ -n "$(ls sysroot/out/sysroot-*-${{ matrix.arch }}.tar.xz 2>/dev/null)" ] || CONTAINER=docker just build-sysroot
           just prepare-sysroot
           echo "SYSROOT_PATH=$PWD/sysroot/out/${{ matrix.arch }}" >> "$GITHUB_ENV"
 
@@ -214,19 +263,16 @@ jobs:
           mkdir -p native/out
           tar xzf llvm-dist.tar.gz -C native/out
 
-      - name: Restore device libs cache
+      - name: Download san inputs
         if: ${{ !env.ACT }}
-        uses: *cache-restore
+        uses: *download
         with:
-          path: ./native/thirdparty/device_libs
-          key: device-libs-${{ env.SYSROOT_VARIANT }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/cmake/prepare_*_dist.cmake', './native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/*.cmake', './native/cmake/sysroot_gcc_dir.cmake', './sysroot/Dockerfile', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
+          name: polyregion-san-deps-linux-${{ matrix.arch }}
+          path: .
 
-      - name: Restore vcpkg cache
+      - name: Unpack san inputs
         if: ${{ !env.ACT }}
-        uses: *cache-restore
-        with:
-          path: ./native/.vcpkg/vcpkg_installed
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', './native/toolchains/*.cmake', './native/.env', './native/ports/**') }}
+        run: tar xzf san-deps.tar.gz -C native
 
       - name: Download dist (pass bundle)
         if: ${{ !env.ACT }}
@@ -262,7 +308,7 @@ jobs:
 
       - name: Upload dist (asan)
         if: ${{ !env.ACT }}
-        uses: *upload
+        uses: &upload actions/upload-artifact@v7
         with:
           name: polyregion-linux-${{ matrix.arch }}-Release-asan
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-asan-dist/**
@@ -276,22 +322,30 @@ jobs:
           path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/**
           if-no-files-found: error
 
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
   test-native-san:
     needs: build-san
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.build-san.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
-        include: *san-matrix
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(inputs.archs) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env: *arch-env
     steps:
       - uses: *checkout
       - *setup-just
       - name: Install dependencies
+        env:
+          APT_OPTIONS: *apt-options
         run: |
-          sudo apt-get ${{ env.APT_OPTIONS }} update
-          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake
+          command -v cmake >/dev/null || {
+            sudo apt-get ${{ env.APT_OPTIONS }} update
+            sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake
+          }
 
       - name: Download dist (asan)
         if: ${{ !env.ACT }}
@@ -313,18 +367,11 @@ jobs:
       - name: Run native tests (asan)
         run: just test-native-dist asan native-test-results-asan
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-asan results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/native-test-results-asan.xml
           label: ctest-asan
-
-      - name: Upload test results
-        continue-on-error: true
-        if: ${{ always() && !env.ACT }}
-        uses: *upload
-        with:
-          name: native-test-results-linux-${{ matrix.arch }}-Release-asan
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/native-test-results-asan.xml
-          if-no-files-found: warn
+          artifact: native-test-results-linux-${{ matrix.arch }}-Release-asan
+          upload: ${{ !env.ACT }}

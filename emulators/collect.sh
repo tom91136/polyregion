@@ -74,7 +74,7 @@ export VK_DRIVER_FILES="${VKDRIVERS}"
 export VK_ICD_FILENAMES="\$VK_DRIVER_FILES"
 export OCL_ICD_VENDORS="\$HERE/icd"
 export RUSTICL_ENABLE="\${RUSTICL_ENABLE:-llvmpipe}"
-# XXX pin Mesa to the software rasteriser; otherwise it probes the host's real GPUs during enumeration
+# XXX pin Mesa to the software rasteriser; otherwise it enumerates the host's real GPUs
 export GALLIUM_DRIVER="\${GALLIUM_DRIVER:-llvmpipe}"
 # rusticl/pocl are CPU OpenCL devices; polyinvoke skips those unless this is set
 export POLYINVOKE_OPENCL_CPU="\${POLYINVOKE_OPENCL_CPU:-1}"

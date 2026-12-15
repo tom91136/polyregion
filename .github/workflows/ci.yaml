@@ -28,6 +28,8 @@ jobs:
     needs: linux-build
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/linux-test.yaml
+    with:
+      archs: ${{ needs.linux-build.outputs.archs }}
 
   linux-emulator-test:
     needs: [linux-build, linux-emulators]
@@ -35,6 +37,8 @@ jobs:
     uses: ./.github/workflows/linux-emulator-test.yaml
     with:
       shards: ${{ needs.linux-build.outputs.shards }}
+      archs: ${{ needs.linux-build.outputs.archs }}
+      emulators: ${{ needs.linux-emulators.outputs.archs }}
 
   macos-build:
     uses: ./.github/workflows/macos-build.yaml
@@ -43,9 +47,11 @@ jobs:
     uses: ./.github/workflows/macos-emulators.yaml
 
   macos-test:
-    needs: macos-build
+    needs: [macos-build, linux-build]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/macos-test.yaml
+    with:
+      archs: ${{ needs.macos-build.outputs.archs }}
 
   macos-emulator-test:
     needs: [macos-build, macos-emulators]
@@ -53,6 +59,8 @@ jobs:
     uses: ./.github/workflows/macos-emulator-test.yaml
     with:
       shards: ${{ needs.macos-build.outputs.shards }}
+      archs: ${{ needs.macos-build.outputs.archs }}
+      emulators: ${{ needs.macos-emulators.outputs.archs }}
 
   windows-build:
     uses: ./.github/workflows/windows-build.yaml
@@ -61,9 +69,11 @@ jobs:
     uses: ./.github/workflows/windows-emulators.yaml
 
   windows-test:
-    needs: windows-build
+    needs: [windows-build, linux-build]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/windows-test.yaml
+    with:
+      archs: ${{ needs.windows-build.outputs.archs }}
 
   windows-emulator-test:
     needs: [windows-build, windows-emulators]
@@ -71,69 +81,112 @@ jobs:
     uses: ./.github/workflows/windows-emulator-test.yaml
     with:
       shards: ${{ needs.windows-build.outputs.shards }}
+      archs: ${{ needs.windows-build.outputs.archs }}
+      emulators: ${{ needs.windows-emulators.outputs.archs }}
 
   cross-build:
     uses: ./.github/workflows/cross-build.yaml
 
   cross-test:
-    needs: cross-build
+    needs: [cross-build, linux-build]
     if: ${{ !cancelled() }}
     uses: ./.github/workflows/cross-test.yaml
+    with:
+      shards: ${{ needs.linux-build.outputs.shards }}
+      archs: ${{ needs.cross-build.outputs.archs }}
 
   spectra-vendor:
     uses: ./.github/workflows/spectra-vendor.yaml
 
   spectra-surface:
     needs: linux-build
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.linux-build.outputs.archs || '[]'), 'x86_64') }}
     uses: ./.github/workflows/spectra-surface.yaml
 
   spectra-test-linux:
+    name: spectra-test-linux
     needs: [linux-build, linux-emulators]
-    if: ${{ !cancelled() && needs.linux-build.outputs.spectra-package != '' }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.linux-build.outputs.archs || '[]'), 'x86_64') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: x86_64, runs_on: ubuntu-24.04 }
-          - { arch: aarch64, runs_on: ubuntu-24.04-arm }
+        arch: ${{ fromJSON(needs.linux-build.outputs.archs) }}
     uses: ./.github/workflows/spectra-test.yaml
     with:
       os: linux
       arch: ${{ matrix.arch }}
-      runs_on: ${{ matrix.runs_on }}
+      runs_on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+      emulators: ${{ needs.linux-emulators.outputs.archs }}
 
   spectra-test-macos:
+    name: spectra-test-macos
     needs: [macos-build, macos-emulators, linux-build]
-    if: ${{ !cancelled() && needs.linux-build.outputs.spectra-package != '' }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.linux-build.outputs.archs || '[]'), 'x86_64') && needs.macos-build.outputs.archs != '' && needs.macos-build.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: arm64, runs_on: macos-26 }
-          - { arch: x86_64, runs_on: macos-26-intel }
+        arch: ${{ fromJSON(needs.macos-build.outputs.archs) }}
     uses: ./.github/workflows/spectra-test.yaml
     with:
       os: darwin
       arch: ${{ matrix.arch }}
-      runs_on: ${{ matrix.runs_on }}
+      runs_on: ${{ matrix.arch == 'x86_64' && 'macos-26-intel' || 'macos-26' }}
+      emulators: ${{ needs.macos-emulators.outputs.archs }}
 
   spectra-test-windows:
+    name: spectra-test-windows
     needs: [windows-build, windows-emulators, linux-build]
-    if: ${{ !cancelled() && needs.linux-build.outputs.spectra-package != '' }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.linux-build.outputs.archs || '[]'), 'x86_64') && needs.windows-build.outputs.archs != '' && needs.windows-build.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: amd64, runs_on: windows-2025-vs2026 }
-          - { arch: arm64, runs_on: windows-11-arm }
+        arch: ${{ fromJSON(needs.windows-build.outputs.archs) }}
     uses: ./.github/workflows/spectra-test.yaml
     with:
       os: windows
       arch: ${{ matrix.arch }}
-      runs_on: ${{ matrix.runs_on }}
+      runs_on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025-vs2026' }}
+      emulators: ${{ needs.windows-emulators.outputs.archs }}
 
   spectra-test-cross:
     needs: [cross-build, linux-build]
-    if: ${{ !cancelled() && needs.linux-build.outputs.spectra-package != '' }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.linux-build.outputs.archs || '[]'), 'x86_64') && needs.cross-build.outputs.archs != '' && needs.cross-build.outputs.archs != '[]' }}
     uses: ./.github/workflows/spectra-test-cross.yaml
+    with:
+      archs: ${{ needs.cross-build.outputs.archs }}
+
+  test-report:
+    if: always()
+    needs:
+      - linux-build
+      - macos-build
+      - windows-build
+      - cross-build
+      - linux-emulators
+      - macos-emulators
+      - windows-emulators
+      - linux-test
+      - linux-emulator-test
+      - macos-test
+      - macos-emulator-test
+      - windows-test
+      - windows-emulator-test
+      - cross-test
+      - spectra-test-linux
+      - spectra-test-macos
+      - spectra-test-windows
+      - spectra-test-cross
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/scripts
+      - name: Download test results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: '*-test-results-*'
+          path: test-results
+      - name: Write test summary
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I .github/scripts/junit_summary.py summary test-results >> "$GITHUB_STEP_SUMMARY"

@@ -32,7 +32,7 @@ if (POLYREGION_SYSROOT_GCC_INSTALL_DIR)
     string(APPEND CMAKE_ASM_FLAGS_INIT " --gcc-install-dir=${POLYREGION_SYSROOT_GCC_INSTALL_DIR}")
 endif ()
 
-# Both _INIT and non-_INIT so try_compile probes that read current-scope pick up lld too;
+# Both _INIT and non-_INIT so try_compile checks that read current-scope pick up lld too;
 # without it the checks fall back to ld.bfd which rejects the target-arch ELF variant.
 foreach (_kind SHARED MODULE EXE)
     string(APPEND CMAKE_${_kind}_LINKER_FLAGS_INIT " -fuse-ld=lld")

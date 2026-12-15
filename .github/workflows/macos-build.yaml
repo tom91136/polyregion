@@ -5,9 +5,10 @@ on:
     outputs:
       shards:
         value: ${{ jobs.discover-shards.outputs.shards }}
-
-env:
-  HOMEBREW_CURL_RETRIES: 5
+      archs:
+        value: ${{ jobs.arch-status.outputs.archs }}
+      missing-archs:
+        value: ${{ jobs.arch-status.outputs.missing-archs }}
 
 jobs:
   build-llvm:
@@ -20,6 +21,7 @@ jobs:
             llvm_parallel_compile_jobs: "3"
             llvm_parallel_link_jobs: "3"
             flang_parallel_compile_jobs: "1"
+          # x86_64 cross-builds on the arm64 runner on purpose; the test legs use macos-26-intel
           - arch: x86_64
             runs_on: macos-26
             llvm_parallel_compile_jobs: "3"
@@ -41,6 +43,8 @@ jobs:
           java-version: '17'
 
       - name: Install dependencies
+        env:
+          HOMEBREW_CURL_RETRIES: 5
         run: |
           if brew tap | grep -qx 'aws/tap'; then brew untap aws/tap; fi
           brew install --quiet llvm lld cmake ninja zlib gcc
@@ -72,7 +76,10 @@ jobs:
         with:
           path: &llvm-path native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
           archive: &llvm-archive native/out/llvm-${{ matrix.arch }}-dist.tar.zst
-          key: &llvm-key llvm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/*.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
+          key: &llvm-key llvm-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/darwin-*.cmake', '!./native/toolchains/*-asan.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
+
+      - name: Drop compiler matchers for the vendored LLVM build
+        uses: ./.github/actions/remove-problem-matchers
 
       - name: Build LLVM
         id: build-llvm
@@ -80,7 +87,7 @@ jobs:
         run: just build-llvm
 
       - name: Save LLVM cache
-        if: steps.build-llvm.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-llvm.outcome == 'success' }}
         uses: ./.github/actions/save-compressed-cache
         with:
           path: *llvm-path
@@ -101,24 +108,36 @@ jobs:
 
   build:
     needs: build-llvm
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
             runs_on: macos-26
+          # x86_64 cross-builds on the arm64 runner on purpose; the test legs use macos-26-intel
           - arch: x86_64
             runs_on: macos-26
+    outputs:
+      arm64: ${{ steps.built.outputs.arm64 || steps.started.outputs.arm64 }}
+      x86_64: ${{ steps.built.outputs.x86_64 || steps.started.outputs.x86_64 }}
     runs-on: ${{ matrix.runs_on }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
       POLYC_PASS_BUNDLE: dso
     steps:
+      - name: Mark leg started
+        id: started
+        run: echo "${{ matrix.arch }}=started" >> "$GITHUB_OUTPUT"
+
       - uses: *checkout
       - *setup-java
+      - uses: ./.github/actions/sbt-cache
 
       - name: Install dependencies
         # gcc brings gfortran which flang-rt needs at LLVM-runtimes configure time.
+        env:
+          HOMEBREW_CURL_RETRIES: 5
         run: |
           if brew tap | grep -qx 'aws/tap'; then brew untap aws/tap; fi
           brew install --quiet llvm lld cmake ninja zlib gcc sbt
@@ -145,7 +164,7 @@ jobs:
 
       - name: Download LLVM
         if: ${{ !env.ACT }}
-        uses: actions/download-artifact@v8
+        uses: ./.github/actions/download-artifact
         with:
           name: polyregion-llvm-darwin-${{ matrix.arch }}
           path: .
@@ -164,7 +183,7 @@ jobs:
         uses: &cache-restore actions/cache/restore@v5
         with:
           path: &devlibs-path ./native/thirdparty/device_libs
-          key: &devlibs-key device-libs-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/cmake/prepare_*_dist.cmake', './native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/*.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
+          key: &devlibs-key device-libs-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/cmake/prepare_*_dist.cmake', './native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/darwin-*.cmake', '!./native/toolchains/*-asan.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
 
       - name: Build device libs
         id: build-device-libs
@@ -172,7 +191,7 @@ jobs:
         run: just build-device-libs
 
       - name: Save device libs cache
-        if: steps.build-device-libs.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-device-libs.outcome == 'success' }}
         uses: &cache-save actions/cache/save@v5
         with:
           path: *devlibs-path
@@ -184,7 +203,7 @@ jobs:
         uses: *cache-restore
         with:
           path: &vcpkg-path ./native/.vcpkg/vcpkg_installed
-          key: &vcpkg-key vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', './native/toolchains/*.cmake', './native/.env', './native/ports/**') }}
+          key: &vcpkg-key vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', './native/toolchains/darwin-*.cmake', '!./native/toolchains/*-asan.cmake', './native/.env', './native/ports/**') }}
 
       - name: Install vcpkg dependencies
         id: build-vcpkg
@@ -192,11 +211,23 @@ jobs:
         run: just build-vcpkg-deps
 
       - name: Save vcpkg cache
-        if: steps.build-vcpkg.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-vcpkg.outcome == 'success' }}
         uses: *cache-save
         with:
           path: *vcpkg-path
           key: *vcpkg-key
+
+      - name: Pack san inputs
+        run: tar czf san-deps.tar.gz -C native .vcpkg/vcpkg_installed thirdparty/device_libs
+
+      - name: Upload san inputs
+        uses: *upload
+        with:
+          name: polyregion-san-deps-darwin-${{ matrix.arch }}
+          path: san-deps.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Build pass bundle (dso)
         run: just build-pass-native
@@ -256,20 +287,40 @@ jobs:
           path: shards.txt
           if-no-files-found: error
 
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
+      - name: Mark leg built
+        id: built
+        run: echo "${{ matrix.arch }}=built" >> "$GITHUB_OUTPUT"
+
   discover-shards:
     needs: build
     runs-on: ubuntu-24.04
     outputs:
-      shards: ${{ steps.gen.outputs.shards }}
+      shards: ${{ steps.discover.outputs.shards }}
     steps:
-      - name: Download shards
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v6
         with:
-          name: polyregion-shards-darwin-arm64
-          path: .
-      - id: gen
-        name: Build shard matrix
-        run: |
-          shards=$(jq -R -s -c '[split("\n")[] | select(length > 0)]' shards.txt)
-          echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          echo "shards: $shards"
+          sparse-checkout: .github/actions
+      - id: discover
+        uses: ./.github/actions/discover-shards
+        with:
+          artifact: polyregion-shards-darwin-arm64
+
+  arch-status:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.status.outputs.archs }}
+      missing-archs: ${{ steps.status.outputs.missing-archs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
+      - id: status
+        uses: ./.github/actions/arch-status
+        with:
+          legs: ${{ toJSON(needs.build.outputs) }}

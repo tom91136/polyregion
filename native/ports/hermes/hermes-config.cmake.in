@@ -21,26 +21,25 @@ function(_hermes_maybe_import name)
         INTERFACE_INCLUDE_DIRECTORIES "${HERMES_INCLUDE_DIR}")
 endfunction()
 
+# hermesvm_a's interface link libraries, in link order; jsi and compileJS wrap it and are not deps of it.
 set(_hermes_all
-    hermesvm_a hermesOptimizer hermesFrontend hermescompiler hermesPublic
-    hermesSema hermesRegex hermesBackend hermesHBCBackend hermesPlatformUnicode
-    hermesSupport hermesSourceMap hermesParser hermesAST hermesInst
-    hermesADT hermesFrontEndDefs hermesPlatformIntl
-    LLVHSupport LLVHDemangle
-    dtoa boost_context
-    jsi compileJS)
+    hermesOptimizer hermesFrontend hermescompiler hermesSema hermesRegex
+    hermesBackend hermesHBCBackend hermesPlatformUnicode hermesSupport
+    hermesSourceMap hermesParser hermesAST hermesInst hermesADT
+    hermesFrontEndDefs hermesPublic hermesPlatformIntl
+    LLVHSupport LLVHDemangle dtoa boost_context
+    hermesvm_a jsi compileJS)
 foreach (_lib IN LISTS _hermes_all)
     _hermes_maybe_import(${_lib})
 endforeach ()
 
 # Wire hermesvm_a's transitive deps; missing ones drop silently.
+set(_hermes_nonvm hermesvm_a jsi compileJS)
 set(_hermesvm_deps "")
-foreach (_dep IN ITEMS
-        hermesOptimizer hermesFrontend hermescompiler hermesSema hermesRegex
-        hermesBackend hermesHBCBackend hermesPlatformUnicode hermesSupport
-        hermesSourceMap hermesParser hermesAST hermesInst hermesADT
-        hermesFrontEndDefs hermesPublic hermesPlatformIntl
-        LLVHSupport LLVHDemangle dtoa boost_context)
+foreach (_dep IN LISTS _hermes_all)
+    if (_dep IN_LIST _hermes_nonvm)
+        continue()
+    endif ()
     if (TARGET ${_dep})
         list(APPEND _hermesvm_deps ${_dep})
     endif ()

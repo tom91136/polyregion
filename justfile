@@ -16,10 +16,17 @@ export POLYREGION_LLVM_DYLIB := dylib
 # Dist-name infix: Windows always stages static (build.cmake forces it); elsewhere follows the LLVM dylib build.
 lib_kind := if os() == "windows" { "static" } else if dylib == "ON" { "dylib" } else { "static" }
 
+# Platform DSO suffix, executable suffix, and the loader variable a staged dist needs on PATH-like env.
+dso     := if os() == "macos" { "dylib" } else if os() == "windows" { "dll" } else { "so" }
+exe     := if os() == "windows" { ".exe" } else { "" }
+libvar  := if os() == "macos" { "DYLD_FALLBACK_LIBRARY_PATH" } else if os() == "windows" { "PATH" } else { "LD_LIBRARY_PATH" }
+libprev := "${" + libvar + ":-}"
+
 dist_dir := justfile_directory() / "native" / "out" / "polyregion-" + build_type + "-" + arch + "-" + lib_kind + "-dist"
 
 # Repo root with forward slashes - justfile_directory() yields backslashes on Windows that bash recipes mangle.
 repo := replace(justfile_directory(), "\\", "/")
+msvc_pin := trim(read(repo + "/native/msvc-toolset"))
 
 local_vcpkg := justfile_directory() / "vcpkg"
 export VCPKG_ROOT := if path_exists(local_vcpkg) == "true" { local_vcpkg } else { env_var_or_default('RUNVCPKG_VCPKG_ROOT', env_var_or_default('VCPKG_ROOT', local_vcpkg)) }
@@ -30,9 +37,10 @@ if [ "${OS:-}" = "Windows_NT" ] && [ -z "${VSCMD_VER:-}" ] && [ -z "${POLYREGION
     _inst=$([ -x "$_vsw" ] && "$_vsw" -latest -products '*' -property installationPath | tr -d '\r' || true)
     if [ -n "$_inst" ] && [ -f "$_inst/Common7/Tools/VsDevCmd.bat" ]; then
         _arch=amd64; case "$(uname -m)" in aarch64|arm64) _arch=arm64;; esac
+        _pin=''' + msvc_pin + '''
         _bat=$(mktemp --suffix=.bat)
-        printf '@echo off\r\ncall "%s" -arch=%s -host_arch=%s -no_logo >nul\r\n"%s" "%s"\r\nexit /b %%errorlevel%%\r\n' \
-            "$(cygpath -w "$_inst/Common7/Tools/VsDevCmd.bat")" "$_arch" "$_arch" "$(cygpath -w "$(command -v bash)")" "$(cygpath -w "$0")" > "$_bat"
+        printf '@echo off\r\ncall "%s" -arch=%s -host_arch=%s -no_logo -vcvars_ver=%s >nul\r\necho %%VCToolsVersion%%| findstr /b /c:"%s." >nul || (echo VCToolsVersion %%VCToolsVersion%% is not %s & exit /b 1)\r\n"%s" "%s"\r\nexit /b %%errorlevel%%\r\n' \
+            "$(cygpath -w "$_inst/Common7/Tools/VsDevCmd.bat")" "$_arch" "$_arch" "$_pin" "$_pin" "$_pin" "$(cygpath -w "$(command -v bash)")" "$(cygpath -w "$0")" > "$_bat"
         _rc=0; cmd //c "$(cygpath -w "$_bat")" || _rc=$?
         rm -f "$_bat"; exit $_rc
     fi
@@ -151,7 +159,7 @@ test-bindgen:
     cd frontend && {{ sbt }} 'bindgen/testFull'
 
 _codegen-format:
-    find native/polyast/generated native/bindings/jvm/generated native/common/generated \
+    find native/polyast/generated native/bindings/jvm/generated native/common/generated polystl/include/polyregion \
         -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' \) -print0 \
         | xargs -0 -r "$(just _clang-format)" -i
 
@@ -159,9 +167,9 @@ _codegen-diff:
     #!/usr/bin/env bash
     set -euo pipefail
     # `git diff` does not report newly generated, untracked outputs.
-    untracked=$(git ls-files --others --exclude-standard -- native/polyast/generated native/bindings/jvm/generated native/common/generated native/polyc/generated native/polyc/include/polyregion/polypass.h frontend/compiler/src/main/scala/polyregion/scalalang/generated/PolyASTWireSchema.scala frontend/binding-jvm/src/main/java/polyregion/jvm)
+    untracked=$(git ls-files --others --exclude-standard -- native/polyast/generated native/bindings/jvm/generated native/common/generated native/polyc/generated native/polyc/include/polyregion/polypass.h frontend/compiler/src/main/scala/polyregion/scalalang/generated/PolyASTWireSchema.scala frontend/binding-jvm/src/main/java/polyregion/jvm polystl/include/polyregion frontend/runtime-java/src/main/java/polyregion/Offload.java frontend/runtime-java/src/test/java/polyregion/OffloadCompileTest.java frontend/runtime-scala/src/main/scala/polyregion/offload.scala frontend/runtime-scala/src/test/scala/polyregion/OffloadCompileTest.scala)
     [ -z "$untracked" ] || { echo "untracked generated files:" >&2; echo "$untracked" >&2; exit 1; }
-    git diff --exit-code -- native/polyast/generated native/bindings/jvm/generated native/common/generated native/polyc/generated native/polyc/include/polyregion/polypass.h frontend/compiler/src/main/scala/polyregion/scalalang/generated/PolyASTWireSchema.scala frontend/binding-jvm/src/main/java/polyregion/jvm
+    git diff --exit-code -- native/polyast/generated native/bindings/jvm/generated native/common/generated native/polyc/generated native/polyc/include/polyregion/polypass.h frontend/compiler/src/main/scala/polyregion/scalalang/generated/PolyASTWireSchema.scala frontend/binding-jvm/src/main/java/polyregion/jvm polystl/include/polyregion frontend/runtime-java/src/main/java/polyregion/Offload.java frontend/runtime-java/src/test/java/polyregion/OffloadCompileTest.java frontend/runtime-scala/src/main/scala/polyregion/offload.scala frontend/runtime-scala/src/test/scala/polyregion/OffloadCompileTest.scala
 
 # === Pass bundles ===
 
@@ -221,41 +229,43 @@ check-header:
 _actionlint:
     #!/usr/bin/env bash
     set -euo pipefail
-    DIR=".cache/actionlint"
-    BIN="$DIR/actionlint"
-    [[ "{{ os() }}" == "windows" ]] && BIN="$BIN.exe"
-    if [ ! -x "$BIN" ]; then
-        mkdir -p "$DIR"
-        case "{{ os() }}" in linux|macos) ext=tar.gz ;; windows) ext=zip ;; *) echo "unsupported OS: {{ os() }}" >&2; exit 1 ;; esac
-        os_token="{{ os() }}"; [ "$os_token" = "macos" ] && os_token=darwin
-        case "{{ arch() }}" in x86_64|amd64) a=amd64 ;; aarch64|arm64) a=arm64 ;; *) echo "unsupported arch: {{ arch() }}" >&2; exit 1 ;; esac
-        url="https://github.com/rhysd/actionlint/releases/download/v{{ actionlint_version }}/actionlint_{{ actionlint_version }}_${os_token}_${a}.${ext}"
-        echo "Fetching actionlint {{ actionlint_version }} from $url" >&2
-        curl -fsSL --retry 5 --retry-delay 30 --connect-timeout 30 --retry-all-errors "$url" -o "$DIR/actionlint.$ext"
-        (cd "$DIR" && tar xf "actionlint.$ext")
-    fi
-    echo "$BIN"
+    case "{{ os() }}" in linux|macos) ext=tar.gz ;; windows) ext=zip ;; *) echo "unsupported OS: {{ os() }}" >&2; exit 1 ;; esac
+    os_token="{{ os() }}"; [ "$os_token" = "macos" ] && os_token=darwin
+    case "{{ arch() }}" in x86_64|amd64) a=amd64 ;; aarch64|arm64) a=arm64 ;; *) echo "unsupported arch: {{ arch() }}" >&2; exit 1 ;; esac
+    url="https://github.com/rhysd/actionlint/releases/download/v{{ actionlint_version }}/actionlint_{{ actionlint_version }}_${os_token}_${a}.${ext}"
+    just _fetch-tool actionlint {{ actionlint_version }} "$url" true
 
 _clang-format:
     #!/usr/bin/env bash
     set -euo pipefail
-    DIR=".cache/clang-format-{{ clang_format_version }}"
-    BIN="$DIR/clang-format"
+    case "{{ os() }}-{{ arch() }}" in
+        linux-x86_64|linux-amd64)      asset=clang-format-20_linux-amd64 ;;
+        linux-aarch64|linux-arm64)     asset=clang-format-20_linux-arm64 ;;
+        macos-aarch64|macos-arm64)     asset=clang-format-20_macos-arm-arm64 ;;
+        macos-x86_64|macos-amd64)      asset=clang-format-20_macosx-amd64 ;;
+        windows-x86_64|windows-amd64)  asset=clang-format-20_windows-amd64.exe ;;
+        *) echo "unsupported {{ os() }}-{{ arch() }}" >&2; exit 1 ;;
+    esac
+    url="https://github.com/muttleyxd/clang-tools-static-binaries/releases/download/{{ clang_format_release }}/${asset}"
+    just _fetch-tool clang-format {{ clang_format_version }} "$url" false
+
+# Download a pinned tool into .cache/<name>-<version> and print its path; archive=true unpacks the download.
+_fetch-tool name version url archive:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    DIR=".cache/{{ name }}-{{ version }}"
+    BIN="$DIR/{{ name }}"
     [[ "{{ os() }}" == "windows" ]] && BIN="$BIN.exe"
     if [ ! -x "$BIN" ]; then
         mkdir -p "$DIR"
-        case "{{ os() }}-{{ arch() }}" in
-            linux-x86_64|linux-amd64)      asset=clang-format-20_linux-amd64 ;;
-            linux-aarch64|linux-arm64)     asset=clang-format-20_linux-arm64 ;;
-            macos-aarch64|macos-arm64)     asset=clang-format-20_macos-arm-arm64 ;;
-            macos-x86_64|macos-amd64)      asset=clang-format-20_macosx-amd64 ;;
-            windows-x86_64|windows-amd64)  asset=clang-format-20_windows-amd64.exe ;;
-            *) echo "unsupported {{ os() }}-{{ arch() }}" >&2; exit 1 ;;
-        esac
-        url="https://github.com/muttleyxd/clang-tools-static-binaries/releases/download/{{ clang_format_release }}/${asset}"
-        echo "Fetching clang-format {{ clang_format_version }} from $url" >&2
-        curl -fsSL --retry 5 --retry-delay 30 --connect-timeout 30 --retry-all-errors "$url" -o "$BIN"
-        chmod +x "$BIN"
+        echo "Fetching {{ name }} {{ version }} from {{ url }}" >&2
+        curl -fsSL --retry 5 --retry-delay 30 --connect-timeout 30 --retry-all-errors "{{ url }}" -o "$DIR/{{ name }}.download"
+        if [ "{{ archive }}" = true ]; then
+            (cd "$DIR" && tar xf "{{ name }}.download" && rm -f "{{ name }}.download")
+        else
+            mv "$DIR/{{ name }}.download" "$BIN"
+            chmod +x "$BIN"
+        fi
     fi
     echo "$BIN"
 
@@ -269,10 +279,102 @@ test-scala *args='':
     if [ -z "${POLYREGION_NATIVE_LIB_DIR:-}" ] && [ -n "$BUILD" ]; then
         export POLYREGION_NATIVE_LIB_DIR="$PWD/$BUILD/bindings/jvm"
     fi
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$package_service}"; break; fi
-    done
-    cd frontend && {{ sbt }} 'compiler-testsuite-scala/testFull' {{ args }}
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$p}"; fi
+    cd frontend && {{ sbt }} 'pass/testFull' 'codegen/testFull' 'compiler/testFull' 'runtime-scala/testFull' 'ewgen/testFull' 'compiler-testsuite-scala/testFull' 'compiler-testsuite-cuda-host/testFull' {{ args }}
+
+# Print the JVM suite rows of a test profile, one per line: id and target spec, tab separated. A row is a profile target whose backend a package capability of the dist serves and polyc compiles to an object (the launch layouts need one).
+list-jvm-rows profile='emulators':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dist="{{ env_var_or_default('POLYREGION_DIST', dist_dir) }}"
+    exe=; [ "{{ os() }}" = windows ] && exe=.exe
+    # the launch macros resolve against POLYFRONT_LIBRARY_PATH when set; only the linux-x86_64 dist carries the package
+    root="${POLYFRONT_LIBRARY_PATH:-$dist/lib/polyregion/packages}"
+    served=$(cat "$root"/*/capabilities 2> /dev/null | tr ',' '\n' | sed 's/.*@//' || true)
+    objects=$({ "$dist/bin/polyc$exe" --help 2>&1 || true; } | sed -n 's/^[[:space:]]*\([^:]*\):[[:space:]]*Object_.*/\1/p' | tr '|' '\n')
+    suite=$(mktemp)
+    trap 'rm -f "$suite"' EXIT
+    printf 'POLYTEST_DEFAULT_ENV+=:POLYREGION_TEST_PROFILE=%s\n' "{{ profile }}" > "$suite"
+    rows=$(POLYTEST_SUITE="$suite" "$dist/bin/polytest$exe" --list-targets | while IFS= read -r target; do
+        target="${target%$'\r'}"
+        grep -qx "${target%%@*}" <<< "$served" || continue
+        grep -qx "${target%%@*}" <<< "$objects" || continue
+        printf '%s\t%s\n' "$(tr -cs '[:alnum:]\n' _ <<< "$target" | sed 's/_*$//')" "$target"
+    done)
+    if [ -n "$rows" ]; then
+        printf '%s\n' "$rows"
+    else
+        echo "::notice::no jvm rows for {{ os() }}-{{ arch() }}: no profile target is served by the package and compiles to an object" >&2
+    fi
+
+# Run the Scala Spectra launch suite against one profile target; $EMULATORS selects a Polyregion emulator bundle.
+test-jvm-scala target='host@native!host@*': (_test-jvm target "compiler-testsuite-spectra/testOnly polyregion.SpectraLaunchSuite")
+
+# Run the Java Spectra launch suites against one profile target; $EMULATORS selects a Polyregion emulator bundle.
+test-jvm-java target='host@native!host@*': (_test-jvm target "compiler-testsuite-java/testOnly polyregion.SpectraLaunchTest")
+
+_test-jvm target command:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    dist="{{ env_var_or_default('POLYREGION_DIST', dist_dir) }}"
+    export POLYREGION_NATIVE_LIB_DIR="${POLYREGION_NATIVE_LIB_DIR:-$dist/lib}"
+    export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$dist/lib/libpolypass.{{ dso }}}"
+    export {{ libvar }}="$dist/lib:{{ libprev }}"
+    if [ -n "${EMULATORS:-}" ]; then
+        source "{{ repo }}/emulators/bundle-env.sh" "$EMULATORS"
+        export POLYREGION_TEST_PROFILE=emulators POLYINVOKE_TEST_LOCK="${POLYINVOKE_TEST_LOCK:-0}"
+    fi
+    suite=$(mktemp)
+    log=$(mktemp)
+    marker=$(mktemp)
+    trap 'rm -f "$suite" "$log" "$marker"' EXIT
+    [ -n "${POLYREGION_TEST_PROFILE:-}" ] && printf 'POLYTEST_DEFAULT_ENV+=:POLYREGION_TEST_PROFILE=%s\n' "$POLYREGION_TEST_PROFILE" > "$suite"
+    row="{{ target }}"
+    while IFS= read -r kv; do export "${kv%$'\r'}"; done < <(POLYTEST_SUITE="$suite" "$dist/bin/polytest" --target-env "$row")
+    targets="${row%%!*}"
+    [ "$targets" = host@native ] || targets="host@native,$targets"
+    export POLYREGION_TARGETS="$targets"
+    cd frontend
+    {{ sbt }} '{{ command }}' 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+    if [ "$rc" -eq 0 ] && ! grep -Eq 'Passed: Total [1-9]' "$log"; then
+        # sbt can lose the console totals of a forked run, the junit reports still record what ran
+        reports=$(find target/out -path '*/test-reports/*.xml' -newer "$marker" -exec cat {} + 2>/dev/null)
+        occurrences() { grep -o "$1" <<<"$reports" | wc -l; }
+        cases=$(occurrences '<testcase')
+        skipped=$(occurrences '<skipped')
+        failures=$(occurrences '<failure')
+        errors=$(occurrences '<error')
+        gaps=$(grep -c 'Test assumption in test .* failed: org.junit.AssumptionViolatedException: No compiled variant .* accepts ' "$log")
+        assumptions=$(grep -c 'Test assumption in test .* failed:' "$log")
+        if [ "$failures" -gt 0 ] || [ "$errors" -gt 0 ]; then
+            echo "_test-jvm: no console totals, but the reports have $failures failures and $errors errors for {{ command }}" >&2
+            grep -oE '<(failure|error)[^>]*' <<<"$reports" | head -5 >&2
+            rc=1
+        elif [ "$((cases - skipped))" -gt 0 ]; then
+            echo "_test-jvm: no console totals, but $((cases - skipped)) test cases were reported for {{ command }}" >&2
+        elif [ "$gaps" -gt 0 ] && [ "$gaps" -eq "$assumptions" ]; then
+            echo "_test-jvm: no tests ran for {{ command }}: all $gaps cases skipped on a device capability gap (${POLYRT_PLATFORM:-$row})" >&2
+            grep -m 1 'Test assumption in test .* failed:' "$log" >&2
+        else
+            echo "_test-jvm: no tests ran for {{ command }}" >&2
+            rc=1
+        fi
+    fi
+    exit "$rc"
+
+# Run the javalang suites; the annotation processor compiles each offload region during javac.
+test-java *args='':
+    #!/usr/bin/env bash
+    set -uo pipefail
+    BUILD=$(just _native-build)
+    if [ -z "${POLYREGION_NATIVE_LIB_DIR:-}" ] && [ -n "$BUILD" ]; then
+        export POLYREGION_NATIVE_LIB_DIR="$PWD/$BUILD/bindings/jvm"
+    fi
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="${POLYPASS_PLUGINS:-$p}"; fi
+    cd frontend && {{ sbt }} 'compiler-testsuite-java/test' 'compiler-testsuite-java21/test' {{ args }}
 
 # Run the native ctest suite; device targets skip without a GPU/emulator. Extra ctest flags via *args.
 test-native *args='': build-pass-native
@@ -281,28 +383,37 @@ test-native *args='': build-pass-native
     {{ msvc_reenter }}
     {{ core_guard }}
     BUILD=$(just _native-build)
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="$package_service"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="$p"; fi
     rm -f "$BUILD/Testing/Temporary/CTestCostData.txt"
-    ninja -C "$BUILD" polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
-        polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests
+    cmake --build "$BUILD" --target polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
+        polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests polytest-bin
     # force ctest colour on a terminal; auto (off) when piped to a log so it stays greppable
     junit="$BUILD/Testing/test-native.xml"; rm -f "$junit"
-    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --output-junit Testing/test-native.xml {{ args }} || rc=$?
-    skips=$(grep -m1 -o 'skipped="[0-9]*"' "$junit" 2>/dev/null | tr -dc 0-9 || true)
-    [ "${skips:-0}" -gt 0 ] && echo "ctest: ${skips} skipped (listed under 'did not run'; junit $junit)" || true
+    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --output-junit Testing/test-native.xml --no-tests=error {{ args }} || rc=$?
+    pt="$BUILD/polytest/polytest"; [ -x "$pt" ] || pt="$pt.exe"
+    if [ -f "$junit" ]; then
+      "$pt" --skip-report "$junit" || [ "$rc" -ne 0 ] || rc=1
+    fi
     exit $rc
 
-# Print the unique shard labels (ctest -L keys) for a profile, one per line; CI builds the shard matrix from this.
+# Print the test slices for a profile, one per line: id, shard label, and the ctest -L regex selecting the slice (tab separated); CI builds the slice matrix from this. polyfc-tests, when built, adds its run entries to the slice sizing.
 list-shards profile='':
     #!/usr/bin/env bash
     set -euo pipefail
     {{ msvc_reenter }}
     BUILD=$(just _native-build)
-    ninja -C "$BUILD" polycpp-tests >/dev/null
-    bin=$(find "$BUILD" \( -name polycpp-tests -o -name polycpp-tests.exe \) -type f | head -1)
-    POLYREGION_TEST_PROFILE="{{ profile }}" "$bin" --list-shards
+    find_bin() { find "$BUILD" \( -name "$1" -o -name "$1.exe" \) -type f | head -1; }
+    cmake --build "$BUILD" --target polycpp-tests >/dev/null
+    extra=
+    targets=$(cmake --build "$BUILD" --target help 2>/dev/null || true)
+    if grep -q 'polyfc-tests' <<< "$targets"; then
+        cmake --build "$BUILD" --target polyfc-tests >/dev/null
+        extra=$(mktemp)
+        trap 'rm -f "$extra"' EXIT
+        POLYREGION_TEST_PROFILE="{{ profile }}" "$(find_bin polyfc-tests)" --list-bucket-weights > "$extra"
+    fi
+    POLYREGION_TEST_PROFILE="{{ profile }}" "$(find_bin polycpp-tests)" --list-shards ${extra:+--extra-weights "$extra"}
 
 # Build the software emulator bundle -> emulators/out. linux: container (CONTAINER=docker overrides podman); macos/windows: native on the host via macos.sh / windows.bat
 build-emulators:
@@ -329,9 +440,8 @@ test-native-with-emulators *args='': _pass-bundle
     #!/usr/bin/env bash
     set -euo pipefail
     cd {{ justfile_directory() }}
-    for package_service in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
-        if [ -s "$package_service" ]; then export POLYPASS_PLUGINS="$package_service"; break; fi
-    done
+    p=$(just _polypass-path)
+    if [ -n "$p" ]; then export POLYPASS_PLUGINS="$p"; fi
     [ -f emulators/out/env.sh ] || { echo "no emulators/out -- run 'just build-emulators' first"; exit 1; }
     bash emulators/check_inputs.sh emulators/out
     source emulators/out/env.sh
@@ -339,9 +449,9 @@ test-native-with-emulators *args='': _pass-bundle
     BUILD=$(just _native-build)
     export POLYREGION_TEST_PROFILE=emulators
     export POLYINVOKE_TEST_LOCK="${POLYINVOKE_TEST_LOCK:-0}"
-    ninja -C "$BUILD" polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
+    cmake --build "$BUILD" --target polyinvoke-tests-discover polycpp-tests-discover polyfc-tests-discover \
         polycommon-tests polyc-tests polyrt-tests polyreflect-rt-tests polytest-tests
-    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 {{ args }}
+    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --timeout 600 --no-tests=error {{ args }}
 
 # Run ctest against a relocated dist under QEMU-user.
 test-native-qemu profile='' junit='qemu-test-results' *args='':
@@ -356,7 +466,7 @@ test-native-qemu profile='' junit='qemu-test-results' *args='':
     export POLYREGION_SYSROOT="$SYSROOT" QEMU_LD_PREFIX="$SYSROOT"
     just test-native-dist "{{ profile }}" "{{ junit }}" {{ args }}
 
-# Run ctest against a relocated dist (CI download-artifact shape); profile ''|emulators|asan, junit = result-xml basename.
+# Run ctest against a relocated dist (CI download-artifact shape); profile ''|emulators|asan, junit = result-xml basename. POLYTEST_SLICE is a ctest -L regex (see list-shards).
 test-native-dist profile='' junit='native-test-results' *args='':
     #!/usr/bin/env bash
     set -euo pipefail
@@ -366,20 +476,16 @@ test-native-dist profile='' junit='native-test-results' *args='':
     [ "{{ profile }}" = asan ] && tag="${tag}-asan"
     DIST="$PWD/out/polyregion-${tag}-dist"
     TESTS="$PWD/out/polyregion-test-${tag}-dist"
-    case "{{ os() }}" in
-      macos)   dso=dylib; exe=;     libvar=DYLD_FALLBACK_LIBRARY_PATH ;;
-      windows) dso=dll;   exe=.exe; libvar=PATH ;;
-      *)       dso=so;    exe=;     libvar=LD_LIBRARY_PATH ;;
-    esac
     export PATH="$DIST/bin:$PATH"
     export POLYREGION_BITCODE_DIR="$DIST/lib"
-    if [ -s "$DIST/lib/libpolypass.${dso}" ]; then
-      export POLYPASS_PLUGINS="$DIST/lib/libpolypass.${dso}"
+    if [ -s "$DIST/lib/libpolypass.{{ dso }}" ]; then
+      export POLYPASS_PLUGINS="$DIST/lib/libpolypass.{{ dso }}"
     else
       export POLYPASS_PLUGINS="$DIST/lib/polypass.js"
     fi
-    export POLYTEST_CLANG_DRIVER="$DIST/bin/clang++${exe}"
-    export POLYTEST_FLANG_DRIVER="$DIST/bin/flang-new${exe}"
+    export POLYTEST_CLANG_DRIVER="$DIST/bin/clang++{{ exe }}"
+    export POLYTEST_FLANG_DRIVER="$DIST/bin/flang-new{{ exe }}"
+    export POLYTEST_POLYINFO="$DIST/bin/polyinfo{{ exe }}"
     libpath="$DIST/lib"
     if [ "{{ profile }}" = asan ]; then
       case "{{ os() }}" in
@@ -395,7 +501,7 @@ test-native-dist profile='' junit='native-test-results' *args='':
       for t in "$DIST"/lib/*-linux-*; do [ -d "$t" ] && libpath="${libpath}:$t"; done
       export UBSAN_OPTIONS=print_stacktrace=1
     fi
-    export "${libvar}=${libpath}:${!libvar:-}"
+    export {{ libvar }}="${libpath}:{{ libprev }}"
     if [ "{{ profile }}" = emulators ]; then
       emu="{{ repo }}/emulators/out"
       bash "{{ repo }}/emulators/check_inputs.sh" "$emu"
@@ -404,11 +510,14 @@ test-native-dist profile='' junit='native-test-results' *args='':
     fi
     j=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")
     to=600; if [ "{{ profile }}" = emulators ] || [ -n "${QEMU_LD_PREFIX:-}" ]; then to=1500; fi
+    [ -n "${QEMU_LD_PREFIX:-}" ] && export POLYTEST_TIMEOUT_SCALE="${POLYTEST_TIMEOUT_SCALE:-2}"
+    [ "{{ profile }}" = emulators ] && export POLYTEST_TIMEOUT_SCALE="${POLYTEST_TIMEOUT_SCALE:-4}"
     {{ core_guard }}
     junit="$TESTS/{{ junit }}.xml"; rm -f "$junit"
-    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$TESTS" -j "$j" --timeout "$to" --output-on-failure --output-junit "$junit" {{ args }} || rc=$?
-    skips=$(grep -m1 -o 'skipped="[0-9]*"' "$junit" 2>/dev/null | tr -dc 0-9 || true)
-    [ "${skips:-0}" -gt 0 ] && echo "ctest: ${skips} skipped (listed under 'did not run'; junit $junit)" || true
+    rc=0; CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$TESTS" -j "$j" --timeout "$to" --output-on-failure --output-junit "$junit" --no-tests=error ${POLYTEST_SLICE:+-L "$POLYTEST_SLICE"} {{ args }} || rc=$?
+    if [ -f "$junit" ]; then
+      "$DIST/bin/polytest{{ exe }}" --skip-report "$junit" || [ "$rc" -ne 0 ] || rc=1
+    fi
     exit $rc
 
 # Smoke test of the emulator bundle (Vulkan on lavapipe, OpenCL on pocl[+rusticl], CUDA on gpuocelot/linux).
@@ -515,27 +624,7 @@ _vcpkg-sync-baseline:
 
 # Build sysroot into sysroot/out/<arch> (CONTAINER=docker overrides podman)
 build-sysroot:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{ justfile_directory() }}/sysroot
-    case "{{ arch }}" in
-      x86_64)  base=al8;      dockerfile=Dockerfile;        plat=linux/amd64;   args=(--build-arg RHEL_TRIPLE=x86_64-redhat-linux  --build-arg GNU_TRIPLE=x86_64-linux-gnu       --build-arg "EXTRA_PKGS=libquadmath zlib-devel zlib-static") ;;
-      aarch64) base=al8;      dockerfile=Dockerfile;        plat=linux/arm64;   args=(--build-arg RHEL_TRIPLE=aarch64-redhat-linux --build-arg GNU_TRIPLE=aarch64-linux-gnu       --build-arg "EXTRA_PKGS=zlib-devel zlib-static") ;;
-      ppc64le) base=al8;      dockerfile=Dockerfile;        plat=linux/ppc64le; args=(--build-arg RHEL_TRIPLE=ppc64le-redhat-linux  --build-arg GNU_TRIPLE=powerpc64le-linux-gnu --build-arg "EXTRA_PKGS=zlib-devel zlib-static") ;;
-      riscv64) base=ubuntu20; dockerfile=Dockerfile.ubuntu; plat=linux/riscv64; args=(--build-arg SYSBASE=docker.io/riscv64/ubuntu:20.04 --build-arg GCC_MAJOR=10 --build-arg EXTRA_PKGS=zlib1g-dev) ;;
-      arm)     base=ubuntu20; dockerfile=Dockerfile.ubuntu; plat=linux/arm/v7;  args=(--build-arg SYSBASE=docker.io/arm32v7/ubuntu:20.04 --build-arg GCC_MAJOR=10 --build-arg EXTRA_PKGS=zlib1g-dev) ;;
-      *) echo "unsupported arch: {{ arch }} (x86_64/aarch64/ppc64le/riscv64/arm)" >&2; exit 1 ;;
-    esac
-    flags=()  # cross-arch flag only when target != host
-    if [ "{{ arch }}" != "$(uname -m)" ]; then
-      case "{{ container }}" in podman) flags=(--arch="{{ arch }}");; docker) flags=(--platform="$plat");; esac
-    fi
-    mkdir -p out
-    img=polyregion-sysroot-${base}:{{ arch }}
-    {{ container }} build --pull ${flags[@]+"${flags[@]}"} -f "$dockerfile" --build-context ci=../ci ${args[@]+"${args[@]}"} -t "$img" .
-    cid=$({{ container }} create "$img")
-    {{ container }} export "$cid" | xz -T0 > "out/sysroot-${base}-{{ arch }}.tar.xz"
-    {{ container }} rm "$cid" >/dev/null
+    sysroot/build.sh {{ arch }} {{ container }}
     just prepare-sysroot
 
 # Build the bundled LLVM/Clang/LLD/Flang/MLIR dist; cached on rerun.
@@ -696,7 +785,7 @@ test-native-san *args='':
     export POLYREGION_ASAN=ON
     {{ core_guard }}
     BUILD=$(just _native-build)
-    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" {{ args }}
+    CLICOLOR_FORCE=$([ -t 1 ] && echo 1 || echo 0) ctest --test-dir "$BUILD" --no-tests=error {{ args }}
 
 # Run `cmake -DACTION=<action> -P native/build.cmake`. Auto-passes -DCMAKE_SYSROOT if it exists.
 _native action extra='':
@@ -709,33 +798,27 @@ _native action extra='':
 
 # === Clean ===
 
-# Remove the LLVM build trees (preserves llvm-patches* sources).
-clean-llvm:
+# Remove a set of build outputs; patterns is a shell glob list, name prefixes the message.
+_clean name patterns:
     #!/usr/bin/env bash
     set -uo pipefail
     shopt -s nullglob
-    paths=(native/out/llvm-Release-* native/out/llvm-Debug-* native/out/llvm-RelWithDebInfo-*)
-    [ ${#paths[@]} -eq 0 ] && { echo "clean-llvm: nothing to remove"; exit 0; }
-    echo "clean-llvm: ${paths[*]}"
+    paths=()
+    for p in {{ patterns }}; do
+        [ -e "$p" ] && paths+=("$p")
+    done
+    [ ${#paths[@]} -eq 0 ] && { echo "{{ name }}: nothing to remove"; exit 0; }
+    echo "{{ name }}: ${paths[*]}"
     rm -rf "${paths[@]}"
+
+# Remove the LLVM build trees (preserves llvm-patches* sources).
+clean-llvm: (_clean "clean-llvm" "native/out/llvm-Release-* native/out/llvm-Debug-* native/out/llvm-RelWithDebInfo-*")
 
 # Remove the staged polyregion dist + test dist + dist-check build.
-clean-dist:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    shopt -s nullglob
-    paths=(native/out/polyregion-*-dist native/out/build-dist-check-*)
-    [ ${#paths[@]} -eq 0 ] && { echo "clean-dist: nothing to remove"; exit 0; }
-    echo "clean-dist: ${paths[*]}"
-    rm -rf "${paths[@]}"
+clean-dist: (_clean "clean-dist" "native/out/polyregion-*-dist native/out/build-dist-check-*")
 
 # Remove the built sysroots (sysroot/out: tarballs + extracted trees).
-clean-sysroot:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    [ -d sysroot/out ] || { echo "clean-sysroot: nothing to remove"; exit 0; }
-    echo "clean-sysroot: sysroot/out"
-    rm -rf sysroot/out
+clean-sysroot: (_clean "clean-sysroot" "sysroot/out")
 
 # Remove the repo-local vcpkg clone from `just build-vcpkg`; leaves $VCPKG_ROOT alone if it points elsewhere.
 clean-vcpkg:
@@ -749,14 +832,7 @@ clean-vcpkg:
     fi
 
 # Remove polyregion CMake build trees + cached vcpkg install (forces a fresh configure).
-clean-build:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    shopt -s nullglob
-    paths=(native/out/build-* native/cmake-build-* native/.vcpkg)
-    [ ${#paths[@]} -eq 0 ] && { echo "clean-build: nothing to remove"; exit 0; }
-    echo "clean-build: ${paths[*]}"
-    rm -rf "${paths[@]}"
+clean-build: (_clean "clean-build" "native/out/build-* native/cmake-build-* native/.vcpkg")
 
 # Run all clean recipes in parallel.
 [parallel]
@@ -769,6 +845,12 @@ ci: check-codegen check-format check-ci test-bindgen
 
 # === Internal ===
 
+_polypass-path:
+    #!/usr/bin/env bash
+    for p in "$PWD/native/polyc/libpolypass.so" "$PWD/native/polyc/libpolypass.dylib" "$PWD/native/polyc/libpolypass.dll"; do
+        if [ -s "$p" ]; then echo "$p"; break; fi
+    done
+
 # Locate the newest configured build dir (native/out/build-* or native/cmake-build-*); honours $POLYREGION_NATIVE_BUILD.
 _native-build:
     #!/usr/bin/env bash
@@ -778,8 +860,9 @@ _native-build:
     caches=(native/out/build-*/CMakeCache.txt native/cmake-build-*/CMakeCache.txt)
     # variant trees (-fused, -asan) are only selected when the matching env asks for them
     kept=()
-    for c in "${caches[@]}"; do
+    for c in ${caches[@]+"${caches[@]}"}; do
         case "$c" in
+            */build-dist-check-*/CMakeCache.txt) ;;
             */build-*-asan/CMakeCache.txt)  [ "${POLYREGION_ASAN:-}" = "ON" ] && kept+=("$c") ;;
             */build-*-fused/CMakeCache.txt) [ "${POLYREGION_FUSED_DRIVER:-}" = "ON" ] && kept+=("$c") ;;
             *) [ "${POLYREGION_ASAN:-}" != "ON" ] && [ "${POLYREGION_FUSED_DRIVER:-}" != "ON" ] && kept+=("$c") ;;

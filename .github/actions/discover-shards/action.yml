@@ -1,0 +1,33 @@
+name: Discover shards
+description: Download a build leg's shard list and turn it into a slice matrix.
+
+inputs:
+  artifact:
+    description: Name of the shards artifact to download.
+    required: true
+
+outputs:
+  shards:
+    description: JSON array of {id, shard, labels} slices.
+    value: ${{ steps.gen.outputs.shards }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download shards
+      if: ${{ !env.ACT }}
+      uses: ./.github/actions/download-artifact
+      with:
+        name: ${{ inputs.artifact }}
+        path: .
+    - id: gen
+      name: Build slice matrix
+      shell: bash
+      run: |
+        if [ -f shards.txt ]; then
+          shards=$(jq -R -s -c '[split("\n")[] | rtrimstr("\r") | select(length > 0) | split("\t") | {id: .[0], shard: .[1], labels: .[2]}]' shards.txt)
+        else
+          shards='[]'
+        fi
+        echo "shards=$shards" >> "$GITHUB_OUTPUT"
+        echo "shards: $shards"

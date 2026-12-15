@@ -6,26 +6,40 @@ on:
       shards:
         type: string
         required: true
+      archs:
+        type: string
+        required: true
+      emulators:
+        type: string
+        required: true
 
 defaults:
   run:
     shell: bash
 
-env:
-  APT_OPTIONS: -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
-
 jobs:
+  emulator-archs:
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.intersect.outputs.archs }}
+    steps:
+      - id: intersect
+        env:
+          ARCHS: ${{ inputs.archs }}
+          EMULATORS: ${{ inputs.emulators }}
+        run: |
+          jq -n -c --argjson archs "${ARCHS:-[]}" --argjson emulators "${EMULATORS:-[]}" '
+            $archs - ($archs - $emulators)' > archs.json
+          echo "archs=$(cat archs.json)" >> "$GITHUB_OUTPUT"
+
   test-native-misc:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: &simple-matrix
-          - arch: x86_64
-            runs_on: ubuntu-24.04
-          - arch: aarch64
-            runs_on: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env: &arch-env
       POLYREGION_ARCH: ${{ matrix.arch }}
     steps:
@@ -37,19 +51,25 @@ jobs:
 
       - &apt-cmake
         name: Install dependencies
+        env:
+          APT_OPTIONS: &apt-options -qq -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
         run: |
-          sudo apt-get ${{ env.APT_OPTIONS }} update
-          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake
+          command -v cmake >/dev/null || {
+            sudo apt-get ${{ env.APT_OPTIONS }} update
+            sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake
+          }
 
-      - name: Download dist
+      - &download-dist
+        name: Download dist
         if: ${{ !env.ACT }}
         # v4: nektos/act#6022
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-linux-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
 
-      - name: Download test dist
+      - &download-test-dist
+        name: Download test dist
         if: ${{ !env.ACT }}
         # v4: nektos/act#6022
         uses: *download
@@ -57,14 +77,16 @@ jobs:
           name: polyregion-tests-emulators-linux-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist
 
-      - name: Download emulators
+      - &download-emulators
+        name: Download emulators
         if: ${{ !env.ACT }}
         uses: *download
         with:
           name: polyregion-emulators-linux-${{ matrix.arch }}
           path: ./emulators
 
-      - name: Unpack emulators
+      - &unpack-emulators
+        name: Unpack emulators
         if: ${{ !env.ACT }}
         run: tar xzf emulators/emulators-out.tar.gz -C emulators
 
@@ -72,53 +94,47 @@ jobs:
         name: Restore executable bits
         run: just restore-exec-bits native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist
 
-      - name: Enable core dumps
+      - &enable-core-dumps
+        name: Enable core dumps
         run: |
           sudo mkdir -p /var/lib/polyregion-cores && sudo chmod 1777 /var/lib/polyregion-cores || true
-          echo '/var/lib/polyregion-cores/core.%E.%p' | sudo tee /proc/sys/kernel/core_pattern || true
+          echo '/var/lib/polyregion-cores/core.%E.%s.%p' | sudo tee /proc/sys/kernel/core_pattern || true
 
       - name: Run misc tests (non-codegen)
         run: |
           ulimit -c unlimited || true
-          just test-native-dist emulators misc-test-results -LE codegen --repeat until-pass:3
+          just test-native-dist emulators misc-test-results -LE codegen
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-misc results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/misc-test-results.xml
           label: ctest-misc
+          artifact: misc-test-results-linux-${{ matrix.arch }}-Release
+          upload: ${{ !env.ACT }}
 
-      - name: Upload test results
-        continue-on-error: true
-        if: ${{ always() && !env.ACT }}
-        # v4: nektos/act#6022
-        uses: &upload actions/upload-artifact@v7
-        with:
-          name: misc-test-results-linux-${{ matrix.arch }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/misc-test-results.xml
-          if-no-files-found: warn
-
-      # always() not failure(): --repeat until-pass recovers transient crashes, but the core is still on disk
       - name: Collect crash backtraces
         if: always()
         run: bash ci/collect_cores.sh
       - name: Upload crash reports
         continue-on-error: true
         if: ${{ always() && !env.ACT }}
-        uses: *upload
+        uses: &upload actions/upload-artifact@v7
         with:
           name: crash-reports-misc-linux-${{ matrix.arch }}-Release
           path: crash-reports/
           if-no-files-found: ignore
 
   test-native-with-emulators:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' && inputs.shards != '' }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-        shard: ${{ fromJSON(inputs.shards) }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+        slice: ${{ fromJSON(inputs.shards) }}
+    name: test-native-with-emulators (${{ matrix.arch }}, ${{ matrix.slice.id }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
@@ -127,60 +143,30 @@ jobs:
       - *setup-just
       - *apt-cmake
 
-      - name: Download dist
-        if: ${{ !env.ACT }}
-        uses: *download
-        with:
-          name: polyregion-linux-${{ matrix.arch }}-Release
-          path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
-
-      - name: Download test dist
-        if: ${{ !env.ACT }}
-        uses: *download
-        with:
-          name: polyregion-tests-emulators-linux-${{ matrix.arch }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist
-
-      - name: Download emulators
-        if: ${{ !env.ACT }}
-        uses: *download
-        with:
-          name: polyregion-emulators-linux-${{ matrix.arch }}
-          path: ./emulators
-
-      - name: Unpack emulators
-        if: ${{ !env.ACT }}
-        run: tar xzf emulators/emulators-out.tar.gz -C emulators
-
+      - *download-dist
+      - *download-test-dist
+      - *download-emulators
+      - *unpack-emulators
       - *restore-exec
 
-      - name: Enable core dumps
-        run: |
-          sudo mkdir -p /var/lib/polyregion-cores && sudo chmod 1777 /var/lib/polyregion-cores || true
-          echo '/var/lib/polyregion-cores/core.%E.%p' | sudo tee /proc/sys/kernel/core_pattern || true
+      - *enable-core-dumps
 
-      - name: Run emulator tests (${{ matrix.shard }})
+      - name: Run emulator tests (${{ matrix.slice.id }})
         env:
-          POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'x86_64' && (startsWith(matrix.shard, 'host_') || startsWith(matrix.shard, 'cuda_')) && '1' || '0' }}
+          POLYTEST_SLICE: ${{ matrix.slice.labels }}
+          POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'x86_64' && (startsWith(matrix.slice.shard, 'host_') || startsWith(matrix.slice.shard, 'cuda_')) && '1' || '0' }}
         run: |
           ulimit -c unlimited || true
-          just test-native-dist emulators emulator-test-results-${{ matrix.shard }} -L "^${{ matrix.shard }}$" --no-tests=error
+          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }}
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-emulators-${{ matrix.slice.id }} results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
-          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.shard }}.xml
-          label: ctest-emulators-${{ matrix.shard }}
-
-      - name: Upload test results
-        continue-on-error: true
-        if: ${{ always() && !env.ACT }}
-        uses: *upload
-        with:
-          name: emulator-test-results-linux-${{ matrix.arch }}-${{ matrix.shard }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.shard }}.xml
-          if-no-files-found: warn
+          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.slice.id }}.xml
+          label: ctest-emulators-${{ matrix.slice.id }}
+          artifact: emulator-test-results-linux-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
+          upload: ${{ !env.ACT }}
 
       - name: Collect crash backtraces
         if: failure()
@@ -191,22 +177,25 @@ jobs:
         if: ${{ failure() && !env.ACT }}
         uses: *upload
         with:
-          name: crash-reports-linux-${{ matrix.arch }}-${{ matrix.shard }}-Release
+          name: crash-reports-linux-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
           path: crash-reports/
           if-no-files-found: ignore
 
   check-miniapps:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: *simple-matrix
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     env: *arch-env
     steps:
       - uses: *checkout
       - *setup-just
       - name: Install dependencies
+        env:
+          APT_OPTIONS: *apt-options
         run: |
           sudo apt-get ${{ env.APT_OPTIONS }} update
           sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake git g++ libtbb-dev

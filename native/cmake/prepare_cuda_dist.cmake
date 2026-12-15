@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
+include("${CMAKE_CURRENT_LIST_DIR}/prepare_common_dist.cmake")
+
 if(NOT DEFINED CUDA_VERSION)
   message(FATAL_ERROR "CUDA_VERSION not set; pass -DCUDA_VERSION=<x.y.z>")
 endif()
@@ -57,27 +59,8 @@ foreach(comp IN LISTS COMPONENTS)
   set(archive_path "${STAGING}/${archive_name}")
   set(url "${REDIST_BASE}/${rel_path}")
 
-  # file(DOWNLOAD EXPECTED_HASH) skips the transfer when a hash-matching file
-  # already exists, so no manual pre-check needed.
   message(STATUS "fetching ${comp} ${comp_ver}")
-  file(DOWNLOAD "${url}" "${archive_path}"
-       EXPECTED_HASH SHA256=${sha256}
-       STATUS dl_status TLS_VERIFY ON)
-  list(GET dl_status 0 code)
-  list(GET dl_status 1 msg)
-  if(NOT code EQUAL 0)
-    file(REMOVE "${archive_path}")
-    message(FATAL_ERROR "${comp} fetch failed (${code}): ${msg}")
-  endif()
-
-  set(extract_marker "${STAGING}/${comp}/.extracted")
-  if(NOT EXISTS "${extract_marker}")
-    file(REMOVE_RECURSE "${STAGING}/${comp}")
-    file(MAKE_DIRECTORY "${STAGING}/${comp}")
-    message(STATUS "extracting ${archive_name}")
-    file(ARCHIVE_EXTRACT INPUT "${archive_path}" DESTINATION "${STAGING}/${comp}")
-    file(TOUCH "${extract_marker}")
-  endif()
+  polyregion_fetch_and_extract(${comp} "${url}" "${archive_path}" "${sha256}" "${STAGING}/${comp}")
 
   file(GLOB inner_root "${STAGING}/${comp}/${comp}-*-archive")
   if(NOT inner_root)

@@ -2,13 +2,15 @@ name: Linux cross build
 
 on:
   workflow_call:
+    outputs:
+      archs:
+        value: ${{ jobs.arch-status.outputs.archs }}
+      missing-archs:
+        value: ${{ jobs.arch-status.outputs.missing-archs }}
 
 defaults:
   run:
     shell: bash
-
-env:
-  APT_OPTIONS: -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
 
 jobs:
   pass-js:
@@ -16,27 +18,9 @@ jobs:
     steps:
       - uses: &checkout actions/checkout@v6
 
-      - name: Setup JDK + sbt cache
-        uses: actions/setup-java@v5
+      - uses: ./.github/actions/pass-js
         with:
-          distribution: temurin
-          java-version: '17'
-          cache: sbt
-
-      - name: Setup sbt
-        uses: sbt/setup-sbt@v1
-
-      - &setup-just
-        name: Setup just
-        uses: ./.github/actions/setup-just
-
-      - name: Build pass bundle (js)
-        run: just build-pass-js
-
-      - name: Verify bundle staged
-        run: |
-          test -s native/polyc/polypass.js
-          echo "polypass.js size: $(wc -c < native/polyc/polypass.js) bytes"
+          save: 'false'
 
       - name: Upload pass bundle
         if: ${{ !env.ACT }}
@@ -56,6 +40,10 @@ jobs:
           name: polyregion-jvm-sdk
           path: native/out/maven
           if-no-files-found: error
+
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
 
   build-llvm:
     strategy:
@@ -102,9 +90,11 @@ jobs:
       - uses: *checkout
 
       - name: Install dependencies
+        env:
+          APT_OPTIONS: &apt-options -qq -o Acquire::Retries=10 -o Acquire::Retries::Delay::Maximum=60 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
         run: |
           sudo apt-get ${{ env.APT_OPTIONS }} update
-          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake ninja-build qemu-user-static binfmt-support wget lsb-release software-properties-common gnupg
+          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake ninja-build wget lsb-release software-properties-common gnupg
           # XXX libc++ 23 needs clang 21+ (compiler.h); --set overrides the runner's alternatives
           curl -fsSL --retry 5 --retry-delay 30 --connect-timeout 30 --retry-all-errors -o llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -119,32 +109,18 @@ jobs:
           clang++ --version
 
       - name: Register binfmt-misc for ${{ matrix.qemu_arch }}
-        # tonistiigi/binfmt sets F flag; kernel-preloaded QEMU spans containers/mnt ns
-        run: docker run --privileged --rm tonistiigi/binfmt --install ${{ matrix.qemu_arch }}
+        run: bash ci/install_qemu.sh ${{ matrix.qemu_arch }}
 
-      - *setup-just
+      - &setup-just
+        name: Setup just
+        uses: ./.github/actions/setup-just
 
-      - name: Restore sysroot cache
-        if: ${{ !env.ACT }}
-        id: restore-sysroot
-        uses: &cache-restore actions/cache/restore@v5
+      - name: Sysroot cache
+        uses: ./.github/actions/sysroot-cache
         with:
           path: &sysroot-path ./sysroot/out/sysroot-${{ matrix.sysroot_variant }}-${{ matrix.arch }}.tar.xz
-          key: &sysroot-key sysroot-${{ matrix.sysroot_variant }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles(format('./sysroot/{0}', matrix.sysroot_dockerfile), './justfile') }}
-
-      - name: Build sysroot
-        id: build-sysroot
-        if: steps.restore-sysroot.outputs.cache-hit != 'true'
-        env:
-          CONTAINER: docker
-        run: just build-sysroot
-
-      - name: Save sysroot cache
-        if: steps.build-sysroot.outcome == 'success'
-        uses: &cache-save actions/cache/save@v5
-        with:
-          path: *sysroot-path
-          key: *sysroot-key
+          key: &sysroot-key sysroot-${{ matrix.sysroot_variant }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles(format('./sysroot/{0}', matrix.sysroot_dockerfile), './sysroot/build.sh') }}
+          save: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Prepare sysroot
         run: |
@@ -178,7 +154,7 @@ jobs:
         run: just build-llvm
 
       - name: Save LLVM cache
-        if: steps.build-llvm.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-llvm.outcome == 'success' }}
         uses: ./.github/actions/save-compressed-cache
         with:
           path: *llvm-path
@@ -204,24 +180,35 @@ jobs:
 
   build:
     needs: [pass-js, build-llvm]
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         include: *cross-matrix
+    outputs:
+      riscv64: ${{ steps.built.outputs.riscv64 || steps.started.outputs.riscv64 }}
+      ppc64le: ${{ steps.built.outputs.ppc64le || steps.started.outputs.ppc64le }}
+      arm: ${{ steps.built.outputs.arm || steps.started.outputs.arm }}
     runs-on: ${{ matrix.runs_on }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
       POLYC_JS_ENGINE: qjs
       POLYC_PASS_BUNDLE: js
     steps:
+      - name: Mark leg started
+        id: started
+        run: echo "${{ matrix.arch }}=started" >> "$GITHUB_OUTPUT"
+
       - *free-disk
 
       - uses: *checkout
 
       - name: Install dependencies
+        env:
+          APT_OPTIONS: *apt-options
         run: |
           sudo apt-get ${{ env.APT_OPTIONS }} update
-          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake ninja-build qemu-user-static binfmt-support wget lsb-release software-properties-common gnupg
+          sudo apt-get ${{ env.APT_OPTIONS }} install -y cmake ninja-build wget lsb-release software-properties-common gnupg
           # XXX see build-llvm's Install dependencies step
           curl -fsSL --retry 5 --retry-delay 30 --connect-timeout 30 --retry-all-errors -o llvm.sh https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
@@ -234,7 +221,7 @@ jobs:
           sudo update-alternatives --set ld.lld /usr/bin/ld.lld-22
 
       - name: Register binfmt-misc for ${{ matrix.qemu_arch }}
-        run: docker run --privileged --rm tonistiigi/binfmt --install ${{ matrix.qemu_arch }}
+        run: bash ci/install_qemu.sh ${{ matrix.qemu_arch }}
 
       - *setup-just
 
@@ -244,16 +231,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Restore sysroot cache
-        if: ${{ !env.ACT }}
-        uses: *cache-restore
+      - uses: ./.github/actions/sbt-cache
+
+      - name: Sysroot cache
+        uses: ./.github/actions/sysroot-cache
         with:
           path: *sysroot-path
           key: *sysroot-key
 
       - name: Prepare sysroot
         run: |
-          [ -n "$(ls sysroot/out/sysroot-*-${{ matrix.arch }}.tar.xz 2>/dev/null)" ] || CONTAINER=docker just build-sysroot
           just prepare-sysroot
           SYSROOT="$PWD/sysroot/out/${{ matrix.arch }}"
           {
@@ -264,7 +251,7 @@ jobs:
 
       - name: Download LLVM
         if: ${{ !env.ACT }}
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-llvm-linux-${{ matrix.arch }}
           path: .
@@ -278,7 +265,7 @@ jobs:
       - name: Restore device libs cache
         if: ${{ !env.ACT }}
         id: restore-device-libs
-        uses: *cache-restore
+        uses: &cache-restore actions/cache/restore@v5
         with:
           path: &devlibs-path ./native/thirdparty/device_libs
           key: &devlibs-key device-libs-cross-${{ matrix.arch }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./native/cmake/prepare_*_dist.cmake', './native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', format('./native/toolchains/linux-clang-{0}.cmake', matrix.arch), './native/cmake/linux-clang-cross-common.cmake', './native/cmake/sysroot_gcc_dir.cmake', format('./sysroot/{0}', matrix.sysroot_dockerfile), './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
@@ -289,8 +276,8 @@ jobs:
         run: just build-device-libs
 
       - name: Save device libs cache
-        if: steps.build-device-libs.outcome == 'success'
-        uses: *cache-save
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-device-libs.outcome == 'success' }}
+        uses: &cache-save actions/cache/save@v5
         with:
           path: *devlibs-path
           key: *devlibs-key
@@ -326,7 +313,7 @@ jobs:
         uses: *cache-restore
         with:
           path: &vcpkg-path ./native/.vcpkg/vcpkg_installed
-          key: &vcpkg-key vcpkg-cross-${{ matrix.arch }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', format('./native/toolchains/linux-clang-{0}.cmake', matrix.arch), './native/.env', './native/ports/**', './native/cmake/linux-clang-cross-common.cmake') }}
+          key: &vcpkg-key vcpkg-cross-${{ matrix.arch }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', format('./native/toolchains/linux-clang-{0}.cmake', matrix.arch), './native/.env', './native/ports/**', './native/cmake/linux-clang-cross-common.cmake', './native/cmake/sysroot_gcc_dir.cmake', format('./sysroot/{0}', matrix.sysroot_dockerfile)) }}
 
       - name: Install vcpkg deps
         id: build-vcpkg
@@ -334,7 +321,7 @@ jobs:
         run: just build-vcpkg-deps
 
       - name: Save vcpkg cache
-        if: steps.build-vcpkg.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-vcpkg.outcome == 'success' }}
         uses: *cache-save
         with:
           path: *vcpkg-path
@@ -382,3 +369,27 @@ jobs:
           name: just-linux-${{ matrix.arch }}
           path: just-dist/just
           if-no-files-found: error
+
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
+      - name: Mark leg built
+        id: built
+        run: echo "${{ matrix.arch }}=built" >> "$GITHUB_OUTPUT"
+
+  arch-status:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.status.outputs.archs }}
+      missing-archs: ${{ steps.status.outputs.missing-archs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
+      - id: status
+        uses: ./.github/actions/arch-status
+        with:
+          legs: ${{ toJSON(needs.build.outputs) }}

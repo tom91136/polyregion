@@ -4,14 +4,6 @@ if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.24.0")
     cmake_policy(SET CMP0135 NEW)
 endif ()
 
-if (${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.20.0")
-    cmake_policy(SET CMP0116 NEW)
-endif ()
-
-# use new behaviour for IPO here (e.g enable where possible)
-cmake_policy(SET CMP0069 NEW)
-set(CMAKE_POLICY_DEFAULT_CMP0069 NEW)
-
 include(FetchContent)
 include(ProcessorCount)
 include(CMakePackageConfigHelpers)
@@ -49,12 +41,10 @@ set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
 if (NOT USE_LINKER AND UNIX AND NOT APPLE)
     set(USE_LINKER "lld")
 endif ()
-set(POLYREGION_SHARED_LIB OFF CACHE BOOL "")
 ProcessorCount(NPROC)
 
 # XXX must precede project(): /MT pairs with LLVM_USE_CRT_RELEASE=MT and the static-CRT triplet.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>" CACHE STRING "")
-cmake_policy(SET CMP0091 NEW)
 
 # XXX JS engine selection must precede project() so the vcpkg toolchain reads VCPKG_MANIFEST_FEATURES
 # at the right time and only installs the engine we actually use
@@ -81,6 +71,17 @@ endif ()
 message(STATUS "POLYC_PASS_BUNDLE = ${POLYC_PASS_BUNDLE}")
 
 project(polyregion-native)
+
+set(_POLYREGION_LLVM_DYLIB_DEFAULT ON)
+if (DEFINED ENV{POLYREGION_LLVM_DYLIB} AND "$ENV{POLYREGION_LLVM_DYLIB}" STREQUAL "OFF")
+    set(_POLYREGION_LLVM_DYLIB_DEFAULT OFF)
+endif ()
+option(POLYREGION_LLVM_DYLIB "Link polyregion against libLLVM dylib" ${_POLYREGION_LLVM_DYLIB_DEFAULT})
+if (POLYREGION_LLVM_DYLIB)
+    set(LLVM_VARIANT dylib)
+else ()
+    set(LLVM_VARIANT static)
+endif ()
 
 FetchContent_Declare(
         fire
@@ -168,7 +169,6 @@ if (MSVC)
 else ()
     # FIXME adjust for CUDA stuff for now
     set(COMMON_DEBUG_OPTIONS -fsanitize=address -fsanitize=undefined -fno-omit-frame-pointer -static-libsan -g3)
-    #        set(COMMON_DEBUG_OPTIONS)
 endif ()
 
 if (MSVC)
@@ -227,7 +227,7 @@ if (MSVC)
             # WinBase.h that we don't have control over.
             -wd5105 # Suppress macro expansion producing 'defined' has undefined behavior
 
-            # Generated codec/header helpers are intentionally TU-local and not all are selected.
+            # Generated codec/header functions are intentionally TU-local and not all are selected.
             "$<$<CXX_COMPILER_ID:Clang>:-Wno-unused-function>"
             # LLVM/MLIR headers still use C++20-deprecated implicit this captures.
             "$<$<CXX_COMPILER_ID:Clang>:-Wno-deprecated-this-capture>"
@@ -252,7 +252,7 @@ if (MSVC)
             _CRT_NONSTDC_NO_WARNINGS
             _SCL_SECURE_NO_DEPRECATE
             _SCL_SECURE_NO_WARNINGS
-            # LLVM's APFloat helpers instantiate std::complex with non-floating element types.
+            # LLVM's APFloat templates instantiate std::complex with non-floating element types.
             _SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING
     )
     add_compile_definitions(
@@ -275,7 +275,6 @@ else ()
         endif ()
     endif ()
 
-    set(COMMON_RELEASE_OPTIONS)
     set(COMMON_COMPILE_OPTIONS
             -ffunction-sections       # keep functions in its own section for better --gc-sections results
             -fdata-sections           # same as above
@@ -294,6 +293,8 @@ else ()
             "$<$<CXX_COMPILER_ID:Clang>:-Werror=return-type>"
             # libstdc++ __find_if's `#pragma GCC unroll 4` is a forced transform clang can't honour.
             "$<$<CXX_COMPILER_ID:Clang>:-Wno-pass-failed>"
+            # libstdc++ 12 stable_sort calls its own deprecated get_temporary_buffer unsuppressed; only libstdc++ keys on __DEPRECATED
+            "$<$<AND:$<CXX_COMPILER_ID:Clang>,$<PLATFORM_ID:Linux>>:-U__DEPRECATED>"
             # Catch2 test macros expand __COUNTER__, which -pedantic flags as a C2y extension; no first-party use
             ${POLYREGION_C2Y_WARNING_OPTION}
     )
@@ -310,15 +311,9 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(DEBUG ON)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
     message(STATUS "LTO disabled in Debug mode")
-    set(COMMON_COMPILE_OPTIONS ${COMMON_COMPILE_OPTIONS})
 else ()
     set(POLYREGION_SHARED_LIB OFF)
     set(DEBUG OFF)
-
-    if (NOT MSVC)
-        #        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
-        #        set(CMAKE_CXX_COMPILE_OPTIONS_IPO -flto=thin)
-    endif ()
 
     if (UNIX)
         set(COMMON_COMPILE_OPTIONS
@@ -425,17 +420,13 @@ else ()
 endif ()
 
 
-if ((DEFINED ENV{POLYREGION_LLVM_DYLIB} AND "$ENV{POLYREGION_LLVM_DYLIB}" STREQUAL "OFF")
-    OR (DEFINED POLYREGION_LLVM_DYLIB AND NOT POLYREGION_LLVM_DYLIB))
-    set(LLVM_VARIANT static)
-else ()
-    set(LLVM_VARIANT dylib)
-endif ()
 set(LLVM_BUILD_PREFIX "${CMAKE_CURRENT_SOURCE_DIR}/out/llvm-${CMAKE_BUILD_TYPE}-${CMAKE_SYSTEM_PROCESSOR}-${LLVM_VARIANT}")
 set(POLYREGION_LLVM_SRC_DIR "${LLVM_BUILD_PREFIX}/llvm-project-${LLVM_SRC_VERSION}.src")
 set(_DIST_SUFFIX "")
 if (POLYREGION_ASAN)
     set(_DIST_SUFFIX "-asan")
+    # Make our allocator definitions agree with the uninstrumented LLVM libraries, whatever TU includes them.
+    include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/llvm-asan-compat")
 endif ()
 set(LLVM_DIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/out/polyregion-${CMAKE_BUILD_TYPE}-${CMAKE_SYSTEM_PROCESSOR}-${LLVM_VARIANT}${_DIST_SUFFIX}-dist")
 set(LLVM_DIR "${LLVM_DIST_DIR}/lib/cmake/llvm")
@@ -475,8 +466,6 @@ if (NOT EXISTS "${Flang_DIR}/FlangConfig.cmake")
 endif ()
 message(STATUS "POLYREGION_HAS_FLANG = ${POLYREGION_HAS_FLANG}")
 
-# Defaults to whatever LLVM was built with; override via -DPOLYREGION_LLVM_DYLIB=OFF for static linking.
-option(POLYREGION_LLVM_DYLIB "Link polyregion against libLLVM dylib" ${LLVM_LINK_LLVM_DYLIB})
 message(STATUS "POLYREGION_LLVM_DYLIB = ${POLYREGION_LLVM_DYLIB}")
 
 # XXX forced ON on Windows: LLVM_EXPORT_SYMBOLS_FOR_PLUGINS overflows the PE 65535 export limit.
@@ -507,8 +496,6 @@ FetchContent_MakeAvailable(fire)
 
 set(COMPILE_OPTIONS
         ${COMMON_COMPILE_OPTIONS}
-        "$<$<CONFIG:RelWithDebInfo>:${COMMON_RELEASE_OPTIONS}>"
-        "$<$<CONFIG:Release>:${COMMON_RELEASE_OPTIONS}>"
         "$<$<CONFIG:Debug>:${COMMON_DEBUG_OPTIONS}>"
         CACHE INTERNAL ""
 )
@@ -569,6 +556,11 @@ if (NOT POLYREGION_FUSED_DRIVER)
 endif ()
 if (NOT POLYREGION_HAS_FLANG)
     set(POLYREGION_STAGED_LIBS_polyfc)
+endif ()
+
+add_library(polyregion-rtti INTERFACE)
+if (APPLE)
+    target_compile_options(polyregion-rtti INTERFACE -frtti)
 endif ()
 
 add_subdirectory(common)
@@ -669,6 +661,17 @@ file(WRITE "${CMAKE_BINARY_DIR}/test-dist-CTestTestfile.cmake"
         "# Generated by polyregion build; do not edit.\n"
         "set(CTEST_TEST_LOAD 0)\n"
         "${_polyregion_test_entries}")
+# the install rpath fixup is not idempotent: drop the previous copies so each install starts fresh
+set(_polyregion_test_dist_files "")
+foreach (_target IN ITEMS ${POLYREGION_TEST_BINARIES} polycpp-package-fixture polyreflect-rt)
+    list(APPEND _polyregion_test_dist_files "$<TARGET_FILE_NAME:${_target}>")
+endforeach ()
+install(CODE "
+        foreach (_file IN ITEMS ${_polyregion_test_dist_files})
+            file(REMOVE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/\${_file}\")
+            file(REMOVE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/\${_file}\")
+        endforeach ()
+    " COMPONENT test-dist EXCLUDE_FROM_ALL)
 install(TARGETS ${POLYREGION_TEST_BINARIES} RUNTIME DESTINATION bin COMPONENT test-dist EXCLUDE_FROM_ALL)
 install(TARGETS polycpp-package-fixture RUNTIME DESTINATION bin COMPONENT test-dist EXCLUDE_FROM_ALL)
 install(TARGETS polyreflect-rt LIBRARY DESTINATION lib RUNTIME DESTINATION bin COMPONENT test-dist EXCLUDE_FROM_ALL)
@@ -676,7 +679,7 @@ install(DIRECTORY polycpp/test/ DESTINATION test/polycpp COMPONENT test-dist EXC
         FILES_MATCHING PATTERN "check_*.cpp" PATTERN "*.h")
 if (POLYREGION_HAS_FLANG)
     install(DIRECTORY polyfc/test/ DESTINATION test/polyfc COMPONENT test-dist EXCLUDE_FROM_ALL
-            FILES_MATCHING PATTERN "check_*.f95")
+            FILES_MATCHING PATTERN "check_*.f95" PATTERN "check_defaults.h")
 endif ()
 install(DIRECTORY test-profiles/ DESTINATION test/profiles COMPONENT test-dist EXCLUDE_FROM_ALL)
 install(DIRECTORY test-profiles/ DESTINATION share/polyregion/test-profiles COMPONENT polyregion-toolchain)

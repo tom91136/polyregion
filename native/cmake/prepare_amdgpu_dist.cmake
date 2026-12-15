@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
+include("${CMAKE_CURRENT_LIST_DIR}/prepare_common_dist.cmake")
+
 if(NOT DEFINED ROCM_TAG)
   set(ROCM_TAG "rocm-7.2.3")
 endif()
@@ -11,25 +13,10 @@ if(NOT DEFINED POLYREGION_LLVM_BIN_HINT)
   set(POLYREGION_LLVM_BIN_HINT "")
 endif()
 
-function(_find_tool var)
-  if(DEFINED ${var} AND ${var})
-    return()
-  endif()
-  find_program(${var} NAMES ${ARGN}
-               HINTS "${POLYREGION_LLVM_BIN_HINT}" NO_DEFAULT_PATH)
-  if(NOT ${var})
-    find_program(${var} NAMES ${ARGN})
-  endif()
-  if(NOT ${var})
-    list(GET ARGN 0 _primary)
-    message(FATAL_ERROR "${_primary} not found; set -D ${var}=...")
-  endif()
-endfunction()
-
-_find_tool(CLANG_BIN     clang clang-22 clang-21 clang-20 clang-19)
-_find_tool(LLVM_LINK_BIN llvm-link)
-_find_tool(OPT_BIN       opt)
-_find_tool(LLVM_NM_BIN   llvm-nm)
+polyregion_find_tool(CLANG_BIN     clang clang-22 clang-21 clang-20 clang-19)
+polyregion_find_tool(LLVM_LINK_BIN llvm-link)
+polyregion_find_tool(OPT_BIN       opt)
+polyregion_find_tool(LLVM_NM_BIN   llvm-nm)
 
 find_package(Git REQUIRED)
 

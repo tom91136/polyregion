@@ -13,6 +13,8 @@ set "VKL_REF=v1.3.280"
 set "GLSLANG_REF=vulkan-sdk-1.4.350.0"
 set "SWIFTSHADER_REF=2843cbcc714fe111e1083127c048a18002bc10ed"
 set "WFB_URL=https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip"
+for /f "usebackq delims=" %%r in ("%DIR%spirv-tools.ref") do set "SPIRV_TOOLS_REF=%%r"
+if not defined SPIRV_TOOLS_REF (echo no spirv-tools ref & exit /b 1)
 set "GPUOCELOT_COMMIT=b16039dc"
 set "BOOST_VER=1.86.0"
 set "BOOST_U=1_86_0"
@@ -47,13 +49,15 @@ if /i "%~1"=="--check"   set "MODE=check"
 if "%MODE%"=="build" (set "OUT=%~1") else (set "OUT=%~2")
 if "%OUT%"=="" set "OUT=%DIR%out"
 
-rem pin the VS2022 (17.x) toolset: v14.5x miscompiles gpuocelot's math, fall back to latest if absent
-"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -products * -requires %VCREQ% -version "[17.0,18.0)" -latest -property installationPath > "%TEMP%\polyemu_vs.txt" 2>nul
+rem toolset pin in native/msvc-toolset: v14.5x miscompiles gpuocelot's math and ICEs clang on arm64
+set "MSVC_PIN="
+for /f "usebackq delims=" %%v in ("%DIR%..\native\msvc-toolset") do set "MSVC_PIN=%%v"
+if not defined MSVC_PIN (echo no toolset pin in native\msvc-toolset & exit /b 1)
 set "VS="
-set /p VS=<"%TEMP%\polyemu_vs.txt"
-if not defined VS for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires %VCREQ% -property installationPath`) do set "VS=%%i"
+for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires %VCREQ% -property installationPath`) do set "VS=%%i"
 if not defined VS (echo no VC-capable Visual Studio found & exit /b 1)
-call "%VS%\VC\Auxiliary\Build\vcvars%VCARCH%.bat" >nul || (echo VCVARS-FAIL & exit /b 1)
+call "%VS%\VC\Auxiliary\Build\vcvars%VCARCH%.bat" -vcvars_ver=%MSVC_PIN% >nul || (echo VCVARS-FAIL: no v%MSVC_PIN% toolset & exit /b 1)
+echo %VCToolsVersion%| findstr /b /c:"%MSVC_PIN%." >nul || (echo VCToolsVersion %VCToolsVersion% is not %MSVC_PIN% & exit /b 1)
 for /f "delims=" %%p in ('where python 2^>nul') do if not defined PY set "PY=%%p"
 rem keep llvm\bin OFF PATH here: on arm64 cmake otherwise grabs the from-source clang/llvm-ar by name for the
 rem pure-MSVC components (glslang/vk-loader/swiftshader); it's added only around mesa/pocl which need llvm-config
@@ -86,6 +90,24 @@ cmake -S "%WORK%\llvm-project\llvm" -B "%WORK%\build-llvm" -G Ninja -DCMAKE_BUIL
 ninja -C "%WORK%\build-llvm" install || (echo LLVM-FAIL & exit /b 1)
 :llvm_done
 
+rem SPIRV-Tools: spirv-val is used by polyc-tests, built at the shared pinned ref
+set "SPIRV_STAMP="
+if exist "%WORK%\spirv-prefix\.ref" for /f "usebackq delims=" %%r in ("%WORK%\spirv-prefix\.ref") do set "SPIRV_STAMP=%%r"
+if /i "%SPIRV_STAMP%"=="%SPIRV_TOOLS_REF%" if exist "%WORK%\spirv-prefix\bin\spirv-val.exe" goto :spirv_done
+rmdir /s /q "%WORK%\build-spirv-tools" 2>nul
+rmdir /s /q "%WORK%\spirv-prefix" 2>nul
+rmdir /s /q "%WORK%\spirv-tools" 2>nul
+git clone -b %SPIRV_TOOLS_REF% --depth 1 https://github.com/KhronosGroup/SPIRV-Tools "%WORK%\spirv-tools" || exit /b 1
+pushd "%WORK%\spirv-tools"
+"%PY%" utils\git-sync-deps || (popd & echo SPIRV-DEPS-FAIL & exit /b 1)
+popd
+cmake -S "%WORK%\spirv-tools" -B "%WORK%\build-spirv-tools" -G Ninja -DCMAKE_BUILD_TYPE=Release %MT_CMAKE% ^
+  -DBUILD_SHARED_LIBS=OFF -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF ^
+  -DCMAKE_INSTALL_PREFIX="%WORK%\spirv-prefix" || exit /b 1
+ninja -C "%WORK%\build-spirv-tools" install || (echo SPIRV-TOOLS-FAIL & exit /b 1)
+> "%WORK%\spirv-prefix\.ref" echo %SPIRV_TOOLS_REF%
+:spirv_done
+
 rem glslang (build tool for lavapipe; invoked as a subprocess, so CRT is irrelevant)
 if not exist "%WORK%\glslang-src\.git" git clone -b %GLSLANG_REF% --depth 1 https://github.com/KhronosGroup/glslang "%WORK%\glslang-src" || exit /b 1
 cmake -S "%WORK%\glslang-src" -B "%WORK%\build-glslang" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
@@ -112,7 +134,7 @@ rem platforms=windows declares vk_icdEnumerateAdapterPhysicalDevices
 if not exist "%WORK%\mesa\.git" git clone -b %MESA_REF% --depth 1 https://gitlab.freedesktop.org/mesa/mesa "%WORK%\mesa" || exit /b 1
 git -C "%WORK%\mesa" checkout -q -- . || (echo MESA-RESET-FAIL & exit /b 1)
 git -C "%WORK%\mesa" apply "%DIR%mesa.patch" || (echo MESA-PATCH-FAIL & exit /b 1)
-findstr /c:"!defined(_WIN32)" "%WORK%\mesa\include\drm-uapi\drm.h" >nul || "%SED%" -i "s|#include <sys/ioccom.h>|#if !defined(_WIN32)\n#include <sys/ioccom.h>\n#endif|" "%WORK%\mesa\include\drm-uapi\drm.h"
+findstr /c:"!defined(_WIN32)" "%WORK%\mesa\include\drm-uapi\drm.h" >nul || "%SED%" -i "s|#include <sys/ioccom.h>|#if !defined(_WIN32)\n#include <sys/ioccom.h>\n#endif|" "%WORK:\=/%/mesa/include/drm-uapi/drm.h"
 rmdir /s /q "%WORK%\build-mesa" 2>nul
 rmdir /s /q "%WORK%\mesa-prefix" 2>nul
 "%PY%" -m mesonbuild.mesonmain setup "%WORK%\mesa" "%WORK%\build-mesa" --prefix="%WORK%\mesa-prefix" ^
@@ -175,7 +197,7 @@ if exist "%OCELOT%\ocelot\cu_exports.map" del /q "%OCELOT%\ocelot\cu_exports.map
 git -C "%OCELOT%" apply --unidiff-zero "%DIR%gpuocelot.patch" || (echo OCELOT-BASE-PATCH-FAIL & exit /b 1)
 git -C "%OCELOT%" apply "%DIR%gpuocelot.windows.patch" || (echo OCELOT-WIN-PATCH-FAIL & exit /b 1)
 rem res_embed GAS path: 4-align hex_size so arm64's scaled LDR reloc (PAGEOFFSET_12L) is valid for link.exe
-if "%ARM%"=="1" "%SED%" -i "/^\.byte 0$/a .balign 4" "%OCELOT%\ocelot\ThirdParty\res_embed\include\res_embed.gas.in" || (echo RES-EMBED-ALIGN-FAIL & exit /b 1)
+if "%ARM%"=="1" "%SED%" -i "/^\.byte 0$/a .balign 4" "%OCELOT:\=/%/ocelot/ThirdParty/res_embed/include/res_embed.gas.in" || (echo RES-EMBED-ALIGN-FAIL & exit /b 1)
 rmdir /s /q "%OCELOT%\ocelot\build" 2>nul
 rem FlexLexer.h ships with winflexbison; /EHsc is re-added because -DCMAKE_CXX_FLAGS clobbers the default
 cmake -S "%OCELOT%\ocelot" -B "%OCELOT%\ocelot\build" -G Ninja -DCMAKE_BUILD_TYPE=Release %MT_CMAKE% ^
@@ -213,6 +235,7 @@ copy /y "%WORK%\mesa-prefix\bin\vulkan_lvp.dll" "%OUT%\bin\" >nul
 copy /y "%WORK%\mesa-prefix\share\vulkan\icd.d\lvp_icd.%ICDARCH%.json" "%OUT%\share\vulkan\icd.d\" >nul
 copy /y "%WORK%\vkinstall\bin\vulkan-1.dll" "%OUT%\bin\" >nul
 copy /y "%WORK%\pocl-prefix\bin\OpenCL.dll" "%OUT%\bin\" >nul
+copy /y "%WORK%\spirv-prefix\bin\spirv-val.exe" "%OUT%\bin\" >nul
 rem gpuocelot is loaded by polyregion as nvcuda.dll (self-contained: static LLVM + boost + CRT)
 if exist "%WORK%\gpuocelot\ocelot\build\gpuocelot.dll" copy /y "%WORK%\gpuocelot\ocelot\build\gpuocelot.dll" "%OUT%\bin\nvcuda.dll" >nul
 if defined SS (

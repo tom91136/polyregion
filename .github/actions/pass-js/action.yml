@@ -1,0 +1,39 @@
+name: Pass JS
+description: Build the Scala.js pass bundle and verify it was staged.
+
+inputs:
+  distribution:
+    description: JDK distribution for setup-java.
+    required: false
+    default: temurin
+  shell:
+    description: Shell for the build step (cmd on Windows).
+    required: false
+    default: bash
+  save:
+    description: Save the sbt cache when the caller adds steps after this action.
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Setup JDK
+      uses: actions/setup-java@v5
+      with:
+        distribution: ${{ inputs.distribution }}
+        java-version: '17'
+    - uses: ./.github/actions/sbt-cache
+    - uses: ./.github/actions/setup-just
+    - name: Build pass bundle (js)
+      shell: ${{ inputs.shell }}
+      run: just build-pass-js
+    - name: Verify bundle staged
+      shell: bash
+      run: |
+        test -s native/polyc/polypass.js
+        echo "polypass.js size: $(wc -c < native/polyc/polypass.js) bytes"
+    - uses: ./.github/actions/sbt-cache
+      if: ${{ inputs.save == 'true' }}
+      with:
+        save: 'true'

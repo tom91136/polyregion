@@ -1,0 +1,192 @@
+--- a/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp
++++ b/llvm/lib/Target/SPIRV/SPIRVModuleAnalysis.cpp
+@@ -2800,6 +2800,28 @@
+   return ST.canUseExtension(SPIRV::Extension::SPV_KHR_float_controls2);
+ }
+ 
++static bool isFPArithmetic(const MachineInstr &I) {
++  switch (I.getOpcode()) {
++  case SPIRV::OpFAddS:
++  case SPIRV::OpFSubS:
++  case SPIRV::OpFMulS:
++  case SPIRV::OpFDivS:
++  case SPIRV::OpFRemS:
++  case SPIRV::OpFAddV:
++  case SPIRV::OpFSubV:
++  case SPIRV::OpFMulV:
++  case SPIRV::OpFDivV:
++  case SPIRV::OpFRemV:
++  case SPIRV::OpFNegate:
++  case SPIRV::OpFNegateV:
++  case SPIRV::OpDot:
++  case SPIRV::OpVectorTimesScalar:
++    return true;
++  default:
++    return false;
++  }
++}
++
+ static void handleMIFlagDecoration(
+     MachineInstr &I, const SPIRVSubtarget &ST, const SPIRVInstrInfo &TII,
+     SPIRV::RequirementHandler &Reqs, const SPIRVGlobalRegistry *GR,
+@@ -2820,6 +2842,10 @@
+       buildOpDecorate(I.getOperand(0).getReg(), I, TII,
+                       SPIRV::Decoration::NoUnsignedWrap, {});
+   }
++  if (ST.isShader() && isFPArithmetic(I) &&
++      !I.getFlag(MachineInstr::MIFlag::FmContract))
++    buildOpDecorate(I.getOperand(0).getReg(), I, TII,
++                    SPIRV::Decoration::NoContraction, {});
+   // In Kernel environments, FPFastMathMode on OpExtInst is valid per core
+   // spec. For other instruction types, SPV_KHR_float_controls2 is required.
+   bool CanUseFM =
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/nocontraction-shader.ll
+@@ -0,0 +1,82 @@
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - | FileCheck %s
++
++; CHECK: OpDecorate [[ADD:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[SUB:%[0-9]+]] NoContraction
++; CHECK-NOT: NoContraction
++; CHECK: OpDecorate [[DIV:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[RADD:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[PMUL:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[PDIV:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[PREM:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[PNEG:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[VADD:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[VNEG:%[0-9]+]] NoContraction
++; CHECK: [[ADD]] = OpFAdd
++; CHECK: [[SUB]] = OpFSub
++; CHECK: [[PMUL]] = OpFMul
++; CHECK: [[PDIV]] = OpFDiv
++; CHECK: [[PREM]] = OpFRem
++; CHECK: [[PNEG]] = OpFNegate
++; CHECK: [[VADD]] = OpFAdd
++; CHECK: [[VNEG]] = OpFNegate
++
++define internal float @plain_add(float %a, float %b) {
++  %r = fadd float %a, %b
++  ret float %r
++}
++
++define internal float @plain_sub(float %a, float %b) {
++  %r = fsub float %a, %b
++  ret float %r
++}
++
++define internal float @contract_mul(float %a, float %b) {
++  %r = fmul contract float %a, %b
++  ret float %r
++}
++
++define internal float @reassoc_div(float %a, float %b) {
++  %r = fdiv reassoc float %a, %b
++  ret float %r
++}
++
++define internal float @reassoc_add(float %a, float %b) {
++  %r = fadd reassoc float %a, %b
++  ret float %r
++}
++
++define internal float @plain_mul(float %a, float %b) {
++  %r = fmul float %a, %b
++  ret float %r
++}
++
++define internal float @plain_div(float %a, float %b) {
++  %r = fdiv float %a, %b
++  ret float %r
++}
++
++define internal float @plain_rem(float %a, float %b) {
++  %r = frem float %a, %b
++  ret float %r
++}
++
++define internal float @plain_neg(float %a) {
++  %r = fneg float %a
++  ret float %r
++}
++
++define internal <4 x float> @plain_vadd(<4 x float> %a, <4 x float> %b) {
++  %r = fadd <4 x float> %a, %b
++  ret <4 x float> %r
++}
++
++define internal <4 x float> @plain_vneg(<4 x float> %a) {
++  %r = fneg <4 x float> %a
++  ret <4 x float> %r
++}
++
++define void @main() #0 {
++  ret void
++}
++
++attributes #0 = { "hlsl.numthreads"="1,1,1" "hlsl.shader"="compute" }
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/nocontraction-kernel.ll
+@@ -0,0 +1,14 @@
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv64v1.3-unknown-unknown %s -o - | FileCheck %s
++
++; CHECK-NOT: NoContraction
++; CHECK: OpFAdd
++; CHECK: OpFSub
++
++define spir_kernel void @plain(ptr addrspace(1) %out, float %a, float %b) {
++  %r = fadd float %a, %b
++  %s = fsub float %a, %b
++  store float %r, ptr addrspace(1) %out
++  %p = getelementptr float, ptr addrspace(1) %out, i32 1
++  store float %s, ptr addrspace(1) %p
++  ret void
++}
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/nocontraction-shader-dot.ll
+@@ -0,0 +1,17 @@
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - | FileCheck %s
++
++; CHECK: OpDecorate [[DOT:%[0-9]+]] NoContraction
++; CHECK: [[DOT]] = OpDot
++
++declare float @llvm.spv.fdot.v2f32(<2 x float>, <2 x float>)
++
++define internal float @dot2(<2 x float> %a, <2 x float> %b) {
++  %r = call float @llvm.spv.fdot.v2f32(<2 x float> %a, <2 x float> %b)
++  ret float %r
++}
++
++define void @main() #0 {
++  ret void
++}
++
++attributes #0 = { "hlsl.numthreads"="1,1,1" "hlsl.shader"="compute" }
+--- /dev/null
++++ b/llvm/test/CodeGen/SPIRV/nocontraction-shader-vts.ll
+@@ -0,0 +1,25 @@
++; RUN: llc -verify-machineinstrs -O0 -mtriple=spirv-unknown-vulkan1.3-compute %s -o - | FileCheck %s
++
++; CHECK: OpDecorate [[EXP:%[0-9]+]] NoContraction
++; CHECK: OpDecorate [[LOG:%[0-9]+]] NoContraction
++; CHECK: [[EXP]] = OpVectorTimesScalar
++; CHECK: [[LOG]] = OpVectorTimesScalar
++
++declare <2 x float> @llvm.exp10.v2f32(<2 x float>)
++declare <2 x float> @llvm.log10.v2f32(<2 x float>)
++
++define internal <2 x float> @exp10_vec(<2 x float> %a) {
++  %r = call <2 x float> @llvm.exp10.v2f32(<2 x float> %a)
++  ret <2 x float> %r
++}
++
++define internal <2 x float> @log10_vec(<2 x float> %a) {
++  %r = call <2 x float> @llvm.log10.v2f32(<2 x float> %a)
++  ret <2 x float> %r
++}
++
++define void @main() #0 {
++  ret void
++}
++
++attributes #0 = { "hlsl.numthreads"="1,1,1" "hlsl.shader"="compute" }

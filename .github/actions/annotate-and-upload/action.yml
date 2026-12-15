@@ -1,0 +1,39 @@
+name: Annotate and upload test results
+description: Annotate failed JUnit tests and upload the report as an artifact.
+
+inputs:
+  junit:
+    description: Path or recursive glob for JUnit XML files or report directories.
+    required: true
+  label:
+    description: Short label for the annotations.
+    required: false
+    default: tests
+  artifact:
+    description: Artifact name for the uploaded report.
+    required: true
+  continue-on-error:
+    description: Keep the upload non-fatal.
+    required: false
+    default: 'false'
+  upload:
+    description: Whether the upload step runs (callers pass !env.ACT where they guarded it).
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Annotate ${{ inputs.label }} results
+      uses: ./.github/actions/annotate-junit
+      with:
+        junit: ${{ inputs.junit }}
+        label: ${{ inputs.label }}
+    - name: Upload ${{ inputs.label }} results
+      if: ${{ always() && inputs.upload == 'true' }}
+      continue-on-error: ${{ inputs.continue-on-error == 'true' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ inputs.junit }}
+        if-no-files-found: warn

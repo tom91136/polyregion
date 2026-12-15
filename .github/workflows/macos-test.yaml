@@ -2,35 +2,31 @@ name: macOS test
 
 on:
   workflow_call:
-
-env:
-  HOMEBREW_CURL_RETRIES: 5
+    inputs:
+      archs:
+        type: string
+        required: true
 
 jobs:
   check-dist:
-    # Run for whichever arch built; the leg whose build failed has no artifact and goes red on download.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: &simple-matrix
-          - arch: arm64
-            runs_on: macos-26
-          - arch: x86_64
-            runs_on: macos-26-intel
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(inputs.archs) }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-26-intel' || 'macos-26' }}
     env: &arch-env
       POLYREGION_ARCH: ${{ matrix.arch }}
-      # we may or may not get a paravirtualised Metal device
-      POLYRT_STRICT_SELECT: "0"
     steps:
       - uses: &checkout actions/checkout@v6
 
       - &brew-cmake
         name: Install dependencies
+        env:
+          HOMEBREW_CURL_RETRIES: 5
         run: |
           if brew tap | grep -qx 'aws/tap'; then brew untap aws/tap; fi
-          brew install --quiet cmake
+          command -v cmake >/dev/null || brew install --quiet cmake
 
       - &sdkroot
         name: Pin the SDK to the selected Xcode
@@ -41,7 +37,7 @@ jobs:
 
       - name: Download dist
         # v4: nektos/act#6022
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-darwin-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
@@ -52,20 +48,22 @@ jobs:
       - name: Run check-dist
         run: just check-dist
 
-      - name: Annotate dist-check results
+      - name: Annotate and upload dist-check results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/build-dist-check-${{ matrix.arch }}-dylib/dist-check-results.xml
           label: dist-check
+          artifact: dist-check-test-results-darwin-${{ matrix.arch }}-Release
+          continue-on-error: 'true'
 
   test-scala:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.archs != '' && inputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include: *simple-matrix
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(inputs.archs) }}
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-26-intel' || 'macos-26' }}
     env: *arch-env
     steps:
       - uses: *checkout
@@ -75,8 +73,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Setup sbt
-        uses: sbt/setup-sbt@v1
+      - uses: ./.github/actions/sbt-cache
       - *setup-just
       - *sdkroot
 
@@ -87,6 +84,8 @@ jobs:
           name: polyregion-darwin-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
 
+      - uses: ./.github/actions/setup-spectra-package
+
       - name: Run munit suite
         env:
           POLYREGION_NATIVE_LIB_DIR: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib
@@ -94,25 +93,20 @@ jobs:
           POLYPASS_PLUGINS: ${{ github.workspace }}/native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist/lib/libpolypass.dylib
         run: just test-scala
 
-      - name: Annotate scala results
+      - name: Annotate and upload scala results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
-          junit: frontend/target/out/**/compiler-testsuite-scala/test-reports/*.xml
+          junit: frontend/target/out/**/test-reports/*.xml
           label: scala
+          artifact: scala-test-results-darwin-${{ matrix.arch }}-Release
 
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        # v4: nektos/act#6022
-        uses: &upload actions/upload-artifact@v7
+      - uses: ./.github/actions/sbt-cache
         with:
-          name: scala-test-results-darwin-${{ matrix.arch }}-Release
-          path: ./frontend/target/out/**/compiler-testsuite-scala/test-reports/*.xml
-          if-no-files-found: warn
+          save: 'true'
 
   build-san:
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && contains(fromJSON(inputs.archs || '[]'), 'arm64') }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,7 +122,11 @@ jobs:
       - uses: *checkout
       - *setup-java
 
+      - uses: ./.github/actions/sbt-cache
+
       - name: Install dependencies
+        env:
+          HOMEBREW_CURL_RETRIES: 5
         run: |
           if brew tap | grep -qx 'aws/tap'; then brew untap aws/tap; fi
           brew install --quiet cmake ninja zlib
@@ -158,17 +156,14 @@ jobs:
           mkdir -p native/out
           tar xzf llvm-dist.tar.gz -C native/out
 
-      - name: Restore device libs cache
-        uses: &cache-restore actions/cache/restore@v5
+      - name: Download san inputs
+        uses: *download
         with:
-          path: ./native/thirdparty/device_libs
-          key: device-libs-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/cmake/prepare_*_dist.cmake', './native/build_llvm.cmake', './native/build_llvm_cache.cmake', './native/ProjectConfig.cmake', './native/build.cmake', './native/toolchains/*.cmake', './native/llvm-patches/*.patch', './native/llvm-patches-*/*.patch') }}
+          name: polyregion-san-deps-darwin-${{ matrix.arch }}
+          path: .
 
-      - name: Restore vcpkg cache
-        uses: *cache-restore
-        with:
-          path: ./native/.vcpkg/vcpkg_installed
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.arch }}-${{ hashFiles('./native/vcpkg.json', './native/vcpkg-configuration.json', './native/toolchains/*.cmake', './native/.env', './native/ports/**') }}
+      - name: Unpack san inputs
+        run: tar xzf san-deps.tar.gz -C native
 
       - name: Download dist (pass bundle)
         uses: *download
@@ -202,7 +197,7 @@ jobs:
         run: just build-test-dist-san
 
       - name: Upload dist (asan)
-        uses: *upload
+        uses: &upload actions/upload-artifact@v7
         with:
           name: polyregion-darwin-${{ matrix.arch }}-Release-asan
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-asan-dist/**
@@ -215,9 +210,13 @@ jobs:
           path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/**
           if-no-files-found: error
 
+      - uses: ./.github/actions/sbt-cache
+        with:
+          save: 'true'
+
   test-native-san:
     needs: build-san
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.build-san.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -250,18 +249,10 @@ jobs:
       - name: Run native tests (asan)
         run: just test-native-dist asan native-test-results-asan
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-asan results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/native-test-results-asan.xml
           label: ctest-asan
-
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        uses: *upload
-        with:
-          name: native-test-results-darwin-${{ matrix.arch }}-Release-asan
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-asan-dist/native-test-results-asan.xml
-          if-no-files-found: warn
+          artifact: native-test-results-darwin-${{ matrix.arch }}-Release-asan

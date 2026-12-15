@@ -1,0 +1,13 @@
+name: Remove problem matchers
+description: Drop the compiler problem matchers so vendored LLVM warnings are not annotated.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        echo "::remove-matcher owner=clang::"
+        echo "::remove-matcher owner=cmake::"
+        echo "::remove-matcher owner=gcc::"
+        echo "::remove-matcher owner=msvc-line::"
+        echo "::remove-matcher owner=msvc-linecol::"

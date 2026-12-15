@@ -2,6 +2,11 @@ name: macOS emulators
 
 on:
   workflow_call:
+    outputs:
+      archs:
+        value: ${{ jobs.arch-status.outputs.archs }}
+      missing-archs:
+        value: ${{ jobs.arch-status.outputs.missing-archs }}
 
 jobs:
   build-emulators:
@@ -11,10 +16,14 @@ jobs:
         include:
           - arch: arm64
             runs_on: macos-26
-          - arch: x86_64
-            runs_on: macos-26-intel
+    outputs:
+      arm64: ${{ steps.built.outputs.arm64 || steps.started.outputs.arm64 }}
     runs-on: ${{ matrix.runs_on }}
     steps:
+      - name: Mark leg started
+        id: started
+        run: echo "${{ matrix.arch }}=started" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@v6
       - name: Setup just
         uses: ./.github/actions/setup-just
@@ -27,13 +36,13 @@ jobs:
         with:
           path: &emu-path emulators/out
           archive: &emu-archive emulators/out.tar.zst
-          key: &emu-key emulators-darwin-${{ matrix.arch }}-${{ hashFiles('./emulators/inputs.sh', './emulators/macos.sh', './emulators/mesa.patch') }}
+          key: &emu-key emulators-darwin-${{ matrix.arch }}-${{ hashFiles('./emulators/inputs.sh', './emulators/macos.sh', './emulators/spirv-tools.ref', './emulators/mesa.patch') }}
       - name: Build emulators
         id: build-emulators
         if: steps.restore-emu.outputs.cache-hit != 'true'
         run: just build-emulators
       - name: Save emulators cache
-        if: steps.build-emulators.outcome == 'success'
+        if: ${{ !env.ACT && github.ref == 'refs/heads/main' && steps.build-emulators.outcome == 'success' }}
         uses: ./.github/actions/save-compressed-cache
         with:
           path: *emu-path
@@ -47,3 +56,23 @@ jobs:
           name: polyregion-emulators-darwin-${{ matrix.arch }}
           path: emulators-out.tar.gz
           if-no-files-found: error
+
+      - name: Mark leg built
+        id: built
+        run: echo "${{ matrix.arch }}=built" >> "$GITHUB_OUTPUT"
+
+  arch-status:
+    needs: build-emulators
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.status.outputs.archs }}
+      missing-archs: ${{ steps.status.outputs.missing-archs }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/actions
+      - id: status
+        uses: ./.github/actions/arch-status
+        with:
+          legs: ${{ toJSON(needs.build-emulators.outputs) }}

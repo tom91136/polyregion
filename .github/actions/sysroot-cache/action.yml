@@ -1,0 +1,44 @@
+name: Sysroot cache
+description: Restore, build, and optionally save the pinned cross sysroot tarball.
+
+inputs:
+  path:
+    description: Sysroot tarball path.
+    required: true
+  key:
+    description: Cache key.
+    required: true
+  save:
+    description: Save the cache after a successful build ('true' on main).
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Restore sysroot cache
+      if: ${{ !env.ACT }}
+      id: restore
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+    - name: Detect existing sysroot tarball (act fast-path)
+      if: ${{ env.ACT }}
+      id: act-existing
+      shell: bash
+      run: |
+        [ -f "${{ inputs.path }}" ] && echo "found=true" >> "$GITHUB_OUTPUT" || true
+    - name: Build sysroot
+      id: build-sysroot
+      if: steps.restore.outputs.cache-hit != 'true' && steps.act-existing.outputs.found != 'true'
+      shell: bash
+      env:
+        CONTAINER: docker
+      run: just build-sysroot
+    - name: Save sysroot cache
+      if: ${{ !env.ACT && inputs.save == 'true' && steps.build-sysroot.outcome == 'success' }}
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}

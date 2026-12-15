@@ -19,3 +19,5 @@ source emulators/out/env.sh      # use the bundle directly (LD_LIBRARY_PATH + VK
 layers MSVC/clang-cl support on top (built by `windows.bat`, staged as `nvcuda.dll`).
 
 `mesa.patch` guards llvmpipe's uniform `load_global` against an empty exec mask (applied to the Mesa tree by the Linux `Dockerfile`, `macos.sh` and `windows.bat`).
+
+`llvm.patch` stops LLVM's `RegisterHandlers` from installing crash signal handlers, which replace a host JVM's handlers and kill it on safepoint polls (Linux `Dockerfile` only).

@@ -207,7 +207,7 @@ if (UNIX AND NOT APPLE)
     list(APPEND BUILD_OPTIONS -DLLVM_HOST_TRIPLE=${_llvm_host_triple})
 endif ()
 
-if (POLYREGION_CROSS_FLANG_NEW AND APPLE)
+if (POLYREGION_CROSS_CLANG AND APPLE)
     # XXX otherwise cross binaries report the host triple by default.
     list(APPEND BUILD_OPTIONS
             -DLLVM_DEFAULT_TARGET_TRIPLE=${CMAKE_SYSTEM_PROCESSOR}-apple-darwin
@@ -268,7 +268,11 @@ endif ()
 function(polyregion_train_clang clang include_dir work_dir)
     set(_src "${LLVM_BUILD_DIR}/${LLVM_SRC_DIRNAME}/llvm")
     file(GLOB _sources "${_src}/lib/Support/*.cpp")
-    set(_ninja "rule cxx\n  command = ${clang} --driver-mode=g++ -std=c++17 -fno-rtti -fno-exceptions -I${_src}/include -I${_src}/../third-party/siphash/include -I${_src}/../libc -I${include_dir} -$opt -c $in -o $out\n")
+    set(_compression_includes ${zstd_INCLUDE_DIR} ${ZLIB_INCLUDE_DIR})
+    list(REMOVE_DUPLICATES _compression_includes)
+    list(TRANSFORM _compression_includes PREPEND "-isystem ")
+    list(JOIN _compression_includes " " _compression_flags)
+    set(_ninja "rule cxx\n  command = ${clang} --driver-mode=g++ -std=c++17 -fno-rtti -fno-exceptions -I${_src}/include -I${_src}/../third-party/siphash/include -I${_src}/../libc -I${include_dir} ${_compression_flags} -$opt -c $in -o $out\n")
     foreach (_source ${_sources})
         get_filename_component(_name ${_source} NAME_WE)
         foreach (_opt O0 O3)

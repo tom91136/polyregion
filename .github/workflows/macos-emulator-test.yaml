@@ -6,26 +6,38 @@ on:
       shards:
         type: string
         required: true
-
-env:
-  HOMEBREW_CURL_RETRIES: 5
+      archs:
+        type: string
+        required: true
+      emulators:
+        type: string
+        required: true
 
 jobs:
+  emulator-archs:
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.intersect.outputs.archs }}
+    steps:
+      - id: intersect
+        env:
+          ARCHS: ${{ inputs.archs }}
+          EMULATORS: ${{ inputs.emulators }}
+        run: |
+          jq -n -c --argjson archs "${ARCHS:-[]}" --argjson emulators "${EMULATORS:-[]}" '
+            $archs - ($archs - $emulators)' > archs.json
+          echo "archs=$(cat archs.json)" >> "$GITHUB_OUTPUT"
+
   test-native-misc:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: arm64
-            runs_on: macos-26
-          - arch: x86_64
-            runs_on: macos-26-intel
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+    runs-on: macos-26
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
-      # we may or may not get a paravirtualised Metal device
-      POLYRT_STRICT_SELECT: "0"
     steps:
       - uses: &checkout actions/checkout@v6
       - &setup-just
@@ -33,16 +45,18 @@ jobs:
         uses: ./.github/actions/setup-just
       - &brew-cmake
         name: Install dependencies
+        env:
+          HOMEBREW_CURL_RETRIES: 5
         run: |
           if brew tap | grep -qx 'aws/tap'; then brew untap aws/tap; fi
-          brew install --quiet cmake
+          command -v cmake >/dev/null || brew install --quiet cmake
       - &sdkroot
         name: Pin the SDK to the selected Xcode
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
       - name: Download dist
         # v4: nektos/act#6022
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-darwin-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist
@@ -67,26 +81,16 @@ jobs:
         run: just restore-exec-bits native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist
 
       - name: Run misc tests (non-codegen)
-        run: just test-native-dist emulators misc-test-results -LE codegen --repeat until-pass:3
+        run: just test-native-dist emulators misc-test-results -LE codegen
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-misc results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/misc-test-results.xml
           label: ctest-misc
+          artifact: misc-test-results-darwin-${{ matrix.arch }}-Release
 
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        # v4: nektos/act#6022
-        uses: &upload actions/upload-artifact@v7
-        with:
-          name: misc-test-results-darwin-${{ matrix.arch }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/misc-test-results.xml
-          if-no-files-found: warn
-
-      # always() not failure(): --repeat until-pass recovers transient crashes, but the OS still logged them
       - name: Collect crash reports
         if: always()
         run: |
@@ -97,24 +101,24 @@ jobs:
       - name: Upload crash reports
         continue-on-error: true
         if: ${{ always() && !env.ACT }}
-        uses: *upload
+        uses: &upload actions/upload-artifact@v7
         with:
           name: crash-reports-misc-darwin-${{ matrix.arch }}-Release
           path: crash-reports/
           if-no-files-found: ignore
 
   test-native-with-emulators:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' && inputs.shards != '' }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [arm64, x86_64]
-        shard: ${{ fromJSON(inputs.shards) }}
-        part: [polycpp-offload, rest]
-    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-26-intel' || 'macos-26' }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+        slice: ${{ fromJSON(inputs.shards) }}
+    name: test-native-with-emulators (${{ matrix.arch }}, ${{ matrix.slice.id }})
+    runs-on: macos-26
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
-      POLYRT_STRICT_SELECT: "0"
     steps:
       - uses: *checkout
       - *setup-just
@@ -145,32 +149,19 @@ jobs:
       - name: Restore executable bits
         run: just restore-exec-bits native/out/polyregion-Release-${{ matrix.arch }}-dylib-dist native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist
 
-      - name: Run emulator tests (${{ matrix.shard }}, ${{ matrix.part }})
+      - name: Run emulator tests (${{ matrix.slice.id }})
         env:
-          POLYTEST_REPRO_CHECK: "0"
-        run: |
-          repeat=()
-          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
-            repeat=(--repeat until-pass:5)
-          fi
-          just test-native-dist emulators emulator-test-results-${{ matrix.shard }}-${{ matrix.part }} -L "^${{ matrix.shard }}$" \
-            ${{ matrix.part == 'rest' && '-E' || '-R' }} polycpp-offload- --no-tests=error "${repeat[@]}"
+          POLYTEST_SLICE: ${{ matrix.slice.labels }}
+          POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'arm64' && startsWith(matrix.slice.shard, 'host_') && '1' || '0' }}
+        run: just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }}
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-emulators-${{ matrix.slice.id }} results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
-          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.shard }}-${{ matrix.part }}.xml
-          label: ctest-emulators-${{ matrix.shard }}-${{ matrix.part }}
-
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        uses: *upload
-        with:
-          name: emulator-test-results-darwin-${{ matrix.arch }}-${{ matrix.shard }}-${{ matrix.part }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.shard }}-${{ matrix.part }}.xml
-          if-no-files-found: warn
+          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-dylib-dist/emulator-test-results-${{ matrix.slice.id }}.xml
+          label: ctest-emulators-${{ matrix.slice.id }}
+          artifact: emulator-test-results-darwin-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
 
       - name: Collect crash reports
         if: failure()
@@ -186,6 +177,6 @@ jobs:
         if: ${{ failure() && !env.ACT }}
         uses: *upload
         with:
-          name: crash-reports-darwin-${{ matrix.arch }}-${{ matrix.shard }}-${{ matrix.part }}-Release
+          name: crash-reports-darwin-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
           path: crash-reports/
           if-no-files-found: ignore

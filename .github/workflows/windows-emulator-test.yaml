@@ -6,23 +6,41 @@ on:
       shards:
         type: string
         required: true
+      archs:
+        type: string
+        required: true
+      emulators:
+        type: string
+        required: true
 
 defaults:
   run:
     shell: cmd
 
 jobs:
+  emulator-archs:
+    runs-on: ubuntu-24.04
+    outputs:
+      archs: ${{ steps.intersect.outputs.archs }}
+    steps:
+      - id: intersect
+        shell: bash
+        env:
+          ARCHS: ${{ inputs.archs }}
+          EMULATORS: ${{ inputs.emulators }}
+        run: |
+          jq -n -c --argjson archs "${ARCHS:-[]}" --argjson emulators "${EMULATORS:-[]}" '
+            $archs - ($archs - $emulators)' > archs.json
+          echo "archs=$(cat archs.json)" >> "$GITHUB_OUTPUT"
+
   test-native-misc:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runs_on: windows-2025-vs2026
-          - arch: arm64
-            runs_on: windows-11-arm
-    runs-on: ${{ matrix.runs_on }}
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025-vs2026' }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
     steps:
@@ -30,7 +48,7 @@ jobs:
 
       - name: Download dist
         # v4: nektos/act#6022
-        uses: &download actions/download-artifact@v8
+        uses: &download ./.github/actions/download-artifact
         with:
           name: polyregion-windows-${{ matrix.arch }}-Release
           path: ./native/out/polyregion-Release-${{ matrix.arch }}-static-dist
@@ -52,21 +70,9 @@ jobs:
         run: tar xzf emulators\emulators-out.tar.gz -C emulators
 
       - &msvc
-        name: Setup MSVC env
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $inst    = & $vswhere -latest -products * -property instanceId      | Select-Object -First 1
-          $install = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
-          if (-not $inst) { throw 'vswhere: no Visual Studio installation found' }
-          Import-Module (Join-Path $install 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-          $before = @{}
-          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
-          Enter-VsDevShell -VsInstanceId $inst -SkipAutomaticLocation -DevCmdArguments '-arch=${{ matrix.arch }} -no_logo' | Out-Null
-          if (-not $env:VSCMD_ARG_TGT_ARCH) { throw 'VsDevShell did not initialise (no VSCMD_ARG_TGT_ARCH)' }
-          Get-ChildItem env: | Where-Object { $before[$_.Name] -ne $_.Value } | ForEach-Object {
-            "$($_.Name)=$($_.Value)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          }
+        uses: ./.github/actions/setup-msvc
+        with:
+          arch: ${{ matrix.arch }}
       - &setup-just
         name: Setup just
         uses: ./.github/actions/setup-just
@@ -81,26 +87,16 @@ jobs:
             New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\crashdumps" | Out-Null
           } catch { Write-Host "WER setup skipped: $_" }
       - name: Run misc tests (non-codegen)
-        run: just test-native-dist emulators misc-test-results -LE codegen --repeat until-pass:3
+        run: just test-native-dist emulators misc-test-results -LE codegen
 
-      - name: Annotate ctest results
+      - name: Annotate and upload ctest-misc results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
           junit: native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/misc-test-results.xml
           label: ctest-misc
+          artifact: misc-test-results-windows-${{ matrix.arch }}-Release
 
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        # v4: nektos/act#6022
-        uses: &upload actions/upload-artifact@v7
-        with:
-          name: misc-test-results-windows-${{ matrix.arch }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/misc-test-results.xml
-          if-no-files-found: warn
-
-      # always() not failure(): --repeat until-pass recovers transient crashes, but WER still dumped them
       - name: Collect crash dumps
         if: always()
         shell: pwsh
@@ -111,20 +107,21 @@ jobs:
       - name: Upload crash reports
         continue-on-error: true
         if: ${{ always() && !env.ACT }}
-        uses: *upload
+        uses: &upload actions/upload-artifact@v7
         with:
           name: crash-reports-misc-windows-${{ matrix.arch }}-Release
           path: crash-reports/
           if-no-files-found: ignore
 
   test-native-with-emulators:
-    if: ${{ !cancelled() }}
+    needs: emulator-archs
+    if: ${{ !cancelled() && needs.emulator-archs.outputs.archs != '' && needs.emulator-archs.outputs.archs != '[]' && inputs.shards != '' }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
-        shard: ${{ fromJSON(inputs.shards) }}
-        part: [polycpp-offload, rest]
+        arch: ${{ fromJSON(needs.emulator-archs.outputs.archs) }}
+        slice: ${{ fromJSON(inputs.shards) }}
+    name: test-native-with-emulators (${{ matrix.arch }}, ${{ matrix.slice.id }})
     runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2025-vs2026' }}
     env:
       POLYREGION_ARCH: ${{ matrix.arch }}
@@ -159,39 +156,44 @@ jobs:
             New-ItemProperty -Path $key -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
             New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\crashdumps" | Out-Null
           } catch { Write-Host "WER setup skipped: $_" }
-      - name: Run emulator tests (${{ matrix.shard }}, ${{ matrix.part }})
+      - name: Wrap link.exe to record failed links
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:VCToolsInstallDir 'bin\HostARM64\ARM64'
+          cl /nologo /O1 /W3 /DUNICODE /D_UNICODE "/Fe:$env:RUNNER_TEMP\link-shim.exe" "/Fo:$env:RUNNER_TEMP\link-shim.obj" ci\link_shim.c shell32.lib
+          if ($LASTEXITCODE) { throw 'link shim build failed' }
+          Move-Item "$bin\link.exe" "$bin\link-real.exe"
+          Copy-Item "$env:RUNNER_TEMP\link-shim.exe" "$bin\link.exe"
+          "LINK_SHIM_DIR=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Run emulator tests (${{ matrix.slice.id }})
         shell: bash
         env:
-          POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'amd64' && startsWith(matrix.shard, 'host_') && '1' || '0' }}
+          POLYTEST_SLICE: ${{ matrix.slice.labels }}
+          POLYTEST_REPRO_CHECK: ${{ matrix.arch == 'amd64' && startsWith(matrix.slice.shard, 'host_') && '1' || '0' }}
         run: |
-          just test-native-dist emulators emulator-test-results-${{ matrix.shard }}-${{ matrix.part }} -L "^${{ matrix.shard }}$" \
-            ${{ matrix.part == 'rest' && '-E' || '-R' }} polycpp-offload- --no-tests=error
-      - name: Annotate ctest results
+          just test-native-dist emulators emulator-test-results-${{ matrix.slice.id }}
+      - name: Annotate and upload ctest-emulators-${{ matrix.slice.id }} results
         if: always()
-        uses: ./.github/actions/annotate-junit
+        uses: ./.github/actions/annotate-and-upload
         with:
-          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/emulator-test-results-${{ matrix.shard }}-${{ matrix.part }}.xml
-          label: ctest-emulators-${{ matrix.shard }}-${{ matrix.part }}
-      - name: Upload test results
-        continue-on-error: true
-        if: always()
-        uses: *upload
-        with:
-          name: emulator-test-results-windows-${{ matrix.arch }}-${{ matrix.shard }}-${{ matrix.part }}-Release
-          path: ./native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/emulator-test-results-${{ matrix.shard }}-${{ matrix.part }}.xml
-          if-no-files-found: warn
+          junit: native/out/polyregion-test-Release-${{ matrix.arch }}-static-dist/emulator-test-results-${{ matrix.slice.id }}.xml
+          label: ctest-emulators-${{ matrix.slice.id }}
+          artifact: emulator-test-results-windows-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
+
       - name: Collect crash dumps
         if: failure()
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path crash-reports | Out-Null
           Copy-Item "$env:RUNNER_TEMP\crashdumps\*.dmp" crash-reports\ -ErrorAction SilentlyContinue
+          if ($env:LINK_SHIM_DIR) { Copy-Item "$env:LINK_SHIM_DIR\link-shim*" crash-reports\ -ErrorAction SilentlyContinue }
           Get-ChildItem crash-reports -ErrorAction SilentlyContinue
       - name: Upload crash reports
         continue-on-error: true
         if: ${{ failure() && !env.ACT }}
         uses: *upload
         with:
-          name: crash-reports-windows-${{ matrix.arch }}-${{ matrix.shard }}-${{ matrix.part }}-Release
+          name: crash-reports-windows-${{ matrix.arch }}-${{ matrix.slice.id }}-Release
           path: crash-reports/
           if-no-files-found: ignore

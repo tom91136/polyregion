@@ -1,0 +1,517 @@
+Subject: [MachO] keep unwind info for alt entry and LTO functions
+
+Three defects leave a function without usable unwind info, so exceptions
+thrown through it terminate.
+
+The start of a function that follows prefix data, such as the type hash of
+-fsanitize=function, is an N_ALT_ENTRY symbol. On arm64 its FDE refers to
+the symbol at the start of the subsection plus an offset, which
+canonicalising the relocation drops. The FDE then starts at the prefix data
+and no longer matches the LSDA call-site table. Carry the offset over to
+the function symbol. An FDE that starts where there is no symbol, as hand
+written assembly can, stays with the symbol before it. So does an FDE whose
+subtractor is not an __eh_frame symbol, which has no offset to carry.
+
+A symbol that LTO defines keeps the bitcode file as its owning file, so
+registerEhFrames() treats its FDE in the LTO object as belonging to a
+coalesced function and drops it. Compare the file that holds the symbol's
+section instead, and look an FDE up in the file that holds it.
+
+A symbol of an empty subsection, such as the one in the empty regular LTO
+object, shares the address of the function that follows and adds a "no
+unwind info" entry which can hide that function's entry. Do not record it.
+Synthetic sections have no file and are not sized at that point.
+
+diff --git a/lld/MachO/InputFiles.cpp b/lld/MachO/InputFiles.cpp
+--- a/lld/MachO/InputFiles.cpp
++++ b/lld/MachO/InputFiles.cpp
+@@ -1527,21 +1527,39 @@ void ObjFile::registerEhFrames(Section &ehFrameSection) {
+ 
+     Defined *funcSym;
+     if (funcAddrRelocIt != isec->relocs.end()) {
++      Relocation &minuend = *std::next(funcAddrRelocIt);
++      auto *pcSym =
++          cast<Defined>(cast<macho::Symbol *>(funcAddrRelocIt->referent));
++      auto pcSubsec =
++          llvm::find_if(ehFrameSection.subsections, [=](const Subsection &s) {
++            return s.isec == pcSym->isec();
++          });
++      int64_t targetOff = 0;
++      if (pcSubsec != ehFrameSection.subsections.end())
++        targetOff = minuend.addend + (isecOff + funcAddrOff) -
++                    (pcSubsec->offset + pcSym->value);
+       funcSym = targetSymFromCanonicalSubtractor(isec, funcAddrRelocIt);
+       // Canonicalize the symbol. If there are multiple symbols at the same
+       // address, we want both `registerEhFrame` and `registerCompactUnwind`
+       // to register the unwind entry under same symbol.
+       // This is not particularly efficient, but we should run into this case
+       // infrequently (only when handling the output of `ld -r`).
+-      if (funcSym->isec())
+-        funcSym = findSymbolAtOffset(cast<ConcatInputSection>(funcSym->isec()),
+-                                     funcSym->value);
++      if (funcSym->isec()) {
++        auto *funcIsec = cast<ConcatInputSection>(funcSym->isec());
++        if (!funcIsec->wasCoalesced &&
++            !tryFindSymbolAtOffset(funcIsec, funcSym->value + targetOff))
++          targetOff = 0;
++        funcSym = findSymbolAtOffset(funcIsec, funcSym->value + targetOff);
++      }
++      if (funcSym && targetOff)
++        minuend.referent = funcSym;
+     } else {
+       funcSym = findSymbolAtAddress(sections, funcAddr);
+       ehRelocator.makePcRel(funcAddrOff, funcSym, target->p2WordSize);
+     }
+     // The symbol has been coalesced, or already has a compact unwind entry.
+-    if (!funcSym || funcSym->getFile() != this || funcSym->unwindEntry()) {
++    if (!funcSym || funcSym->getObjectFile() != this ||
++        funcSym->unwindEntry()) {
+       // We must prune unused FDEs for correctness, so we cannot rely on
+       // -dead_strip being enabled.
+       isec->live = false;
+diff --git a/lld/MachO/UnwindInfoSection.cpp b/lld/MachO/UnwindInfoSection.cpp
+--- a/lld/MachO/UnwindInfoSection.cpp
++++ b/lld/MachO/UnwindInfoSection.cpp
+@@ -183,6 +183,8 @@ UnwindInfoSection::UnwindInfoSection()
+ // function symbols for each unique address regardless of whether they have
+ // associated unwind info.
+ void UnwindInfoSection::addSymbol(const Defined *d) {
++  if (d->isec()->getFile() && d->isec()->getSize() == 0)
++    return;
+   if (d->unwindEntry())
+     allEntriesAreOmitted = false;
+   // We don't yet know the final output address of this symbol, but we know that
+@@ -211,7 +213,8 @@ void UnwindInfoSectionImpl::prepare() {
+         // GOT entries. However, we still need to canonicalize the personality
+         // pointers (like prepareRelocations() does for CU entries) in order
+         // to avoid overflowing the 3-personality limit.
+-        FDE &fde = cast<ObjFile>(d->getFile())->fdes[d->unwindEntry()];
++        FDE &fde =
++            cast<ObjFile>(d->unwindEntry()->getFile())->fdes[d->unwindEntry()];
+         fde.personality = canonicalizePersonality(fde.personality);
+       }
+     }
+@@ -369,7 +372,8 @@ void UnwindInfoSectionImpl::relocateCompactUnwind(
+               ? d->unwindEntry()->outSecOff
+               : 0;
+       cu.encoding = target->modeDwarfEncoding | dwarfOffsetHint;
+-      const FDE &fde = cast<ObjFile>(d->getFile())->fdes[d->unwindEntry()];
++      const FDE &fde =
++          cast<ObjFile>(d->unwindEntry()->getFile())->fdes[d->unwindEntry()];
+       cu.functionLength = fde.funcLength;
+       // Omit the DWARF personality from compact-unwind entry so that we
+       // don't need to encode it.
+diff --git a/lld/test/MachO/compact-unwind-empty-subsection.s b/lld/test/MachO/compact-unwind-empty-subsection.s
+new file mode 100644
+--- /dev/null
++++ b/lld/test/MachO/compact-unwind-empty-subsection.s
+@@ -0,0 +1,55 @@
++# REQUIRES: aarch64, x86
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/empty.s -o %t/empty.o
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/f.s -o %t/f.o
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-macos11.0 %t/empty.s -o %t/empty-x86.o
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-macos11.0 %t/f-x86.s -o %t/f-x86.o
++
++# RUN: %lld -arch arm64 -dylib -lSystem %t/empty.o %t/f.o -o %t/out.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info %t/out.dylib | FileCheck %s
++# RUN: %lld -dylib -lSystem %t/empty-x86.o %t/f-x86.o -o %t/out-x86.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info %t/out-x86.dylib | FileCheck %s --check-prefix=X86
++
++# CHECK:      SYMBOL TABLE:
++# CHECK:      [[#%x,F:]] {{.*}} __TEXT,__text _f
++# CHECK:      Second level indices:
++# CHECK:        [0]: function offset=0x[[#%.8x,F]], {{.*}}=0x02001000
++# CHECK-NOT:    function offset=0x[[#%.8x,F]]
++
++# X86:      SYMBOL TABLE:
++# X86:      [[#%x,F:]] {{.*}} __TEXT,__text _f
++# X86:      Second level indices:
++# X86:        [0]: function offset=0x[[#%.8x,F]], {{.*}}=0x02010000
++# X86-NOT:    function offset=0x[[#%.8x,F]]
++
++#--- empty.s
++.text
++empty:
++.subsections_via_symbols
++
++#--- f.s
++.text
++.globl _f
++.p2align 2
++_f:
++  .cfi_startproc
++  sub sp, sp, #16
++  .cfi_def_cfa_offset 16
++  add sp, sp, #16
++  ret
++  .cfi_endproc
++.subsections_via_symbols
++
++#--- f-x86.s
++.text
++.globl _f
++.p2align 2
++_f:
++  .cfi_startproc
++  pushq %rbp
++  .cfi_def_cfa_offset 16
++  popq %rbp
++  .cfi_def_cfa_offset 8
++  retq
++  .cfi_endproc
++.subsections_via_symbols
+diff --git a/lld/test/MachO/eh-frame-alt-entry.s b/lld/test/MachO/eh-frame-alt-entry.s
+new file mode 100644
+--- /dev/null
++++ b/lld/test/MachO/eh-frame-alt-entry.s
+@@ -0,0 +1,105 @@
++# REQUIRES: aarch64
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/a.s -o %t/a.o
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/b.s -o %t/b.o
++
++# RUN: %lld -arch arm64 -dylib -lSystem %t/a.o -o %t/a.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/a.dylib | FileCheck %s
++# RUN: %lld -arch arm64 -dylib -lSystem -dead_strip %t/a.o -o %t/dead-strip.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/dead-strip.dylib | FileCheck %s
++# RUN: %lld -arch arm64 -dylib -lSystem --icf=all %t/a.o -o %t/icf.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/icf.dylib | FileCheck %s
++
++# RUN: %lld -arch arm64 -dylib -lSystem %t/a.o %t/b.o -o %t/weak.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/weak.dylib | FileCheck %s
++# RUN: %lld -arch arm64 -dylib -lSystem --icf=all %t/a.o %t/b.o -o %t/weak-icf.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/weak-icf.dylib | FileCheck %s
++
++# CHECK:      SYMBOL TABLE:
++# CHECK-DAG:  [[#%x,F:]] {{.*}} __TEXT,__text _f
++# CHECK-DAG:  [[#%x,W:]] {{.*}} __TEXT,__text _w
++# CHECK-DAG:  [[#%x,EXCEPT_F:]] {{.*}} __TEXT,__gcc_except_tab GCC_except_table0
++# CHECK-DAG:  [[#%x,EXCEPT_W:]] {{.*}} __TEXT,__gcc_except_tab GCC_except_table1
++# CHECK:      Contents of __unwind_info section:
++# CHECK:        LSDA descriptors:
++# CHECK-NEXT:     [0]: function offset=0x[[#%.8x,F]], LSDA offset=0x[[#%.8x,EXCEPT_F]]
++# CHECK-NEXT:     [1]: function offset=0x[[#%.8x,W]], LSDA offset=0x[[#%.8x,EXCEPT_W]]
++# CHECK:        Second level indices:
++# CHECK:          function offset=0x[[#%.8x,F]], {{.*}}=0x03
++# CHECK:          function offset=0x[[#%.8x,W]], {{.*}}=0x03
++# CHECK:      .eh_frame contents:
++# CHECK:      FDE cie={{.*}} pc=[[#%.8x,F]]...
++# CHECK:      FDE cie={{.*}} pc=[[#%.8x,W]]...
++# CHECK-NOT:  FDE
++
++#--- a.s
++.text
++.globl _personality
++.p2align 2
++_personality:
++  ret
++
++.p2align 2
++l_f_prefix:
++  .long 0xc105cafe
++  .long 0x35c113ac
++.globl _f
++.alt_entry _f
++_f:
++  .cfi_startproc
++  .cfi_personality 155, _personality
++  .cfi_lsda 16, Lexception0
++  .cfi_escape 0
++  ret
++  .cfi_endproc
++
++.p2align 2
++l_w_prefix:
++  .long 0xc105cafe
++  .long 0x35c113ac
++.globl _w
++.weak_definition _w
++.alt_entry _w
++_w:
++  .cfi_startproc
++  .cfi_personality 155, _personality
++  .cfi_lsda 16, Lexception1
++  .cfi_escape 0
++  nop
++  ret
++  .cfi_endproc
++
++.section __TEXT,__gcc_except_tab
++GCC_except_table0:
++Lexception0:
++  .long 0
++GCC_except_table1:
++Lexception1:
++  .long 1
++
++.subsections_via_symbols
++
++#--- b.s
++.text
++.p2align 2
++l_w_prefix:
++  .long 0xc105cafe
++  .long 0x35c113ac
++.globl _w
++.weak_definition _w
++.alt_entry _w
++_w:
++  .cfi_startproc
++  .cfi_personality 155, _personality
++  .cfi_lsda 16, Lexception0
++  .cfi_escape 0
++  nop
++  ret
++  .cfi_endproc
++
++.section __TEXT,__gcc_except_tab
++GCC_except_table2:
++Lexception0:
++  .long 2
++
++.subsections_via_symbols
+diff --git a/lld/test/MachO/eh-frame-cross-section-subtrahend.s b/lld/test/MachO/eh-frame-cross-section-subtrahend.s
+new file mode 100644
+--- /dev/null
++++ b/lld/test/MachO/eh-frame-cross-section-subtrahend.s
+@@ -0,0 +1,51 @@
++# REQUIRES: aarch64
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/outside.s -o %t/outside.o
++# RUN: %lld -arch arm64 -dylib -lSystem %t/outside.o -o %t/outside.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/outside.dylib | FileCheck %s
++
++# CHECK:     [[#%x,F:]] {{.*}} __TEXT,__text _f
++# CHECK:     Second level indices:
++# CHECK:       function offset=0x[[#%.8x,F]], {{.*}}=0x03
++# CHECK:     .eh_frame contents:
++# CHECK:     FDE cie={{.*}} pc=[[#%.8x,F]]...[[#%.8x,F+4]]
++# CHECK-NOT: FDE
++
++#--- outside.s
++.text
++.globl _f
++.p2align 2
++_f:
++  ret
++.globl _h
++.alt_entry _h
++_h:
++  nop
++  nop
++  nop
++  nop
++.globl _g
++.p2align 2
++_g:
++  ret
++
++.section __TEXT,__eh_frame,coalesced,no_toc+strip_static_syms+live_support
++cie:
++  .long 0x10
++  .long 0
++  .byte 1
++  .asciz "zR"
++  .uleb128 1
++  .sleb128 -8
++  .byte 30
++  .uleb128 1
++  .byte 0x10
++  .byte 0x0c, 31, 0
++fde:
++  .long 0x18
++  .long . - cie
++  .quad _f - _g - 24
++  .quad 4
++  .uleb128 0
++  .p2align 2
++.subsections_via_symbols
+diff --git a/lld/test/MachO/eh-frame-start-without-symbol.s b/lld/test/MachO/eh-frame-start-without-symbol.s
+new file mode 100644
+--- /dev/null
++++ b/lld/test/MachO/eh-frame-start-without-symbol.s
+@@ -0,0 +1,83 @@
++# REQUIRES: aarch64, x86
++# RUN: rm -rf %t; split-file %s %t
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/inside.s -o %t/inside.o
++# RUN: llvm-mc -filetype=obj -triple=arm64-apple-macos11.0 %t/second.s -o %t/second.o
++# RUN: llvm-mc -filetype=obj -triple=x86_64-apple-macos11.0 %t/outside-x86.s -o %t/outside-x86.o
++
++# RUN: %lld -arch arm64 -dylib -lSystem %t/inside.o -o %t/inside.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/inside.dylib | FileCheck %s -D#LEN=4
++# RUN: %lld -arch arm64 -dylib -lSystem %t/second.o -o %t/second.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/second.dylib | FileCheck %s -D#LEN=8
++# RUN: %lld -dylib -lSystem %t/outside-x86.o -o %t/outside-x86.dylib
++# RUN: llvm-objdump --macho --syms --unwind-info --dwarf=frames %t/outside-x86.dylib | FileCheck %s --check-prefix=X86 -D#LEN=1
++
++# CHECK:     [[#%x,F:]] {{.*}} __TEXT,__text _f
++# CHECK:     Second level indices:
++# CHECK:       function offset=0x[[#%.8x,F]], {{.*}}=0x03
++# CHECK:     .eh_frame contents:
++# CHECK:     FDE cie={{.*}} pc=[[#%.8x,F]]...[[#%.8x,F+LEN]]
++# CHECK-NOT: FDE
++
++# X86:     [[#%x,F:]] {{.*}} __TEXT,__text _f
++# X86:     Second level indices:
++# X86:       function offset=0x[[#%.8x,F]], {{.*}}=0x04000014
++# X86:     .eh_frame contents:
++# X86:     FDE cie={{.*}} pc=[[#%.8x,F]]...[[#%.8x,F+LEN]]
++# X86-NOT: FDE
++
++#--- inside.s
++.text
++.globl _f
++.p2align 2
++_f:
++  nop
++  .cfi_startproc
++  .cfi_escape 0
++  ret
++  .cfi_endproc
++.subsections_via_symbols
++
++#--- second.s
++.text
++.globl _f
++.p2align 2
++_f:
++  .cfi_startproc
++  .cfi_escape 0
++  nop
++  ret
++  .cfi_endproc
++  nop
++  .cfi_startproc
++  .cfi_escape 0
++  ret
++  .cfi_endproc
++.subsections_via_symbols
++
++#--- outside-x86.s
++.text
++.globl _f
++.p2align 2
++_f:
++  retq
++
++.section __TEXT,__eh_frame,coalesced,no_toc+strip_static_syms+live_support
++cie:
++  .long 0x10
++  .long 0
++  .byte 1
++  .asciz "zR"
++  .uleb128 1
++  .sleb128 -8
++  .byte 16
++  .uleb128 1
++  .byte 0x10
++  .byte 0x0c, 7, 8
++fde:
++  .long 0x18
++  .long . - cie
++  .quad _f - cie
++  .quad 1
++  .uleb128 0
++  .p2align 2
++.subsections_via_symbols
+diff --git a/lld/test/MachO/lto/eh-frame.ll b/lld/test/MachO/lto/eh-frame.ll
+new file mode 100644
+--- /dev/null
++++ b/lld/test/MachO/lto/eh-frame.ll
+@@ -0,0 +1,95 @@
++; REQUIRES: aarch64
++; RUN: rm -rf %t; split-file %s %t
++; RUN: opt -module-summary %t/a.ll -o %t/a.o
++; RUN: opt -module-summary %t/b.ll -o %t/b.o
++
++; RUN: %lld -arch arm64 -dylib -lSystem -lc++ -U _ext -U __Unwind_Resume %t/a.o %t/b.o -o %t/out.dylib
++; RUN: llvm-objdump --macho --syms --unwind-info %t/out.dylib | FileCheck %s
++; RUN: %lld -arch arm64 -dylib -lSystem -lc++ -U _ext -U __Unwind_Resume --icf=all %t/a.o %t/b.o -o %t/icf.dylib
++; RUN: llvm-objdump --macho --syms --unwind-info %t/icf.dylib | FileCheck %s --check-prefix=ICF
++
++; CHECK:     SYMBOL TABLE:
++; CHECK-DAG: [[#%x,A:]] {{.*}} __TEXT,__text _a{{$}}
++; CHECK-DAG: [[#%x,B:]] {{.*}} __TEXT,__text _b{{$}}
++; CHECK-DAG: [[#%x,C:]] {{.*}} __TEXT,__text _c{{$}}
++; CHECK-DAG: [[#%x,D:]] {{.*}} __TEXT,__text _d{{$}}
++; CHECK:     Contents of __unwind_info section:
++; CHECK:       LSDA descriptors:
++; CHECK:         function offset=0x[[#%.8x,A]], LSDA offset=
++; CHECK:         function offset=0x[[#%.8x,B]], LSDA offset=
++; CHECK:       Second level indices:
++; CHECK-DAG:     function offset=0x[[#%.8x,A]], {{.*}}=0x03
++; CHECK-DAG:     function offset=0x[[#%.8x,B]], {{.*}}=0x03
++; CHECK-DAG:     function offset=0x[[#%.8x,C]], {{.*}}=0x03
++; CHECK-DAG:     function offset=0x[[#%.8x,D]], {{.*}}=0x03
++
++; ICF:     SYMBOL TABLE:
++; ICF:     [[#%x,C:]] {{.*}} __TEXT,__text _c{{$}}
++; ICF:     [[#%x,A:]] {{.*}} __TEXT,__text _a{{$}}
++; ICF:     [[#%.16x,C]] {{.*}} __TEXT,__text _d{{$}}
++; ICF:     [[#%.16x,A]] {{.*}} __TEXT,__text _b{{$}}
++; ICF:     Contents of __unwind_info section:
++; ICF:       LSDA descriptors:
++; ICF:         function offset=0x[[#%.8x,A]], LSDA offset=
++; ICF:       Second level indices:
++; ICF:         function offset=0x[[#%.8x,C]], {{.*}}=0x03
++; ICF:         function offset=0x[[#%.8x,A]], {{.*}}=0x03
++
++;--- a.ll
++target triple = "arm64-apple-macos11.0"
++target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
++
++declare void @ext()
++declare i32 @__gxx_personality_v0(...)
++
++define void @a_first() uwtable {
++  call void @ext()
++  ret void
++}
++
++define void @c() uwtable noinline {
++  call void asm sideeffect ".cfi_escape 0", ""()
++  call void @ext()
++  call void @ext()
++  ret void
++}
++
++define void @a() uwtable noinline personality ptr @__gxx_personality_v0 {
++  call void asm sideeffect ".cfi_escape 0", ""()
++  invoke void @ext() to label %done unwind label %cleanup
++done:
++  ret void
++cleanup:
++  %e = landingpad { ptr, i32 } cleanup
++  call void @ext()
++  resume { ptr, i32 } %e
++}
++
++;--- b.ll
++target triple = "arm64-apple-macos11.0"
++target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32"
++
++declare void @ext()
++declare i32 @__gxx_personality_v0(...)
++
++define i32 @b_first() {
++  ret i32 1
++}
++
++define void @d() uwtable noinline {
++  call void asm sideeffect ".cfi_escape 0", ""()
++  call void @ext()
++  call void @ext()
++  ret void
++}
++
++define void @b() uwtable noinline personality ptr @__gxx_personality_v0 {
++  call void asm sideeffect ".cfi_escape 0", ""()
++  invoke void @ext() to label %done unwind label %cleanup
++done:
++  ret void
++cleanup:
++  %e = landingpad { ptr, i32 } cleanup
++  call void @ext()
++  resume { ptr, i32 } %e
++}

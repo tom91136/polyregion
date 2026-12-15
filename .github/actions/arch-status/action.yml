@@ -1,0 +1,30 @@
+name: Arch status
+description: Summarise the built and started legs of a matrix build job.
+
+inputs:
+  legs:
+    description: JSON object of the build job outputs.
+    required: true
+
+outputs:
+  archs:
+    description: Legs that finished building.
+    value: ${{ steps.status.outputs.archs }}
+  missing-archs:
+    description: Legs that started but did not finish.
+    value: ${{ steps.status.outputs.missing-archs }}
+
+runs:
+  using: composite
+  steps:
+    - id: status
+      shell: bash
+      env:
+        LEGS: ${{ inputs.legs }}
+      run: |
+        archs=$(echo "$LEGS" | jq -c '[to_entries[] | select(.value == "built") | .key]')
+        missing=$(echo "$LEGS" | jq -c '[to_entries[] | select(.value == "started") | .key]')
+        {
+          echo "archs=$archs"
+          echo "missing-archs=$missing"
+        } >> "$GITHUB_OUTPUT"
