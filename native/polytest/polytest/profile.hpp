@@ -3,8 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -83,7 +85,7 @@ inline std::vector<std::string> materialiseProfileEnvironment(const std::vector<
 inline std::optional<std::string> hostname() {
 #ifdef _WIN32
   DWORD n = 0;
-  GetComputerNameExA(ComputerNameDnsHostname, nullptr, &n); // probes required size, returns false
+  GetComputerNameExA(ComputerNameDnsHostname, nullptr, &n); // queries the required size, returns false
   std::string s(n, '\0');
   if (!GetComputerNameExA(ComputerNameDnsHostname, s.data(), &n)) return {};
   s.resize(n);
@@ -129,6 +131,8 @@ inline std::vector<std::string> profileCandidates(const std::string &profileDir)
          ^ append(path("default.env"));
 }
 
+inline std::string compileTargetOf(std::string_view target) { return std::string(target.substr(0, target.find('!'))); }
+
 inline std::vector<std::string> loadTestTargets(const std::string &profileDir,
                                                 const char *envKey = polyregion::env::PolyregionTestTargets) {
   const auto splitTargets = [](const std::string &v) {
@@ -153,22 +157,22 @@ inline std::vector<std::string> loadTestTargets(const std::string &profileDir,
 }
 
 inline const std::vector<std::string> &loadProfileEnv(const std::string &profileDir) {
-  static const std::vector<std::string> cached = [&profileDir] {
-    return profileCandidates(profileDir)                                  //
-           ^ find([](const auto &f) { return llvm::sys::fs::exists(f); }) //
-           ^ map([](const auto &file) {
-               return fileLines(file)         //
-                      | collect(parseEnvLine) //
-                      | collect([](const auto &k, const auto &v) -> std::optional<std::string> {
-                          return k == polyregion::env::PolyregionTestTargets || k == polyregion::env::PolyinvokeTestTargets
-                                     ? std::nullopt
-                                     : std::optional{k + "=" + v};
-                        }) //
-                      | to_vector();
-             }) //
-           ^ get_or_else(std::vector<std::string>{});
-  }();
-  return cached;
+  static std::map<std::string, std::vector<std::string>> cache;
+  if (const auto it = cache.find(profileDir); it != cache.end()) return it->second;
+  return cache[profileDir] =
+             profileCandidates(profileDir)                                  //
+             ^ find([](const auto &f) { return llvm::sys::fs::exists(f); }) //
+             ^ map([](const auto &file) {
+                 return fileLines(file)         //
+                        | collect(parseEnvLine) //
+                        | collect([](const auto &k, const auto &v) -> std::optional<std::string> {
+                            return k == polyregion::env::PolyregionTestTargets || k == polyregion::env::PolyinvokeTestTargets
+                                       ? std::nullopt
+                                       : std::optional{k + "=" + v};
+                          }) //
+                        | to_vector();
+               }) //
+             ^ get_or_else(std::vector<std::string>{});
 }
 
 inline void applyProfileEnvironment(const std::string &profileDir) {

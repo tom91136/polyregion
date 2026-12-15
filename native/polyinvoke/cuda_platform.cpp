@@ -52,6 +52,9 @@ std::variant<std::string, std::unique_ptr<Platform>> CudaPlatform::create() {
 #endif
   if (!lib) return "CUDA: failed to open libcuda dynamic library, no CUDA driver present?";
   cuew_cuda_resolve(dl::lookup, lib);
+#ifdef _WIN32
+  if (!cuMemAllocHost) cuMemAllocHost = reinterpret_cast<decltype(cuMemAllocHost)>(dl::lookup(lib, "cuMemAllocHost"));
+#endif
   if (const auto result = cuInit(0); result != CUDA_SUCCESS) {
     auto name = "(unknown)", desc = "(unknown)";
     cuGetErrorName(result, &name);
@@ -220,13 +223,11 @@ std::vector<Property> CudaDevice::properties() {
 }
 std::vector<std::string> CudaDevice::features() {
   POLYINVOKE_TRACE();
-  int ccMajor = 0, ccMinor = 0;
-  CHECKED(cuDeviceGetAttribute(&ccMajor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device));
-  CHECKED(cuDeviceGetAttribute(&ccMinor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device));
+  const uint32_t ccMajor = cudaArchitectureMajor(), ccMinor = cudaArchitectureMinor();
   std::vector<std::string> out{"cuda", "nvidia", "sm_" + std::to_string((ccMajor * 10) + ccMinor), "fp64", "int64"};
   if (ccMajor > 5 || (ccMajor == 5 && ccMinor >= 3)) out.emplace_back("fp16");
   const auto paging = pagingMode();
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(paging)));
+  out.emplace_back(pagingFeature(paging));
   if (paging == PagingMode::System) out.emplace_back("hmm");
   return out;
 }
@@ -260,7 +261,9 @@ std::optional<void *> CudaDevice::mallocShared(size_t size, Access access) {
   // with STATUS_IN_PAGE_ERROR). Use pinned host memory which is permanently mapped on both
   // sides via UVA.
   void *ptr = nullptr;
-  CHECKED(cuMemAllocHost(&ptr, size));
+  const CUresult result = cuMemAllocHost(&ptr, size);
+  if (result == CUDA_ERROR_NOT_FOUND) return std::nullopt;
+  CHECKED(result);
   return ptr;
 #else
   CUdeviceptr ptr = {};
@@ -286,86 +289,62 @@ CudaDevice::~CudaDevice() { POLYINVOKE_TRACE(); }
 
 // ---
 
-CudaDeviceQueue::CudaDeviceQueue(const std::chrono::duration<int64_t> &timeout, CUcontext context, decltype(store) store)
-    : latch(timeout), context(context), store(store) {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
+const char *CudaApi::prefix() { return PREFIX; }
+void CudaApi::check(const CUresult result) {
+  if (result != CUDA_SUCCESS && result != CUDA_ERROR_DEINITIALIZED) {
+    const char *name = "(unknown)", *desc = "(unknown)";
+    cuGetErrorName(result, &name);
+    cuGetErrorString(result, &desc);
+    POLYINVOKE_FATAL(PREFIX, "%s (code=%u): %s", name, result, desc);
+  }
 }
-CudaDeviceQueue::~CudaDeviceQueue() {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuStreamDestroy(stream));
-}
-void CudaDeviceQueue::enqueueCallback(const MaybeCallback &cb) {
-  if (!cb) return;
-  makeCurrent(context);
-  const auto f = [cb, token = latch.acquire()] {
-    if (cb) (*cb)();
-  };
+void CudaApi::streamAddCallback(CUstream stream, void (*callback)(CUstream, CUresult, void *), void *data) {
   // FIXME cuLaunchHostFunc does not retain errors from previous launches, use the deprecated cuStreamAddCallback
   //  for now. See https://stackoverflow.com/a/58173486
-  CHECKED(cuStreamAddCallback(
-      stream,
-      [](CUstream, CUresult e, void *data) {
-        CHECKED(e);
-        detail::CountedCallbackHandler::instance().consume(data);
-      },
-      detail::CountedCallbackHandler::instance().createHandle(f), 0));
+  CHECKED(cuStreamAddCallback(stream, callback, data, 0));
 }
-void CudaDeviceQueue::enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
-                                                 const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuMemcpyDtoDAsync(dst + dstOffset, src + srcOffset, size, stream));
-  enqueueCallback(cb);
+void CudaApi::streamSynchronize(const CUstream stream) { CHECKED(cuStreamSynchronize(stream)); }
+void CudaApi::contextSynchronize() { CHECKED(cuCtxSynchronize()); }
+void CudaApi::memcpyDtoDAsync(const uintptr_t dst, const uintptr_t src, const size_t size, const CUstream stream) {
+  CHECKED(cuMemcpyDtoDAsync(dst, src, size, stream));
 }
-void CudaDeviceQueue::enqueueHostToDeviceAsync(const void *src, uintptr_t dst, size_t dstOffset, size_t size, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuMemcpyHtoDAsync(dst + dstOffset, src, size, stream));
-  enqueueCallback(cb);
+void CudaApi::memcpyHtoDAsync(const uintptr_t dst, const void *src, const size_t size, const CUstream stream) {
+  CHECKED(cuMemcpyHtoDAsync(dst, src, size, stream));
 }
-void CudaDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, void *dst, size_t size, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuMemcpyDtoHAsync(dst, src + srcOffset, size, stream));
-  enqueueCallback(cb);
+void CudaApi::memcpyDtoHAsync(void *dst, const uintptr_t src, const size_t size, const CUstream stream) {
+  CHECKED(cuMemcpyDtoHAsync(dst, src, size, stream));
 }
-void CudaDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
-                                         std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  makeCurrent(context);
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
-  auto *fn = store.resolveFunction(moduleName, symbol, types);
-  const auto grid = policy.global;
-  auto [block, sharedMem] = policy.local.value_or(std::pair{Dim3{}, 0});
-  auto args = detail::argDataAsPointers(types, argData);
-  // XXX `Type::Scratch` slot must be 0 (start of dynamic shared); kernel signature keeps the
-  // slot, the OpenCL kernarg ABI expects this value.
-  static const uint64_t scratchPlaceholder = 0;
-  size_t out = 0;
-  for (size_t i = 0; i < types.size(); ++i) {
-    if (types[i] == Type::Void) continue;
-    args[out++] = types[i] == Type::Scratch ? const_cast<void *>(static_cast<const void *>(&scratchPlaceholder)) : args[i];
-  }
+void CudaApi::launch(const CUfunction fn, const Dim3 grid, const Dim3 block, const size_t sharedMem, const CUstream stream,
+                     void *const *args) {
   CHECKED(cuLaunchKernel(fn,                        //
                          grid.x, grid.y, grid.z,    //
                          block.x, block.y, block.z, //
                          sharedMem,                 //
-                         stream, args.data(),       //
-                         nullptr));
-  enqueueCallback(cb);
+                         stream, const_cast<void **>(args), nullptr));
 }
-void CudaDeviceQueue::enqueueWaitBlocking() {
+
+CudaDeviceQueue::CudaDeviceQueue(const std::chrono::duration<int64_t> &timeout, CUcontext context, decltype(store) store)
+    : StreamDeviceQueue(timeout), context(context), store(store) {
   POLYINVOKE_TRACE();
-  makeCurrent(context);
-  CHECKED(cuStreamSynchronize(stream));
+  prepare();
+  CHECKED(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
+}
+CudaDeviceQueue::~CudaDeviceQueue() {
+  POLYINVOKE_TRACE();
+  prepare();
+  CHECKED(cuStreamDestroy(stream));
+}
+void CudaDeviceQueue::prepare() { makeCurrent(context); }
+CudaApi::Function CudaDeviceQueue::resolveFunction(const std::string &moduleName, const std::string &symbol,
+                                                   const std::vector<Type> &types) {
+  return store.resolveFunction(moduleName, symbol, types);
+}
+void CudaDeviceQueue::waitBlocking() {
+  CudaApi::streamSynchronize(stream);
 #ifdef _WIN32
   // XXX WDDM: host read-back of managed memory needs cuCtxSynchronize; stream sync alone
   // leaves pages un-migrated and faults with STATUS_IN_PAGE_ERROR.
-  CHECKED(cuCtxSynchronize());
+  CudaApi::contextSynchronize();
 #endif
 }
 

@@ -26,6 +26,7 @@
 #include "magic_enum/magic_enum.hpp"
 
 #include "polyinvoke/spirv.h"
+#include "polyregion/env.h"
 
 #include "dl_util.h"
 
@@ -40,7 +41,7 @@
 #include "vk_mem_alloc.h"
 
 #ifndef _MSC_VER
-  #pragma clang diagnostic pop // -Wno-everything
+  #pragma clang diagnostic pop
 #endif
 
 using namespace aspartame;
@@ -98,8 +99,8 @@ static vk::raii::Instance createInstance(std::vector<const char *> &extensions, 
   return {ctx, info};
 }
 std::variant<std::string, std::unique_ptr<Platform>> VulkanPlatform::create() {
-  if (const char *vkLib = std::getenv(polyregion::env::PolyinvokeVulkanLib); vkLib && *vkLib && !dl::open_first({vkLib}))
-    return fmt::format("Vulkan: failed to open {}", vkLib);
+  if (const auto vkLib = polyregion::env::get(polyregion::env::PolyinvokeVulkanLib); vkLib && !dl::open_first({*vkLib}))
+    return fmt::format("Vulkan: failed to open {}", *vkLib);
   try {
     return std::unique_ptr<Platform>(new VulkanPlatform());
   } catch (const std::exception &e) {
@@ -148,18 +149,8 @@ std::vector<std::unique_ptr<Device>> VulkanPlatform::enumerate() {
       if (!computeQueueIds.empty()) {
         // default transfer to the compute queue, then prefer a distinct transfer queue if one exists
         const auto computeQueueId = computeQueueIds[0];
-        auto transferQueueId = computeQueueId;
-        for (const auto xferId : transferQueueIds)
-          if (xferId.first != computeQueueId.first) {
-            transferQueueId = xferId;
-            break;
-          }
-        float priority = 1.0F;
-        std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
-        queueCreateInfos.reserve(2);
-        queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), computeQueueId.first, 1, &priority);
-        if (computeQueueId != transferQueueId)
-          queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), transferQueueId.first, 1, &priority);
+        const auto transferQueueId =
+            transferQueueIds ^ find([&](const auto &xferId) { return xferId.first != computeQueueId.first; }) ^ get_or_else(computeQueueId);
         devices.push_back(std::make_unique<VulkanDevice>(instance, computeQueueId, transferQueueId, dev));
       }
     }
@@ -185,12 +176,18 @@ static VmaAllocator createAllocator(const vk::raii::Instance &instance, const vk
   return allocator;
 }
 
-static vk::raii::Device createDevice(const vk::raii::PhysicalDevice &dev, uint32_t computeQueueId, uint32_t transferQueueId) {
-  float priority = 1.0F;
+static vk::raii::Device createDevice(const vk::raii::PhysicalDevice &dev,             //
+                                     const std::pair<uint32_t, size_t> &computeQueue, //
+                                     const std::pair<uint32_t, size_t> &transferQueue) {
+  std::vector<float> computePriorities(computeQueue.second, 1.0F);
+  std::vector<float> transferPriorities(transferQueue.second, 1.0F);
   std::vector<vk::DeviceQueueCreateInfo> queueCreateInfos;
   queueCreateInfos.reserve(2);
-  queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), computeQueueId, 1, &priority);
-  if (computeQueueId != transferQueueId) queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), transferQueueId, 1, &priority);
+  queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), computeQueue.first, static_cast<uint32_t>(computePriorities.size()),
+                                computePriorities.data());
+  if (computeQueue.first != transferQueue.first)
+    queueCreateInfos.emplace_back(vk::DeviceQueueCreateFlags(), transferQueue.first, static_cast<uint32_t>(transferPriorities.size()),
+                                  transferPriorities.data());
 
   auto features = dev.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFloat16Int8Features,
                                    vk::PhysicalDevice16BitStorageFeatures, vk::PhysicalDevice8BitStorageFeatures>();
@@ -225,7 +222,7 @@ VulkanDevice::VulkanDevice(vk::raii::Instance &instance,              //
     : computeQueueId(computeQueueId),   //
       transferQueueId(transferQueueId), //
       device(std::move(device_)),       //
-      ctx(createDevice(device, computeQueueId.first, transferQueueId.first)), allocator(createAllocator(instance, device, ctx)),
+      ctx(createDevice(device, computeQueueId, transferQueueId)), allocator(createAllocator(instance, device, ctx)),
       deviceMaxAllocSize(hostSize(device.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceMaintenance3Properties>()
                                       .get<vk::PhysicalDeviceMaintenance3Properties>()
                                       .maxMemoryAllocationSize)),
@@ -234,19 +231,14 @@ VulkanDevice::VulkanDevice(vk::raii::Instance &instance,              //
       deviceSubgroupSize(device.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceSubgroupProperties>()
                              .get<vk::PhysicalDeviceSubgroupProperties>()
                              .subgroupSize),
-      transferCmdPool(std::make_shared<vk::raii::CommandPool>(
-          ctx.createCommandPool({vk::CommandPoolCreateFlagBits::eResetCommandBuffer, transferQueueId.first}))), //
-      transferCmdBuffer(std::make_shared<vk::raii::CommandBuffer>(
-          std::move(ctx.allocateCommandBuffers({**transferCmdPool, vk::CommandBufferLevel::ePrimary, 1})[0]))),
       store(
           PREFIX,
           [this](const auto &s) {
             POLYINVOKE_TRACE();
-            auto data = std::vector<uint32_t>((s.size() + 3) / 4, 0);
-            std::copy(s.begin(), s.end(), reinterpret_cast<char *>(data.data()));
+            const auto data = spirv::words(s);
             const auto module = std::make_shared<vk::raii::ShaderModule>(
                 ctx.createShaderModule({vk::ShaderModuleCreateFlags(), sizeof(uint32_t) * data.size(), data.data()}));
-            return polyregion::invoke::vulkan::details::LoadedModule{.module = module, .arenaViewStart = spirv::arenaViewStart(data)};
+            return polyregion::invoke::vulkan::details::LoadedModule{.module = module, .arenaViewStart = spirv::arenaViewStart(s)};
           },
           [this](const auto &m, const auto &name, const auto &types) {
             POLYINVOKE_TRACE();
@@ -361,7 +353,7 @@ std::vector<std::string> VulkanDevice::features() {
   if (f16.uniformAndStorageBuffer16BitAccess) out.emplace_back("uniform16");
   if (f8.storageBuffer8BitAccess) out.emplace_back("storage8");
   if (f8.uniformAndStorageBuffer8BitAccess) out.emplace_back("uniform8");
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(pagingMode())));
+  out.emplace_back(pagingFeature(pagingMode()));
   out.emplace_back(fmt::format("{}:{}", StorageAlignFeature, heapLimits()->alignment));
   // XXX lavapipe's unpredicated SIMD-remainder lanes over-read past buffer/arena ends; pad like the OpenCL path (cl_platform.cpp
   // resolveQuirks)
@@ -406,7 +398,8 @@ uintptr_t VulkanDevice::mallocDevice(size_t size, Access) {
   POLYINVOKE_TRACE();
   // XXX a buffer past maxMemoryAllocationSize is unaddressable (lavapipe's SSBO byte offset is 32-bit -> reads
   // past ~2GB silently return 0), but the alloc itself does not fail, so check explicitly here.
-  // maxStorageBufferRange is not a reliable bound - lavapipe reports 128MB yet binds far larger ranges fine
+  // maxStorageBufferRange is not a reliable bound - lavapipe reports 128MB yet binds far larger ranges fine,
+  // so the arena binding check uses the reported value even where the driver happens to permit more
   if (size > deviceMaxAllocSize)
     POLYINVOKE_FATAL(PREFIX,
                      "device buffer of %zu bytes exceeds maxMemoryAllocationSize (%zu); the marshalling arena is too large for this device",
@@ -435,6 +428,11 @@ std::optional<HeapLimits> VulkanDevice::heapLimits() {
   constexpr size_t widestScalarView = 8, vectorAccess = 16;
   const auto alignment = std::max<vk::DeviceSize>({props.limits.minStorageBufferOffsetAlignment, vectorAccess, widestScalarView});
   return HeapLimits{.maxBytes = maxBytes, .alignment = static_cast<size_t>(alignment)};
+}
+
+std::optional<size_t> VulkanDevice::maxStorageBufferRange() {
+  POLYINVOKE_TRACE();
+  return static_cast<size_t>(device.getProperties().limits.maxStorageBufferRange);
 }
 
 uintptr_t VulkanDevice::reserveDevice(size_t maxBytes, size_t committedBytes) {
@@ -485,8 +483,7 @@ void VulkanDevice::freeShared(void *ptr) {
 std::unique_ptr<DeviceQueue> VulkanDevice::createQueue(const std::chrono::duration<int64_t> &) {
   POLYINVOKE_TRACE();
   return std::make_unique<VulkanDeviceQueue>(ctx, allocator, //
-                                             ctx.getQueue(computeQueueId.first, activeComputeQueues++ % computeQueueId.second),
-                                             ctx.getQueue(transferQueueId.first, activeTransferQueues++ % transferQueueId.second), store,
+                                             ctx.getQueue(computeQueueId.first, activeComputeQueues++ % computeQueueId.second), store,
                                              [this](const auto &ptr) -> detail::MemoryObjects<details::VkMemObject>::Resolved {
                                                if (auto mem = memoryObjects.query(ptr); mem) {
                                                  return *mem;
@@ -502,13 +499,11 @@ VulkanDevice::~VulkanDevice() {
 // ---
 
 VulkanDeviceQueue::VulkanDeviceQueue(decltype(ctx) ctx, decltype(allocator) allocator,
-                                     decltype(computeQueue) computeQueue,   //
-                                     decltype(transferQueue) transferQueue, //
-                                     decltype(store) store,                 //
+                                     decltype(computeQueue) computeQueue, //
+                                     decltype(store) store,               //
                                      decltype(queryMemObject) queryMemObject)
     : ctx(ctx), allocator(allocator),                          //
       computeQueue(std::move(computeQueue)),                   //
-      transferQueue(std::move(transferQueue)),                 //
       store(store), queryMemObject(std::move(queryMemObject)), //
       callbackQueue(), callbackThread([this] {
         while (true) {
@@ -524,11 +519,6 @@ VulkanDeviceQueue::~VulkanDeviceQueue() {
   callbackQueue.terminate();
   if (callbackThread.joinable()) callbackThread.join();
   if (nullObject) vmaDestroyBuffer(allocator, VkBuffer(nullObject->buffer), nullObject->allocation);
-}
-void VulkanDeviceQueue::enqueueCallback(const MaybeCallback &cb) {
-  callbackQueue.push([cb] {
-    if (cb) (*cb)();
-  });
 }
 void VulkanDeviceQueue::enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
                                                    const MaybeCallback &cb) {
@@ -561,8 +551,7 @@ void VulkanDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset
 void VulkanDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
                                            std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
   POLYINVOKE_TRACE();
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
+  requireVoidReturn(PREFIX, types);
 
   // pointers bind as storage descriptors in arg order; scalars share one trailing uniform block
   // (clspv OpenCLCOnVulkan descriptor-set-mapping)
@@ -575,12 +564,12 @@ void VulkanDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const 
   std::vector<size_t> scalarSizes;
   std::vector<const void *> scalarSrcs;
   size_t scratchCount = 0;
-  for (size_t i = 0; i < types.size() - 1; ++i) {
-    const auto tpe = types[i];
+  for (const auto &arg : physicalArgs(types)) {
+    const auto tpe = arg.type;
     if (tpe == Type::Scratch) scratchCount++;
     else if (tpe == Type::Ptr) {
       uintptr_t ptr = {};
-      std::memcpy(&ptr, args[i], byteOfType(Type::Ptr));
+      std::memcpy(&ptr, args[arg.logical], byteOfType(Type::Ptr));
       if (ptr == 0) {
         if (!nullObject) nullObject = std::make_shared<polyregion::invoke::vulkan::details::MemObject>(allocate(allocator, 256, false));
         infos.emplace_back(vk::DescriptorBufferInfo{nullObject->buffer, 0, nullObject->size}, vk::DescriptorType::eStorageBuffer);
@@ -591,7 +580,7 @@ void VulkanDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const 
       infos.emplace_back(vk::DescriptorBufferInfo{obj.value->buffer, obj.offset, obj.remaining}, vk::DescriptorType::eStorageBuffer);
     } else {
       scalarSizes.push_back(byteOfType(tpe));
-      scalarSrcs.push_back(args[i]);
+      scalarSrcs.push_back(args[arg.logical]);
     }
   }
   const auto [scalarOffsets, argBufferSize] = polyregion::runtime::std140ScalarLayout(scalarSizes);

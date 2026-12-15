@@ -117,7 +117,7 @@ void runModuleCache(Context &ctx, Backend backend, Platform &, Device &device, c
   const FreshCacheDir cacheDir(ctx);
   const auto &dir = cacheDir.path;
   const auto &image = imageGroup[0].second;
-  const std::string function_ = device.singleEntryPerModule() ? "main" : "_fma";
+  const std::string function_ = kernelNames(device).second;
 
   auto q = device.createQueue(std::chrono::seconds(30));
   auto out_d = device.template mallocDeviceTyped<float>(1, Access::RW);

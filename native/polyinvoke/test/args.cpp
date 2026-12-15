@@ -181,9 +181,7 @@ void runPrivateBytesLaunch(Context &ctx, Backend backend, Platform &, Device &de
   waitAll([&](auto &h) { q->enqueueInvokeAsync("scratch", "main", buffer, Policy{Dim3{groups, 1, 1}, {{Dim3{block, 1, 1}, 0}}}, h); });
   std::vector<uint32_t> out(n);
   waitAll([&](auto &h) { q->enqueueDeviceToHostAsyncTyped(out_d, out.data(), n, h); });
-  size_t written = 0;
-  for (size_t i = 0; i < n; ++i)
-    written += out[i] == uint32_t(i + (i & 255));
+  const auto written = iota(size_t{0}, n) | count([&](const size_t i) { return out[i] == uint32_t(i + (i & 255)); });
   POLYTEST_CHECK_S(ctx, written == n, "{} wrote {} of {} elements", magic_enum::enum_name(backend), written, n);
   device.freeDevice(out_d);
 }
@@ -210,9 +208,7 @@ void runMetalPipelineLimit(Context &ctx, Backend backend, Platform &, Device &de
   waitAll([&](auto &h) { q->enqueueInvokeAsync("", "limit_fill", buffer, Policy{Dim3{groups, 1, 1}, {{Dim3{block, 1, 1}, 0}}}, h); });
   std::vector<uint32_t> out(n);
   waitAll([&](auto &h) { q->enqueueDeviceToHostAsyncTyped(out_d, out.data(), n, h); });
-  size_t written = 0;
-  for (size_t i = 0; i < n; ++i)
-    written += out[i] == uint32_t(i);
+  const auto written = iota(size_t{0}, n) | count([&](const size_t i) { return out[i] == uint32_t(i); });
   POLYTEST_CHECK_S(ctx, written == n, "{} wrote {} of {} elements", magic_enum::enum_name(backend), written, n);
   device.freeDevice(out_d);
 }

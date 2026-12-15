@@ -14,6 +14,14 @@ template <typename T> static void sym(const std::string &name, T (*f)(T, T, T)) 
 
 template <typename T> static void sym(const std::string &name, T f) { llvm::sys::DynamicLibrary::AddSymbol(name, (void *)f); }
 
+template <typename F, typename T> static T symTrampoline(T x) { return F{}(x); }
+
+template <typename F> static void sym3(const std::string &name, F) {
+  sym<double>(name, &symTrampoline<F, double>);
+  sym<float>(name + "f", &symTrampoline<F, float>);
+  sym<long double>(name + "l", &symTrampoline<F, long double>);
+}
+
 template <typename T> static void sincos_local(T x, T *sin, T *cos) {
   *sin = std::sin(x);
   *cos = std::cos(x);
@@ -36,9 +44,7 @@ void polyregion::libm::exportAll() {
   sym<void (*)(LD, LD *, LD *)>("sincosl", &sincos_local);
 
   // Basic
-  sym<D>("fabs", &std::fabs);
-  sym<F>("fabsf", &std::fabs);
-  sym<LD>("fabsl", &std::fabs);
+  sym3("fabs", [](auto x) { return std::fabs(x); });
 
   sym<D>("fmod", &std::fmod);
   sym<F>("fmodf", &std::fmod);
@@ -73,138 +79,80 @@ void polyregion::libm::exportAll() {
   sym<LD (*)(const char *)>("nanl", &std::nanl);
 
   // Exponential functions
-  sym<D>("exp", &std::exp);
-  sym<F>("expf", &std::exp);
-  sym<LD>("expl", &std::exp);
+  sym3("exp", [](auto x) { return std::exp(x); });
 
-  sym<D>("exp2", &std::exp2);
-  sym<F>("exp2f", &std::exp2);
-  sym<LD>("exp2l", &std::exp2);
+  sym3("exp2", [](auto x) { return std::exp2(x); });
 
-  sym<D>("expm1", &std::expm1);
-  sym<F>("expm1f", &std::expm1);
-  sym<LD>("expm1l", &std::expm1);
+  sym3("expm1", [](auto x) { return std::expm1(x); });
 
-  sym<D>("log", &std::log);
-  sym<F>("logf", &std::log);
-  sym<LD>("logl", &std::log);
+  sym3("log", [](auto x) { return std::log(x); });
 
-  sym<D>("log10", &std::log10);
-  sym<F>("log10f", &std::log10);
-  sym<LD>("log10l", &std::log10);
+  sym3("log10", [](auto x) { return std::log10(x); });
 
-  sym<D>("log2", &std::log2);
-  sym<F>("log2f", &std::log2);
-  sym<LD>("log2l", &std::log2);
+  sym3("log2", [](auto x) { return std::log2(x); });
 
-  sym<D>("log1p", &std::log1p);
-  sym<F>("log1pf", &std::log1p);
-  sym<LD>("log1pl", &std::log1p);
+  sym3("log1p", [](auto x) { return std::log1p(x); });
 
   // Power functions
   sym<D>("pow", &std::pow);
   sym<F>("powf", &std::pow);
   sym<LD>("powl", &std::pow);
 
-  sym<D>("sqrt", &std::sqrt);
-  sym<F>("sqrtf", &std::sqrt);
-  sym<LD>("sqrtl", &std::sqrt);
+  sym3("sqrt", [](auto x) { return std::sqrt(x); });
 
-  sym<D>("cbrt", &std::cbrt);
-  sym<F>("cbrtf", &std::cbrt);
-  sym<LD>("cbrtl", &std::cbrt);
+  sym3("cbrt", [](auto x) { return std::cbrt(x); });
 
   sym<D (*)(D, D)>("hypot", &std::hypot);
   sym<F (*)(F, F)>("hypotf", &std::hypot);
   sym<LD (*)(LD, LD)>("hypotl", &std::hypot);
 
   // Trigonometric functions
-  sym<D>("sin", &std::sin);
-  sym<F>("sinf", &std::sin);
-  sym<LD>("sinl", &std::sin);
+  sym3("sin", [](auto x) { return std::sin(x); });
 
-  sym<D>("cos", &std::cos);
-  sym<F>("cosf", &std::cos);
-  sym<LD>("cosl", &std::cos);
+  sym3("cos", [](auto x) { return std::cos(x); });
 
-  sym<D>("tan", &std::tan);
-  sym<F>("tanf", &std::tan);
-  sym<LD>("tanl", &std::tan);
+  sym3("tan", [](auto x) { return std::tan(x); });
 
-  sym<D>("asin", &std::asin);
-  sym<F>("asinf", &std::asin);
-  sym<LD>("asinl", &std::asin);
+  sym3("asin", [](auto x) { return std::asin(x); });
 
-  sym<D>("acos", &std::acos);
-  sym<F>("acosf", &std::acos);
-  sym<LD>("acosl", &std::acos);
+  sym3("acos", [](auto x) { return std::acos(x); });
 
-  sym<D>("atan", &std::atan);
-  sym<F>("atanf", &std::atan);
-  sym<LD>("atanl", &std::atan);
+  sym3("atan", [](auto x) { return std::atan(x); });
 
   sym<D>("atan2", &std::atan2);
   sym<F>("atan2f", &std::atan2);
   sym<LD>("atan2l", &std::atan2);
 
   // Trigonometric functions
-  sym<D>("sinh", &std::sinh);
-  sym<F>("sinhf", &std::sinh);
-  sym<LD>("sinhl", &std::sinh);
+  sym3("sinh", [](auto x) { return std::sinh(x); });
 
-  sym<D>("cosh", &std::cosh);
-  sym<F>("coshf", &std::cosh);
-  sym<LD>("coshl", &std::cosh);
+  sym3("cosh", [](auto x) { return std::cosh(x); });
 
-  sym<D>("tanh", &std::tanh);
-  sym<F>("tanhf", &std::tanh);
-  sym<LD>("tanhl", &std::tanh);
+  sym3("tanh", [](auto x) { return std::tanh(x); });
 
-  sym<D>("asinh", &std::asinh);
-  sym<F>("asinhf", &std::asinh);
-  sym<LD>("asinhl", &std::asinh);
+  sym3("asinh", [](auto x) { return std::asinh(x); });
 
-  sym<D>("acosh", &std::acosh);
-  sym<F>("acoshf", &std::acosh);
-  sym<LD>("acoshl", &std::acosh);
+  sym3("acosh", [](auto x) { return std::acosh(x); });
 
-  sym<D>("atanh", &std::atanh);
-  sym<F>("atanhf", &std::atanh);
-  sym<LD>("atanhl", &std::atanh);
+  sym3("atanh", [](auto x) { return std::atanh(x); });
 
   // Error and gamma functions
-  sym<D>("erf", &std::erf);
-  sym<F>("erff", &std::erf);
-  sym<LD>("erfl", &std::erf);
+  sym3("erf", [](auto x) { return std::erf(x); });
 
-  sym<D>("erfc", &std::erfc);
-  sym<F>("erfcf", &std::erfc);
-  sym<LD>("erfcl", &std::erfc);
+  sym3("erfc", [](auto x) { return std::erfc(x); });
 
-  sym<D>("tgamma", &std::tgamma);
-  sym<F>("tgammaf", &std::tgamma);
-  sym<LD>("tgammal", &std::tgamma);
+  sym3("tgamma", [](auto x) { return std::tgamma(x); });
 
-  sym<D>("lgamma", &std::lgamma);
-  sym<F>("lgammaf", &std::lgamma);
-  sym<LD>("lgammal", &std::lgamma);
+  sym3("lgamma", [](auto x) { return std::lgamma(x); });
 
   // Nearest integer floating-point operations
-  sym<D>("ceil", &std::ceil);
-  sym<F>("ceilf", &std::ceil);
-  sym<LD>("ceill", &std::ceil);
+  sym3("ceil", [](auto x) { return std::ceil(x); });
 
-  sym<D>("floor", &std::floor);
-  sym<F>("floorf", &std::floor);
-  sym<LD>("floorl", &std::floor);
+  sym3("floor", [](auto x) { return std::floor(x); });
 
-  sym<D>("trunc", &std::trunc);
-  sym<F>("truncf", &std::trunc);
-  sym<LD>("truncl", &std::trunc);
+  sym3("trunc", [](auto x) { return std::trunc(x); });
 
-  sym<D>("round", &std::round);
-  sym<F>("roundf", &std::round);
-  sym<LD>("roundl", &std::round);
+  sym3("round", [](auto x) { return std::round(x); });
   sym<L (*)(D)>("lround", &std::lround);
   sym<L (*)(F)>("lroundf", &std::lround);
   sym<L (*)(LD)>("lroundl", &std::lround);
@@ -212,13 +160,9 @@ void polyregion::libm::exportAll() {
   sym<LL (*)(F)>("llroundf", &std::llround);
   sym<LL (*)(LD)>("llroundl", &std::llround);
 
-  sym<D>("nearbyint", &std::nearbyint);
-  sym<F>("nearbyintf", &std::nearbyint);
-  sym<LD>("nearbyintl", &std::nearbyint);
+  sym3("nearbyint", [](auto x) { return std::nearbyint(x); });
 
-  sym<D>("rint", &std::rint);
-  sym<F>("rintf", &std::rint);
-  sym<LD>("rintl", &std::rint);
+  sym3("rint", [](auto x) { return std::rint(x); });
   sym<L (*)(D)>("lrint", &std::lrint);
   sym<L (*)(F)>("lrintf", &std::lrint);
   sym<L (*)(LD)>("lrintl", &std::lrint);
@@ -250,9 +194,7 @@ void polyregion::libm::exportAll() {
   sym<I (*)(F)>("ilogbf", &std::ilogb);
   sym<I (*)(LD)>("ilogbl", &std::ilogb);
 
-  sym<D>("logb", &std::logb);
-  sym<F>("logbf", &std::logb);
-  sym<LD>("logbl", &std::logb);
+  sym3("logb", [](auto x) { return std::logb(x); });
 
   sym<D>("nextafter", &std::nextafter);
   sym<F>("nextafterf", &std::nextafter);

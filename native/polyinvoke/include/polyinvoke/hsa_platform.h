@@ -37,6 +37,7 @@ class POLYREGION_EXPORT HsaDevice final : public Device {
   hsa_agent_t hostAgent;
   hsa_agent_t agent;
   std::string deviceName;
+  std::string gfxArch;
 
   hsa_region_t kernelArgRegion{};
   hsa_amd_memory_pool_t deviceGlobalRegion{};
@@ -53,7 +54,7 @@ public:
   };
   POLYREGION_EXPORT static Regions queryRegions(hsa_agent_t agent);
 
-  POLYREGION_EXPORT HsaDevice(uint32_t queueSize, hsa_agent_t hostAgent, hsa_agent_t agent);
+  POLYREGION_EXPORT HsaDevice(uint32_t queueSize, hsa_agent_t hostAgent, hsa_agent_t agent, const Regions &regions);
   POLYREGION_EXPORT ~HsaDevice() override;
   POLYREGION_EXPORT int64_t id() override;
   POLYREGION_EXPORT std::string name() override;

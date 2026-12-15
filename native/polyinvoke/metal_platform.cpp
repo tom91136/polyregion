@@ -4,6 +4,7 @@
 #include <cinttypes>
 #include <cstring>
 
+#include "aspartame/all.hpp"
 #include "fmt/format.h"
 #include "magic_enum/magic_enum.hpp"
 
@@ -78,7 +79,7 @@ MetalDevice::MetalDevice(decltype(device) device_)
           [this](auto &&image) {
             POLYINVOKE_TRACE();
             auto options = MTL::CompileOptions::alloc()->init();
-            options->setFastMathEnabled(true);
+            options->setFastMathEnabled(false);
             NS::Error *error = nil;
             return NOT_NIL_ERROR(device->newLibrary(NS::String::string(image.c_str(), NS::StringEncoding::UTF8StringEncoding), //
                                                     options,                                                                   //
@@ -147,7 +148,7 @@ std::vector<Property> MetalDevice::properties() {
 }
 std::vector<std::string> MetalDevice::features() {
   POLYINVOKE_TRACE();
-  return {fmt::format("paging:{}", magic_enum::enum_name(pagingMode()))};
+  return {pagingFeature(pagingMode())};
 }
 void MetalDevice::loadModule(const std::string &name, const std::string &image) {
   POLYINVOKE_TRACE();
@@ -247,8 +248,7 @@ void MetalDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset,
 void MetalDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
                                           std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
   POLYINVOKE_TRACE();
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
+  requireVoidReturn(PREFIX, types);
   auto kernel = store.resolveFunction(moduleName, symbol, types);
 
   auto args = detail::argDataAsPointers(types, argData);
@@ -263,25 +263,24 @@ void MetalDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const s
   auto encoder = buffer->computeCommandEncoder(MTL::DispatchTypeSerial);
   encoder->setComputePipelineState(kernel);
   // last arg is the return, void assertion should have been done before this
-  for (NS::UInteger i = 0; i < types.size() - 1; ++i) {
-    auto rawPtr = args[i];
-    auto tpe = types[i];
-    switch (tpe) {
+  for (const auto &arg : physicalArgs(types)) {
+    auto rawPtr = args[arg.logical];
+    switch (arg.type) {
       case Type::Ptr: {
         static_assert(byteOfType(Type::Ptr) == sizeof(uintptr_t));
         uintptr_t ptr = {};
         std::memcpy(&ptr, rawPtr, byteOfType(Type::Ptr));
         if (ptr) {
           const auto mem = queryMemObject(ptr);
-          encoder->setBuffer(mem.value, mem.offset, i);
-        } else encoder->setBuffer(nullptr, 0, i);
+          encoder->setBuffer(mem.value, mem.offset, arg.physical);
+        } else encoder->setBuffer(nullptr, 0, arg.physical);
       } break;
       case Type::Scratch: {
-        encoder->setThreadgroupMemoryLength(sharedMem, i);
+        encoder->setThreadgroupMemoryLength(sharedMem, arg.physical);
         break;
       }
       default: {
-        encoder->setBytes(rawPtr, byteOfType(tpe), i);
+        encoder->setBytes(rawPtr, byteOfType(arg.type), arg.physical);
         break;
       }
     }
@@ -296,7 +295,7 @@ void MetalDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const s
                                 MTL::Size::Make(local.x, local.y, local.z));
   encoder->endEncoding();
   if (cb) {
-    buffer->addCompletedHandler([&](MTL::CommandBuffer *) -> void { (*cb)(); });
+    buffer->addCompletedHandler([cb](MTL::CommandBuffer *) -> void { (*cb)(); });
   }
   buffer->commit();
   POLYINVOKE_TRACE();

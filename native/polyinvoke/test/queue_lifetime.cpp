@@ -31,14 +31,7 @@ void runQueueLifetime(Context &ctx, Backend backend, Platform &platform, Device 
     POLYTEST_FAIL(ctx, "expected exactly 1 image for fma kernel, got {} ({})", imageGroup.size(), magic_enum::enum_name(backend));
   }
 
-  std::string module_, function_;
-  if (device.singleEntryPerModule()) {
-    module_ = "fma";
-    function_ = "main";
-  } else {
-    module_ = "module";
-    function_ = "_fma";
-  }
+  const auto [module_, function_] = kernelNames(device);
   device.loadModule(module_, imageGroup[0].second);
 
   auto out_d = device.template mallocDeviceTyped<float>(1, Access::RW);

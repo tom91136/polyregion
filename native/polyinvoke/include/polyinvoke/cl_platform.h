@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <vector>
 
 #include "polyregion/compat.h"
 
@@ -30,6 +31,7 @@ public:
 namespace details {
 using ClModuleStore = detail::ModuleStore<cl_program, cl_kernel>;
 using ClCreateProgramWithIL_fn = cl_program(CL_API_CALL *)(cl_context, const void *, size_t, cl_int *);
+using ClGetDeviceIDs_fn = decltype(clGetDeviceIDs);
 
 struct LaunchDimensions {
   Dim3 global;
@@ -40,6 +42,8 @@ POLYREGION_EXPORT LaunchDimensions launchDimensions(const Dim3 &groups, const Di
 POLYREGION_EXPORT std::optional<LaunchDimensions> retryLaunchDimensions(cl_int error, const Dim3 &groups, const Dim3 &local,
                                                                         size_t kernelMax);
 POLYREGION_EXPORT std::string errorString(cl_int error);
+POLYREGION_EXPORT std::vector<std::unique_ptr<Device>> enumerateDevices(const std::vector<cl_platform_id> &platforms,
+                                                                        ClGetDeviceIDs_fn getDeviceIDs);
 
 struct SVMTracker {
   enum class Ownership { Device, Host, InheritedHost };
@@ -94,7 +98,7 @@ class POLYREGION_EXPORT ClDevice final : public Device {
   std::shared_ptr<details::SVMTracker> svmTracker;
   details::ClModuleStore store; // must be dropped before the device
   detail::MemoryObjects<cl_mem> memoryObjects;
-  std::optional<std::vector<std::string>> cachedFeatures; // XXX features() probes via clBuildProgram; cache so we pay once.
+  std::optional<std::vector<std::string>> cachedFeatures; // XXX features() calls clBuildProgram; cache so we pay once.
   std::unordered_map<std::string, size_t> arenaViewStarts;
 
   void trackSvm(void *p, size_t size);
@@ -143,8 +147,12 @@ class POLYREGION_EXPORT ClDeviceQueue final : public DeviceQueue {
   void *nullArgStub = nullptr;
   cl_mem nullArgBuffer = {};
   std::atomic<bool> pending = false;
+  std::atomic<cl_int> failure = CL_SUCCESS;
+  std::vector<cl_event> events;
 
   void enqueueCallback(const MaybeCallback &cb, cl_event event);
+  void settleEvent(cl_event event);
+  void drainEvents();
   void *ensureNullArgStub();
   cl_mem ensureNullArgBuffer();
   bool mapSvmForHost(void *ptr);

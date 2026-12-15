@@ -19,10 +19,10 @@ using namespace polyregion::runtime;
 using namespace polyregion::invoke;
 using namespace polyregion::concurrency_utils;
 
-template <typename N> constexpr std::tuple<N, N, N, N> expectedResult(size_t times, size_t size, N a, N b, N c, N scalar) {
+template <typename N> constexpr std::tuple<N, N, N, N> expectedResult(size_t times, size_t size, N a, N scalar) {
   N goldA = a;
-  N goldB = b;
-  N goldC = c;
+  N goldB{};
+  N goldC{};
   N goldSum = {};
 
   for (size_t i = 0; i < times; i++) {
@@ -47,7 +47,7 @@ template <typename T> struct Kernels {
 template <typename T, typename FValidate, typename FValidateSum>
 void validate(size_t size, size_t times, FValidate fValidate, FValidateSum fValidateSum, const std::vector<T> &a, const std::vector<T> &b,
               const std::vector<T> &c, const std::vector<T> &sums) {
-  auto [expectedA, expectedB, expectedC, expectedSum] = expectedResult(times, size, StartA<T>, StartA<T>, StartC<T>, StartScalar<T>);
+  auto [expectedA, expectedB, expectedC, expectedSum] = expectedResult(times, size, StartA<T>, StartScalar<T>);
 
   auto error = [](const auto &xs, const auto &expected) {
     return (xs | map([&](const auto &x) { return std::fabs(x - expected); }) | sum()) / xs.size();
@@ -167,6 +167,40 @@ Kernels<std::vector<double>> dispatch(Type tpe, size_t size, size_t times, size_
   return elapsed;
 }
 
+template <typename T> struct StreamBuffers {
+  std::vector<T> &a, &b, &c, &sum;
+  size_t sumGroups;
+  void *begins_d, *ends_d, *a_d, *b_d, *c_d, *sum_d;
+};
+
+template <typename T, typename FValidate, typename FValidateSum, typename CopyIn, typename CopyOut, typename Release>
+void runStreamCommon(Type tpe, size_t size, size_t times, size_t groups, const std::string &title, Device &d, bool threaded, DeviceQueue &q,
+                     const Kernels<std::pair<std::string, std::string>> &specs, bool verbose, FValidate fValidate,
+                     FValidateSum fValidateSum, const StreamBuffers<T> &buffers, CopyIn copyIn, CopyOut copyOut, Release release) {
+  const auto h2dT1 = std::chrono::high_resolution_clock::now();
+  copyIn();
+  const auto h2dElapsed =
+      std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::high_resolution_clock::now() - h2dT1).count();
+
+  const auto elapsed =
+      dispatch<T>(tpe, size, times, groups, threaded, q, specs, buffers.sumGroups, reinterpret_cast<void *>(buffers.begins_d),
+                  reinterpret_cast<void *>(buffers.ends_d), reinterpret_cast<void *>(buffers.a_d), reinterpret_cast<void *>(buffers.b_d),
+                  reinterpret_cast<void *>(buffers.c_d), reinterpret_cast<void *>(buffers.sum_d));
+
+  const auto d2hT1 = std::chrono::high_resolution_clock::now();
+  copyOut();
+  const auto d2hElapsed =
+      std::chrono::duration_cast<std::chrono::duration<double>>(std::chrono::high_resolution_clock::now() - d2hT1).count();
+
+  release();
+
+  validate<T, FValidate, FValidateSum>(size, times, fValidate, fValidateSum, buffers.a, buffers.b, buffers.c, buffers.sum);
+
+  if (verbose)
+    renderElapsed<T>(title + "; " + d.name() + " #" + std::to_string(d.id()), tpe, size, times, elapsed,
+                     {"D2H = " + std::to_string(d2hElapsed) + "s", "H2D = " + std::to_string(h2dElapsed) + "s"});
+}
+
 template <typename T, typename FValidate, typename FValidateSum>
 void runStream(Type tpe, size_t size, size_t times, size_t groups, const std::string &title, PlatformKind kind, Device &d,
                const Kernels<std::pair<std::string, std::string>> &specs, bool verbose, FValidate fValidate, FValidateSum fValidateSum) {
@@ -190,52 +224,35 @@ void runStream(Type tpe, size_t size, size_t times, size_t groups, const std::st
   std::vector<T> c(size, StartC<T>);
   std::vector<T> sum(sumGroups, {});
 
-  const auto h2dT1 = std::chrono::high_resolution_clock::now();
-  {
-    waitAllN([&, begin = begin, end = end](const auto &h) {
-      if (threaded) {
-        q->enqueueHostToDeviceAsyncTyped(begin.data(), begins_d, begin.size(), h());
-        q->enqueueHostToDeviceAsyncTyped(end.data(), ends_d, end.size(), h());
-      }
-      q->enqueueHostToDeviceAsyncTyped(a.data(), a_d, size, h());
-      q->enqueueHostToDeviceAsyncTyped(b.data(), b_d, size, h());
-      q->enqueueHostToDeviceAsyncTyped(c.data(), c_d, size, h());
-      q->enqueueHostToDeviceAsyncTyped(sum.data(), sum_d, sumGroups, h());
-    });
-  }
-  const auto h2dT2 = std::chrono::high_resolution_clock::now();
-  const auto h2dElapsed = std::chrono::duration_cast<std::chrono::duration<double>>(h2dT2 - h2dT1).count();
-
-  const auto elapsed = dispatch<T>(tpe, size, times, groups, threaded, *q, specs, sumGroups,
-                                   reinterpret_cast<void *>(begins_d), //
-                                   reinterpret_cast<void *>(ends_d),   //
-                                   reinterpret_cast<void *>(a_d),      //
-                                   reinterpret_cast<void *>(b_d),      //
-                                   reinterpret_cast<void *>(c_d),      //
-                                   reinterpret_cast<void *>(sum_d)     //
-  );
-
-  const auto d2hT1 = std::chrono::high_resolution_clock::now();
-  {
-    waitAllN([&](const auto &h) {
-      q->enqueueDeviceToHostAsyncTyped(a_d, a.data(), size, h());
-      q->enqueueDeviceToHostAsyncTyped(b_d, b.data(), size, h());
-      q->enqueueDeviceToHostAsyncTyped(c_d, c.data(), size, h());
-      q->enqueueDeviceToHostAsyncTyped(sum_d, sum.data(), sumGroups, h());
-    });
-  }
-  const auto d2hT2 = std::chrono::high_resolution_clock::now();
-  const auto d2hElapsed = std::chrono::duration_cast<std::chrono::duration<double>>(d2hT2 - d2hT1).count();
-
-  d.freeAllDevice(a_d, b_d, c_d, sum_d);
-  if (threaded) d.freeAllDevice(begins_d, ends_d);
-
-  validate<T, FValidate, FValidateSum>(size, times, fValidate, fValidateSum, a, b, c, sum);
-
-  if (verbose) {
-    renderElapsed<T>(title + "; " + d.name() + " #" + std::to_string(d.id()), tpe, size, times, elapsed,
-                     {"D2H = " + std::to_string(d2hElapsed) + "s", "H2D = " + std::to_string(h2dElapsed) + "s"});
-  }
+  runStreamCommon<T, FValidate, FValidateSum>(
+      tpe, size, times, groups, title, d, threaded, *q, specs, verbose, fValidate, fValidateSum,
+      StreamBuffers<T>{a, b, c, sum, sumGroups, reinterpret_cast<void *>(begins_d), reinterpret_cast<void *>(ends_d),
+                       reinterpret_cast<void *>(a_d), reinterpret_cast<void *>(b_d), reinterpret_cast<void *>(c_d),
+                       reinterpret_cast<void *>(sum_d)},
+      [&] {
+        waitAllN([&, begin = begin, end = end](const auto &h) {
+          if (threaded) {
+            q->enqueueHostToDeviceAsyncTyped(begin.data(), begins_d, begin.size(), h());
+            q->enqueueHostToDeviceAsyncTyped(end.data(), ends_d, end.size(), h());
+          }
+          q->enqueueHostToDeviceAsyncTyped(a.data(), a_d, size, h());
+          q->enqueueHostToDeviceAsyncTyped(b.data(), b_d, size, h());
+          q->enqueueHostToDeviceAsyncTyped(c.data(), c_d, size, h());
+          q->enqueueHostToDeviceAsyncTyped(sum.data(), sum_d, sumGroups, h());
+        });
+      },
+      [&] {
+        waitAllN([&](const auto &h) {
+          q->enqueueDeviceToHostAsyncTyped(a_d, a.data(), size, h());
+          q->enqueueDeviceToHostAsyncTyped(b_d, b.data(), size, h());
+          q->enqueueDeviceToHostAsyncTyped(c_d, c.data(), size, h());
+          q->enqueueDeviceToHostAsyncTyped(sum_d, sum.data(), sumGroups, h());
+        });
+      },
+      [&] {
+        d.freeAllDevice(a_d, b_d, c_d, sum_d);
+        if (threaded) d.freeAllDevice(begins_d, ends_d);
+      });
 }
 
 template <typename T, typename FValidate, typename FValidateSum>
@@ -278,41 +295,29 @@ void runStreamShared(Type tpe, size_t size, size_t times, size_t groups, const s
   std::vector<T> c(size, StartC<T>);
   std::vector<T> sum(sumGroups, {});
 
-  const auto h2dT1 = std::chrono::high_resolution_clock::now();
-  {
-    if (threaded) {
-      std::memcpy(begins_d, begin.data(), begin.size() * sizeof(int64_t));
-      std::memcpy(ends_d, end.data(), end.size() * sizeof(int64_t));
-    }
-    std::memcpy(a_d, a.data(), size * sizeof(T));
-    std::memcpy(b_d, b.data(), size * sizeof(T));
-    std::memcpy(c_d, c.data(), size * sizeof(T));
-    std::memcpy(sum_d, sum.data(), sumGroups * sizeof(T));
-  }
-  const auto h2dT2 = std::chrono::high_resolution_clock::now();
-  const auto h2dElapsed = std::chrono::duration_cast<std::chrono::duration<double>>(h2dT2 - h2dT1).count();
-
-  const auto elapsed = dispatch<T>(tpe, size, times, groups, threaded, *q, specs, sumGroups, begins_d, ends_d, a_d, b_d, c_d, sum_d);
-
-  const auto d2hT1 = std::chrono::high_resolution_clock::now();
-  {
-    std::memcpy(a.data(), a_d, size * sizeof(T));
-    std::memcpy(b.data(), b_d, size * sizeof(T));
-    std::memcpy(c.data(), c_d, size * sizeof(T));
-    std::memcpy(sum.data(), sum_d, sumGroups * sizeof(T));
-  }
-  const auto d2hT2 = std::chrono::high_resolution_clock::now();
-  const auto d2hElapsed = std::chrono::duration_cast<std::chrono::duration<double>>(d2hT2 - d2hT1).count();
-
-  d.freeAllShared(a_d, b_d, c_d, sum_d);
-  if (threaded) d.freeAllShared(begins_d, ends_d);
-
-  validate<T, FValidate, FValidateSum>(size, times, fValidate, fValidateSum, a, b, c, sum);
-
-  if (verbose) {
-    renderElapsed<T>(title + "; " + d.name() + " #" + std::to_string(d.id()), tpe, size, times, elapsed,
-                     {"D2H = " + std::to_string(d2hElapsed) + "s", "H2D = " + std::to_string(h2dElapsed) + "s"});
-  }
+  runStreamCommon<T, FValidate, FValidateSum>(
+      tpe, size, times, groups, title, d, threaded, *q, specs, verbose, fValidate, fValidateSum,
+      StreamBuffers<T>{a, b, c, sum, sumGroups, begins_d, ends_d, a_d, b_d, c_d, sum_d},
+      [&] {
+        if (threaded) {
+          std::memcpy(begins_d, begin.data(), begin.size() * sizeof(int64_t));
+          std::memcpy(ends_d, end.data(), end.size() * sizeof(int64_t));
+        }
+        std::memcpy(a_d, a.data(), size * sizeof(T));
+        std::memcpy(b_d, b.data(), size * sizeof(T));
+        std::memcpy(c_d, c.data(), size * sizeof(T));
+        std::memcpy(sum_d, sum.data(), sumGroups * sizeof(T));
+      },
+      [&] {
+        std::memcpy(a.data(), a_d, size * sizeof(T));
+        std::memcpy(b.data(), b_d, size * sizeof(T));
+        std::memcpy(c.data(), c_d, size * sizeof(T));
+        std::memcpy(sum.data(), sum_d, sumGroups * sizeof(T));
+      },
+      [&] {
+        d.freeAllShared(a_d, b_d, c_d, sum_d);
+        if (threaded) d.freeAllShared(begins_d, ends_d);
+      });
 }
 } // namespace polyregion::stream
 

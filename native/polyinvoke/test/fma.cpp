@@ -42,14 +42,7 @@ void runFma(Context &ctx, Backend backend, Platform &platform, Device &device, c
     POLYTEST_FAIL(ctx, "expected exactly 1 image group, got {} for device `{}` (backend={})", //
                   imageGroup.size(), device.name(), magic_enum::enum_name(backend));
   }
-  std::string module_, function_;
-  if (device.singleEntryPerModule()) {
-    module_ = "fma";
-    function_ = "main";
-  } else {
-    module_ = "module";
-    function_ = "_fma";
-  }
+  const auto [module_, function_] = kernelNames(device);
   device.loadModule(module_, imageGroup[0].second);
 
   auto q = device.createQueue(std::chrono::seconds(10));
@@ -106,8 +99,7 @@ void runPipelineReuse(Context &ctx, Backend, Platform &platform, Device &device,
 
 void runQueueSettle(Context &ctx, Backend, Platform &platform, Device &device, const ImageGroup &imageGroup) {
   POLYTEST_REQUIRE_S(ctx, imageGroup.size() == 1, "expected exactly 1 image group, got {}", imageGroup.size());
-  const auto module_ = device.singleEntryPerModule() ? "fma" : "module";
-  const auto function_ = device.singleEntryPerModule() ? "main" : "_fma";
+  const auto [module_, function_] = kernelNames(device);
   device.loadModule(module_, imageGroup[0].second);
   auto q = device.createQueue(std::chrono::seconds(10));
   auto out_d = device.template mallocDeviceTyped<float>(1, Access::RW);

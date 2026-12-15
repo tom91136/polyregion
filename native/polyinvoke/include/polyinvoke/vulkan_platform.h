@@ -28,7 +28,7 @@
 #include "vk_mem_alloc.h"
 
 #ifndef _MSC_VER
-  #pragma clang diagnostic pop // -Wno-everything
+  #pragma clang diagnostic pop
 #endif
 
 namespace polyregion::invoke::vulkan {
@@ -106,14 +106,7 @@ class POLYREGION_EXPORT VulkanDevice final : public Device {
   bool lavapipe;
   uint32_t deviceSubgroupSize;
 
-  //  std::shared_ptr<vk::raii::CommandPool> computeCmdPool;
-  //  std::shared_ptr<vk::raii::CommandBuffer> computeCmdBuffer;
-
-  std::shared_ptr<vk::raii::CommandPool> transferCmdPool;
-  std::shared_ptr<vk::raii::CommandBuffer> transferCmdBuffer;
-
   std::atomic_size_t activeComputeQueues;
-  std::atomic_size_t activeTransferQueues;
 
   details::VulkanModuleStore store;
   detail::MemoryObjects<details::VkMemObject> memoryObjects;
@@ -144,6 +137,7 @@ public:
   POLYREGION_EXPORT uintptr_t mallocDevice(size_t size, Access access) override;
   POLYREGION_EXPORT void freeDevice(uintptr_t ptr) override;
   POLYREGION_EXPORT std::optional<HeapLimits> heapLimits() override;
+  POLYREGION_EXPORT std::optional<size_t> maxStorageBufferRange() override;
   POLYREGION_EXPORT uintptr_t reserveDevice(size_t maxBytes, size_t committedBytes) override;
   POLYREGION_EXPORT void growDevice(uintptr_t handle, size_t committedBytes) override;
   POLYREGION_EXPORT std::optional<void *> mallocShared(size_t size, Access access) override;
@@ -157,7 +151,6 @@ class POLYREGION_EXPORT VulkanDeviceQueue final : public DeviceQueue {
   vk::raii::Device &ctx;
   VmaAllocator &allocator;
   vk::raii::Queue computeQueue;
-  vk::raii::Queue transferQueue;
 
   details::VulkanModuleStore &store;
   std::function<detail::MemoryObjects<details::VkMemObject>::Resolved(uintptr_t)> queryMemObject;
@@ -167,14 +160,11 @@ class POLYREGION_EXPORT VulkanDeviceQueue final : public DeviceQueue {
   std::shared_ptr<details::MemObject> nullObject;
   std::atomic<size_t> pipelineCount{0};
 
-  void enqueueCallback(const MaybeCallback &cb);
-
 public:
-  POLYREGION_EXPORT explicit VulkanDeviceQueue(decltype(ctx) ctx,                     //
-                                               decltype(allocator) allocator,         //
-                                               decltype(computeQueue) computeQueue,   //
-                                               decltype(transferQueue) transferQueue, //
-                                               decltype(store) store,                 //
+  POLYREGION_EXPORT explicit VulkanDeviceQueue(decltype(ctx) ctx,                   //
+                                               decltype(allocator) allocator,       //
+                                               decltype(computeQueue) computeQueue, //
+                                               decltype(store) store,               //
                                                decltype(queryMemObject) queryMemObject);
   POLYREGION_EXPORT ~VulkanDeviceQueue() override;
   POLYREGION_EXPORT void enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,

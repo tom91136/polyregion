@@ -214,7 +214,7 @@ PhysicalDevice ZeDevice::physicalDevice() {
     std::memcpy(uuid.data(), props.uuid.id, uuid.size());
     return PhysicalDevice::uuid(uuid);
   }
-  return PhysicalDevice::synthetic(Backend::LevelZero, static_cast<int64_t>(std::hash<std::string>{}(deviceName)));
+  return PhysicalDevice::synthetic(Backend::LevelZero, deviceName);
 }
 std::string ZeDevice::name() {
   POLYINVOKE_TRACE();
@@ -261,10 +261,7 @@ size_t ZeDevice::globalMemoryBytes() {
   for (auto &property : properties)
     property.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
   CHECKED(zeDeviceGetMemoryProperties(device, &count, properties.data()));
-  size_t total = 0;
-  for (const auto &property : properties)
-    total += property.totalSize;
-  return total;
+  return properties | map([](const auto &property) { return property.totalSize; }) | sum();
 }
 size_t ZeDevice::computeUnits() {
   ze_device_properties_t properties{};
@@ -287,15 +284,13 @@ std::vector<std::string> ZeDevice::features() {
     if (mod.flags & ZE_DEVICE_MODULE_FLAG_FP64) out.emplace_back("fp64");
     if (mod.flags & ZE_DEVICE_MODULE_FLAG_INT64_ATOMICS) out.emplace_back("int64");
   }
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(pagingMode())));
+  out.emplace_back(pagingFeature(pagingMode()));
   return out;
 }
 void ZeDevice::loadModule(const std::string &name, const std::string &image) {
   POLYINVOKE_TRACE();
   store.loadModule(name, image);
-  std::vector<uint32_t> words(image.size() / sizeof(uint32_t));
-  std::memcpy(words.data(), image.data(), words.size() * sizeof(uint32_t));
-  if (const auto start = spirv::arenaViewStart(words)) arenaViewStarts.emplace(name, *start);
+  if (const auto start = spirv::arenaViewStart(image)) arenaViewStarts.emplace(name, *start);
 }
 std::optional<size_t> ZeDevice::arenaViewStart(const std::string &name) {
   POLYINVOKE_TRACE();
@@ -334,17 +329,15 @@ void ZeDevice::freeShared(void *ptr) {
   context.touch();
   CHECKED(zeMemFree(*context, ptr));
 }
-std::unique_ptr<DeviceQueue> ZeDevice::createQueue(const std::chrono::duration<int64_t> &timeout) {
+std::unique_ptr<DeviceQueue> ZeDevice::createQueue(const std::chrono::duration<int64_t> &) {
   POLYINVOKE_TRACE();
   context.touch();
-  return std::make_unique<ZeDeviceQueue>(timeout, store, *context, device);
+  return std::make_unique<ZeDeviceQueue>(store, *context, device);
 }
 
 // ---
 
-ZeDeviceQueue::ZeDeviceQueue(const std::chrono::duration<int64_t> &timeout, decltype(store) store, ze_context_handle_t context,
-                             ze_device_handle_t device)
-    : latch(timeout), store(store) {
+ZeDeviceQueue::ZeDeviceQueue(decltype(store) store, ze_context_handle_t context, ze_device_handle_t device) : store(store) {
   POLYINVOKE_TRACE();
   // Async immediate command list: appends submit straight to the device without an explicit
   // queue.  Ordinal 0 is always the default compute group.
@@ -405,8 +398,7 @@ void ZeDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, vo
 void ZeDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
                                        std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
   POLYINVOKE_TRACE();
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
+  requireVoidReturn(PREFIX, types);
   auto *kernel = store.resolveFunction(moduleName, symbol, types);
 
   const auto grid = policy.global;
@@ -414,16 +406,13 @@ void ZeDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
   CHECKED(zeKernelSetGroupSize(kernel, static_cast<uint32_t>(block.x), static_cast<uint32_t>(block.y), static_cast<uint32_t>(block.z)));
 
   auto argPtrs = detail::argDataAsPointers(types, argData);
-  uint32_t argIdx = 0;
-  for (size_t i = 0; i < types.size(); ++i) {
-    if (types[i] == Type::Void) continue;
-    if (types[i] == Type::Scratch) {
+  for (const auto &arg : physicalArgs(types)) {
+    if (arg.type == Type::Scratch) {
       // Workgroup scratch: pass size only, kernel slot consumes a void* argument shape.
-      CHECKED(zeKernelSetArgumentValue(kernel, argIdx, sharedMem, nullptr));
+      CHECKED(zeKernelSetArgumentValue(kernel, static_cast<uint32_t>(arg.physical), sharedMem, nullptr));
     } else {
-      CHECKED(zeKernelSetArgumentValue(kernel, argIdx, byteOfType(types[i]), argPtrs[i]));
+      CHECKED(zeKernelSetArgumentValue(kernel, static_cast<uint32_t>(arg.physical), byteOfType(arg.type), argPtrs[arg.logical]));
     }
-    ++argIdx;
   }
 
   const ze_group_count_t groups{.groupCountX = static_cast<uint32_t>(grid.x),
@@ -435,7 +424,7 @@ void ZeDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
 void ZeDeviceQueue::enqueueWaitBlocking() {
   POLYINVOKE_TRACE();
   // No-op: every enqueueXxxAsync host-syncs inline before returning, so the queue is always
-  // drained when this is reached.  Keeps the API contract for callers that prefer explicit
+  // drained when this is reached.  Kept for callers that prefer explicit
   // wait semantics.
 }
 

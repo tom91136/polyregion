@@ -48,6 +48,7 @@ inline void registerDiscoverer(Discoverer d) { discoverers().push_back(std::move
 struct RequireFailed : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+
 struct SkipRequested : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
@@ -67,29 +68,19 @@ public:
     fmt::print(stderr, "[FATAL] {}:{}: REQUIRE({}){}{}\n", loc.file_name(), loc.line(), expr, detail.empty() ? "" : " - ", detail);
     throw RequireFailed{std::string{expr}};
   }
-  [[noreturn]] void skip(std::string_view reason, std::source_location loc = std::source_location::current()) {
-    fmt::print(stderr, "[SKIP] {}:{}: {}\n", loc.file_name(), loc.line(), reason);
-    throw SkipRequested{std::string{reason}};
-  }
   [[noreturn]] void fail(std::string_view reason, std::source_location loc = std::source_location::current()) {
     failed = true;
     fmt::print(stderr, "[FAIL] {}:{}: {}\n", loc.file_name(), loc.line(), reason);
     throw RequireFailed{std::string{reason}};
   }
-  void warn(std::string_view msg, std::source_location loc = std::source_location::current()) {
-    fmt::print(stderr, "[WARN] {}:{}: {}\n", loc.file_name(), loc.line(), msg);
-  }
-  void info(std::string_view msg) { fmt::print(stderr, "[INFO] {}\n", msg); }
+  [[noreturn]] void skip(const std::string &reason) const { throw SkipRequested{reason}; }
 };
 
 #define POLYTEST_CHECK(ctx, cond) (ctx).check((cond), #cond)
 #define POLYTEST_CHECK_S(ctx, cond, ...) (ctx).check((cond), #cond, ::fmt::format(__VA_ARGS__))
 #define POLYTEST_REQUIRE(ctx, cond) (ctx).require((cond), #cond)
 #define POLYTEST_REQUIRE_S(ctx, cond, ...) (ctx).require((cond), #cond, ::fmt::format(__VA_ARGS__))
-#define POLYTEST_SKIP(ctx, ...) (ctx).skip(::fmt::format(__VA_ARGS__))
 #define POLYTEST_FAIL(ctx, ...) (ctx).fail(::fmt::format(__VA_ARGS__))
-#define POLYTEST_WARN(ctx, ...) (ctx).warn(::fmt::format(__VA_ARGS__))
-#define POLYTEST_INFO(ctx, ...) (ctx).info(::fmt::format(__VA_ARGS__))
 
 template <typename T> bool approxEqual(T a, T b, T relTol = T{1e-5}, T absTol = T{1e-7}) {
   if (std::isnan(a) || std::isnan(b)) return false;

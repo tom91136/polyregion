@@ -2,40 +2,53 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #ifndef _WIN32
   #include <unistd.h>
 #endif
 
+#include "aspartame/all.hpp"
 #include "fmt/args.h"
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #ifdef POLYRT_TESTS_POLYDCO
   #include "polydco/polydco.h"
 #endif
 #include "polyinvoke/object_platform.h"
 #include "polyregion/conventions.h"
+#include "polyregion/enums.h"
 #include "polyregion/show.hpp"
 #include "polyrt/assert_buffer.hpp"
+#include "polyrt/layout_decode.h"
 #include "polyrt/mem.hpp"
 #include "polyrt/rt.h"
 #include "polyrt/sma_runtime.hpp"
 
 #include "jit_policy.hpp"
 #include "reflect-rt/rt_reflect.hpp"
+#ifdef _WIN32
+  #include "reflect-rt/rt_alloc.hpp"
+#endif
+#include "skip_reasons.hpp"
 
+using namespace aspartame;
 using namespace polyregion::invoke;
 using namespace polyregion::runtime;
 
@@ -87,8 +100,9 @@ struct StubDevice final : object::ObjectDevice {
   size_t computeUnits() override { return units; }
   uint32_t cudaArchitectureMajor() override { return cudaMajor; }
   uint32_t cudaArchitectureMinor() override { return cudaMinor; }
-  void loadModule(const std::string &, const std::string &) override {}
-  bool moduleLoaded(const std::string &) override { return false; }
+  std::unordered_set<std::string> loadedModules;
+  void loadModule(const std::string &name, const std::string &) override { loadedModules.insert(name); }
+  bool moduleLoaded(const std::string &name) override { return loadedModules.contains(name); }
   std::optional<void *> mallocShared(size_t size, Access access) override {
     if (!shared) return {};
     sharedAllocs++;
@@ -123,6 +137,7 @@ struct StubQueue final : object::ObjectDeviceQueue {
   bool failInvoke = false;
   bool mutateFirstPointer = false;
   bool raiseAssert = false;
+  bool failWait = false;
   std::vector<Type> invokedTypes;
   std::vector<std::byte> invokedData;
   uintptr_t firstPointer = 0;
@@ -146,6 +161,7 @@ struct StubQueue final : object::ObjectDeviceQueue {
   }
   void enqueueWaitBlocking() override {
     operations += 'W';
+    if (failWait) throw std::runtime_error("injected wait failure");
     ObjectDeviceQueue::enqueueWaitBlocking();
   }
   bool quiescent() override { return idle; }
@@ -169,10 +185,10 @@ struct StubQueue final : object::ObjectDeviceQueue {
     }
     if (mutateFirstPointer) {
       const auto arguments = detail::argDataAsPointers(types, data);
-      const auto pointerArgument = std::ranges::find(types, Type::Ptr);
-      REQUIRE(pointerArgument != types.end());
+      const auto pointerArgument = types ^ index_where([](const auto t) { return t == Type::Ptr; });
+      REQUIRE(pointerArgument != -1);
       uintptr_t pointer = 0;
-      std::memcpy(&pointer, arguments[std::distance(types.begin(), pointerArgument)], sizeof(pointer));
+      std::memcpy(&pointer, arguments[static_cast<size_t>(pointerArgument)], sizeof(pointer));
       *reinterpret_cast<uint64_t *>(pointer) = 0x123456789ABCDEF0ull;
     }
     if (onInvoke) onInvoke();
@@ -181,17 +197,24 @@ struct StubQueue final : object::ObjectDeviceQueue {
 
 struct WithStubDevice {
   std::unique_ptr<Device> previous;
+  polyregion::polyrt::ExecutionContext *defaultContext;
+  Device *previousDefault = nullptr;
   StubDevice *stub;
 
   explicit WithStubDevice(const bool shared, const bool cpu = true, const size_t threads = 1024, const size_t subgroup = 1,
                           const ModuleFormat format = ModuleFormat::Object) {
     polyregion::polyrt::initialise();
+    defaultContext = polyregion::polyrt::currentContext();
     previous = std::move(polyregion::polyrt::currentDevice);
     auto owned = std::make_unique<StubDevice>(shared, cpu, threads, subgroup, format);
     stub = owned.get();
     polyregion::polyrt::currentDevice = std::move(owned);
+    if (defaultContext) previousDefault = std::exchange(defaultContext->device, stub);
   }
-  ~WithStubDevice() { polyregion::polyrt::currentDevice = std::move(previous); }
+  ~WithStubDevice() {
+    if (defaultContext) defaultContext->device = previousDefault;
+    polyregion::polyrt::currentDevice = std::move(previous);
+  }
 };
 
 struct StubManagedPlatform final : Platform {
@@ -207,13 +230,24 @@ std::unique_ptr<Platform> takeCurrentPlatform() {
 }
 
 struct WithStubManagedPlatform {
+  polyregion::polyrt::ExecutionContext *defaultContext = polyregion::polyrt::currentContext();
   std::unique_ptr<Platform> previousPlatform = takeCurrentPlatform();
   std::unique_ptr<DeviceQueue> previousQueue = std::move(polyregion::polyrt::currentQueue);
+  Platform *previousDefaultPlatform = nullptr;
+  DeviceQueue *previousDefaultQueue = nullptr;
   WithStubManagedPlatform() {
     polyregion::polyrt::currentPlatform = std::make_unique<StubManagedPlatform>();
     polyregion::polyrt::currentQueue = std::make_unique<StubQueue>(std::chrono::seconds(1));
+    if (defaultContext) {
+      previousDefaultPlatform = std::exchange(defaultContext->platform, polyregion::polyrt::currentPlatform.get());
+      previousDefaultQueue = std::exchange(defaultContext->queue, polyregion::polyrt::currentQueue.get());
+    }
   }
   ~WithStubManagedPlatform() {
+    if (defaultContext) {
+      defaultContext->platform = previousDefaultPlatform;
+      defaultContext->queue = previousDefaultQueue;
+    }
     polyregion::polyrt::currentQueue = std::move(previousQueue);
     polyregion::polyrt::currentPlatform = std::move(previousPlatform);
   }
@@ -227,6 +261,7 @@ static bool assertReported() { return __polyregion_fc_assert_raised() != 0; }
 #else
 static std::atomic<uint32_t> reportedAssertCode{0};
 extern "C" void __polyregion_builtin_assert(const uint32_t code, const char *) { reportedAssertCode = code; }
+extern "C" uint32_t __polyregion_fc_assert_take_code() { return reportedAssertCode.exchange(0); }
 static bool assertReported() { return reportedAssertCode.exchange(0) != 0; }
 #endif
 
@@ -442,12 +477,429 @@ TEST_CASE("remote launch releases mirrored arguments after a failure") {
   const std::array<uint8_t, 2> types{static_cast<uint8_t>(Type::Ptr), static_cast<uint8_t>(Type::Ptr)};
   const std::array<void *, 2> arguments{first.data(), second.data()};
   const std::array<size_t, 2> mirrorSizes{first.size(), second.size()};
-  const std::array<uint8_t, 2> mirrorKinds{1, 1};
+  const std::array<uint8_t, 2> mirrorKinds{static_cast<uint8_t>(MirrorKind::Capture), static_cast<uint8_t>(MirrorKind::Capture)};
   CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
                                               arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
   CHECK(device.stub->remoteAllocs == 2);
   CHECK(device.stub->remoteFrees == 2);
   CHECK(context.remoteAllocations.empty());
+}
+
+TEST_CASE("a launch with host pointers is refused when no capture marshal can mirror them and the device cannot page host memory") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  struct Unregistered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Unregistered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(nullptr); }
+    ~Unregistered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } unregistered;
+  std::array<uint8_t, 8> local{};
+  auto hostPointer = reinterpret_cast<uintptr_t>(local.data());
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&hostPointer};
+  const std::array<size_t, 1> mirrorSizes{local.size()};
+  const std::array<uint8_t, 1> mirrorKinds{static_cast<uint8_t>(MirrorKind::Pointer)};
+
+  SECTION("a device that pages managed memory only refuses") {
+    device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("inside a transaction the refusal fails the release instead of the launch") {
+    device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+    REQUIRE(polyrt_context_acquire(&context));
+    CHECK(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                          arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes.empty());
+    CHECK_FALSE(polyrt_context_release(&context));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+  }
+
+  SECTION("the host program check reports the refusal once") {
+    device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+    int32_t platforms = 0;
+    REQUIRE(polyrt_context_acquire(&context));
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    REQUIRE(polyrt_platform_count(&platforms));
+    const auto previous = polyrt_raise_host_failures(true);
+    CHECK(polyrt_remote_failed());
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(polyrt_context_release(&context));
+    polyrt_raise_host_failures(previous);
+  }
+
+  SECTION("a device that pages system memory reads the host pointer in place") {
+    device.stub->advertised = std::vector<std::string>{"paging:System"};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+}
+
+static const void *reflectedBlock = nullptr;
+
+TEST_CASE("a launch with a host pointer the registered marshal cannot mirror is refused when the device cannot page host memory") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  struct Registered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(+[](polyregion::polyrt::ExecutionContext &context) {
+        return polyregion::polyrt::sma::makeStdMarshal(context, [](const void *pointer) {
+          return pointer == reflectedBlock ? polyregion::polyrt::PtrQuery{8, 0} : polyregion::polyrt::PtrQuery{0, 0};
+        });
+      });
+    }
+    ~Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(previous);
+      reflectedBlock = nullptr;
+    }
+  } registered;
+  std::array<uint8_t, 8> local{};
+  auto hostPointer = reinterpret_cast<uintptr_t>(local.data());
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&hostPointer};
+  const std::array<size_t, 1> mirrorSizes{local.size()};
+  const std::array<uint8_t, 1> mirrorKinds{static_cast<uint8_t>(MirrorKind::Pointer)};
+  device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+
+  SECTION("an unreflected pointer is refused") {
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal can mirror") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a reflected pointer is mirrored") {
+    reflectedBlock = local.data();
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+
+  SECTION("an unreflected pointer with a declared extent is mirrored") {
+    REQUIRE(polyrt_context_acquire(&context));
+    REQUIRE(polyrt_remote_extent(&context, hostPointer, local.size()));
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+    CHECK(polyrt_context_release(&context));
+  }
+
+  SECTION("a device that pages system memory reads an unreflected pointer in place") {
+    device.stub->advertised = std::vector<std::string>{"paging:System"};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+}
+
+TEST_CASE("a by-value aggregate is refused only for the host pointers it holds") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+  struct Unregistered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Unregistered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(nullptr); }
+    ~Unregistered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } unregistered;
+  const polyregion::runtime::AggregateMember member{.name = "pointer",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = nullptr,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+  const polyregion::runtime::TypeLayout layout{.name = "holder",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &member};
+  const std::array<const polyregion::runtime::TypeLayout *, 1> layouts{&layout};
+  std::array<uint8_t, 8> local{};
+  uintptr_t holder = 0;
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&holder};
+  const std::array<size_t, 1> mirrorSizes{sizeof(holder)};
+  const std::array<uint8_t, 1> mirrorKinds{1};
+
+  SECTION("a host pointer is refused") {
+    holder = reinterpret_cast<uintptr_t>(local.data());
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a host pointer in a later element of a pointer array is refused") {
+    auto elements = member;
+    elements.sizeInBytes = 2 * sizeof(uintptr_t);
+    auto arrayLayout = layout;
+    arrayLayout.sizeInBytes = elements.sizeInBytes;
+    arrayLayout.members = &elements;
+    std::array<uintptr_t, 2> holders{0, reinterpret_cast<uintptr_t>(local.data())};
+    const std::array<void *, 1> arrayArguments{holders.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{sizeof(holders)};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&arrayLayout};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a host pointer in a later element of a struct array is refused") {
+    const polyregion::runtime::AggregateMember data{.name = "data",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = nullptr,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout slot{.name = "slot",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &data};
+    const polyregion::runtime::AggregateMember slots{.name = "slots",
+                                                     .offsetInBytes = 0,
+                                                     .sizeInBytes = 3 * sizeof(uintptr_t),
+                                                     .ptrIndirection = 0,
+                                                     .componentSize = sizeof(uintptr_t),
+                                                     .type = &slot,
+                                                     .readOnly = 0,
+                                                     .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout holder{.name = "holder",
+                                                 .sizeInBytes = slots.sizeInBytes,
+                                                 .alignmentInBytes = alignof(uintptr_t),
+                                                 .attrs = polyregion::runtime::LayoutAttrs::None,
+                                                 .memberCount = 1,
+                                                 .members = &slots};
+    std::array<uintptr_t, 3> holders{0, reinterpret_cast<uintptr_t>(local.data()), 0};
+    const std::array<void *, 1> arrayArguments{holders.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{sizeof(holders)};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&holder};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a zero-length struct array at the end does not read past the capture") {
+    const polyregion::runtime::AggregateMember data{.name = "data",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = nullptr,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout slot{.name = "slot",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &data};
+    const polyregion::runtime::AggregateMember empty{.name = "empty",
+                                                     .offsetInBytes = 0,
+                                                     .sizeInBytes = 0,
+                                                     .ptrIndirection = 0,
+                                                     .componentSize = sizeof(uintptr_t),
+                                                     .type = &slot,
+                                                     .readOnly = 0,
+                                                     .resolvePtrSizeInBytes = nullptr};
+    const polyregion::runtime::TypeLayout holder{.name = "holder",
+                                                 .sizeInBytes = 0,
+                                                 .alignmentInBytes = alignof(uintptr_t),
+                                                 .attrs = polyregion::runtime::LayoutAttrs::None,
+                                                 .memberCount = 1,
+                                                 .members = &empty};
+    std::array<uintptr_t, 1> past{reinterpret_cast<uintptr_t>(local.data())};
+    const std::array<void *, 1> arrayArguments{past.data()};
+    const std::array<size_t, 1> arrayMirrorSizes{0};
+    const std::array<const polyregion::runtime::TypeLayout *, 1> arrayLayouts{&holder};
+    CHECK(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                          arrayArguments.data(), arrayMirrorSizes.data(), mirrorKinds.data(), arrayLayouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+
+  SECTION("a device pointer passes through") {
+    auto remote = remoteAlloc(&context, local.size());
+    holder = remote;
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+    REQUIRE(polyrt_remote_free(&context, remote));
+  }
+}
+
+TEST_CASE("a capture holding a host pointer the marshal cannot resolve is refused when the device cannot page host memory") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  struct Registered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(+[](polyregion::polyrt::ExecutionContext &ctx) {
+        return polyregion::polyrt::sma::makeStdMarshal(ctx, [](const void *) { return polyregion::polyrt::PtrQuery{0, 0}; });
+      });
+    }
+    ~Registered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } registered;
+  const polyregion::runtime::TypeLayout element{.name = "I32",
+                                                .sizeInBytes = 4,
+                                                .alignmentInBytes = 4,
+                                                .attrs = polyregion::runtime::LayoutAttrs::Primitive,
+                                                .memberCount = 0,
+                                                .members = nullptr};
+  const polyregion::runtime::AggregateMember member{.name = "pointer",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = &element,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+  const polyregion::runtime::TypeLayout layout{.name = "holder",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &member};
+  const std::array<const polyregion::runtime::TypeLayout *, 1> layouts{&layout};
+  std::array<uint8_t, 8> local{};
+  uintptr_t holder = reinterpret_cast<uintptr_t>(local.data());
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&holder};
+  const std::array<size_t, 1> mirrorSizes{sizeof(holder)};
+  const std::array<uint8_t, 1> mirrorKinds{1};
+
+  SECTION("a device without paging refuses the launch") {
+    device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal can mirror") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a device that pages system memory reads the pointer in place") {
+    device.stub->advertised = std::vector<std::string>{"paging:System"};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+}
+
+TEST_CASE("a capture holding a pointer into a live device allocation is not treated as a host pointer") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  struct Registered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(+[](polyregion::polyrt::ExecutionContext &ctx) {
+        return polyregion::polyrt::sma::makeStdMarshal(ctx, [](const void *) { return polyregion::polyrt::PtrQuery{0, 0}; });
+      });
+    }
+    ~Registered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } registered;
+  const polyregion::runtime::TypeLayout element{.name = "I32",
+                                                .sizeInBytes = 4,
+                                                .alignmentInBytes = 4,
+                                                .attrs = polyregion::runtime::LayoutAttrs::Primitive,
+                                                .memberCount = 0,
+                                                .members = nullptr};
+  const polyregion::runtime::AggregateMember member{.name = "pointer",
+                                                    .offsetInBytes = 0,
+                                                    .sizeInBytes = sizeof(uintptr_t),
+                                                    .ptrIndirection = 1,
+                                                    .componentSize = 1,
+                                                    .type = &element,
+                                                    .readOnly = 0,
+                                                    .resolvePtrSizeInBytes = nullptr};
+  const polyregion::runtime::TypeLayout layout{.name = "holder",
+                                               .sizeInBytes = sizeof(uintptr_t),
+                                               .alignmentInBytes = alignof(uintptr_t),
+                                               .attrs = polyregion::runtime::LayoutAttrs::None,
+                                               .memberCount = 1,
+                                               .members = &member};
+  const std::array<const polyregion::runtime::TypeLayout *, 1> layouts{&layout};
+  std::array<uint8_t, 8> local{};
+  uintptr_t holder = 0;
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<void *, 1> arguments{&holder};
+  const std::array<size_t, 1> mirrorSizes{sizeof(holder)};
+  const std::array<uint8_t, 1> mirrorKinds{static_cast<uint8_t>(MirrorKind::Capture)};
+  device.stub->advertised = std::vector<std::string>{"paging:Managed"};
+  device.stub->packAllocations = true;
+  uintptr_t deviceBuffer = 0;
+  REQUIRE(polyrt_remote_malloc(&context, 64, &deviceBuffer));
+
+  SECTION("an interior device pointer passes through") {
+    holder = deviceBuffer + 8;
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+
+  SECTION("the same pointer once the device allocation is freed is refused") {
+    holder = deviceBuffer + 8;
+    REQUIRE(polyrt_remote_free(&context, deviceBuffer));
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal can mirror") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("a host pointer is still refused") {
+    holder = reinterpret_cast<uintptr_t>(local.data());
+    CHECK_FALSE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                                arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(std::string(polyrt_error_message()).find("no capture marshal can mirror") != std::string::npos);
+    CHECK(queue.invokedTypes.empty());
+  }
+
+  SECTION("an unmapped value is not treated as a pointer") {
+    holder = 5;
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+  }
+}
+
+TEST_CASE("a failed settle after a remote failure joins both messages") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  REQUIRE(polyrt_context_acquire(&context));
+  const auto previous = polyrt_raise_host_failures(true);
+  CHECK_FALSE(polyrt_remote_malloc(&context, 8, nullptr));
+  const std::string original = polyrt_error_message();
+  REQUIRE_FALSE(original.empty());
+  queue.failWait = true;
+  CHECK(polyrt_remote_failed());
+  const std::string joined = polyrt_error_message();
+  CHECK(joined.starts_with(original + "; settle after failure: "));
+  CHECK(joined.find("injected wait failure") != std::string::npos);
+  queue.failWait = false;
+  polyrt_raise_host_failures(previous);
+  CHECK(polyrt_context_release(&context));
 }
 
 TEST_CASE("failed mirror cleanup is retried by the next transaction") {
@@ -518,7 +970,7 @@ TEST_CASE("remote launch passes a capture pointer into device memory through unc
   const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
   const std::array<void *, 1> arguments{&remote};
   const std::array<size_t, 1> mirrorSizes{sizeof(uint64_t)};
-  const std::array<uint8_t, 1> mirrorKinds{3};
+  const std::array<uint8_t, 1> mirrorKinds{static_cast<uint8_t>(MirrorKind::Pointer)};
   const std::array<const polyregion::runtime::TypeLayout *, 1> layouts{nullptr};
   REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
                                           arguments.data(), mirrorSizes.data(), mirrorKinds.data(), layouts.data()));
@@ -553,6 +1005,81 @@ TEST_CASE("asserting remote modules take a leading error buffer and report the a
   CHECK(context.remoteAllocations.size() == 1);
 }
 
+TEST_CASE("remote load names why a device refuses an image") {
+  using polyregion::runtime::LoadOutcome;
+  WithStubDevice device(false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  device.stub->advertised = std::vector<std::string>{"x87"};
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  polyregion::polyrt::ExecutionContext deviceless{polyregion::polyrt::currentPlatform.get(), nullptr, nullptr};
+  const unsigned char image = 0;
+  std::array<const char *, 1> lacking{"int64"};
+  size_t count = 0;
+  const auto load = [&](void *on, const ModuleFormat format, const size_t length, std::array<const char *, 1> *features = nullptr) {
+    return static_cast<LoadOutcome>(polyrt_remote_load_outcome(
+        on, ("outcome" + std::to_string(count++)).c_str(), static_cast<int32_t>(PlatformKind::Managed), static_cast<int32_t>(format),
+        features ? features->size() : 0, features ? features->data() : nullptr, length, &image));
+  };
+  CHECK(load(&context, ModuleFormat::Object, sizeof(image)) == LoadOutcome::Loaded);
+  CHECK(load(&context, ModuleFormat::SPIRV_GLCompute, sizeof(image)) == LoadOutcome::Format);
+  CHECK(load(&context, ModuleFormat::Object, sizeof(image), &lacking) == LoadOutcome::Lacks);
+  CHECK(load(&context, ModuleFormat::Object, 0) == LoadOutcome::Unprepared);
+  CHECK(load(&deviceless, ModuleFormat::Object, sizeof(image)) == LoadOutcome::NoDevice);
+  CHECK(polyrt_remote_load(&context, "outcome", static_cast<int32_t>(PlatformKind::Managed), static_cast<int32_t>(ModuleFormat::Object), 0,
+                           nullptr, sizeof(image), &image));
+  CHECK_FALSE(polyrt_remote_load(&context, "outcome", static_cast<int32_t>(PlatformKind::Managed),
+                                 static_cast<int32_t>(ModuleFormat::Object), lacking.size(), lacking.data(), sizeof(image), &image));
+}
+
+TEST_CASE("a module reloaded with an asserting image keeps the image its device holds") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  const unsigned char image = 0;
+  std::array<const char *, 1> asserting{polyregion::conventions::ErrorArg};
+  REQUIRE(polyrt_remote_load(&context, "reloaded", static_cast<int32_t>(PlatformKind::Managed), static_cast<int32_t>(ModuleFormat::Object),
+                             0, nullptr, sizeof(image), &image));
+  REQUIRE(polyrt_remote_load(&context, "reloaded", static_cast<int32_t>(PlatformKind::Managed), static_cast<int32_t>(ModuleFormat::Object),
+                             asserting.size(), asserting.data(), sizeof(image), &image));
+  int64_t n = 3;
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::IntS64)};
+  const std::array<void *, 1> arguments{&n};
+  REQUIRE(polyrt_remote_launch(&context, "reloaded", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(), arguments.data()));
+  CHECK(queue.invokedTypes == std::vector{Type::IntS64, Type::Void});
+  CHECK(device.stub->remoteAllocs == 0);
+}
+
+TEST_CASE("an asserting module on one device adds no error buffer on another device") {
+  WithStubManagedPlatform platform;
+  StubDevice asserting(false, false);
+  StubDevice plain(false, false);
+  StubQueue assertingQueue(std::chrono::seconds(1));
+  StubQueue plainQueue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext assertingContext{polyregion::polyrt::currentPlatform.get(), &asserting, &assertingQueue};
+  polyregion::polyrt::ExecutionContext plainContext{polyregion::polyrt::currentPlatform.get(), &plain, &plainQueue};
+  const unsigned char image = 0;
+  std::array<const char *, 1> errorArg{polyregion::conventions::ErrorArg};
+  REQUIRE(polyrt_remote_load(&assertingContext, "shared_name", static_cast<int32_t>(PlatformKind::Managed),
+                             static_cast<int32_t>(ModuleFormat::Object), errorArg.size(), errorArg.data(), sizeof(image), &image));
+  REQUIRE(polyrt_remote_load(&plainContext, "shared_name", static_cast<int32_t>(PlatformKind::Managed),
+                             static_cast<int32_t>(ModuleFormat::Object), 0, nullptr, sizeof(image), &image));
+  int64_t n = 3;
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::IntS64)};
+  const std::array<void *, 1> arguments{&n};
+
+  REQUIRE(
+      polyrt_remote_launch(&plainContext, "shared_name", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(), arguments.data()));
+  CHECK(plainQueue.invokedTypes == std::vector{Type::IntS64, Type::Void});
+  CHECK(plain.remoteAllocs == 0);
+
+  REQUIRE(polyrt_remote_launch(&assertingContext, "shared_name", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                               arguments.data()));
+  CHECK(assertingQueue.invokedTypes == std::vector{Type::Ptr, Type::IntS64, Type::Void});
+  CHECK(asserting.remoteAllocs == 1);
+}
+
 TEST_CASE("asserting remote launches reuse one error block per context") {
   WithStubDevice device(false, false);
   WithStubManagedPlatform platform;
@@ -570,7 +1097,7 @@ TEST_CASE("asserting remote launches reuse one error block per context") {
     queue.onInvoke = [&] {
       if (queue.raiseAssert) return;
       const auto *block = reinterpret_cast<const uint8_t *>(queue.firstPointer);
-      stale |= std::any_of(block, block + polyregion::polyrt::assertBufferBytes, [](const uint8_t byte) { return byte != 0; });
+      stale |= view(block, block + polyregion::polyrt::assertBufferBytes) | exists([](const uint8_t byte) { return byte != 0; });
     };
     for (size_t launch = 0; launch < 8; ++launch) {
       queue.raiseAssert = launch % 3 == 0;
@@ -597,7 +1124,9 @@ TEST_CASE("assert buffers of stdpar launches come back zeroed from the context p
       if (launch == 0) first = block;
       CHECK(block == first);
       const auto *bytes = reinterpret_cast<const uint8_t *>(block);
-      CHECK(std::all_of(bytes, bytes + polyregion::polyrt::assertBufferBytes, [](const uint8_t byte) { return byte == 0; }));
+      const auto cleared =
+          view(bytes, bytes + polyregion::polyrt::assertBufferBytes) | forall([](const uint8_t byte) { return byte == 0; });
+      CHECK(cleared);
       const bool raise = launch % 2 == 0;
       if (raise) std::memcpy(reinterpret_cast<void *>(block), reported, sizeof(reported));
       const auto reason = polyregion::polyrt::readAssertBuffer(context, block);
@@ -744,12 +1273,14 @@ TEST_CASE("adaptive JIT caps variants and observations") {
 }
 
 template <typename T> constexpr size_t indirections() {
-  if constexpr (std::is_pointer_v<T>) return 1 + indirections<std::remove_pointer_t<T>>();
+  if constexpr (std::is_array_v<T>) return indirections<std::remove_extent_t<T>>();
+  else if constexpr (std::is_pointer_v<T>) return 1 + indirections<std::remove_pointer_t<T>>();
   else return 0;
 }
 
 template <typename T> constexpr size_t componentSize() {
-  if constexpr (std::is_pointer_v<T>) return componentSize<std::remove_pointer_t<T>>();
+  if constexpr (std::is_array_v<T>) return componentSize<std::remove_extent_t<T>>();
+  else if constexpr (std::is_pointer_v<T>) return componentSize<std::remove_pointer_t<T>>();
   else return sizeof(T);
 }
 
@@ -829,7 +1360,8 @@ struct Fixture {
                 }
               }
               return polyregion::polyrt::PtrQuery{0, 0};
-            }, //
+            },  //
+            {}, //
             [&](size_t size) {
               auto p = std::malloc(size);
               remoteAllocations.insert_or_assign(reinterpret_cast<uintptr_t>(p), size);
@@ -896,6 +1428,129 @@ struct Fixture {
     });
   }
 };
+
+namespace {
+template <typename SMA> class SmaView final : public polyregion::polyrt::sma::CaptureMarshal {
+  SMA &sma;
+
+public:
+  explicit SmaView(SMA &sma) : sma(sma) {}
+  void visitClear() override { sma.unmirrorVisitClear(); }
+  uintptr_t ensure(const void *local, const size_t minSize, const bool declaredExtent) override {
+    return sma.mirrorEnsure(local, minSize, minSize != 0, declaredExtent);
+  }
+  bool reaches(const void *local) override { return sma.mirrorReaches(local); }
+  void readAlloc(const void *local) override { sma.unmirrorReadAlloc(local); }
+  uintptr_t mirror(const void *capture, const TypeLayout &layout) override { return sma.syncLocalToRemote(capture, layout); }
+  void readMirror(void *capture) override {
+    sma.syncRemoteToLocalAfterLaunch(capture);
+    sma.disassociate(capture);
+  }
+  polyregion::polyrt::sma::ArenaImage arena(const void *capture, const TypeLayout &layout,
+                                            polyregion::polyrt::ArenaPlacement placement) override {
+    return polyregion::polyrt::sma::arenaMarshal(sma, capture, layout, std::move(placement), *polyregion::polyrt::currentDevice);
+  }
+  void readArena() override { sma.genArenaReadback(); }
+  void releaseArena() override { sma.releaseArenaGuards(); }
+  void forget(const void *host, const size_t sizeInBytes) override { sma.forget(host, sizeInBytes); }
+  void reclaim(const void *host, const size_t sizeInBytes, const bool forWrite) override { sma.reclaimRange(host, sizeInBytes, forWrite); }
+  void disassociate(const void *host, const bool releaseRemote) override { sma.disassociate(host, releaseRemote); }
+  void releaseAll() override { sma.releaseAll(); }
+  uint64_t liveMirrors() const override { return sma.liveMirrors(); }
+  bool takeUnmirroredPointers() override { return sma.takeUnmirroredPointers(); }
+};
+
+void installMarshal(polyregion::polyrt::ExecutionContext &context, std::unique_ptr<polyregion::polyrt::sma::CaptureMarshal> marshal) {
+  const std::scoped_lock lock(context.marshalMutex);
+  context.marshal = std::move(marshal);
+  context.marshalLive.store(context.marshal.get(), std::memory_order_release);
+}
+
+void removeMarshal(polyregion::polyrt::ExecutionContext &context) {
+  context.marshalLive.store(nullptr, std::memory_order_release);
+  context.marshal.reset();
+}
+} // namespace
+
+TEST_CASE("a context marshals host pointers through its own marshal") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue queue(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
+  Fixture fixture;
+  installMarshal(context, std::make_unique<SmaView<decltype(fixture.allocation)>>(fixture.allocation));
+  struct Remove {
+    polyregion::polyrt::ExecutionContext &context;
+    ~Remove() { removeMarshal(context); }
+  } remove{context};
+  auto *local = fixture.mallocLocal<uint8_t>(8);
+  auto hostPointer = reinterpret_cast<uintptr_t>(local);
+  const std::array<uint8_t, 1> types{static_cast<uint8_t>(Type::Ptr)};
+  const std::array<size_t, 1> mirrorSizes{8};
+  const std::array<uint8_t, 1> mirrorKinds{static_cast<uint8_t>(MirrorKind::Pointer)};
+
+  SECTION("a host pointer is mirrored and read back") {
+    queue.mutateFirstPointer = true;
+    const std::array<void *, 1> arguments{&hostPointer};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.invokedTypes == std::vector{Type::Ptr, Type::Void});
+    CHECK(queue.firstPointer != 0);
+    CHECK(queue.firstPointer != hostPointer);
+    CHECK(fixture.remoteAllocations.size() == 1);
+    CHECK(*reinterpret_cast<uint64_t *>(local) == 0x123456789ABCDEF0ull);
+  }
+
+  SECTION("a device pointer passes through") {
+    auto remote = remoteAlloc(&context, 8);
+    const std::array<void *, 1> arguments{&remote};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    CHECK(queue.firstPointer == remote);
+    CHECK(fixture.remoteAllocations.empty());
+    REQUIRE(polyrt_remote_free(&context, remote));
+  }
+
+  SECTION("releasing everything frees the device mirrors") {
+    const std::array<void *, 1> arguments{&hostPointer};
+    REQUIRE(polyrt_remote_launch_marshalled(&context, "module", "kernel", 1, 1, 1, 1, 1, 1, 0, arguments.size(), types.data(),
+                                            arguments.data(), mirrorSizes.data(), mirrorKinds.data(), nullptr));
+    context.marshal->releaseAll();
+    CHECK(fixture.releasedRemote.size() == fixture.remoteAllocations.size());
+  }
+}
+
+static int registeredBuilt = 0;
+
+TEST_CASE("each context builds its own marshal and transactions select it") {
+  WithStubDevice device(false, false);
+  WithStubManagedPlatform platform;
+  StubQueue first(std::chrono::seconds(1)), second(std::chrono::seconds(1));
+  polyregion::polyrt::ExecutionContext a{polyregion::polyrt::currentPlatform.get(), device.stub, &first};
+  polyregion::polyrt::ExecutionContext b{polyregion::polyrt::currentPlatform.get(), device.stub, &second};
+  struct Registered {
+    polyregion::polyrt::sma::CaptureMarshalFactory previous = polyregion::polyrt::sma::captureMarshalFactory();
+    Registered() {
+      polyregion::polyrt::sma::registerCaptureMarshalFactory(+[](polyregion::polyrt::ExecutionContext &context) {
+        ++registeredBuilt;
+        return polyregion::polyrt::sma::makeStdMarshal(context, [](const void *) { return polyregion::polyrt::PtrQuery{0, 0}; });
+      });
+    }
+    ~Registered() { polyregion::polyrt::sma::registerCaptureMarshalFactory(previous); }
+  } registered;
+  CHECK(polyregion::polyrt::sma::captureMarshal(a) != nullptr);
+  CHECK(polyregion::polyrt::sma::captureMarshal(a) == polyregion::polyrt::sma::captureMarshal(a));
+  CHECK(polyregion::polyrt::sma::captureMarshal(b) != polyregion::polyrt::sma::captureMarshal(a));
+  CHECK(registeredBuilt == 2);
+
+  REQUIRE(polyrt_context_acquire(&a));
+  CHECK(&polyregion::polyrt::sma::activeContext() == &a);
+  REQUIRE(polyrt_context_acquire(&b));
+  CHECK(&polyregion::polyrt::sma::activeContext() == &b);
+  REQUIRE(polyrt_context_release(&b));
+  CHECK(&polyregion::polyrt::sma::activeContext() == &a);
+  REQUIRE(polyrt_context_release(&a));
+}
 
 TEST_CASE("generated mirror refreshes cached allocations between launches") {
   Fixture fixture;
@@ -1023,12 +1678,67 @@ TEST_CASE("read-only mirror blocks are uploaded once") {
     return fixture.remoteWrites - before;
   };
   CHECK(launch() == 1);
-  CHECK(launch() == 1);
+  CHECK(launch() == 0);
   CHECK(launch() == 0);
   CHECK(launch() == 0);
   xs[7] = 4;
   CHECK(launch() == 1);
   CHECK(launch() == 0);
+}
+
+TEST_CASE("an upload outside the refresh path drops the read-only block snapshot") {
+  const bool invalidated = GENERATE(false, true);
+  CAPTURE(invalidated);
+  Fixture fixture;
+  auto *xs = fixture.mallocLocal<int32_t>(8);
+  std::fill(xs, xs + 8, 1);
+  const auto ensure = [&] {
+    fixture.allocation.unmirrorVisitClear();
+    return reinterpret_cast<int32_t *>(fixture.allocation.mirrorEnsure(xs, 0, true, false, true));
+  };
+  auto *remote = ensure();
+  xs[0] = 2;
+  if (invalidated) {
+    fixture.allocation.invalidateLocal(xs);
+    CHECK(fixture.allocation.syncLocalToRemote(xs));
+  } else {
+    fixture.allocation.unmirrorVisitClear();
+    (void)fixture.allocation.syncLocalToRemote(xs, int32Type);
+  }
+  CHECK(remote[0] == 2);
+  xs[0] = 1;
+  CHECK(ensure() == remote);
+  CHECK(remote[0] == 1);
+}
+
+TEST_CASE("a mirrored block reached read-only first is copied back through a writable path") {
+  struct Capture {
+    int32_t **in;
+    int32_t **out;
+  };
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, in, &int32Type), StructMember_(Capture, out, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  auto *rows = f.mallocLocal<int32_t *>(1);
+  auto *capture = f.mallocLocal<Capture>(1);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  capture->in = capture->out = rows;
+  const auto launch = [&] {
+    auto *device = reinterpret_cast<Capture *>(f.allocation.syncLocalToRemote(capture, *captureMeta));
+    (readOnly == 0 ? device->out : device->in)[0][0] = 42;
+    f.allocation.syncRemoteToLocalAfterLaunch(capture);
+    f.allocation.disassociate(capture);
+  };
+  rows[0][0] = 1;
+  launch();
+  CHECK(rows[0][0] == 42);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  rows[0][0] = 1;
+  launch();
+  CHECK(rows[0][0] == 42);
 }
 
 TEST_CASE("stats count the host transfers of the shared runtime") {
@@ -1043,16 +1753,16 @@ TEST_CASE("stats count the host transfers of the shared runtime") {
     REQUIRE(polyrt_stats(&context, &value));
     return value;
   };
-  polyregion::polyrt::sma::stdRemoteWrite()(local.data(), remote, 0, local.size());
-  polyregion::polyrt::sma::stdRemoteRead()(local.data(), remote, 0, local.size());
+  polyregion::polyrt::sma::stdRemoteWrite(context)(local.data(), remote, 0, local.size());
+  polyregion::polyrt::sma::stdRemoteRead(context)(local.data(), remote, 0, local.size());
   REQUIRE(polyrt_remote_memcpy(&context, remote, reinterpret_cast<uintptr_t>(local.data()), local.size(), 0));
   REQUIRE(polyrt_remote_memcpy(&context, reinterpret_cast<uintptr_t>(local.data()), remote, local.size(), 1));
   CHECK(stats().h2dCopies == 2);
   CHECK(stats().d2hCopies == 2);
   CHECK(stats().waits == 4);
   queue.idle = true;
-  polyregion::polyrt::sma::stdRemoteWrite()(local.data(), remote, 0, local.size());
-  polyregion::polyrt::sma::stdRemoteRead()(local.data(), remote, 0, local.size());
+  polyregion::polyrt::sma::stdRemoteWrite(context)(local.data(), remote, 0, local.size());
+  polyregion::polyrt::sma::stdRemoteRead(context)(local.data(), remote, 0, local.size());
   CHECK(stats().h2dCopies == 3);
   CHECK(stats().d2hCopies == 3);
   CHECK(stats().waits == 4);
@@ -1103,6 +1813,75 @@ TEST_CASE("resident heap blocks fault their device copy back and upload again on
 
 static bool residentCopy(const size_t bytes, const size_t pages, const size_t fullBytes) {
   return polyregion::polyrt::guard::AtomicPublish ? bytes <= pages * polyregion::polyrt::guard::pageSize() : bytes >= fullBytes;
+}
+
+TEST_CASE("typed read-back restores read-only pointer members to their host addresses") {
+  struct Inner {
+    int32_t *nested;
+  };
+  struct Capture {
+    int32_t *written;
+    int32_t *kept;
+    Inner inner;
+  };
+  auto innerMeta = Struct_(Inner, StructMember_(Inner, nested, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, written, &int32Type), StructMember_(Capture, kept, &int32Type),
+                             StructMember_(Capture, inner, &*innerMeta));
+  captureMeta.storage[1].readOnly = 1;
+  captureMeta.storage[2].readOnly = 1;
+
+  Fixture fixture;
+  auto written = fixture.mallocLocal<int32_t>();
+  auto kept = fixture.mallocLocal<int32_t>();
+  auto nested = fixture.mallocLocal<int32_t>();
+  *written = 1, *kept = 2, *nested = 3;
+  Capture capture{written, kept, {nested}};
+
+  const auto remote = fixture.localToRemote(&capture, *captureMeta);
+  REQUIRE(remote->kept != kept);
+  *remote->written = 10, *remote->kept = 20, *remote->inner.nested = 30;
+  fixture.allocation.syncRemoteToLocalAfterLaunch(&capture);
+
+  CHECK(capture.written == written);
+  CHECK(capture.kept == kept);
+  CHECK(capture.inner.nested == nested);
+  CHECK(*written == 10);
+  CHECK(*kept == 2);
+  CHECK(*nested == 3);
+}
+
+TEST_CASE("typed read-back leaves a read-only struct array member's pointees untouched") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+  captureMeta.storage[0].readOnly = 1;
+
+  Fixture fixture;
+  auto *first = fixture.mallocLocal<int32_t>(), *second = fixture.mallocLocal<int32_t>(), *third = fixture.mallocLocal<int32_t>();
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = fixture.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  const auto remote = fixture.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(fixture.remoteLive(remote->slot[0].data));
+  REQUIRE(fixture.remoteLive(remote->slot[1].data));
+  REQUIRE(fixture.remoteLive(remote->slot[2].data));
+  *remote->slot[0].data = 10, *remote->slot[1].data = 20, *remote->slot[2].data = 30;
+  fixture.allocation.syncRemoteToLocalAfterLaunch(capture);
+
+  CHECK(capture->slot[0].data == first);
+  CHECK(capture->slot[1].data == second);
+  CHECK(capture->slot[2].data == third);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 1);
+  CHECK(*second == 2);
+  CHECK(*third == 3);
 }
 
 TEST_CASE("typed read-back of a pointer-free array first mirrored without a layout queries a bounded number of records") {
@@ -1335,6 +2114,7 @@ TEST_CASE("record wrappers reclaim guarded blocks before libc or the kernel touc
 
   const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t), bytes = count * sizeof(int32_t);
   auto xs = fixture.mallocLocalHeap<int32_t>(count);
+  polyregion::rt_reflect::_rt_record(xs, bytes, polyregion::rt_reflect::Type::HeapMalloc);
   std::fill(xs, xs + count, 1);
   struct Capture {
     int32_t *xs;
@@ -1349,7 +2129,7 @@ TEST_CASE("record wrappers reclaim guarded blocks before libc or the kernel touc
   };
   const auto deviceFill = [&](const int32_t value) { launch([&](int32_t *r) { std::fill(r, r + count, value); }); };
   const auto all = [&](const int32_t *ys, const int32_t value) {
-    return std::all_of(ys, ys + count, [&](const int32_t y) { return y == value; });
+    return view(ys, ys + count) | forall([&](const int32_t y) { return y == value; });
   };
   FILE *file = std::tmpfile();
   REQUIRE(file);
@@ -1391,6 +2171,132 @@ TEST_CASE("record wrappers reclaim guarded blocks before libc or the kernel touc
   polyregion::rt_reflect::_rt_set_reclaim_cb(nullptr);
   polyregion::rt_reflect::_rt_set_release_cb(nullptr);
   active = nullptr;
+}
+
+extern "C" void polyrt_record_operator_delete(void *);
+
+namespace {
+struct FreeStorm {
+  struct Item {
+    void *p;
+    bool cxx;
+  };
+  std::mutex mutex;
+  std::condition_variable wake, idle;
+  std::deque<Item> items;
+  size_t busy = 0;
+  bool stop = false;
+  std::vector<std::thread> threads;
+
+  explicit FreeStorm(const size_t count) {
+    for (size_t t = 0; t < count; ++t)
+      threads.emplace_back([this] {
+        std::unique_lock lock(mutex);
+        for (;;) {
+          wake.wait(lock, [&] { return stop || !items.empty(); });
+          if (items.empty()) return;
+          const auto item = items.front();
+          items.pop_front();
+          ++busy;
+          lock.unlock();
+          if (item.cxx) polyrt_record_operator_delete(item.p);
+          else polyrt_record_free(item.p);
+          lock.lock();
+          if (--busy == 0 && items.empty()) idle.notify_all();
+        }
+      });
+  }
+
+  void give(void *p, const bool cxx) {
+    {
+      const std::scoped_lock lock(mutex);
+      items.push_back({p, cxx});
+    }
+    wake.notify_one();
+  }
+
+  void drain() {
+    std::unique_lock lock(mutex);
+    idle.wait(lock, [&] { return items.empty() && busy == 0; });
+  }
+
+  ~FreeStorm() {
+    {
+      const std::scoped_lock lock(mutex);
+      stop = true;
+    }
+    wake.notify_all();
+    for (auto &thread : threads)
+      thread.join();
+  }
+};
+} // namespace
+
+TEST_CASE("release hook tolerates frees on other threads while the tables mutate", "[sma-race]") {
+  static Fixture *active = nullptr;
+  Fixture fixture;
+  active = &fixture;
+  polyregion::rt_reflect::_rt_set_release_cb(+[](void *p, const size_t n) { active->allocation.forget(p, n, false); });
+  {
+    FreeStorm storm(4);
+    for (size_t i = 0; i < 20000; ++i) {
+      const size_t size = 64 + (i % 7) * 64;
+      const bool cxx = i % 2 == 1;
+      auto p = cxx ? polyrt_record_operator_new(size) : polyrt_record_malloc(size);
+      fixture.allocation.mirrorAlloc(p, size, false);
+      storm.give(p, cxx);
+    }
+    storm.drain();
+  }
+  polyregion::rt_reflect::_rt_set_release_cb(nullptr);
+  const auto table = fixture.allocation.exclusive();
+  CHECK(fixture.allocation.localToRemoteAlloc.empty());
+  CHECK(fixture.allocation.remoteToLocalPtr.empty());
+  active = nullptr;
+}
+
+TEST_CASE("forgets queue without waiting or touching the device while another thread holds the tables", "[sma-race]") {
+  Fixture fixture;
+  constexpr size_t blocks = 20000;
+  std::vector<void *> mirrored;
+  for (size_t i = 0; i < blocks; ++i) {
+    auto p = fixture.mallocLocal<char>(16);
+    fixture.allocation.mirrorAlloc(p, 16, false);
+    mirrored.push_back(p);
+  }
+  {
+    const auto table = fixture.allocation.exclusive();
+    auto forgotten = std::async(std::launch::async, [&] {
+      for (auto p : mirrored)
+        fixture.allocation.forget(p, 16, true);
+    });
+    REQUIRE(forgotten.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    CHECK(fixture.releasedRemote.empty());
+    CHECK(fixture.allocation.localToRemoteAlloc.size() == blocks);
+  }
+  const auto table = fixture.allocation.exclusive();
+  CHECK(fixture.allocation.localToRemoteAlloc.empty());
+  CHECK(fixture.allocation.remoteToLocalPtr.empty());
+  CHECK(fixture.releasedRemote.size() == blocks);
+}
+
+TEST_CASE("release hook calls that outlive the hook clear find live tables", "[sma-race]") {
+  static std::atomic<Fixture *> hooked{nullptr};
+  FreeStorm storm(4);
+  for (size_t round = 0; round < 150; ++round) {
+    auto fixture = new Fixture();
+    hooked.store(fixture);
+    polyregion::rt_reflect::_rt_set_release_cb(+[](void *p, const size_t n) { hooked.load()->allocation.forget(p, n, false); });
+    for (size_t i = 0; i < 64; ++i) {
+      const size_t size = 64 + (i % 5) * 32;
+      auto p = polyrt_record_malloc(size);
+      fixture->allocation.mirrorAlloc(p, size, false);
+      storm.give(p, false);
+    }
+    polyregion::rt_reflect::_rt_set_release_cb(nullptr);
+    fixture->allocation.dropAllGuards();
+  }
+  storm.drain();
 }
 #endif
 
@@ -1573,23 +2479,6 @@ TEST_CASE("ptr-indirect-nested-2-star") {
 
   (*barMeta).visualise(stderr);
   (*fooMeta).visualise(stderr);
-
-  //
-  // int p[1]={42};
-  //
-  // fprintf(stderr, "a = %p\n", p);
-  // const auto ff = [=]()   {
-  //   fprintf(stderr, "Lam: a = %p\n", p);
-  // };
-  // static_assert(sizeof(decltype(ff)) == sizeof(void*));
-  //
-  //
-  // auto raw = reinterpret_cast<const char*>(&ff);
-  // void* value=0;
-  // std::memcpy(&value, raw, sizeof(value));
-  // fprintf(stderr, "f = %p\n", value);
-  //
-  // fprintf(stderr, "f = %d !\n", *static_cast<int32_t*>(value));
 }
 
 TEST_CASE("ptr-indirect-3-star") {
@@ -2083,9 +2972,9 @@ TEST_CASE("a record smaller than its pointee is mirrored at the pointee size") {
   *slot = 7;
   const Capture actual = fixture.localToRemote(Capture{reinterpret_cast<Wide *>(slot)}, *captureMeta);
   CHECK(fixture.remoteLive(actual.wide));
-  CHECK(std::any_of(fixture.remoteAllocations.begin(), fixture.remoteAllocations.end(), [&](const auto &entry) {
-    return entry.first == reinterpret_cast<uintptr_t>(actual.wide) && entry.second >= sizeof(Wide);
-  }));
+  CHECK(fixture.remoteAllocations ^ exists([&](const auto &entry) {
+          return entry.first == reinterpret_cast<uintptr_t>(actual.wide) && entry.second >= sizeof(Wide);
+        }));
 }
 
 TEST_CASE("aliases of an undersized record with different pointee widths share one mirror") {
@@ -2183,7 +3072,7 @@ TEST_CASE("resident arena leaves keep kernel output on the device until the host
     f.allocation.genArenaReset();
     f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
     auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
-    const uint64_t off = *reinterpret_cast<const uint64_t *>(base + offsetof(Rec, xs));
+    const uint64_t off = *reinterpret_cast<const uintptr_t *>(base + offsetof(Rec, xs));
     kernel(reinterpret_cast<int32_t *>(base + off));
     f.allocation.genArenaReadback();
   };
@@ -2208,6 +3097,213 @@ TEST_CASE("resident arena leaves keep kernel output on the device until the host
   CHECK(xs[count / 2] == 9);
 }
 
+TEST_CASE("a forgotten resident arena leaf releases its staging range") {
+  if (!polyregion::polyrt::guard::AtomicPublish) SKIP("no whole-page publish on this platform");
+  struct Rec {
+    int32_t *temp;
+    int32_t *gone;
+    int32_t *kept;
+  };
+  auto recLayout =
+      Struct_(Rec, StructMember_(Rec, temp, &int32Type), StructMember_(Rec, gone, &int32Type), StructMember_(Rec, kept, &int32Type));
+  const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t);
+  constexpr size_t Rounds = 8;
+
+  const auto launch = [&](Fixture &f, Rec *rec) {
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
+    return reinterpret_cast<const char *>(f.allocation.genArenaFinish());
+  };
+  const auto slotOf = [](const char *base, const size_t member) { return readSlot(base + member, sizeof(uintptr_t)); };
+  const auto drop = [&](Fixture &f, int32_t *p) {
+    f.allocation.forget(p, count * sizeof(int32_t), false);
+    f.localAllocations.erase(reinterpret_cast<uintptr_t>(p));
+    f.heapAllocations.erase(reinterpret_cast<uintptr_t>(p));
+    std::free(p);
+  };
+  const auto staysBounded = [](Fixture &f, const size_t bound) {
+    CHECK(f.allocation.genArenaStaging.size() == bound);
+    CHECK(f.allocation.genArenaStaging.capacity() <= 2 * bound);
+    CHECK(f.allocation.genArenaDevCapacity <= 2 * bound);
+  };
+
+  SECTION("the dead leaf is the topmost leaf") {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    rec->temp = nullptr;
+    rec->kept = nullptr;
+    size_t bound = 0;
+    for (size_t round = 0; round < Rounds; ++round) {
+      auto *gone = f.mallocLocalHeap<int32_t>(count);
+      std::fill(gone, gone + count, static_cast<int32_t>(round + 1));
+      rec->gone = gone;
+      const char *base = launch(f, rec);
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, gone)))[0] == static_cast<int32_t>(round + 1));
+      f.allocation.genArenaReadback();
+      if (round == 0) bound = f.allocation.genArenaStaging.size();
+      else staysBounded(f, bound);
+      drop(f, gone);
+    }
+  }
+
+  SECTION("the dead leaf sits below a live resident leaf") {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    auto *kept = f.mallocLocalHeap<int32_t>(count);
+    std::fill(kept, kept + count, 7);
+    rec->temp = nullptr;
+    rec->kept = kept;
+    size_t bound = 0;
+    for (size_t round = 0; round < Rounds; ++round) {
+      auto *gone = f.mallocLocalHeap<int32_t>(count);
+      std::fill(gone, gone + count, static_cast<int32_t>(round + 1));
+      rec->gone = gone;
+      const char *base = launch(f, rec);
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, gone)))[0] == static_cast<int32_t>(round + 1));
+      CHECK(reinterpret_cast<const int32_t *>(base + slotOf(base, offsetof(Rec, kept)))[0] == 7);
+      f.allocation.genArenaReadback();
+      if (round == 0) bound = f.allocation.genArenaStaging.size();
+      else staysBounded(f, bound);
+      drop(f, gone);
+    }
+  }
+
+  const auto underTransient = [&](const size_t tempCount, const bool handOver) {
+    Fixture f;
+    auto *rec = f.mallocLocal<Rec>(1);
+    auto *temp = f.mallocLocal<int32_t>(tempCount);
+    std::fill(temp, temp + tempCount, 5);
+    rec->temp = temp;
+    const auto leaf = [&](const int32_t value) {
+      auto *p = f.mallocLocalHeap<int32_t>(count);
+      std::fill(p, p + count, value);
+      return p;
+    };
+    auto *live = leaf(0);
+    int32_t liveValue = 0;
+    size_t limit = 0;
+    for (int32_t round = 0; round < static_cast<int32_t>(Rounds); ++round) {
+      auto *next = leaf(round + 1);
+      rec->gone = handOver ? live : next;
+      rec->kept = handOver ? next : live;
+      const char *base = launch(f, rec);
+      const uint64_t tempAt = slotOf(base, offsetof(Rec, temp));
+      const uint64_t liveAt = slotOf(base, handOver ? offsetof(Rec, gone) : offsetof(Rec, kept));
+      const uint64_t nextAt = slotOf(base, handOver ? offsetof(Rec, kept) : offsetof(Rec, gone));
+      CHECK(reinterpret_cast<const int32_t *>(base + tempAt)[tempCount - 1] == 5);
+      CHECK(reinterpret_cast<const int32_t *>(base + liveAt)[count - 1] == liveValue);
+      CHECK(reinterpret_cast<const int32_t *>(base + nextAt)[count - 1] == round + 1);
+      if (round != 0) CHECK(tempAt >= liveAt + count * sizeof(int32_t));
+      f.allocation.genArenaReadback();
+      if (round == 0) limit = f.allocation.genArenaStaging.size() + tempCount * sizeof(int32_t);
+      else {
+        CHECK(f.allocation.genArenaStaging.size() <= limit);
+        CHECK(f.allocation.genArenaStaging.capacity() <= 2 * limit);
+        CHECK(f.allocation.genArenaDevCapacity <= 2 * limit);
+      }
+      if (handOver) {
+        drop(f, live);
+        live = next;
+        liveValue = round + 1;
+      } else drop(f, next);
+    }
+  };
+
+  SECTION("a small transient leaf precedes a dead leaf below a live resident leaf") { underTransient(16, false); }
+  SECTION("a large transient leaf precedes a dead leaf below a live resident leaf") { underTransient(8192, false); }
+  SECTION("a small transient leaf precedes resident leaves that hand over every round") { underTransient(16, true); }
+  SECTION("a large transient leaf precedes resident leaves that hand over every round") { underTransient(8192, true); }
+}
+
+TEST_CASE("every mirror of a write-watched host block sees a write to it") {
+#ifndef _WIN32
+  SKIP("no write-watch on this platform");
+#else
+  Fixture first, second;
+  const size_t count = 64 * polyregion::polyrt::guard::pageSize() / sizeof(int32_t);
+  const size_t bytes = count * sizeof(int32_t);
+  auto *xs = static_cast<int32_t *>(__interposed_malloc(bytes));
+  CHECK(::details::isWriteWatchBlock(xs));
+  std::fill(xs, xs + count, 1);
+  for (Fixture *f : {&first, &second}) {
+    f->localAllocations.emplace(reinterpret_cast<uintptr_t>(xs), bytes);
+    f->heapAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  }
+  struct Rec {
+    int32_t *xs;
+    uint64_t n;
+  } rec{xs, count};
+  auto recLayout = Struct_(Rec, StructMember_(Rec, xs, &int32Type), StructMember_(Rec, n, &int64Type));
+
+  const auto finishArena = [&](Fixture &f) {
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(&rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
+    auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+    return reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Rec, xs)));
+  };
+  const auto arena = [&](Fixture &f, const auto &kernel) {
+    kernel(finishArena(f));
+    f.allocation.genArenaReadback();
+  };
+  const auto plain = [&](Fixture &f, const auto &kernel) {
+    f.allocation.mirrorAlloc(&rec, sizeof(rec), false);
+    kernel(reinterpret_cast<int32_t *>(f.allocation.mirrorEnsure(xs)));
+    f.allocation.unmirrorVisitClear();
+    f.allocation.unmirrorReadAlloc(xs);
+    f.allocation.disassociate(&rec, false);
+  };
+  const auto sees = [&](const int32_t expected) { return [&, expected](int32_t *d) { CHECK(d[count / 2] == expected); }; };
+
+  SECTION("an arena does not upload an unwritten block again") {
+    arena(first, sees(1));
+    const size_t before = first.remoteWriteBytes;
+    arena(first, sees(1));
+    CHECK(first.remoteWriteBytes - before < bytes);
+  }
+  SECTION("a host write that another arena picks up first") {
+    arena(first, sees(1));
+    arena(second, sees(1));
+    xs[count / 2] = 2;
+    arena(second, sees(2));
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a host write that a plain mirror of the same context picks up first") {
+    arena(first, sees(1));
+    xs[count / 2] = 2;
+    plain(first, sees(2));
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a host write that the plain mirror of another context picks up first") {
+    plain(first, sees(1));
+    plain(second, sees(1));
+    xs[count / 2] = 2;
+    plain(second, sees(2));
+    plain(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a kernel write read back through another arena") {
+    arena(first, sees(1));
+    arena(second, [&](int32_t *d) { d[count / 2] = 2; });
+    arena(first, sees(2));
+    CHECK(xs[count / 2] == 2);
+  }
+  SECTION("a launch that fails after its kernel wrote the device copy") {
+    arena(first, sees(1));
+    finishArena(first)[count / 2] = 2;
+    arena(first, sees(1));
+    CHECK(xs[count / 2] == 1);
+  }
+
+  for (Fixture *f : {&first, &second}) {
+    f->allocation.forget(xs, bytes, false);
+    f->localAllocations.erase(reinterpret_cast<uintptr_t>(xs));
+  }
+  __interposed_free(xs);
+#endif
+}
+
 TEST_CASE("gen-arena-mirror") {
   Fixture f;
   f.allocation.genArenaPersist = false;
@@ -2229,7 +3325,7 @@ TEST_CASE("gen-arena-mirror") {
   auto &arena = f.allocation.genArenaStaging;
   CHECK(off == 0);
   CHECK(arena.size() == sizeof(Rec) + 4);
-  CHECK(*reinterpret_cast<const uint64_t *>(arena.data() + offsetof(Rec, p)) == sizeof(Rec));
+  CHECK(*reinterpret_cast<const uintptr_t *>(arena.data() + offsetof(Rec, p)) == sizeof(Rec));
   CHECK(*reinterpret_cast<const uint64_t *>(arena.data() + offsetof(Rec, len)) == 3);
   CHECK(std::memcmp(arena.data() + sizeof(Rec), "abc", 3) == 0);
 
@@ -2238,7 +3334,174 @@ TEST_CASE("gen-arena-mirror") {
   f.allocation.genArenaReset();
   rec->p = nullptr;
   f.allocation.genArenaMirror(reinterpret_cast<const char *>(rec), 1, 1, *recLayout, sizeof(uintptr_t), sizeof(Rec));
-  CHECK(*reinterpret_cast<const uint64_t *>(f.allocation.genArenaStaging.data() + offsetof(Rec, p)) == 0);
+  CHECK(*reinterpret_cast<const uintptr_t *>(f.allocation.genArenaStaging.data() + offsetof(Rec, p)) == 0);
+}
+
+TEST_CASE("a mirrored pointer array translates each element both ways") {
+  struct Capture {
+    int32_t *blocks[3];
+    int64_t tail;
+  };
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, blocks, &int32Type), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  auto *first = f.mallocLocal<int32_t>(1), *last = f.mallocLocal<int32_t>(1);
+  *first = 1, *last = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  *capture = {{first, nullptr, last}, 42};
+
+  auto *remote = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  CHECK(remote->blocks[1] == nullptr);
+  CHECK(f.remoteLive(remote->blocks[0]));
+  REQUIRE(f.remoteLive(remote->blocks[2]));
+  CHECK(*remote->blocks[2] == 3);
+
+  *remote->blocks[0] = 10;
+  *remote->blocks[2] = 30;
+  remote->blocks[1] = remote->blocks[0];
+  remote->blocks[0] = nullptr;
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->blocks[0] == nullptr);
+  CHECK(capture->blocks[1] == first);
+  CHECK(capture->blocks[2] == last);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*last == 30);
+}
+
+TEST_CASE("an arena pointer array patches and reads back each element") {
+  struct Capture {
+    int32_t *blocks[3];
+    int64_t tail;
+  };
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, blocks, &int32Type), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = false;
+  auto *first = f.mallocLocal<int32_t>(1), *last = f.mallocLocal<int32_t>(1);
+  *first = 1, *last = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  *capture = {{first, nullptr, last}, 42};
+
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  uintptr_t slots[3];
+  std::memcpy(slots, base, sizeof(slots));
+  CHECK(slots[1] == 0);
+  CHECK(*reinterpret_cast<const int32_t *>(base + slots[0]) == 1);
+  CHECK(*reinterpret_cast<const int32_t *>(base + slots[2]) == 3);
+  CHECK(reinterpret_cast<const Capture *>(base)->tail == 42);
+
+  *reinterpret_cast<int32_t *>(base + slots[0]) = 10;
+  *reinterpret_cast<int32_t *>(base + slots[2]) = 30;
+  const uintptr_t swapped[3]{slots[2], slots[0], 0};
+  std::memcpy(base, swapped, sizeof(swapped));
+  f.allocation.genArenaReadback();
+  CHECK(capture->blocks[0] == last);
+  CHECK(capture->blocks[1] == first);
+  CHECK(capture->blocks[2] == nullptr);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*last == 30);
+}
+
+TEST_CASE("a mirrored struct array translates each element's pointers") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  auto *first = f.mallocLocal<int32_t>(1), *second = f.mallocLocal<int32_t>(1), *third = f.mallocLocal<int32_t>(1);
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  auto *remote = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(f.remoteLive(remote->slot[0].data));
+  REQUIRE(f.remoteLive(remote->slot[1].data));
+  REQUIRE(f.remoteLive(remote->slot[2].data));
+  CHECK(*remote->slot[0].data == 1);
+  CHECK(*remote->slot[1].data == 2);
+  CHECK(*remote->slot[2].data == 3);
+
+  *remote->slot[0].data = 10;
+  *remote->slot[2].data = 30;
+  remote->slot[1].data = nullptr;
+  std::swap(remote->slot[0].data, remote->slot[2].data);
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == nullptr);
+  CHECK(capture->slot[2].data == first);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*third == 30);
+
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third;
+  auto *again = f.localToRemote(static_cast<const Capture *>(capture), *captureMeta);
+  REQUIRE(f.remoteLive(again->slot[0].data));
+  REQUIRE(f.remoteLive(again->slot[1].data));
+  REQUIRE(f.remoteLive(again->slot[2].data));
+  std::swap(again->slot[0].data, again->slot[2].data);
+  f.allocation.syncRemoteToLocalAfterLaunch(capture);
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == second);
+  CHECK(capture->slot[2].data == first);
+}
+
+TEST_CASE("an arena struct array patches and reads back each element") {
+  struct Slot {
+    int32_t *data;
+  };
+  struct Capture {
+    Slot slot[3];
+    int64_t tail;
+  };
+  auto slotMeta = Struct_(Slot, StructMember_(Slot, data, &int32Type));
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, slot, &*slotMeta), StructMember_(Capture, tail, &int64Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = false;
+  auto *first = f.mallocLocal<int32_t>(1), *second = f.mallocLocal<int32_t>(1), *third = f.mallocLocal<int32_t>(1);
+  *first = 1, *second = 2, *third = 3;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->slot[0].data = first, capture->slot[1].data = second, capture->slot[2].data = third, capture->tail = 42;
+
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  const uint64_t window = f.allocation.genArenaWindow;
+  const uint64_t span = window + f.allocation.genArenaStaging.size();
+  auto *slots = reinterpret_cast<Slot *>(base);
+  const auto offsets = std::array{reinterpret_cast<uintptr_t>(slots[0].data), reinterpret_cast<uintptr_t>(slots[1].data),
+                                  reinterpret_cast<uintptr_t>(slots[2].data)};
+  for (const auto offset : offsets) {
+    REQUIRE(offset >= window);
+    REQUIRE(offset < span);
+  }
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[0]) == 1);
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[1]) == 2);
+  CHECK(*reinterpret_cast<const int32_t *>(base + offsets[2]) == 3);
+  CHECK(reinterpret_cast<const Capture *>(base)->tail == 42);
+
+  *reinterpret_cast<int32_t *>(base + offsets[0]) = 10;
+  *reinterpret_cast<int32_t *>(base + offsets[2]) = 30;
+  slots[0].data = reinterpret_cast<int32_t *>(offsets[2]);
+  slots[1].data = nullptr;
+  slots[2].data = reinterpret_cast<int32_t *>(offsets[0]);
+  f.allocation.genArenaReadback();
+  CHECK(capture->slot[0].data == third);
+  CHECK(capture->slot[1].data == nullptr);
+  CHECK(capture->slot[2].data == first);
+  CHECK(capture->tail == 42);
+  CHECK(*first == 10);
+  CHECK(*third == 30);
 }
 
 TEST_CASE("an arena pointee starting inside its allocation copies only the host bytes") {
@@ -2263,7 +3526,8 @@ TEST_CASE("an arena pointee starting inside its allocation copies only the host 
   CHECK(staging.size() == blockAt + 12);
   CHECK(*reinterpret_cast<const uintptr_t *>(staging.data() + offsetof(Capture, wide)) == blockAt + 4);
   CHECK(std::memcmp(staging.data() + blockAt, block, 8) == 0);
-  CHECK(std::all_of(staging.begin() + blockAt + 8, staging.end(), [](const char c) { return c == 0; }));
+  const auto stagingTail = staging ^ drop(blockAt + 8) ^ forall([](const char c) { return c == 0; });
+  CHECK(stagingTail);
 }
 
 TEST_CASE("a straddling arena pointee reads back only the host bytes") {
@@ -2285,10 +3549,116 @@ TEST_CASE("a straddling arena pointee reads back only the host bytes") {
   f.allocation.genArenaReset();
   f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
   auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
-  auto *wide = reinterpret_cast<Wide *>(base + *reinterpret_cast<const uint64_t *>(base + offsetof(Capture, wide)));
-  wide->value = 42;
+  const int64_t value = 42;
+  std::memcpy(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, wide)), &value, sizeof(value));
   f.allocation.genArenaReadback();
   CHECK(*reinterpret_cast<const int32_t *>(block + 4) == 42);
+}
+
+TEST_CASE("an arena leaf reached read-only first is copied back when another member writes it") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(persist, readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = capture->b = xs;
+  for (const int32_t value : {42, 43}) {
+    xs[0] = 1;
+    f.allocation.genArenaReset();
+    f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+    auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+    const auto slot = readOnly == 0 ? offsetof(Capture, b) : offsetof(Capture, a);
+    *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + slot)) = value;
+    f.allocation.genArenaReadback();
+    CHECK(xs[0] == value);
+  }
+}
+
+TEST_CASE("an arena pointee below a read-only first path is copied back through a writable one") {
+  struct Capture {
+    int32_t **in;
+    int32_t **out;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t readOnly = GENERATE(size_t{0}, size_t{1});
+  CAPTURE(persist, readOnly);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, in, &int32Type), StructMember_(Capture, out, &int32Type));
+  captureMeta.storage[readOnly].readOnly = 1;
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *rows = f.mallocLocal<int32_t *>(1);
+  auto *capture = f.mallocLocal<Capture>(1);
+  rows[0] = f.mallocLocal<int32_t>(4);
+  rows[0][0] = 1;
+  capture->in = capture->out = rows;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  const auto slot = readOnly == 0 ? offsetof(Capture, out) : offsetof(Capture, in);
+  const auto rowsAt = *reinterpret_cast<const uintptr_t *>(base + slot);
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + rowsAt)) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(rows[0][0] == 42);
+}
+
+TEST_CASE("an arena leaf in host read-only memory is never copied back") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  f.readOnlyAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  xs[0] = 1;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = capture->b = xs;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, b))) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(xs[0] == 1);
+}
+
+TEST_CASE("an arena leaf in host read-only memory reached sized first is never copied back") {
+  struct Capture {
+    int32_t *a;
+    int32_t *b;
+  };
+  const bool persist = GENERATE(false, true);
+  const size_t beyond = GENERATE(size_t{0}, size_t{4});
+  CAPTURE(persist, beyond);
+  auto captureMeta = Struct_(Capture, StructMember_(Capture, a, &int32Type), StructMember_(Capture, b, &int32Type));
+  captureMeta.storage[0].resolvePtrSizeInBytes = [](const void *) { return sizeof(int32_t); };
+
+  Fixture f;
+  f.allocation.genArenaPersist = persist;
+  auto *xs = f.mallocLocal<int32_t>(8);
+  f.readOnlyAllocations.emplace(reinterpret_cast<uintptr_t>(xs));
+  xs[0] = 1;
+  auto *capture = f.mallocLocal<Capture>(1);
+  capture->a = xs;
+  capture->b = xs + beyond;
+  f.allocation.genArenaReset();
+  f.allocation.genArenaMirror(reinterpret_cast<const char *>(capture), 1, 1, *captureMeta, sizeof(uintptr_t), sizeof(Capture));
+  auto *base = reinterpret_cast<char *>(f.allocation.genArenaFinish());
+  *reinterpret_cast<int32_t *>(base + *reinterpret_cast<const uintptr_t *>(base + offsetof(Capture, a))) = 42;
+  f.allocation.genArenaReadback();
+  CHECK(xs[0] == 1);
 }
 
 TEST_CASE("a capture that references package memory is rejected when the device has no heap") {
@@ -2304,11 +3674,11 @@ TEST_CASE("a capture that references package memory is rejected when the device 
   StubQueue queue(std::chrono::seconds(1));
   polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
   Fixture fixture;
-  polyregion::polyrt::sma::CaptureMarshalOf<decltype(fixture.allocation)> marshal{fixture.allocation};
-  polyregion::polyrt::sma::registerCaptureMarshal(&marshal);
-  struct Unregister {
-    ~Unregister() { polyregion::polyrt::sma::registerCaptureMarshal(nullptr); }
-  } unregister;
+  installMarshal(context, std::make_unique<SmaView<decltype(fixture.allocation)>>(fixture.allocation));
+  struct Remove {
+    polyregion::polyrt::ExecutionContext &context;
+    ~Remove() { removeMarshal(context); }
+  } remove{context};
 
   const auto begin = remoteAlloc(&context, 100 * sizeof(int32_t));
   Grid grid{reinterpret_cast<int32_t *>(begin), reinterpret_cast<int32_t *>(begin + 100 * sizeof(int32_t))};
@@ -2339,34 +3709,43 @@ TEST_CASE("a stdpar capture that references package memory is rejected when the 
 
   const auto begin = remoteAlloc(&context, 100 * sizeof(int32_t));
   Grid grid{reinterpret_cast<int32_t *>(begin), reinterpret_cast<int32_t *>(begin + 100 * sizeof(int32_t))};
-  CHECK_THROWS_AS(
-      polyregion::polyrt::sma::arenaMarshal(fixture.allocation, &grid, *gridLayout, polyregion::polyrt::sma::arenaPlacementOf(&context)),
-      std::logic_error);
+  CHECK_THROWS_AS(polyregion::polyrt::sma::arenaMarshal(fixture.allocation, &grid, *gridLayout,
+                                                        polyregion::polyrt::sma::arenaPlacementOf(&context), *device.stub),
+                  std::logic_error);
 
   auto *host = fixture.mallocLocal<int32_t>(16);
   Grid plain{host, host + 16};
-  CHECK_NOTHROW(
-      polyregion::polyrt::sma::arenaMarshal(fixture.allocation, &plain, *gridLayout, polyregion::polyrt::sma::arenaPlacementOf(&context)));
+  CHECK_NOTHROW(polyregion::polyrt::sma::arenaMarshal(fixture.allocation, &plain, *gridLayout,
+                                                      polyregion::polyrt::sma::arenaPlacementOf(&context), *device.stub));
 }
 
 namespace {
 struct RootedMarshal final : polyregion::polyrt::sma::CaptureMarshal {
-  polyregion::polyrt::sma::CaptureMarshal &inner;
+  std::unique_ptr<polyregion::polyrt::sma::CaptureMarshal> inner;
   int64_t root;
-  RootedMarshal(polyregion::polyrt::sma::CaptureMarshal &inner, const int64_t root) : inner(inner), root(root) {}
-  void visitClear() override { inner.visitClear(); }
-  uintptr_t ensure(const void *local, const size_t minSize) override { return inner.ensure(local, minSize); }
-  void readAlloc(const void *local) override { inner.readAlloc(local); }
-  uintptr_t mirror(const void *capture, const TypeLayout &layout) override { return inner.mirror(capture, layout); }
-  void readMirror(void *capture) override { inner.readMirror(capture); }
+  RootedMarshal(std::unique_ptr<polyregion::polyrt::sma::CaptureMarshal> inner, const int64_t root) : inner(std::move(inner)), root(root) {}
+  void visitClear() override { inner->visitClear(); }
+  uintptr_t ensure(const void *local, const size_t minSize, const bool declaredExtent) override {
+    return inner->ensure(local, minSize, declaredExtent);
+  }
+  bool reaches(const void *local) override { return inner->reaches(local); }
+  void readAlloc(const void *local) override { inner->readAlloc(local); }
+  uintptr_t mirror(const void *capture, const TypeLayout &layout) override { return inner->mirror(capture, layout); }
+  void readMirror(void *capture) override { inner->readMirror(capture); }
   polyregion::polyrt::sma::ArenaImage arena(const void *capture, const TypeLayout &layout,
                                             polyregion::polyrt::ArenaPlacement placement) override {
-    auto image = inner.arena(capture, layout, std::move(placement));
+    auto image = inner->arena(capture, layout, std::move(placement));
     image.root = root;
     return image;
   }
-  void readArena() override { inner.readArena(); }
-  void releaseArena() override { inner.releaseArena(); }
+  void readArena() override { inner->readArena(); }
+  void releaseArena() override { inner->releaseArena(); }
+  void forget(const void *host, const size_t sizeInBytes) override { inner->forget(host, sizeInBytes); }
+  void reclaim(const void *host, const size_t sizeInBytes, const bool forWrite) override { inner->reclaim(host, sizeInBytes, forWrite); }
+  void disassociate(const void *host, const bool releaseRemote) override { inner->disassociate(host, releaseRemote); }
+  void releaseAll() override { inner->releaseAll(); }
+  uint64_t liveMirrors() const override { return inner->liveMirrors(); }
+  bool takeUnmirroredPointers() override { return inner->takeUnmirroredPointers(); }
 };
 
 struct RootLaunch {
@@ -2375,20 +3754,19 @@ struct RootLaunch {
   WithStubManagedPlatform platform;
   polyregion::polyrt::ExecutionContext context{polyregion::polyrt::currentPlatform.get(), device.stub, &queue};
   Fixture fixture;
-  polyregion::polyrt::sma::CaptureMarshalOf<decltype(fixture.allocation)> plain{fixture.allocation};
-  RootedMarshal rooted;
   struct Span {
     int32_t *data;
     int64_t length;
   } span{};
 
-  explicit RootLaunch(const int64_t root, const std::optional<size_t> viewStart) : rooted(plain, root) {
+  explicit RootLaunch(const int64_t root, const std::optional<size_t> viewStart) {
     span = {fixture.mallocLocal<int32_t>(4), 4};
     device.stub->advertised = std::vector<std::string>{"overread_pad:4096"};
     device.stub->viewStart = viewStart;
-    polyregion::polyrt::sma::registerCaptureMarshal(&rooted);
+    installMarshal(context,
+                   std::make_unique<RootedMarshal>(std::make_unique<SmaView<decltype(fixture.allocation)>>(fixture.allocation), root));
   }
-  ~RootLaunch() { polyregion::polyrt::sma::registerCaptureMarshal(nullptr); }
+  ~RootLaunch() { removeMarshal(context); }
 
   void launch() {
     auto layout = Struct_(Span, StructMember_(Span, data, &int32Type), StructMember_(Span, length, &int64Type));
@@ -2527,14 +3905,15 @@ struct HeapArena {
   WithStubManagedPlatform platform;
   HeapRouting f;
   Fixture fixture;
-  polyregion::polyrt::sma::CaptureMarshalOf<decltype(fixture.allocation)> marshal{fixture.allocation};
 
   explicit HeapArena(const size_t limit = size_t{1} << 26, const ModuleFormat format = ModuleFormat::SPIRV_GLCompute)
       : f(HeapLimits{limit, 64}, format) {
     f.device.stub->viewStart = 0;
-    polyregion::polyrt::sma::registerCaptureMarshal(&marshal);
+    installMarshal(f.context, std::make_unique<SmaView<decltype(fixture.allocation)>>(fixture.allocation));
   }
-  ~HeapArena() { polyregion::polyrt::sma::registerCaptureMarshal(nullptr); }
+  ~HeapArena() {
+    if (f.owned) removeMarshal(f.context);
+  }
 
   uintptr_t heap() { return fixture.allocation.genArenaDevBase; }
   uint64_t window() { return fixture.allocation.genArenaWindow; }
@@ -2607,6 +3986,24 @@ TEST_CASE("arena binds a one-past-end remote pointer that lives in the device he
   REQUIRE(a.launch(&span, *spanLayout));
   CHECK(a.slot(offsetof(Span, begin)) == begin - a.heap());
   CHECK(a.slot(offsetof(Span, end)) - a.slot(offsetof(Span, begin)) == 100 * sizeof(int32_t));
+}
+
+TEST_CASE("a heap arena rebases each element of a pointer array by the window") {
+  struct Blocks {
+    int32_t *blocks[3];
+  };
+  auto blocksLayout = Struct_(Blocks, StructMember_(Blocks, blocks, &int32Type));
+  HeapArena a;
+  remoteAlloc(&a.f.context, 100 * sizeof(int32_t));
+  Blocks capture{};
+  for (int32_t i = 0; i < 3; ++i) {
+    capture.blocks[i] = a.fixture.mallocLocal<int32_t>(16);
+    std::iota(capture.blocks[i], capture.blocks[i] + 16, i * 100);
+  }
+  REQUIRE(a.launch(&capture, *blocksLayout));
+  REQUIRE(a.window() != 0);
+  for (size_t i = 0; i < 3; ++i)
+    CHECK(std::memcmp(a.at(a.slot(i * sizeof(int32_t *))), capture.blocks[i], 16 * sizeof(int32_t)) == 0);
 }
 
 TEST_CASE("arena launches with two bound heap blocks copy no device bytes and wait once") {
@@ -2997,7 +4394,7 @@ TEST_CASE("a launch cannot move an arena between the device heap and a separate 
   auto *small = a.fixture.mallocLocal<int32_t>(16);
   Grid grid{nullptr, nullptr, small};
   REQUIRE(a.launch(&grid, *gridLayout));
-  CHECK_THROWS_AS(polyregion::polyrt::sma::arenaMarshal(a.fixture.allocation, &grid, *gridLayout, {}), std::logic_error);
+  CHECK_THROWS_AS(polyregion::polyrt::sma::arenaMarshal(a.fixture.allocation, &grid, *gridLayout, {}, *a.f.device.stub), std::logic_error);
 }
 
 TEST_CASE("a window next to free space grows in place") {
@@ -3065,7 +4462,60 @@ TEST_CASE("polydco managed launches leave no device allocations behind") {
 
 #endif
 
-TEST_CASE("skip probe: device lacks required features", "[.probe]") {
+TEST_CASE("skip reasons stay scoped to the device that lacked a feature") {
+  using polyregion::polyrt::SkipReasons;
+  const SkipReasons::Device lacking{"platform-a", "gpu-a", "Cuda", "Object"};
+  const SkipReasons::Device capable{"platform-b", "gpu-b", "Managed", "Object"};
+  const SkipReasons::Device other{"platform-a", "gpu-c", "Cuda", "Object"};
+  const SkipReasons::Device jit{"platform-c", "gpu-jit", "Cuda", "Object"};
+  const SkipReasons::Device noImage{"platform-d", "gpu-image", "Cuda", "Object"};
+  SkipReasons reasons;
+  reasons.attempt(lacking, {.device = lacking,
+                            .module = "a",
+                            .kind = "Cuda",
+                            .format = "Object",
+                            .features = {"int64"},
+                            .outcome = std::string(polyregion::polyrt::outcomeName(polyregion::runtime::LoadOutcome::Lacks)),
+                            .detail = {"int64"}});
+  CHECK(reasons.cannotRunAnyImageOn(lacking));
+  CHECK_FALSE(reasons.cannotRunAnyImageOn(capable));
+  reasons.attempt(capable, {.device = capable,
+                            .module = "b",
+                            .kind = "Managed",
+                            .format = "Object",
+                            .features = {},
+                            .outcome = std::string(polyregion::polyrt::outcomeName(polyregion::runtime::LoadOutcome::Loaded)),
+                            .detail = {}});
+  CHECK_FALSE(reasons.cannotRunAnyImageOn(capable));
+  CHECK(reasons.cannotRunAnyImageOn(lacking));
+  CHECK_FALSE(reasons.cannotRunAnyImageOn(other));
+  for (const auto *on : {&jit, &noImage})
+    reasons.attempt(*on, {.device = *on,
+                          .module = "c",
+                          .kind = "Cuda",
+                          .format = "Object",
+                          .features = {"int64"},
+                          .outcome = std::string(polyregion::polyrt::outcomeName(polyregion::runtime::LoadOutcome::Lacks)),
+                          .detail = {"int64"}});
+  reasons.attempt(jit, {.device = jit,
+                        .module = "d",
+                        .kind = "Cuda",
+                        .format = "Object",
+                        .features = {},
+                        .outcome = std::string(polyregion::polyrt::outcomeName(polyregion::runtime::LoadOutcome::Unprepared)),
+                        .detail = {"jit"}});
+  reasons.attempt(noImage, {.device = noImage,
+                            .module = "e",
+                            .kind = "Cuda",
+                            .format = "Object",
+                            .features = {},
+                            .outcome = std::string(polyregion::polyrt::outcomeName(polyregion::runtime::LoadOutcome::Unprepared)),
+                            .detail = {"image"}});
+  CHECK_FALSE(reasons.cannotRunAnyImageOn(jit));
+  CHECK(reasons.cannotRunAnyImageOn(noImage));
+}
+
+TEST_CASE("skip child: device lacks required features", "[.child]") {
   WithStubDevice device(false);
   WithStubManagedPlatform platform;
   device.stub->advertised = std::vector<std::string>{"x87"};
@@ -3088,7 +4538,7 @@ TEST_CASE("skip probe: device lacks required features", "[.probe]") {
   polyregion::polyrt::noCompatibleKernelExit(__func__);
 }
 
-TEST_CASE("skip probe: device format differs from every image", "[.probe]") {
+TEST_CASE("skip child: device format differs from every image", "[.child]") {
   WithStubDevice device(false, false, 511, 64, ModuleFormat::SPIRV_GLCompute);
   WithStubManagedPlatform platform;
   const unsigned char image = 0;
@@ -3108,9 +4558,9 @@ TEST_CASE("skip probe: device format differs from every image", "[.probe]") {
   polyregion::polyrt::noCompatibleKernelExit(__func__);
 }
 
-TEST_CASE("skip probe: nothing was offered", "[.probe]") { polyregion::polyrt::noCompatibleKernelExit(__func__); }
+TEST_CASE("skip child: nothing was offered", "[.child]") { polyregion::polyrt::noCompatibleKernelExit(__func__); }
 
-TEST_CASE("skip probe: no device", "[.probe]") {
+TEST_CASE("skip child: no device", "[.child]") {
   polyregion::polyrt::initialise();
   polyregion::polyrt::currentDevice.reset();
   const unsigned char image = 0;
@@ -3128,4 +4578,91 @@ TEST_CASE("skip probe: no device", "[.probe]") {
                                                  nullptr};
   REQUIRE_FALSE(polyregion::polyrt::loadKernelObject("deviceless", object));
   polyregion::polyrt::noCompatibleKernelExit(__func__);
+}
+
+TEST_CASE("layout decode keeps short member names after later members move", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL2~inner::16:8:-1:-1:~outer::32:8:-1:-1:a@0:8:p:I::,b@8:8:p:J::,c@16:8:s:Linner;:inner:,d@24:8:p:I::");
+  const auto outer = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "outer"; });
+  REQUIRE(outer != decoded.end());
+  REQUIRE((*outer)->layout.memberCount == 4);
+  CHECK(std::string((*outer)->layout.members[0].name) == "a");
+  CHECK(std::string((*outer)->layout.members[3].name) == "d");
+  CHECK((*outer)->layout.members[2].type != nullptr);
+  CHECK((*outer)->layout.members[0].type == nullptr);
+}
+
+TEST_CASE("layout decode takes pointer depth from each field", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL4~cell::4:4:-1:-1:c:x@0:4:p:I:::0~slots::16:8:-1:-1:0:length_@0:4:p:I::r:0,data@8:8:a::cell::2~direct::8:"
+                              "8:-1:-1::values@0:8:a::cell::1");
+  const auto find = [&](const char *name) -> const polyregion::runtime::TypeLayout * {
+    const auto it = std::find_if(decoded.begin(), decoded.end(), [&](const auto &l) { return l->name == name; });
+    return it == decoded.end() ? nullptr : &(*it)->layout;
+  };
+  const auto *slots = find("slots");
+  const auto *direct = find("direct");
+  REQUIRE(slots != nullptr);
+  REQUIRE(direct != nullptr);
+  REQUIRE(slots->memberCount == 2);
+  CHECK(slots->members[0].ptrIndirection == 0);
+  CHECK(slots->members[1].ptrIndirection == 2);
+  CHECK(slots->members[1].componentSize == sizeof(uintptr_t));
+  CHECK(slots->members[1].type != nullptr);
+  CHECK(direct->members[0].ptrIndirection == 1);
+}
+
+TEST_CASE("layout decode rejects an unresolved nested element", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  bool threw = false;
+  std::string what;
+  try {
+    decode("TL2~outer::8:8:-1:-1:x@0:8:s:Lmissing;:missing:");
+  } catch (const std::runtime_error &e) {
+    threw = true;
+    what = e.what();
+  }
+  CHECK(threw);
+  CHECK(what.find("unresolved element layout missing") != std::string::npos);
+}
+
+TEST_CASE("layout decode sizes struct array elements and keeps the read-only flag", "[layout]") {
+  using namespace polyregion::polyrt::layout_decode;
+  const auto decoded = decode("TL2~fixed::16:8:-1:-1:n@0:4:p:I::r~holder::8:8:-1:-1:xs@0:8:a:[Lfixed;:fixed:r");
+  const auto fixed = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "fixed"; });
+  const auto holder = std::find_if(decoded.begin(), decoded.end(), [](const auto &l) { return l->name == "holder"; });
+  REQUIRE(fixed != decoded.end());
+  REQUIRE(holder != decoded.end());
+  REQUIRE((*holder)->layout.memberCount == 1);
+  const auto &member = (*holder)->layout.members[0];
+  CHECK(member.componentSize == (*fixed)->layout.sizeInBytes);
+  CHECK(member.readOnly == 1);
+  CHECK((*fixed)->layout.members[0].readOnly == 1);
+}
+
+TEST_CASE("a union tag narrower than a word selects its member") {
+  TypeLayout layout{
+      .name = "tagged", .sizeInBytes = 16, .alignmentInBytes = 8, .attrs = LayoutAttrs::None, .memberCount = 0, .members = nullptr};
+  layout.tagWidthInBytes = 1;
+  layout.tagMask = 1;
+  layout.tagValue = 1;
+  const AggregateMember pointers{.name = "p",
+                                 .offsetInBytes = 8,
+                                 .sizeInBytes = 8,
+                                 .ptrIndirection = 1,
+                                 .componentSize = 0,
+                                 .type = nullptr,
+                                 .readOnly = 0,
+                                 .resolvePtrSizeInBytes = nullptr};
+  const char self[16]{1};
+  CHECK(layout.memberLive(pointers, self));
+}
+
+TEST_CASE("slot round-trip keeps the value at every width") {
+  for (const size_t width : {1, 2, 4, 8}) {
+    const uint64_t value = 0x1122334455667788ull >> (64 - 8 * width);
+    char slot[8]{};
+    polyregion::runtime::writeSlot(slot, value, width);
+    REQUIRE(polyregion::runtime::readSlot(slot, width) == value);
+  }
 }

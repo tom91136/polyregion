@@ -22,8 +22,8 @@ int main(int argc, char **argv) {
   }
   if (argc != expectedIndex + 1) return 2;
   using namespace polyregion::polyast;
-  const auto name = Sym({"probe"});
-  const auto rootDecl = FunctionDecl(Sym({"__probe"}), {}, {}, {}, {}, {}, Type::Unit0(), FunctionAffinity::Host());
+  const auto name = Sym({"sample"});
+  const auto rootDecl = FunctionDecl(Sym({"__sample"}), {}, {}, {}, {}, {}, Type::Unit0(), FunctionAffinity::Host());
   const auto root = Function(rootDecl, {}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::RegularCall(), name);
   const auto request = ProgramLinkRequest({Package(Interface(name, {}, {}), polyregion::polyfront::packageProgram({}, {}))},
                                           polyregion::polyfront::packageProgram({root}, {}), {}, {}, std::nullopt, false);

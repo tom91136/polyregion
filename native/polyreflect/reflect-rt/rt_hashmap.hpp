@@ -2,7 +2,7 @@
 
 #include <cstddef>
 
-#include "rt_protected.hpp"
+#include "rt_alloc.hpp"
 
 namespace polyregion::rt_reflect::details {
 
@@ -63,14 +63,15 @@ public:
   }
 
   __RT_ODR bool emplace(const K &key, const V &value) {
+    const size_t hash = _hashFn(key);
+    for (const Node *node = _buckets[hash % _bucketCount].head; node; node = node->next) {
+      if (node->key == key) return false;
+    }
     if (_size >= _bucketCount * _loadFactor) {
       const auto count = _bucketCount * GrowthFactorNum / GrowthFactorDen;
       rehash(count > _minBucketCount ? count : _minBucketCount);
     }
-    const size_t idx = _hashFn(key) % _bucketCount;
-    for (const Node *node = _buckets[idx].head; node; node = node->next) {
-      if (node->key == key) return false;
-    }
+    const size_t idx = hash % _bucketCount;
 
     Node *newNode = static_cast<Node *>(__RT_ALTERNATIVE(malloc)(sizeof(Node)));
     new (newNode) Node(key, value);

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -40,6 +41,15 @@ enum class Access : uint8_t { None, Read, ReadWrite };
 enum class Resolution : uint8_t { Resolved, Gone, Declined };
 
 using FaultHandler = Resolution (*)(void *address);
+
+inline constexpr size_t MinGuardPages = 16;
+
+inline constexpr uint64_t WriteWatchMagic = 0x5057524954544348ull;
+struct WriteWatchHeader {
+  uint64_t magic;
+  size_t bytes;
+  int64_t epoch;
+};
 
 inline size_t pageSize() {
 #ifdef _WIN32
@@ -146,6 +156,7 @@ inline std::array<Range, MaxRanges> ranges{};
 inline std::atomic<size_t> rangeHighWater{0};
 inline std::array<Request, MaxRequests> requests{};
 inline std::atomic<FaultHandler> handler{nullptr};
+inline std::mutex installMutex;
 
 #ifdef _WIN32
 inline HANDLE wakeEvent = nullptr;
@@ -283,6 +294,14 @@ inline Chain &chain(const int signal) { return signal == SIGBUS ? busChain : seg
 
 inline void onFault(int signal, siginfo_t *info, void *context);
 
+inline struct sigaction faultAction() {
+  struct sigaction action{};
+  action.sa_sigaction = onFault;
+  action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&action.sa_mask);
+  return action;
+}
+
 inline std::array<std::atomic<uintptr_t>, MaxRequests> forwarders{};
 
 inline uintptr_t threadToken() {
@@ -339,6 +358,10 @@ inline void onFault(const int signal, siginfo_t *info, void *context) {
 
 } // namespace details
 
+#ifndef _WIN32
+inline bool owns(const struct sigaction &action) { return (action.sa_flags & SA_SIGINFO) && action.sa_sigaction == details::onFault; }
+#endif
+
 // Registers [begin, end) as guarded; faults outside every registered range never reach the resolver.
 inline std::optional<size_t> track(const uintptr_t begin, const uintptr_t end) {
   for (size_t i = 0; i < details::MaxRanges; ++i) {
@@ -350,6 +373,11 @@ inline std::optional<size_t> track(const uintptr_t begin, const uintptr_t end) {
     return i;
   }
   return std::nullopt;
+}
+
+inline std::optional<size_t> slotAt(const uintptr_t address) {
+  const auto slot = details::rangeOf(address);
+  return slot == details::NoRange ? std::nullopt : std::optional(slot);
 }
 
 inline bool tracking(const uintptr_t begin) {
@@ -370,6 +398,7 @@ inline void untrack(const size_t slot) {
 // Resolves faults on tracked pages through `h`, called on the resolver thread; declined faults go to whatever handler was
 // installed before. Re-asserts itself when something else has since taken over the signal. Callers serialise.
 inline void install(const FaultHandler h) {
+  const std::scoped_lock lock(details::installMutex);
   details::handler.store(h, std::memory_order_release);
   static const bool started = (details::startResolver(), true);
 #ifdef _WIN32
@@ -378,11 +407,8 @@ inline void install(const FaultHandler h) {
   for (const int signal : {SIGSEGV, SIGBUS}) {
     struct sigaction current{};
     sigaction(signal, nullptr, &current);
-    if ((current.sa_flags & SA_SIGINFO) && current.sa_sigaction == details::onFault) continue;
-    struct sigaction action{};
-    action.sa_sigaction = details::onFault;
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigemptyset(&action.sa_mask);
+    if (owns(current)) continue;
+    const auto action = details::faultAction();
     auto &c = details::chain(signal);
     const int next = 1 - c.current.load(std::memory_order_relaxed);
     sigaction(signal, &action, &c.slots[next]);
@@ -391,5 +417,27 @@ inline void install(const FaultHandler h) {
 #endif
   (void)started;
 }
+
+#ifndef _WIN32
+inline std::optional<struct sigaction> prior(const int signal) {
+  const std::scoped_lock lock(details::installMutex);
+  if (!details::handler.load(std::memory_order_acquire) || (signal != SIGSEGV && signal != SIGBUS)) return std::nullopt;
+  const auto &c = details::chain(signal);
+  return c.slots[c.current.load(std::memory_order_acquire)];
+}
+
+// installed in one step so that no fault finds neither handler
+inline bool reinstate(const int signal, const struct sigaction &prior) {
+  const std::scoped_lock lock(details::installMutex);
+  if (!details::handler.load(std::memory_order_acquire) || (signal != SIGSEGV && signal != SIGBUS)) return false;
+  const auto action = details::faultAction();
+  auto &c = details::chain(signal);
+  const int next = 1 - c.current.load(std::memory_order_relaxed);
+  c.slots[next] = prior;
+  c.current.store(next, std::memory_order_release);
+  sigaction(signal, &action, nullptr);
+  return true;
+}
+#endif
 
 } // namespace polyregion::polyrt::guard

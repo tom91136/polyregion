@@ -7,6 +7,7 @@
 
 #include "hipew.h"
 #include "runtime.h"
+#include "stream_queue.h"
 
 namespace polyregion::invoke::hip {
 
@@ -41,6 +42,7 @@ class POLYREGION_EXPORT HipDevice final : public Device {
   hipDevice_t device = {};
   detail::LazyDroppable<hipCtx_t> context;
   std::string deviceName;
+  hipDeviceProp_t props = {};
   details::HipModuleStore store; // store needs to be dropped before dropping device
 
 public:
@@ -69,29 +71,35 @@ public:
   POLYREGION_EXPORT size_t computeUnits() override;
 };
 
-class POLYREGION_EXPORT HipDeviceQueue final : public DeviceQueue {
+struct HipApi {
+  using Stream = hipStream_t;
+  using Function = hipFunction_t;
+  using Error = hipError_t;
+  static const char *prefix();
+  static void check(Error);
+  static void streamAddCallback(Stream, void (*)(Stream, Error, void *), void *);
+  static void streamSynchronize(Stream);
+  static void memcpyDtoDAsync(uintptr_t dst, uintptr_t src, size_t size, Stream);
+  static void memcpyHtoDAsync(uintptr_t dst, const void *src, size_t size, Stream);
+  static void memcpyDtoHAsync(void *dst, uintptr_t src, size_t size, Stream);
+  static void launch(Function, Dim3 grid, Dim3 block, size_t sharedMem, Stream, void *const *args);
+};
 
-  detail::CountingLatch latch;
+class POLYREGION_EXPORT HipDeviceQueue final : public StreamDeviceQueue<HipApi> {
 
   details::HipModuleStore &store;
-  hipStream_t stream{};
-  const std::chrono::duration<int64_t> timeout;
 
-  void enqueueCallback(const MaybeCallback &cb);
   void waitStream();
+
+protected:
+  Function resolveFunction(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types) override;
+  void afterCopy() override;
+  void afterLaunch() override;
+  void waitBlocking() override;
 
 public:
   POLYREGION_EXPORT explicit HipDeviceQueue(const std::chrono::duration<int64_t> &timeout, decltype(store) store);
   POLYREGION_EXPORT ~HipDeviceQueue() override;
-  POLYREGION_EXPORT void enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
-                                                    const MaybeCallback &cb) override;
-  POLYREGION_EXPORT void enqueueHostToDeviceAsync(const void *src, uintptr_t dst, size_t dstOffset, size_t size,
-                                                  const MaybeCallback &cb) override;
-  POLYREGION_EXPORT void enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, void *dst, size_t bytes,
-                                                  const MaybeCallback &cb) override;
-  POLYREGION_EXPORT void enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
-                                            std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) override;
-  POLYREGION_EXPORT void enqueueWaitBlocking() override;
 };
 
 } // namespace polyregion::invoke::hip

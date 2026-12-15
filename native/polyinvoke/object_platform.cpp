@@ -40,17 +40,15 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringMap.h"
-#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h"
 #include "llvm/ExecutionEngine/Orc/AbsoluteSymbols.h"
+#include "llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h"
 #include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
 #include "llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h"
 #include "llvm/ExecutionEngine/Orc/SelfExecutorProcessControl.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
-#include "llvm/Object/COFF.h"
-#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -61,21 +59,21 @@
 
 #include "aspartame/all.hpp"
 
+#include "polyinvoke/ffi_invoke.h"
 #include "polyinvoke/object_platform.h"
 #include "polyregion/compat.h"
+#include "polyregion/env.h"
 #include "polyregion/env_keys.h"
 #include "polyregion/llvm_utils.hpp"
 #include "polyregion/types.h"
 
 #include "c_build.h"
+#include "coff_plugin.h"
 
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
 #endif
-
-// keep last: libffi pollutes the global namespace with macros
-#include "ffi_wrapped.h"
 
 using namespace aspartame;
 using namespace polyregion::invoke;
@@ -216,28 +214,44 @@ extern "C" POLYREGION_EXPORT void *__polyregion_host_group_state(const uint64_t 
 
 static bool groupedPolicy(const Policy &policy) { return policy.local && policy.local->first.x > 1; }
 
+#if defined(__linux__) || defined(__APPLE__)
+static pthread_t startPosixThread(std::function<void()> body, const size_t stackBytes, const bool detached) {
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  if (stackBytes != 0) pthread_attr_setstacksize(&attr, stackBytes);
+  if (detached) pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+  auto owned = std::make_unique<std::function<void()>>(std::move(body));
+  pthread_t handle{};
+  const int status = pthread_create(
+      &handle, &attr,
+      [](void *raw) -> void * {
+        const std::unique_ptr<std::function<void()>> run(static_cast<std::function<void()> *>(raw));
+        (*run)();
+        return nullptr;
+      },
+      owned.get());
+  pthread_attr_destroy(&attr);
+  if (status != 0) POLYINVOKE_FATAL(RELOBJ_PREFIX, "cannot start a host thread: %s", std::strerror(status));
+  owned.release();
+  return handle;
+}
+#endif
+
+void polyregion::invoke::object::spawnDetached(std::function<void()> body) {
+#if defined(__linux__) || defined(__APPLE__)
+  // XXX glibc's pthread_detach can read the stack of a thread that has already exited and unmapped it
+  startPosixThread(std::move(body), 0, true);
+#else
+  std::thread(std::move(body)).detach();
+#endif
+}
+
 #ifdef POLYINVOKE_EXPLICIT_LANE_STACK
 class LaneThread {
   pthread_t handle{};
 
 public:
-  template <typename F> explicit LaneThread(F body) {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, HostLaneStackBytes);
-    auto owned = std::make_unique<std::function<void()>>(std::move(body));
-    const int status = pthread_create(
-        &handle, &attr,
-        [](void *raw) -> void * {
-          const std::unique_ptr<std::function<void()>> run(static_cast<std::function<void()> *>(raw));
-          (*run)();
-          return nullptr;
-        },
-        owned.get());
-    pthread_attr_destroy(&attr);
-    if (status != 0) POLYINVOKE_FATAL(RELOBJ_PREFIX, "cannot start a lane thread: %s", std::strerror(status));
-    owned.release();
-  }
+  template <typename F> explicit LaneThread(F body) : handle(startPosixThread(std::move(body), HostLaneStackBytes, false)) {}
   void join() { pthread_join(handle, nullptr); }
 };
 #else
@@ -252,106 +266,45 @@ static void groupedLaunch(const size_t groups, const size_t lanes, const MaybeCa
     return;
   }
   const size_t slots = std::clamp<size_t>(hostConcurrency() / lanes, 1, groups);
-  const auto pending = std::make_shared<std::atomic_size_t>(slots);
-  const auto run = std::make_shared<std::function<void(size_t)>>(std::move(task));
-  for (size_t slot = 0; slot < slots; ++slot) {
-    std::thread([=] {
-      for (size_t group = slot; group < groups; group += slots) {
-        HostGroup state(lanes);
-        std::vector<LaneThread> workers;
-        workers.reserve(lanes);
-        for (size_t lane = 0; lane < lanes; ++lane)
-          workers.emplace_back([&state, run, lanes, tid = (group * lanes) + lane] {
-            const struct Retire {
-              HostGroup &group;
-              ~Retire() { group.retire(); }
-            } retire{state};
-            hostLocalSize = lanes;
-            hostGroup = &state;
-            (*run)(tid);
-          });
-        for (auto &worker : workers)
-          worker.join();
-      }
-      if (--*pending == 0 && cb) (*cb)();
-    }).detach();
-  }
+  spawnWorkers(slots, cb, [=](const size_t slot) {
+    for (size_t group = slot; group < groups; group += slots) {
+      HostGroup state(lanes);
+      std::vector<LaneThread> workers;
+      workers.reserve(lanes);
+      for (size_t lane = 0; lane < lanes; ++lane)
+        workers.emplace_back([&state, task, lanes, tid = (group * lanes) + lane] {
+          const struct Retire {
+            HostGroup &group;
+            ~Retire() { group.retire(); }
+          } retire{state};
+          hostLocalSize = lanes;
+          hostGroup = &state;
+          task(tid);
+        });
+      for (auto &worker : workers)
+        worker.join();
+    }
+  });
 }
 
 static void groupAbiLaunch(const size_t groups, const size_t lanes, const size_t localBytes, const MaybeCallback &cb,
                            std::function<void(size_t)> task) {
   if (lanes == 0 || lanes > polyregion::program_meta::HostWorkgroupMaxLanes)
     POLYINVOKE_FATAL(RELOBJ_PREFIX, "work-group size %zu is outside [1, %zu] lanes", lanes,
-                     polyregion::program_meta::HostWorkgroupMaxLanes);
+                     static_cast<size_t>(polyregion::program_meta::HostWorkgroupMaxLanes));
   if (groups == 0) {
     if (cb) (*cb)();
     return;
   }
   const size_t workers = std::min(hostConcurrency(), groups);
-  const auto pending = std::make_shared<std::atomic_size_t>(workers);
-  const auto run = std::make_shared<std::function<void(size_t)>>(std::move(task));
-  for (size_t worker = 0; worker < workers; ++worker) {
-    std::thread([=] {
-      hostLocalSize = lanes;
-      for (size_t group = worker; group < groups; group += workers) {
-        if (localBytes > 0) std::memset(hostTaskLocalBlock(), 0, localBytes);
-        const size_t tid = group * lanes;
-        (*run)(tid);
-      }
-      if (--*pending == 0 && cb) (*cb)();
-    }).detach();
-  }
-}
-
-static void ffiInvoke(const char *prefix, uint64_t symbolAddress, const std::vector<Type> &types, std::vector<void *> &args) {
-  const auto toFFITpe = [prefix](const Type &tpe) -> ffi_type * {
-    switch (tpe) {
-      case Type::Bool1:
-      case Type::IntS8: return &ffi_type_sint8;
-      case Type::IntU8: return &ffi_type_uint8;
-      case Type::IntU16: return &ffi_type_uint16;
-      case Type::IntS16: return &ffi_type_sint16;
-      case Type::IntU32: return &ffi_type_uint32;
-      case Type::IntS32: return &ffi_type_sint32;
-      case Type::IntU64: return &ffi_type_uint64;
-      case Type::IntS64: return &ffi_type_sint64;
-      case Type::Float16:
-      case Type::Float32: return &ffi_type_float;
-      case Type::Float64: return &ffi_type_double;
-      case Type::Ptr: return &ffi_type_pointer;
-      case Type::Void: return &ffi_type_void;
-      case Type::Scratch: break;
+  spawnWorkers(workers, cb, [=](const size_t worker) {
+    hostLocalSize = lanes;
+    for (size_t group = worker; group < groups; group += workers) {
+      if (localBytes > 0) std::memset(hostTaskLocalBlock(), 0, localBytes);
+      const size_t tid = group * lanes;
+      task(tid);
     }
-    POLYINVOKE_FATAL(prefix, "Illegal ffi type: %s", magic_enum::enum_name(tpe).data());
-  };
-  if (types.size() != args.size()) POLYINVOKE_FATAL(prefix, "types size (%zu) != args size (%zu)", types.size(), args.size());
-
-  // skip stripped Unit0/Nothing params; ffi_type_void as a param misaligns Win x64
-  std::vector<ffi_type *> ffiParamTypes;
-  std::vector<void *> ffiParamArgs;
-  std::vector<uint64_t> argSlots(args.size());
-  ffiParamTypes.reserve(args.size());
-  ffiParamArgs.reserve(args.size());
-  for (size_t i = 0; i + 1 < types.size(); ++i) {
-    if (types[i] == Type::Void) continue;
-    ffiParamTypes.push_back(toFFITpe(types[i]));
-    std::memcpy(&argSlots[i], args[i], byteOfType(types[i]));
-    ffiParamArgs.push_back(&argSlots[i]);
-  }
-  ffi_type *returnFfiTpe = toFFITpe(types.back());
-  uint64_t retSlot{};
-  ffi_cif cif{};
-  const ffi_status status =
-      ffi_prep_cif(&cif, FFI_DEFAULT_ABI, static_cast<unsigned>(ffiParamTypes.size()), returnFfiTpe, ffiParamTypes.data());
-  switch (status) {
-    case FFI_OK:
-      ffi_call(&cif, FFI_FN(symbolAddress), &retSlot, ffiParamArgs.data());
-      if (types.back() != Type::Void) std::memcpy(args.back(), &retSlot, byteOfType(types.back()));
-      break;
-    case FFI_BAD_TYPEDEF: POLYINVOKE_FATAL(prefix, "ffi_prep_cif: FFI_BAD_TYPEDEF (%d)", status);
-    case FFI_BAD_ABI: POLYINVOKE_FATAL(prefix, "ffi_prep_cif: FFI_BAD_ABI (%d)", status);
-    default: POLYINVOKE_FATAL(prefix, "ffi_prep_cif: unknown error (%d)", status);
-  }
+  });
 }
 
 int64_t ObjectDevice::id() {
@@ -388,7 +341,7 @@ std::vector<std::string> ObjectDevice::features() {
   polyregion::llvm_shared::collectCPUFeatures(llvm::sys::getHostCPUName().str(), llvm::Triple(llvm::sys::getProcessTriple()).getArch(),
                                               features);
 
-  // XXX x87 is never CPUID-probed and collectCPUFeatures may not resolve this host's arch/model
+  // XXX x87 is never read from CPUID and collectCPUFeatures may not resolve this host's arch/model
   features.emplace_back("x87");
 
   features.emplace_back("fp64");
@@ -396,7 +349,7 @@ std::vector<std::string> ObjectDevice::features() {
   features.emplace_back("int64");
   // the CPU host device is `@native`; expose it so host@native/c11@native match by feature under strict selection
   features.emplace_back("native");
-  features.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(pagingMode())));
+  features.emplace_back(pagingFeature(pagingMode()));
 
   return features;
 }
@@ -566,58 +519,6 @@ static std::string withGlobalPrefix(char prefix, std::string_view name) {
 
 static void *malloc_(size_t size) { return std::malloc(size); }
 
-// RuntimeDyldCOFFX86_64 zero-extends the 4-byte REL32 addend, so RIP-rel insns with a trailing imm
-// (vpinsrw, vextractf128) encoding -1..-5 in the patch-site overflow the INT32_MAX assert; rewrite each
-// to IMAGE_REL_AMD64_REL32_N (N=1..5) with a zero patch-site so RuntimeDyld computes Delta=4+N itself.
-// raw constants since winnt.h's IMAGE_REL_AMD64_* macros collide with llvm::COFF::* enums under MSVC
-static void rewriteCOFFRel32NegativeAddends(llvm::MutableArrayRef<char> buf) {
-  constexpr uint16_t Rel32 = 0x0004;
-  constexpr uint16_t FileMachineAMD64 = 0x8664;
-  constexpr size_t CoffHeaderMin = 20;
-
-  if (buf.size() < CoffHeaderMin) return;
-  uint16_t machine;
-  std::memcpy(&machine, buf.data(), 2);
-  if (machine != FileMachineAMD64) return; // not an x86_64 COFF; ELF/Mach-O/import-lib skip the parse
-
-  const auto memBuf = llvm::MemoryBufferRef(llvm::StringRef(buf.data(), buf.size()), "<coff>");
-  auto objOrErr = llvm::object::ObjectFile::createObjectFile(memBuf);
-  if (!objOrErr) {
-    llvm::consumeError(objOrErr.takeError());
-    return;
-  }
-  const auto *coff = llvm::dyn_cast<llvm::object::COFFObjectFile>(objOrErr->get());
-  if (!coff) return;
-
-  char *const base = buf.data();
-  const size_t size = buf.size();
-
-  for (const auto &secRef : coff->sections()) {
-    const llvm::object::coff_section *cs = coff->getCOFFSection(secRef);
-    if (!cs || cs->NumberOfRelocations == 0 || cs->SizeOfRawData == 0) continue;
-    constexpr size_t Reloc = 10; // sizeof(coff_relocation)
-    size_t i = 0;
-    for (const auto &rel : coff->getRelocations(cs)) {
-      const size_t relOff = static_cast<size_t>(cs->PointerToRelocations) + (i * Reloc);
-      ++i;
-      if (rel.Type != Rel32 || rel.VirtualAddress < cs->VirtualAddress) continue;
-      const uint32_t off = rel.VirtualAddress - cs->VirtualAddress;
-      if (off + 4 > cs->SizeOfRawData) continue;
-      const size_t patchOff = static_cast<size_t>(cs->PointerToRawData) + off;
-      if (patchOff + 4 > size || relOff + Reloc > size) continue;
-
-      int32_t addend;
-      std::memcpy(&addend, base + patchOff, 4);
-      if (addend < -5 || addend > -1) continue;
-
-      const uint16_t newType = static_cast<uint16_t>(Rel32 + (-addend));
-      std::memcpy(base + relOff + offsetof(llvm::object::coff_relocation, Type), &newType, 2);
-      const uint32_t zero = 0;
-      std::memcpy(base + patchOff, &zero, 4);
-    }
-  }
-}
-
 RelocatableDevice::RelocatableDevice() {
   POLYINVOKE_TRACE();
   auto epc = llvm::orc::SelfExecutorProcessControl::Create();
@@ -630,13 +531,20 @@ RelocatableDevice::RelocatableDevice() {
   // XXX RTDyld: SIGBUS on x86_64 macOS after libm kernels; missing R_RISCV_BRANCH (riscv64), TOC relocs (ppc64le)
   // and R_ARM_REL32 (arm), which PIC uses for every string literal reference
   const auto elfArch = hostTriple.isOSBinFormatELF() ? hostTriple.getArch() : llvm::Triple::UnknownArch;
-  const bool useJITLink = hostTriple.isOSBinFormatMachO() || elfArch == llvm::Triple::riscv64 || elfArch == llvm::Triple::ppc64le
+  const bool coffX86_64 = hostTriple.isOSBinFormatCOFF() && hostTriple.getArch() == llvm::Triple::x86_64;
+  const bool useJITLink = hostTriple.isOSBinFormatMachO() || coffX86_64 || elfArch == llvm::Triple::x86_64
+                          || elfArch == llvm::Triple::riscv64 || elfArch == llvm::Triple::aarch64 || elfArch == llvm::Triple::ppc64le
                           || elfArch == llvm::Triple::arm || elfArch == llvm::Triple::thumb;
   if (useJITLink) {
     auto mm = llvm::jitlink::InProcessMemoryManager::Create();
     if (!mm) POLYINVOKE_FATAL(RELOBJ_PREFIX, "Cannot create JITLink memory manager: %s", toString(mm.takeError()).c_str());
     jitMemMgr = std::move(*mm);
     auto layer = std::make_unique<llvm::orc::ObjectLinkingLayer>(*es, *jitMemMgr);
+    auto ehFrames = llvm::orc::EHFrameRegistrationPlugin::Create(*es);
+    if (!ehFrames)
+      POLYINVOKE_FATAL(RELOBJ_PREFIX, "Cannot create EH frame registration plugin: %s", toString(ehFrames.takeError()).c_str());
+    layer->addPlugin(std::move(*ehFrames));
+    if (coffX86_64) layer->addPlugin(makeCoffPlugin());
     // promote our object flags so duplicate symbols across modules don't fail materialisation
     layer->setOverrideObjectFlagsWithResponsibilityFlags(true);
     layer->setAutoClaimResponsibilityForObjectSymbols(true);
@@ -651,17 +559,11 @@ RelocatableDevice::RelocatableDevice() {
 
   processJD = &es->createBareJITDylib("<process>");
 
-  const std::pair<const char *, llvm::orc::ExecutorAddr> runtimeSymbols[] = {
-      {"malloc", llvm::orc::ExecutorAddr::fromPtr(&malloc_)},
-      {"__polyregion_host_thread_global_idx", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_thread_global_idx)},
-      {"__polyregion_host_thread_global_size", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_thread_global_size)},
-      {"__polyregion_host_local_idx", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_local_idx)},
-      {"__polyregion_host_local_size", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_local_size)},
-      {"__polyregion_host_group_idx", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_group_idx)},
-      {"__polyregion_host_group_size", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_group_size)},
-      {"__polyregion_host_group_barrier", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_group_barrier)},
-      {"__polyregion_host_group_local", llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_group_local)},
-      {polyregion::conventions::HostGroupState, llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_group_state)},
+  const std::pair<const char *, llvm::orc::ExecutorAddr> runtimeSymbols[] = {{"malloc", llvm::orc::ExecutorAddr::fromPtr(&malloc_)},
+#define POLYREGION_HOST_JIT_SYMBOL(name, ret, params)                                                                                      \
+  {polyregion::program_meta::host_##name, llvm::orc::ExecutorAddr::fromPtr(&__polyregion_host_##name)},
+                                                                             POLYREGION_HOST_TABLE(POLYREGION_HOST_JIT_SYMBOL)
+#undef POLYREGION_HOST_JIT_SYMBOL
   };
   llvm::orc::SymbolMap absSyms;
   for (const auto &[name, addr] : runtimeSymbols)
@@ -678,8 +580,8 @@ RelocatableDevice::RelocatableDevice() {
   // archive. The running binary may be a test-dist sibling of the main dist, not inside it, so try
   // POLYREGION_BITCODE_DIR's dist root first, falling back to the running binary's own.
   llvm::SmallVector<std::string, 2> distRoots;
-  if (const char *bitcodeDir = std::getenv(polyregion::env::PolyregionBitcodeDir); bitcodeDir && *bitcodeDir)
-    distRoots.emplace_back(llvm::sys::path::parent_path(bitcodeDir).str());
+  if (const auto bitcodeDir = polyregion::env::get(polyregion::env::PolyregionBitcodeDir))
+    distRoots.emplace_back(llvm::sys::path::parent_path(*bitcodeDir).str());
   if (const auto exe = llvm::sys::fs::getMainExecutable(nullptr, reinterpret_cast<void *>(&withGlobalPrefix)); !exe.empty())
     distRoots.emplace_back(llvm::sys::path::parent_path(llvm::sys::path::parent_path(exe)).str());
   for (const auto &root : distRoots) {
@@ -725,7 +627,6 @@ void RelocatableDevice::loadModule(const std::string &name, const std::string &i
     auto wbuf = llvm::WritableMemoryBuffer::getNewUninitMemBuffer(image.size(), name);
     if (!wbuf) POLYINVOKE_FATAL(RELOBJ_PREFIX, "Cannot allocate %zu-byte writable buffer for %s", image.size(), name.c_str());
     std::memcpy(wbuf->getBufferStart(), image.data(), image.size());
-    rewriteCOFFRel32NegativeAddends(wbuf->getBuffer());
     if (auto err = ol->add(jd, std::unique_ptr<llvm::MemoryBuffer>(std::move(wbuf)))) {
       POLYINVOKE_FATAL(RELOBJ_PREFIX, "Cannot load module: %s", toString(std::move(err)).c_str());
     }
@@ -751,7 +652,7 @@ RelocatableDeviceQueue::RelocatableDeviceQueue(const std::chrono::duration<int64
 
 static size_t policyTasks(const Policy &policy) { return policy.global.x * (policy.local ? policy.local->first.x : 1); }
 
-static void validatePolicyAndArgs(const char *prefix, std::vector<Type> types, const Policy &policy) {
+static void validatePolicyAndArgs(const char *prefix, const std::vector<Type> &types, const Policy &policy) {
   if (const auto scratchCount = types ^ count([](Type t) { return t == Type::Scratch; }); scratchCount != 0)
     POLYINVOKE_FATAL(prefix, "Scratch types are not supported on the CPU, found %td arg(s)", scratchCount);
   if (policy.global.y != 1) POLYINVOKE_FATAL(prefix, "Policy dimension Y > 1 is not supported: %zu", policy.global.y);
@@ -796,11 +697,23 @@ void ObjectDeviceQueue::launchHost(const char *prefix, const Policy &policy, con
     default: POLYINVOKE_FATAL(prefix, "unknown host abi %lld", static_cast<long long>(abi));
   }
 }
-void RelocatableDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
-                                                std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  validatePolicyAndArgs(RELOBJ_PREFIX, types, policy);
 
+void ObjectDeviceQueue::invokeHost(const char *prefix, const uint64_t address, const uint64_t abiAddr, const uint64_t staticLocalBytesAddr,
+                                   const std::vector<Type> &types, std::vector<std::byte> argData, const Policy &policy,
+                                   const MaybeCallback &cb) {
+  const auto done = countedCallback(cb, latch);
+  const auto task = [address, types, argData, global = policyTasks(policy), prefix](size_t tid) {
+    hostThreadGlobalIdx = tid;
+    hostThreadGlobalSize = global;
+    auto argData_ = argData;
+    auto argPtrs = detail::argDataAsPointers(types, argData_);
+    auto _tid = int64_t(tid);
+    argPtrs[0] = &_tid;
+    ffiInvoke(prefix, address, types, argPtrs);
+  };
+  launchHost(prefix, policy, abiAddr, staticLocalBytesAddr, done, task);
+}
+uint64_t RelocatableDeviceQueue::resolveSymbol(const std::string &moduleName, const std::string &symbol, const bool required) {
   details::LoadedCodeObject *obj = nullptr;
   {
     const ReadLock r(mutex);
@@ -808,44 +721,44 @@ void RelocatableDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, c
     if (moduleIt == objects.end()) POLYINVOKE_FATAL(RELOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
     obj = moduleIt->second.get();
   }
-  const auto resolve = [&](const std::string &name, const bool required) -> uint64_t {
-    ReadLock r(obj->symbolCacheMutex);
-    if (const auto it = obj->symbolCache.find(name); it != obj->symbolCache.end()) return it->second;
-    r.unlock();
-    const WriteLock w(obj->symbolCacheMutex);
-    if (const auto it = obj->symbolCache.find(name); it != obj->symbolCache.end()) return it->second;
-    const auto fnName = withGlobalPrefix(globalPrefix, name);
-    auto symOrErr = es.lookup({obj->jd}, fnName);
-    uint64_t address = 0;
-    if (symOrErr) address = symOrErr->getAddress().getValue();
-    else if (required)
-      POLYINVOKE_FATAL(RELOBJ_PREFIX, "Symbol `%s` not found in the given object: %s", fnName.c_str(),
-                       toString(symOrErr.takeError()).c_str());
-    else llvm::consumeError(symOrErr.takeError());
-    obj->symbolCache.emplace(name, address);
-    return address;
-  };
+  ReadLock r(obj->symbolCacheMutex);
+  if (const auto it = obj->symbolCache.find(symbol); it != obj->symbolCache.end()) return it->second;
+  r.unlock();
+  const WriteLock w(obj->symbolCacheMutex);
+  if (const auto it = obj->symbolCache.find(symbol); it != obj->symbolCache.end()) return it->second;
+  const auto fnName = withGlobalPrefix(globalPrefix, symbol);
+  auto symOrErr = es.lookup({obj->jd}, fnName);
+  uint64_t address = 0;
+  if (symOrErr) address = symOrErr->getAddress().getValue();
+  else if (required)
+    POLYINVOKE_FATAL(RELOBJ_PREFIX, "Symbol `%s` not found in the given object: %s", fnName.c_str(),
+                     toString(symOrErr.takeError()).c_str());
+  else llvm::consumeError(symOrErr.takeError());
+  obj->symbolCache.emplace(symbol, address);
+  return address;
+}
+
+bool RelocatableDeviceQueue::invokeEntryBlocking(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
+                                                 std::vector<std::byte> argData) {
+  POLYINVOKE_TRACE();
+  const auto address = resolveSymbol(moduleName, symbol, false);
+  if (address == 0) return false;
+  auto argPtrs = detail::argDataAsPointers(types, argData);
+  ffiInvoke(RELOBJ_PREFIX, address, types, argPtrs);
+  return true;
+}
+
+void RelocatableDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
+                                                std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
+  POLYINVOKE_TRACE();
+  validatePolicyAndArgs(RELOBJ_PREFIX, types, policy);
+
+  const auto resolve = [&](const std::string &name, const bool required) { return resolveSymbol(moduleName, name, required); };
   const auto symAddr = resolve(symbol, true);
   const auto staticBytesAddr = resolve(symbol + polyregion::program_meta::HostStaticLocalBytesSuffix, false);
   validateLocalStorage(RELOBJ_PREFIX, policy, staticBytesAddr);
   const auto abiAddr = resolve(symbol + polyregion::program_meta::HostAbiSuffix, false);
-  const auto done = [cb, token = latch.acquire()] {
-    if (cb) (*cb)();
-  };
-  const auto task = [symAddr, types, argData, global = policyTasks(policy)](size_t tid) {
-    hostThreadGlobalIdx = tid;
-    hostThreadGlobalSize = global;
-    auto argData_ = argData;
-    auto argPtrs = detail::argDataAsPointers(types, argData_);
-    if (types[0] != Type::IntS64) {
-      POLYINVOKE_FATAL(RELOBJ_PREFIX, "Expecting first argument as index: %s, but was %s", magic_enum::enum_name(Type::IntS64).data(),
-                       magic_enum::enum_name(types[0]).data());
-    }
-    auto _tid = int64_t(tid);
-    argPtrs[0] = &_tid;
-    ffiInvoke(RELOBJ_PREFIX, symAddr, types, argPtrs);
-  };
-  launchHost(RELOBJ_PREFIX, policy, abiAddr, staticBytesAddr, done, task);
+  invokeHost(RELOBJ_PREFIX, symAddr, abiAddr, staticBytesAddr, types, argData, policy, cb);
 }
 
 static constexpr const char *SHOBJ_PREFIX = "SharedObject";
@@ -909,7 +822,7 @@ std::string SharedDevice::name() {
 }
 ModuleFormat SharedDevice::moduleFormat() {
   POLYINVOKE_TRACE();
-  return compiler.empty() ? ModuleFormat::Object : ModuleFormat::Source;
+  return compiler.empty() ? ModuleFormat::DSO : ModuleFormat::Source;
 }
 std::vector<Property> SharedDevice::properties() {
   POLYINVOKE_TRACE();
@@ -917,6 +830,7 @@ std::vector<Property> SharedDevice::properties() {
 }
 void SharedDevice::loadModule(const std::string &name, const std::string &image) {
   POLYINVOKE_TRACE();
+  const WriteLock rw(mutex);
   if (const auto it = modules.find(name); it != modules.end())
     POLYINVOKE_FATAL(SHOBJ_PREFIX, "Module named %s was already loaded", name.c_str());
   else {
@@ -935,7 +849,11 @@ void SharedDevice::loadModule(const std::string &name, const std::string &image)
     // TODO fileless load: Linux memfd_create, Windows MemoryModule; dlopen needs a real file for now
     llvm::SmallString<256> model;
     llvm::sys::path::system_temp_directory(/*ErasedOnReboot=*/true, model);
+#ifdef _WIN32
+    llvm::sys::path::append(model, "polyinvoke-shobj-%%%%%%%%.dll");
+#else
     llvm::sys::path::append(model, "polyinvoke-shobj-%%%%%%%%");
+#endif
     llvm::SmallString<256> tmpPath;
     int objectFd = -1;
     if (const auto ec = llvm::sys::fs::createUniqueFile(model, objectFd, tmpPath)) {
@@ -977,6 +895,7 @@ void SharedDevice::loadModule(const std::string &name, const std::string &image)
 }
 bool SharedDevice::moduleLoaded(const std::string &name) {
   POLYINVOKE_TRACE();
+  const ReadLock r(mutex);
   return modules.contains(name);
 }
 std::unique_ptr<DeviceQueue> SharedDevice::createQueue(const std::chrono::duration<int64_t> &timeout) {
@@ -988,9 +907,19 @@ SharedDeviceQueue::SharedDeviceQueue(const std::chrono::duration<int64_t> &timeo
     : ObjectDeviceQueue(timeout), modules(modules), mutex(mutex) {
   POLYINVOKE_TRACE();
 }
-static uint64_t sharedSymbolAddress(const std::string &moduleName, polyregion::invoke::object::details::LoadedModule &loaded,
-                                    const std::string &symbol, const bool required) {
-  auto &[image, handle, symbolTable] = loaded;
+static uint64_t sharedSymbolAddress(std::shared_mutex &mutex, polyregion::invoke::object::details::DynamicModules &modules,
+                                    const std::string &moduleName, const std::string &symbol, const bool required) {
+  {
+    const ReadLock r(mutex);
+    const auto moduleIt = modules.find(moduleName);
+    if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
+    const auto &symbolTable = std::get<2>(moduleIt->second);
+    if (const auto it = symbolTable.find(symbol); it != symbolTable.end()) return it->second;
+  }
+  const WriteLock w(mutex);
+  const auto moduleIt = modules.find(moduleName);
+  if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
+  auto &[image, handle, symbolTable] = moduleIt->second;
   if (const auto it = symbolTable.find(symbol); it != symbolTable.end()) return it->second;
   const auto address = reinterpret_cast<uintptr_t>(polyregion_dl_find(handle, symbol.c_str()));
   if (!address && required) {
@@ -1006,28 +935,12 @@ void SharedDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const 
   POLYINVOKE_TRACE();
   validatePolicyAndArgs(SHOBJ_PREFIX, types, policy);
 
-  const ReadLock r(mutex);
-  const auto moduleIt = modules.find(moduleName);
-  if (moduleIt == modules.end()) POLYINVOKE_FATAL(SHOBJ_PREFIX, "No module named %s was loaded", moduleName.c_str());
-
   const auto staticBytesAddr =
-      sharedSymbolAddress(moduleName, moduleIt->second, symbol + polyregion::program_meta::HostStaticLocalBytesSuffix, false);
+      sharedSymbolAddress(mutex, modules, moduleName, symbol + polyregion::program_meta::HostStaticLocalBytesSuffix, false);
   validateLocalStorage(SHOBJ_PREFIX, policy, staticBytesAddr);
-  const auto abiAddr = sharedSymbolAddress(moduleName, moduleIt->second, symbol + polyregion::program_meta::HostAbiSuffix, false);
-  const auto address = sharedSymbolAddress(moduleName, moduleIt->second, symbol, true);
+  const auto abiAddr = sharedSymbolAddress(mutex, modules, moduleName, symbol + polyregion::program_meta::HostAbiSuffix, false);
+  const auto address = sharedSymbolAddress(mutex, modules, moduleName, symbol, true);
 
-  const auto done = [cb, token = latch.acquire()] {
-    if (cb) (*cb)();
-  };
-  const auto task = [address, types, argData, global = policyTasks(policy)](size_t tid) {
-    hostThreadGlobalIdx = tid;
-    hostThreadGlobalSize = global;
-    auto argData_ = argData;
-    auto argPtrs = detail::argDataAsPointers(types, argData_);
-    auto _tid = int64_t(tid);
-    argPtrs[0] = &_tid;
-    ffiInvoke(SHOBJ_PREFIX, address, types, argPtrs);
-  };
-  launchHost(SHOBJ_PREFIX, policy, abiAddr, staticBytesAddr, done, task);
+  invokeHost(SHOBJ_PREFIX, address, abiAddr, staticBytesAddr, types, argData, policy, cb);
   POLYINVOKE_TRACE();
 }

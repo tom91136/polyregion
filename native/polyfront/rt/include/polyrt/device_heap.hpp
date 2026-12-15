@@ -107,7 +107,7 @@ private:
 
   void zeroPad(const size_t offset, const size_t bytes, const size_t block) {
     const std::vector<uint8_t> zeros(block - bytes, 0);
-    queue.enqueueHostToDeviceAsync(zeros.data(), base, offset + bytes, zeros.size(), {});
+    queue.enqueueHostToDevice(zeros.data(), base, offset + bytes, zeros.size(), {});
     settle();
   }
 

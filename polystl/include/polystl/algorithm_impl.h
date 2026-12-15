@@ -29,7 +29,7 @@ inline bool bundleIsRewritten(const polyrt::KernelBundle &bundle) { return bundl
 // XXX struct-member access emits llvm.ptr.annotation on the loaded value; a local-var annotate
 // would emit llvm.var.annotation on the alloca and detach after mem2reg.
 // always_inline so the annotation lands in the caller even at -O0; otherwise the marked
-// pointer is only visible inside this helper and the polyreflect pass can't taint the caller.
+// pointer is only visible inside this function and the polyreflect pass can't taint the caller.
 struct __PolyreflectTrackPtr {
   [[clang::annotate(POLYREFLECT_TRACK_ANNOTATION)]] void *p;
 };
@@ -46,13 +46,17 @@ template <class UnaryFunction> void parallel_for(int64_t global, UnaryFunction f
   auto N = std::thread::hardware_concurrency();
   log(DebugLevel::Debug, "<%s, %" PRId64 "> Dispatch", __func__, global);
 
+  const auto hostFor = [&] {
+    for (int64_t i = 0; i < global; ++i)
+      f(i);
+  };
+
   if (!polyrt::currentPlatform) {
     if (!polyrt::hostFallback()) {
       polyrt::noCompatibleKernelExit("parallel_for");
       return;
     }
-    for (int64_t i = 0; i < global; ++i)
-      f(i);
+    hostFor();
     return;
   }
 
@@ -69,8 +73,7 @@ template <class UnaryFunction> void parallel_for(int64_t global, UnaryFunction f
 
       const polyrt::KernelBundle &bundle = __polyregion_offload__<polyregion::runtime::PlatformKind::HostThreaded>(kernel);
       if (!bundleIsRewritten(bundle)) {
-        for (int64_t i = 0; i < global; ++i)
-          f(i);
+        hostFor();
         return;
       }
       for (size_t i = 0; i < bundle.objectCount; ++i) {
@@ -96,8 +99,7 @@ template <class UnaryFunction> void parallel_for(int64_t global, UnaryFunction f
 
       const polyrt::KernelBundle &bundle = __polyregion_offload__<polyregion::runtime::PlatformKind::Managed>(kernel);
       if (!bundleIsRewritten(bundle)) {
-        for (int64_t i = 0; i < global; ++i)
-          f(i);
+        hostFor();
         return;
       }
 
@@ -128,9 +130,7 @@ template <class UnaryFunction> void parallel_for(int64_t global, UnaryFunction f
     return;
   }
   log(DebugLevel::Debug, "<%s, %d> Host fallback", __func__, global);
-  for (int64_t i = 0; i < global; ++i) {
-    f(i);
-  }
+  hostFor();
 }
 
 template <typename T, class UnaryFunction, class BinaryFunction>
@@ -140,15 +140,19 @@ T parallel_reduce(int64_t global, T init, UnaryFunction f, BinaryFunction reduce
   auto N = std::thread::hardware_concurrency();
   log(DebugLevel::Debug, "<%s, %d> Dispatch", __func__, global);
 
+  const auto hostReduce = [&] {
+    T acc = init;
+    for (int64_t i = 0; i < global; ++i)
+      acc = reduce(acc, f(i));
+    return acc;
+  };
+
   if (!polyrt::currentPlatform) {
     if (!polyrt::hostFallback()) {
       polyrt::noCompatibleKernelExit("parallel_reduce");
       return init;
     }
-    T acc = init;
-    for (int64_t i = 0; i < global; ++i)
-      acc = reduce(acc, f(i));
-    return acc;
+    return hostReduce();
   }
 
   switch (polyrt::currentPlatform->kind()) {
@@ -169,10 +173,7 @@ T parallel_reduce(int64_t global, T init, UnaryFunction f, BinaryFunction reduce
       };
       const polyrt::KernelBundle &bundle = __polyregion_offload__<polyregion::runtime::PlatformKind::HostThreaded>(kernel);
       if (!bundleIsRewritten(bundle)) {
-        T acc = init;
-        for (int64_t i = 0; i < global; ++i)
-          acc = reduce(acc, f(i));
-        return acc;
+        return hostReduce();
       }
       for (size_t i = 0; i < bundle.objectCount; ++i) {
         std::string loadedModule;
@@ -216,10 +217,7 @@ T parallel_reduce(int64_t global, T init, UnaryFunction f, BinaryFunction reduce
       };
       const polyrt::KernelBundle &bundle = __polyregion_offload__<polyregion::runtime::PlatformKind::Managed>(kernel);
       if (!bundleIsRewritten(bundle)) {
-        T acc = init;
-        for (int64_t i = 0; i < global; ++i)
-          acc = reduce(acc, f(i));
-        return acc;
+        return hostReduce();
       }
       void *kernelPtr = polyreflectTrackPtr(&kernel);
       for (size_t i = 0; i < bundle.objectCount; ++i) {
@@ -246,17 +244,54 @@ T parallel_reduce(int64_t global, T init, UnaryFunction f, BinaryFunction reduce
   }
   log(DebugLevel::Debug, "<%s, %" PRId64 "> Host fallback", __func__, global);
 
-  T acc = init;
-  for (int64_t globalIdx = 0; globalIdx < global; ++globalIdx) {
-    acc = reduce(acc, f(globalIdx));
-  }
-  return acc;
+  return hostReduce();
 }
 
 template <class Body> void core_for_each(int64_t n, Body body) { parallel_for(n, body); }
 
-template <class T, class Map, class Combine> T core_transform_reduce(int64_t n, T init, Map map, Combine combine) {
+template <class Body> [[clang::annotate("polystl_host_fallback")]] void core_for_each(void *context, int64_t n, Body body) {
+  polyrt_context_fallback(context, "polyregion.core.for_each");
+  for (int64_t i = 0; i < n; ++i)
+    body(i);
+}
+
+template <class T, class Map, class Combine> T core_transform_reduce_unordered(int64_t n, T init, Map map, Combine combine) {
   return parallel_reduce(n, init, map, combine);
+}
+
+template <class T, class Map, class Combine> T core_transform_reduce(int64_t n, T init, Map map, Combine combine) {
+  if (n <= 0) return init;
+  constexpr int64_t maxChunks = 4096;
+  const int64_t step = (n + maxChunks - 1) / maxChunks;
+  const int64_t chunks = (n + step - 1) / step;
+  std::vector<T> partial(chunks);
+  parallel_for(chunks, [map, combine, n, step, out = partial.data()](int64_t chunk) {
+    const int64_t begin = chunk * step;
+    const int64_t end = begin + step < n ? begin + step : n;
+    T acc = element(map, begin);
+    for (int64_t i = begin + 1; i < end; ++i)
+      acc = combine(acc, element(map, i));
+    out[chunk] = acc;
+  });
+  for (int64_t chunk = 0; chunk < chunks; ++chunk)
+    init = combine(init, partial[chunk]);
+  return init;
+}
+
+template <class T, class Map, class Combine>
+[[clang::annotate("polystl_host_fallback")]] T core_transform_reduce_unordered(void *context, int64_t n, T init, Map map, Combine combine) {
+  polyrt_context_fallback(context, "polyregion.core.transform_reduce_unordered");
+  for (int64_t i = 0; i < n; ++i)
+    init = combine(init, map(i));
+  return init;
+}
+
+template <class T, class Map, class Combine>
+[[clang::annotate("polystl_host_fallback")]] T core_transform_reduce(void *context, int64_t n, T init, Map map, Combine combine) {
+  polyrt_context_fallback(context, "polyregion.core.transform_reduce");
+  for (int64_t i = 0; i < n; ++i)
+    init = combine(init, map(i));
+  return init;
 }
 
 } // namespace polyregion::polystl::details
@@ -310,7 +345,7 @@ template <typename T> constexpr bool is_execution_policy_v = is_execution_policy
 #endif
 
 // XXX par_unseq overloads use the concrete policy type so partial ordering routes them here;
-// other policies defer to the stdlib or the polyfill below.
+// other policies defer to the fallbacks below.
 
 template <class ForwardIt, class UnaryFunction, polyregion::polystl::details::random_access_t<ForwardIt> = 0>
 void for_each(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last, UnaryFunction f) {
@@ -395,7 +430,7 @@ template <class ForwardIt1, class ForwardIt2, class ForwardIt3, class BinaryOper
 
 template <class ForwardIt1, class ForwardIt2, class T, polyregion::polystl::details::random_access_t<ForwardIt1, ForwardIt2> = 0>
 T transform_reduce(execution::parallel_unsequenced_policy, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, T init) {
-  return polyregion::core::transform_reduce<T>(
+  return polyregion::core::transform_reduce_unordered<T>(
       last1 - first1, init, //
       [first1, first2](int64_t idx) -> T { return *(first1 + idx) * *(first2 + idx); }, [](T l, T r) -> T { return l + r; });
 }
@@ -412,7 +447,7 @@ T transform_reduce(execution::parallel_unsequenced_policy, ForwardIt1 first1, Fo
                    BinaryReductionOp reduce, BinaryTransformOp transform) {
   // XXX Wrap `reduce` in a by-value lambda; perfect-forwarded references confuse SPIR-V
   // storage-class tracking and IGC emits null pointers.
-  return polyregion::core::transform_reduce<T>(
+  return polyregion::core::transform_reduce_unordered<T>(
       last1 - first1, init, [transform, first1, first2](int64_t idx) -> T { return transform(*(first1 + idx), *(first2 + idx)); },
       [reduce](T l, T r) -> T { return reduce(l, r); });
 }
@@ -429,7 +464,7 @@ template <class ForwardIt, class T, class BinaryReductionOp, class UnaryTransfor
           polyregion::polystl::details::random_access_t<ForwardIt> = 0>
 T transform_reduce(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last, T init, BinaryReductionOp reduce,
                    UnaryTransformOp transform) {
-  return polyregion::core::transform_reduce<T>(
+  return polyregion::core::transform_reduce_unordered<T>(
       last - first, init, [transform, first](int64_t idx) -> T { return transform(*(first + idx)); },
       [reduce](T l, T r) -> T { return reduce(l, r); });
 }
@@ -443,7 +478,7 @@ template <class ForwardIt, class T, class BinaryReductionOp, class UnaryTransfor
 
 template <class ForwardIt, class T, polyregion::polystl::details::random_access_t<ForwardIt> = 0>
 T reduce(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last, T init) {
-  return polyregion::core::transform_reduce<T>(
+  return polyregion::core::transform_reduce_unordered<T>(
       last - first, init, [first](int64_t idx) -> T { return *(first + idx); }, [](T l, T r) -> T { return l + r; });
 }
 
@@ -455,73 +490,66 @@ typename std::iterator_traits<ForwardIt>::value_type reduce(execution::parallel_
 
 template <class ForwardIt, class T, class BinaryOp, polyregion::polystl::details::random_access_t<ForwardIt> = 0>
 T reduce(execution::parallel_unsequenced_policy, ForwardIt first, ForwardIt last, T init, BinaryOp op) {
-  return polyregion::core::transform_reduce<T>(
+  return polyregion::core::transform_reduce_unordered<T>(
       last - first, init, [first](int64_t idx) -> T { return *(first + idx); }, [op](T l, T r) -> T { return op(l, r); });
 }
 
-// Sequential fallbacks for par/seq/unseq when no stdlib <execution> is available.
-#if !(defined(_HAS_CXX17) && _HAS_CXX17) && !defined(__cpp_lib_execution)
 template <class ExecutionPolicy, class ForwardIt, class UnaryFunction>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, void> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, void> //
 for_each(ExecutionPolicy &&, ForwardIt first, ForwardIt last, UnaryFunction f) {
   std::for_each(first, last, f);
 }
 
-template <class ExecutionPolicy, class ForwardIt, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, void> //
-fill(ExecutionPolicy &&, ForwardIt first, ForwardIt last, const T &value) {
-  std::fill(first, last, value);
-}
-
 template <class ExecutionPolicy, class ForwardIt, class Size, class UnaryFunction>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
 for_each_n(ExecutionPolicy &&, ForwardIt first, Size n, UnaryFunction f) {
   return std::for_each_n(first, n, f);
 }
 
-template <class ExecutionPolicy, class ForwardIt, class Size, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt> //
-fill_n(ExecutionPolicy &&, ForwardIt first, Size n, const T &value) {
-  return std::fill_n(first, n, value);
-}
-
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
 copy(ExecutionPolicy &&, ForwardIt1 first, ForwardIt1 last, ForwardIt2 d_first) {
   return std::copy(first, last, d_first);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class UnaryOperation>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt2> //
 transform(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 d_first, UnaryOperation unary_op) {
   return std::transform(first1, last1, d_first, unary_op);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class ForwardIt3, class BinaryOperation>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt3> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, ForwardIt3> //
 transform(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, ForwardIt3 d_first, BinaryOperation binary_op) {
   return std::transform(first1, last1, first2, d_first, binary_op);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class T>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, T init) {
   return std::transform_reduce(first1, last1, first2, init);
 }
 
 template <class ExecutionPolicy, class ForwardIt1, class ForwardIt2, class T, class BinaryReductionOp, class BinaryTransformOp>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt1 first1, ForwardIt1 last1, ForwardIt2 first2, T init, BinaryReductionOp reduce,
                  BinaryTransformOp transform) {
   return std::transform_reduce(first1, last1, first2, init, reduce, transform);
 }
 
 template <class ExecutionPolicy, class ForwardIt, class T, class BinaryReductionOp, class UnaryTransformOp>
-std::enable_if_t<is_execution_policy_v<std::decay_t<ExecutionPolicy>>, T> //
+[[clang::annotate("polystl_host_algorithm")]]
+std::enable_if_t<::polyregion::polystl::details::is_policy_v<std::decay_t<ExecutionPolicy>>, T> //
 transform_reduce(ExecutionPolicy &&, ForwardIt first, ForwardIt last, T init, BinaryReductionOp reduce, UnaryTransformOp transform) {
   return std::transform_reduce(first, last, init, reduce, transform);
 }
-#endif
 
 // every other parallel algorithm runs its sequential form on the host; the polycpp plugin reports each use
 #define POLYSTL_HOST_ALGORITHM(name)                                                                                                       \

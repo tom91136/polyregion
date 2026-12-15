@@ -5,6 +5,7 @@
 #include <string_view>
 
 #include "polyregion/cache.hpp"
+#include "polyregion/env.h"
 
 namespace polyregion::invoke::detail {
 
@@ -14,8 +15,7 @@ inline std::string moduleCachePath(const std::string_view domain, const std::str
   if (identity.empty()) return {};
   std::string compilerEnv;
   for (const auto *const name : ModuleCompilerEnv) {
-    const char *value = std::getenv(name);
-    compilerEnv.append(name).append("=").append(value ? value : "").append(";");
+    compilerEnv.append(name).append("=").append(polyregion::env::get(name).value_or("")).append(";");
   }
   return cache::path(domain, {identity, std::string_view(compilerEnv), image}, ".bin");
 }

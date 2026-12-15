@@ -63,7 +63,6 @@ public:
 
 class POLYREGION_EXPORT ZeDeviceQueue final : public DeviceQueue {
 
-  detail::CountingLatch latch;
   details::ZeModuleStore &store;
   ze_command_list_handle_t cmdList = {};
   ze_event_pool_handle_t eventPool = {};
@@ -71,13 +70,12 @@ class POLYREGION_EXPORT ZeDeviceQueue final : public DeviceQueue {
 
   // Level Zero has no "host function append".  Each op signals a reusable event; we host-
   // sync on it then fire the callback inline.  Serialises submissions on this queue but
-  // keeps the API contract and stays within v1.0 (no zeCommandListHostSynchronize needed).
+  // keeps the ordering callers rely on and stays within v1.0 (no zeCommandListHostSynchronize needed).
   void waitAndFire(const MaybeCallback &cb);
   void appendCopyAndWait(void *dst, const void *src, size_t size, const MaybeCallback &cb);
 
 public:
-  POLYREGION_EXPORT ZeDeviceQueue(const std::chrono::duration<int64_t> &timeout, decltype(store) store, ze_context_handle_t context,
-                                  ze_device_handle_t device);
+  POLYREGION_EXPORT ZeDeviceQueue(decltype(store) store, ze_context_handle_t context, ze_device_handle_t device);
   POLYREGION_EXPORT ~ZeDeviceQueue() override;
   POLYREGION_EXPORT void enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
                                                     const MaybeCallback &cb) override;

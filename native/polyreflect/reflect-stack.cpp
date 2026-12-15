@@ -4,6 +4,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/IRBuilder.h"
@@ -11,6 +12,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #include "aspartame/all.hpp"
 
@@ -22,7 +24,70 @@
 using namespace aspartame;
 using namespace polyregion;
 
-static bool runSplice(llvm::Module &M, const bool verbose) {
+namespace {
+constexpr unsigned GlobalRecordPriority = 101;
+
+bool isSanitizerRegistration(const llvm::GlobalVariable &G) {
+  const auto section = G.getSection();
+  return section.contains_insensitive("asan_globals") || section.contains_insensitive("ASAN$GL");
+}
+
+bool recordsGlobal(const llvm::GlobalVariable &G) {
+  return G.getAddressSpace() == 0 && !G.isDeclaration() && !G.isConstant() && !G.isThreadLocal() && !G.hasAppendingLinkage()
+         && !G.hasAvailableExternallyLinkage() && !G.getName().starts_with("llvm.") && G.getSection() != "llvm.metadata"
+         && !isSanitizerRegistration(G);
+}
+
+llvm::DenseMap<const llvm::GlobalVariable *, uint64_t> redzonedSizes(const llvm::Module &M) {
+  llvm::DenseMap<const llvm::GlobalVariable *, uint64_t> sizes;
+  for (const auto &D : M.globals()) {
+    if (!D.hasInitializer() || !isSanitizerRegistration(D)) continue;
+    const auto *entry = llvm::dyn_cast<llvm::ConstantStruct>(D.getInitializer());
+    if (!entry || entry->getNumOperands() < 2) continue;
+    const auto *begin = llvm::dyn_cast<llvm::ConstantExpr>(entry->getOperand(0));
+    const auto *size = llvm::dyn_cast<llvm::ConstantInt>(entry->getOperand(1));
+    if (!begin || !size || begin->getOpcode() != llvm::Instruction::PtrToInt) continue;
+    const auto *value = llvm::dyn_cast<llvm::GlobalValue>(begin->getOperand(0)->stripPointerCasts());
+    if (const auto *G = value ? llvm::dyn_cast_or_null<llvm::GlobalVariable>(value->getAliaseeObject()) : nullptr)
+      sizes[G] = size->getZExtValue();
+  }
+  return sizes;
+}
+
+void recordGlobals(llvm::Module &M, llvm::FunctionCallee recordFn, llvm::FunctionCallee releaseFn, const bool verbose) {
+  if (M.functions() | exists([](const llvm::Function &F) { return F.hasFnAttribute(llvm::Attribute::SanitizeHWAddress); })) return;
+  auto &C = M.getContext();
+  const auto &DL = M.getDataLayout();
+  auto *sizeTy = llvm::Type::getIntNTy(C, DL.getPointerSizeInBits());
+  auto *voidFnTy = llvm::FunctionType::get(llvm::Type::getVoidTy(C), false);
+
+  const auto redzoned = redzonedSizes(M);
+  const auto sizeOf = [&](const llvm::GlobalVariable &G) {
+    const auto it = redzoned.find(&G);
+    return it != redzoned.end() ? it->second : DL.getTypeAllocSize(G.getValueType()).getFixedValue();
+  };
+  const auto globals = M.globals() | filter([&](const auto &G) { return recordsGlobal(G) && sizeOf(G) != 0; })
+                       | map([&](auto &G) { return std::pair{&G, sizeOf(G)}; }) | to_vector();
+  if (globals.empty()) return;
+
+  const auto emit = [&](const char *name, llvm::FunctionCallee fn, const bool withSize) {
+    auto *F = llvm::Function::Create(voidFnTy, llvm::GlobalValue::InternalLinkage, name, M);
+    llvm::IRBuilder B(llvm::BasicBlock::Create(C, "entry", F));
+    for (const auto &[G, sizeBytes] : globals) {
+      const auto type = B.getInt8(to_integral(rt_reflect::Type::StaticData));
+      if (withSize) B.CreateCall(fn, {G, llvm::ConstantInt::get(sizeTy, sizeBytes), type});
+      else B.CreateCall(fn, {G, type});
+    }
+    B.CreateRetVoid();
+    return F;
+  };
+  llvm::appendToGlobalCtors(M, emit("__polyreflect_record_globals", recordFn, true), GlobalRecordPriority);
+  llvm::appendToGlobalDtors(M, emit("__polyreflect_release_globals", releaseFn, false), GlobalRecordPriority);
+  if (verbose) llvm::errs() << "[ReflectStackPass] Recording " << globals.size() << " globals\n";
+}
+} // namespace
+
+static void runSplice(llvm::Module &M, const bool verbose) {
   auto &C = M.getContext();
   // XXX getOrInsertFunction: bodies live in polystl-static / polydco-static.
   auto *i8Ty = llvm::Type::getInt8Ty(C);
@@ -45,7 +110,7 @@ static bool runSplice(llvm::Module &M, const bool verbose) {
   for (llvm::Function &F : M)
     if (F.hasFnAttribute(POLYREFLECT_RT_PROTECT_ANNOTATION)) Protected.emplace(&F);
   // XXX Transitive close: any function reachable from a protected one is also protected, else
-  // the alloca walk below instruments stdlib helpers (e.g. std::atomic::load) inlined or called
+  // the alloca walk below instruments stdlib functions (e.g. std::atomic::load) inlined or called
   // from _rt_record's body and the inserted _rt_record calls recurse.
   std::vector<llvm::Function *> WorkList(Protected.begin(), Protected.end());
   while (!WorkList.empty()) {
@@ -122,11 +187,11 @@ static bool runSplice(llvm::Module &M, const bool verbose) {
       }
     }
   }
-  return true;
+  recordGlobals(M, RecordFn, ReleaseFn, verbose);
 }
 
 polyreflect::ReflectStackPass::ReflectStackPass(const bool verbose) : verbose(verbose) {}
 llvm::PreservedAnalyses polyreflect::ReflectStackPass::run(llvm::Module &M, llvm::ModuleAnalysisManager &) const {
-  if (runSplice(M, verbose)) return llvm::PreservedAnalyses::none();
-  return llvm::PreservedAnalyses::all();
+  runSplice(M, verbose);
+  return llvm::PreservedAnalyses::none();
 }

@@ -87,11 +87,23 @@ set(POLYINVOKE_SRC
         hip_platform.cpp
         cl_platform.cpp
         ze_platform.cpp
+        ffi_invoke.cpp
         object_platform.cpp
+        coff_plugin.cpp
         c_build.cpp
         ${POLYINVOKE_WRANGLER_SRCS}
         device_lock.cpp
         ${RUNTIME_SRC_FILES})
+if (APPLE)
+    # XXX a -fno-rtti TU's weak std typeinfo copies capture the -frtti TUs' references within the image, so it must not throw
+    set_source_files_properties(coff_plugin.cpp PROPERTIES COMPILE_OPTIONS "-fno-rtti;-fno-exceptions")
+endif ()
+# vendored C sources stay outside the project's warnings-as-errors policy
+set(_wrangler_compile_options -Wno-error)
+if (APPLE)
+    list(APPEND _wrangler_compile_options -fno-common)
+endif ()
+set_source_files_properties(${POLYINVOKE_WRANGLER_SRCS} PROPERTIES COMPILE_OPTIONS "${_wrangler_compile_options}")
 
 set(POLYINVOKE_PUBLIC_LIBS
         Aspartame::Aspartame
@@ -128,7 +140,8 @@ foreach (TARGET polyinvoke polyinvoke-obj polyinvoke-static)
             FILES
             include/polyinvoke/runtime.h
             include/polyinvoke/device_lock.h
-            include/polyinvoke/stream.hpp)
+            include/polyinvoke/stream.hpp
+            include/polyinvoke/stream_queue.h)
     target_include_directories(${TARGET} PUBLIC
             thirdparty/
             ${POLYINVOKE_WRANGLER_INCLUDES}
@@ -141,24 +154,20 @@ foreach (TARGET polyinvoke polyinvoke-obj polyinvoke-static)
     endif ()
     target_compile_options(${TARGET} PRIVATE ${COMPILE_OPTIONS})
     target_compile_options(${TARGET} PUBLIC ${RUNTIME_COMPILE_OPTIONS})
-    target_link_libraries(${TARGET} PUBLIC polycommon ${POLYINVOKE_LIBS} ${RUNTIME_LINK_LIBS})
+    target_link_libraries(${TARGET} PUBLIC polycommon polyregion-rtti ${POLYINVOKE_LIBS} ${RUNTIME_LINK_LIBS})
     target_link_options(${TARGET} PRIVATE ${LINK_OPTIONS})
 endforeach ()
 
 add_subdirectory(test/kernels)
 add_executable(polyinvoke-tests test/main.cpp test/test_utils.cpp test/fma.cpp test/args.cpp test/stream.cpp test/queue_lifetime.cpp
         test/foreign_thread.cpp test/module_cache.cpp test/mem_objects.cpp test/cl_queue.cpp test/hip_queue.cpp test/spirv.cpp test/groups.cpp
-        test/growable.cpp)
+        test/growable.cpp test/reloc_placement.cpp test/dl_module_path.cpp test/ffi_narrow_return.cpp test/exceptions.cpp test/module_race.cpp)
 polyregion_test_profile_dir(polyinvoke-tests)
-add_executable(polyinvoke-exec driver.cpp)
 
-target_link_libraries(polyinvoke-exec PRIVATE polyinvoke-static Aspartame fmt::fmt)
 target_link_libraries(polyinvoke-tests PRIVATE polyinvoke-static polytest Aspartame fmt::fmt)
 
-target_compile_options(polyinvoke-exec PRIVATE ${COMPILE_OPTIONS})
 target_compile_options(polyinvoke-tests PRIVATE ${COMPILE_OPTIONS})
 
-target_link_options(polyinvoke-exec PRIVATE ${LINK_OPTIONS})
 # XXX libstdc++.so must come before libLLVM.so on DT_NEEDED order; libLLVM was built with
 # -static-libstdc++ and re-exports template instantiations that conflict with the dlopen'd
 # vendor libs (codecvt SEGV in AMD's populateOCLDeviceConstants otherwise). GNU-ld only;
@@ -174,7 +183,8 @@ endif ()
 include(${CMAKE_SOURCE_DIR}/cmake/polytest_discover.cmake)
 polytest_discover_tests(polyinvoke-tests
         NAME_PREFIX polyinvoke
-        DIST_BIN polyinvoke-tests)
+        DIST_BIN polyinvoke-tests
+        PROFILE_DIR "${CMAKE_SOURCE_DIR}/test-profiles")
 
 
 add_executable(polyinfo polyinfo.cpp)

@@ -27,7 +27,7 @@ public:
   POLYREGION_EXPORT std::vector<std::unique_ptr<Device>> enumerate() override;
 };
 
-namespace {
+namespace details {
 using MetalModuleStore = detail::ModuleStore<MTL::Library *, MTL::ComputePipelineState *>;
 }
 
@@ -54,7 +54,7 @@ class POLYREGION_EXPORT MetalDevice final : public Device {
   NS::AutoreleasePool *pool;
   MTL::Device *device;
   bool unified;
-  MetalModuleStore store;
+  details::MetalModuleStore store;
   MetalMemoryObjects memoryObjects;
   size_t threadsPerBlockLimit;
 
@@ -86,7 +86,7 @@ public:
 class POLYREGION_EXPORT MetalDeviceQueue final : public DeviceQueue {
 
   NS::AutoreleasePool *pool;
-  MetalModuleStore &store;
+  details::MetalModuleStore &store;
   MTL::CommandQueue *queue;
   std::function<detail::MemoryObjects<MTL::Buffer *>::Resolved(uintptr_t)> queryMemObject;
   std::function<std::vector<MTL::Buffer *>()> snapshotAllocations;

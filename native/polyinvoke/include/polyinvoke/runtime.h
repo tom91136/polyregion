@@ -78,8 +78,22 @@ inline constexpr auto StorageAlignFeature = "storage_align";
   return 0;
 }
 
+POLYREGION_EXPORT void requireVoidReturn(const char *prefix, const std::vector<Type> &types);
+
+// Void entries have no physical kernel parameter, so a backend indexes its own API by `physical`
+struct PhysicalArg {
+  size_t logical;
+  size_t physical;
+  Type type;
+};
+inline std::vector<PhysicalArg> physicalArgs(const std::vector<Type> &types) {
+  std::vector<PhysicalArg> out;
+  for (size_t i = 0; i + 1 < types.size(); ++i)
+    if (types[i] != Type::Void) out.emplace_back(PhysicalArg{i, out.size(), types[i]});
+  return out;
+}
+
 template <typename T> constexpr std::optional<T> POLYREGION_EXPORT from_underlying(std::underlying_type_t<T>);
-template <typename T> constexpr std::optional<T> POLYREGION_EXPORT from_string(const char *);
 
 struct POLYREGION_EXPORT ArgBuffer {
   POLYREGION_EXPORT std::vector<Type> types;
@@ -349,8 +363,8 @@ template <typename M, typename F> class ModuleStore {
     M first;
     std::unordered_map<std::string, F> second;
   };
-  //  using LoadedModule = std::pair<M, std::unordered_map<std::string, F>>;
   std::unordered_map<std::string, LoadedModule> modules = {};
+  mutable std::shared_mutex mutex;
 
   const char *errorPrefix;
   std::function<M(const std::string &)> load;
@@ -383,6 +397,7 @@ public:
   }
 
   void loadModule(const std::string &name, const std::string &image) {
+    const std::unique_lock lock(mutex);
     if (const auto it = modules.find(name); it != modules.end()) {
       POLYINVOKE_FATAL(errorPrefix, "Module named `%s` was already loaded", name.c_str());
     } else {
@@ -390,14 +405,25 @@ public:
     }
   }
 
-  bool moduleLoaded(const std::string &name) { return modules.find(name) != modules.end(); }
+  bool moduleLoaded(const std::string &name) {
+    const std::shared_lock lock(mutex);
+    return modules.find(name) != modules.end();
+  }
 
   const M *find(const std::string &name) const {
+    const std::shared_lock lock(mutex);
     const auto it = modules.find(name);
     return it == modules.end() ? nullptr : &it->second.first;
   }
 
   F &resolveFunction(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types) {
+    {
+      const std::shared_lock lock(mutex);
+      const auto moduleIt = modules.find(moduleName);
+      if (moduleIt == modules.end()) POLYINVOKE_FATAL(errorPrefix, "No module named `%s` was loaded", moduleName.c_str());
+      if (const auto it = moduleIt->second.second.find(symbol); it != moduleIt->second.second.end()) return it->second;
+    }
+    const std::unique_lock lock(mutex);
     const auto moduleIt = modules.find(moduleName);
     if (moduleIt == modules.end()) POLYINVOKE_FATAL(errorPrefix, "No module named `%s` was loaded", moduleName.c_str());
     auto &[m, fnTable] = moduleIt->second;
@@ -412,6 +438,7 @@ public:
 } // namespace detail
 
 POLYREGION_EXPORT void init();
+POLYREGION_EXPORT Callback countedCallback(const MaybeCallback &cb, detail::CountingLatch &latch);
 
 struct POLYREGION_EXPORT Dim3 {
   POLYREGION_EXPORT size_t x, y, z;
@@ -444,10 +471,18 @@ template <> constexpr std::optional<Access> POLYREGION_EXPORT from_underlying<Ac
 
 struct POLYREGION_EXPORT DeviceQueue {
 
+  std::atomic<uint64_t> h2dCopies{}, h2dBytes{};
+
   virtual POLYREGION_EXPORT ~DeviceQueue() = default;
 
   virtual POLYREGION_EXPORT void enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
                                                             const MaybeCallback &cb) = 0;
+
+  void enqueueHostToDevice(const void *src, uintptr_t dst, size_t dstOffset, size_t bytes, const MaybeCallback &cb) {
+    h2dCopies.fetch_add(1, std::memory_order_relaxed);
+    h2dBytes.fetch_add(bytes, std::memory_order_relaxed);
+    enqueueHostToDeviceAsync(src, dst, dstOffset, bytes, cb);
+  }
 
   virtual POLYREGION_EXPORT void enqueueHostToDeviceAsync(const void *src, uintptr_t dst, size_t dstOffset, size_t bytes,
                                                           const MaybeCallback &cb) = 0;
@@ -455,7 +490,7 @@ struct POLYREGION_EXPORT DeviceQueue {
   template <typename T>
   POLYREGION_EXPORT void enqueueHostToDeviceAsyncTyped(const T *src, uintptr_t dst, size_t count, const MaybeCallback &cb = {}) {
     static_assert(sizeof(T) != 0);
-    enqueueHostToDeviceAsync(src, dst, 0, count * sizeof(T), cb);
+    enqueueHostToDevice(src, dst, 0, count * sizeof(T), cb);
   }
 
   virtual POLYREGION_EXPORT void enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, void *dst, size_t bytes,
@@ -476,6 +511,11 @@ struct POLYREGION_EXPORT DeviceQueue {
     enqueueInvokeAsync(moduleName, symbol, buffer.types, buffer.data, policy, cb);
   }
 
+  virtual POLYREGION_EXPORT bool invokeEntryBlocking(const std::string &, const std::string &, const std::vector<Type> &,
+                                                     std::vector<std::byte>) {
+    return false;
+  }
+
   virtual POLYREGION_EXPORT void enqueueWaitBlocking() = 0;
 
   [[nodiscard]] virtual POLYREGION_EXPORT bool quiescent() { return false; }
@@ -486,6 +526,8 @@ struct POLYREGION_EXPORT DeviceQueue {
 };
 
 enum class PagingMode { None, Managed, System };
+
+POLYREGION_EXPORT std::string pagingFeature(PagingMode mode);
 
 struct HeapLimits {
   size_t maxBytes;
@@ -512,6 +554,7 @@ struct POLYREGION_EXPORT Device {
   virtual POLYREGION_EXPORT void freeDevice(uintptr_t ptr) = 0;
 
   [[nodiscard]] virtual POLYREGION_EXPORT std::optional<HeapLimits> heapLimits() { return std::nullopt; }
+  [[nodiscard]] virtual POLYREGION_EXPORT std::optional<size_t> maxStorageBufferRange() { return std::nullopt; }
   [[nodiscard]] virtual POLYREGION_EXPORT uintptr_t reserveDevice(size_t maxBytes, size_t committedBytes) {
     throw std::logic_error("device does not support growable allocations");
   }

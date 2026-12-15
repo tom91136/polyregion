@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -49,12 +50,7 @@ auto cl_details::SVMTracker::owner(uintptr_t ptr) {
   return ptr - candidate->first < candidate->second.size ? candidate : entries.end();
 }
 
-auto cl_details::SVMTracker::owner(uintptr_t ptr) const {
-  const auto next = entries.upper_bound(ptr);
-  if (next == entries.begin()) return entries.end();
-  const auto candidate = std::prev(next);
-  return ptr - candidate->first < candidate->second.size ? candidate : entries.end();
-}
+auto cl_details::SVMTracker::owner(const uintptr_t ptr) const { return const_cast<SVMTracker *>(this)->owner(ptr); }
 
 void cl_details::SVMTracker::track(void *ptr, size_t size) {
   const std::scoped_lock lock(mutex);
@@ -109,7 +105,7 @@ cl_int cl_details::SVMTracker::unmapAllForDevice(const Unmap &unmap) {
 
 bool cl_details::SVMTracker::anyDeviceOwned() const {
   const std::scoped_lock lock(mutex);
-  return std::any_of(entries.begin(), entries.end(), [](const auto &entry) { return entry.second.ownership == Ownership::Device; });
+  return entries ^ aspartame::exists([](const auto &, const auto &entry) { return entry.ownership == Ownership::Device; });
 }
 
 std::vector<void *> cl_details::SVMTracker::pointers() const {
@@ -240,20 +236,18 @@ std::optional<cl_details::LaunchDimensions> cl_details::retryLaunchDimensions(cl
     POLYINVOKE_FATAL(PREFIX, "%s:%d: %s", __FILE__, __LINE__, message__.c_str());                                                          \
   })()
 
-static std::string queryDeviceInfo(cl_device_id device, cl_device_info info) {
+template <typename Handle, typename Info, typename Get> static std::string queryInfo(const Handle handle, const Info info, Get get) {
   size_t size = 0;
-  CHECKED(clGetDeviceInfo(device, info, 0, nullptr, &size));
-  std::string data(size - 1, '\0'); // -1 as clGetDeviceInfo returns the length+1 for \0
-  CHECKED(clGetDeviceInfo(device, info, size, data.data(), nullptr));
+  CHECKED(get(handle, info, 0, nullptr, &size));
+  std::string data(size - 1, '\0'); // -1 as the query returns the length+1 for \0
+  CHECKED(get(handle, info, size, data.data(), nullptr));
   return data;
 }
 
+static std::string queryDeviceInfo(cl_device_id device, cl_device_info info) { return queryInfo(device, info, clGetDeviceInfo); }
+
 static std::string queryPlatformInfo(cl_platform_id platform, cl_platform_info info) {
-  size_t size = 0;
-  CHECKED(clGetPlatformInfo(platform, info, 0, nullptr, &size));
-  std::string data(size - 1, '\0');
-  CHECKED(clGetPlatformInfo(platform, info, size, data.data(), nullptr));
-  return data;
+  return queryInfo(platform, info, clGetPlatformInfo);
 }
 
 namespace {
@@ -278,7 +272,7 @@ bool deviceSupportsIL(cl_device_id device) {
 
 // memflags to OR into clSVMAlloc (0 = coarse-grain, FINE_GRAIN otherwise); nullopt = fall back to cl_mem
 std::optional<cl_bitfield> resolveSVM(cl_device_id device) {
-  if (const char *off = std::getenv(polyregion::env::PolyinvokeDisableSvm); off && *off && *off != '0') return std::nullopt;
+  if (const auto off = polyregion::env::get(polyregion::env::PolyinvokeDisableSvm); off && **off != '0') return std::nullopt;
   // gfx1036 (Raphael) / gfx1037 (Mendocino) - the minimal 2-CU RDNA2 desktop/low-power iGPUs - silently
   // corrupt fine-grain SVM under concurrent oversubscription (validated: cl_mem clean, fine-grain SVM
   // ~12/30 stale-read mismatches; gfx1103/gfx1034 and matched oversubscription+clock are unaffected). The
@@ -310,9 +304,11 @@ std::variant<std::string, std::unique_ptr<Platform>> ClPlatform::create() {
   // we set it unless it's already defined with some other value
   env::put("OverrideDefaultFP64Settings", "1", false);
   env::put("IGC_EnableDPEmulation", "1", false);
+  // XXX pocl's WorkitemLoops crashes on our SPIR-V kernels
+  env::put("POCL_WORK_GROUP_METHOD", "cbs", false);
   // XXX Windows searches PATH last
-  const char *oclLib = std::getenv(polyregion::env::PolyinvokeOpenclLib);
-  void *lib = (oclLib && *oclLib) ? dl::open_first({oclLib}) : nullptr;
+  const auto oclLib = polyregion::env::get(polyregion::env::PolyinvokeOpenclLib);
+  void *lib = oclLib ? dl::open_first({*oclLib}) : nullptr;
   if (!lib) {
 #ifdef _WIN32
     lib = dl::open_first({"OpenCL.dll"});
@@ -340,24 +336,28 @@ PlatformKind ClPlatform::kind() {
   POLYINVOKE_TRACE();
   return PlatformKind::Managed;
 }
-std::vector<std::unique_ptr<Device>> ClPlatform::enumerate() {
-  POLYINVOKE_TRACE();
-  cl_uint numPlatforms = 0;
-  if (const auto r = clGetPlatformIDs(0, nullptr, &numPlatforms); r == -1001 || numPlatforms == 0) return {};
-  else CHECKED(r);
-  std::vector<cl_platform_id> platforms(numPlatforms);
-  CHECKED(clGetPlatformIDs(numPlatforms, platforms.data(), nullptr));
-  std::vector<std::unique_ptr<Device>> clDevices;
-  const cl_device_type AcceleratorMask = CL_DEVICE_TYPE_ALL;
-  for (const auto &platform : platforms) {
-    cl_uint numDevices = 0;
-    if (const auto deviceIdResult = clGetDeviceIDs(platform, AcceleratorMask, 0, nullptr, &numDevices);
-        deviceIdResult == CL_DEVICE_NOT_FOUND) {
-      continue;
-    } else CHECKED(deviceIdResult);
+static std::vector<cl_device_id> platformDeviceIds(size_t index, cl_platform_id platform, cl_details::ClGetDeviceIDs_fn getDeviceIDs) {
+  const auto dropped = [&](cl_int error) {
+    if (error != CL_DEVICE_NOT_FOUND)
+      fmt::print(stderr, "polyinvoke: OpenCL platform {} dropped: clGetDeviceIDs returned {}\n", index, cl_details::errorString(error));
+    return std::vector<cl_device_id>{};
+  };
+  cl_uint numDevices = 0;
+  if (const auto r = getDeviceIDs(platform, CL_DEVICE_TYPE_ALL, 0, nullptr, &numDevices); r != CL_SUCCESS) return dropped(r);
+  if (numDevices == 0) return {};
 
-    std::vector<cl_device_id> devices(numDevices);
-    CHECKED(clGetDeviceIDs(platform, AcceleratorMask, numDevices, devices.data(), nullptr));
+  std::vector<cl_device_id> devices(numDevices);
+  if (const auto r = getDeviceIDs(platform, CL_DEVICE_TYPE_ALL, numDevices, devices.data(), nullptr); r != CL_SUCCESS) return dropped(r);
+  return devices;
+}
+
+std::vector<std::unique_ptr<Device>> cl_details::enumerateDevices(const std::vector<cl_platform_id> &platforms,
+                                                                  cl_details::ClGetDeviceIDs_fn getDeviceIDs) {
+  std::vector<std::unique_ptr<Device>> clDevices;
+  for (size_t index = 0; index < platforms.size(); ++index) {
+    const auto platform = platforms[index];
+    const auto devices = platformDeviceIds(index, platform, getDeviceIDs);
+    if (devices.empty()) continue;
     const auto platformName = queryPlatformInfo(platform, CL_PLATFORM_NAME);
     auto ilFn =
         reinterpret_cast<cl_details::ClCreateProgramWithIL_fn>(clGetExtensionFunctionAddressForPlatform(platform, "clCreateProgramWithIL"));
@@ -373,6 +373,16 @@ std::vector<std::unique_ptr<Device>> ClPlatform::enumerate() {
     }
   }
   return clDevices;
+}
+
+std::vector<std::unique_ptr<Device>> ClPlatform::enumerate() {
+  POLYINVOKE_TRACE();
+  cl_uint numPlatforms = 0;
+  if (const auto r = clGetPlatformIDs(0, nullptr, &numPlatforms); r == -1001 || numPlatforms == 0) return {};
+  else CHECKED(r);
+  std::vector<cl_platform_id> platforms(numPlatforms);
+  CHECKED(clGetPlatformIDs(numPlatforms, platforms.data(), nullptr));
+  return cl_details::enumerateDevices(platforms, clGetDeviceIDs);
 }
 ClPlatform::~ClPlatform() { POLYINVOKE_TRACE(); }
 
@@ -424,16 +434,11 @@ ClDevice::ClDevice(cl_device_id device, ModuleFormat format, cl_details::ClCreat
           [&, device] {
             POLYINVOKE_TRACE();
             // XXX clReleaseDevice appears to crash various CL implementation regardless of version, skip retain as well
-            //            if (__clewRetainDevice && __clewReleaseDevice) { // clRetainDevice requires OpenCL >= 1.2
-            //              CHECKED(__clewRetainDevice(device));
-            //            }
             return device;
           },
           [&](auto &&) {
             POLYINVOKE_TRACE();
             // XXX see above
-            //            if (__clewRetainDevice && __clewReleaseDevice) // clReleaseDevice requires OpenCL >= 1.2
-            //              CHECKED(__clewReleaseDevice(device));
           }),
       context(
           [this] {
@@ -562,7 +567,7 @@ PhysicalDevice ClDevice::physicalDevice() {
   }
   std::array<uint8_t, 16> uuid{};
   if (clGetDeviceInfo(*device, UUID_KHR, uuid.size(), uuid.data(), nullptr) == CL_SUCCESS) return PhysicalDevice::uuid(uuid);
-  return PhysicalDevice::synthetic(Backend::OpenCL, static_cast<int64_t>(std::hash<std::string>{}(deviceName)));
+  return PhysicalDevice::synthetic(Backend::OpenCL, deviceName);
 }
 std::string ClDevice::name() {
   POLYINVOKE_TRACE();
@@ -636,7 +641,7 @@ std::vector<std::string> ClDevice::features() {
   if (hasExt("cl_khr_fp16")) out.emplace_back("fp16");
   // XXX int64 is behind cles_khr_int64 for embedded profiles
   if (queryDeviceInfo(*device, CL_DEVICE_PROFILE) == "FULL_PROFILE" || hasExt("cles_khr_int64")) out.emplace_back("int64");
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(pagingMode())));
+  out.emplace_back(pagingFeature(pagingMode()));
   if (quirks.overReadPad) out.emplace_back(fmt::format("{}:{}", OverReadPadFeature, quirks.overReadPad));
   cachedFeatures = out;
   return out;
@@ -645,9 +650,7 @@ void ClDevice::loadModule(const std::string &name, const std::string &image) {
   POLYINVOKE_TRACE();
   store.loadModule(name, image);
   if (format != ModuleFormat::SPIRV_Kernel) return;
-  std::vector<uint32_t> words(image.size() / sizeof(uint32_t));
-  std::memcpy(words.data(), image.data(), words.size() * sizeof(uint32_t));
-  if (const auto start = spirv::arenaViewStart(words)) arenaViewStarts.emplace(name, *start);
+  if (const auto start = spirv::arenaViewStart(image)) arenaViewStarts.emplace(name, *start);
 }
 std::optional<size_t> ClDevice::arenaViewStart(const std::string &name) {
   POLYINVOKE_TRACE();
@@ -763,6 +766,7 @@ ClDeviceQueue::~ClDeviceQueue() {
   // teardown safe when the caller drops a queue immediately after an asynchronous launch.
   CHECKED(clFinish(queue));
   (void)latch.waitAll();
+  drainEvents();
   if (nullArgStub) clSVMFree(context, nullArgStub);
   if (nullArgBuffer) CHECKED(clReleaseMemObject(nullArgBuffer));
   CHECKED(clReleaseCommandQueue(queue));
@@ -787,24 +791,34 @@ void ClDeviceQueue::mapAllSvmForHost() {
 }
 void ClDeviceQueue::enqueueCallback(const MaybeCallback &cb, cl_event event) {
   POLYINVOKE_TRACE();
-  if (!cb) return;
   // SVM paths use blocking memcpy with no event (already complete); invoke cb directly, clSetEventCallback
   // would return CL_INVALID_EVENT on a null event
   if (!event) {
-    (*cb)();
+    if (cb) (*cb)();
+    return;
+  }
+  if (!cb) {
+    events.push_back(event);
     return;
   }
   CHECKED(clSetEventCallback(
-      event, CL_COMPLETE,
-      [](cl_event e, cl_int status, void *data) {
-        CHECKED(clReleaseEvent(e));
-        CHECKED(status);
-        detail::CountedCallbackHandler::instance().consume(data);
-      },
-      detail::CountedCallbackHandler::instance().createHandle([cb, token = latch.acquire()]() {
-        if (cb) (*cb)();
+      event, CL_COMPLETE, [](cl_event, cl_int, void *data) { detail::CountedCallbackHandler::instance().consume(data); },
+      detail::CountedCallbackHandler::instance().createHandle([this, event, cb, token = latch.acquire()]() {
+        settleEvent(event);
+        (*cb)();
       })));
   CHECKED(clFlush(queue));
+}
+void ClDeviceQueue::settleEvent(cl_event event) {
+  cl_int status = CL_SUCCESS;
+  CHECKED(clGetEventInfo(event, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr));
+  CHECKED(clReleaseEvent(event));
+  if (cl_int none = CL_SUCCESS; status < 0) failure.compare_exchange_strong(none, status);
+}
+void ClDeviceQueue::drainEvents() {
+  for (auto *const event : std::exchange(events, {}))
+    settleEvent(event);
+  CHECKED(failure.exchange(CL_SUCCESS));
 }
 void ClDeviceQueue::enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
                                                const MaybeCallback &cb) {
@@ -831,8 +845,7 @@ void ClDeviceQueue::enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, 
     const auto dstMem = detail::MemoryObjects<cl_mem>::subrange(queryMemObject(dst), dstOffset, size);
     if (!srcMem) POLYINVOKE_FATAL(PREFIX, "Source range exceeds memory object: %" PRIuPTR "+%zu (%zu bytes)", src, srcOffset, size);
     if (!dstMem) POLYINVOKE_FATAL(PREFIX, "Destination range exceeds memory object: %" PRIuPTR "+%zu (%zu bytes)", dst, dstOffset, size);
-    CHECKED(
-        clEnqueueCopyBuffer(queue, srcMem->value, dstMem->value, srcMem->offset, dstMem->offset, size, 0, nullptr, cb ? &event : nullptr));
+    CHECKED(clEnqueueCopyBuffer(queue, srcMem->value, dstMem->value, srcMem->offset, dstMem->offset, size, 0, nullptr, &event));
     pending = true;
   }
   enqueueCallback(cb, event);
@@ -886,8 +899,7 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
                                        std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
   POLYINVOKE_TRACE();
   const bool trace = std::getenv(polyregion::env::PolyinvokeTrace) != nullptr;
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported, was %s", magic_enum::enum_name(types.back()).data());
+  requireVoidReturn(PREFIX, types);
   auto *kernel = store.resolveFunction(moduleName, symbol, types);
   const auto toSize = [](Type t) -> size_t {
     switch (t) {
@@ -898,11 +910,12 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
   };
 
   const auto args = detail::argDataAsPointers(types, argData);
+  const auto packed = physicalArgs(types);
   const auto [local, sharedMem] = policy.local.value_or(std::pair{Dim3{}, 0});
   std::vector<cl_mem> subBuffers;
-  const cl_uint logicalArgCount = static_cast<cl_uint>(types.size() - 1);
+  const cl_uint logicalArgCount = static_cast<cl_uint>(packed.size());
   const cl_uint pointerArgCount =
-      static_cast<cl_uint>(types | aspartame::take(logicalArgCount) | aspartame::count([](const Type type) { return type == Type::Ptr; }));
+      static_cast<cl_uint>(packed ^ aspartame::count([](const PhysicalArg &arg) { return arg.type == Type::Ptr; }));
   cl_uint physicalArgCount = logicalArgCount;
   bool ownerOffsetPointerAbi = false;
   if (format == ModuleFormat::Source) {
@@ -921,9 +934,9 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
                physicalArgCount, ownerOffsetPointerAbi);
 
   cl_uint physicalIdx = 0;
-  for (cl_uint logicalIdx = 0; logicalIdx < logicalArgCount; ++logicalIdx) {
-    const void *const rawPtr = args[logicalIdx];
-    switch (const auto tpe = types[logicalIdx]) {
+  for (const auto &arg : packed) {
+    const void *const rawPtr = args[arg.logical];
+    switch (const auto tpe = arg.type) {
       case Type::Ptr: {
         static_assert(byteOfType(Type::Ptr) == sizeof(uintptr_t));
         uintptr_t ptr = {};
@@ -951,7 +964,7 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
             }
           }
           if (trace)
-            fmt::print(stderr, "  ptr[{}] logical=0x{:x} owner={} offset={} remaining={} physical={}{}\n", logicalIdx, ptr,
+            fmt::print(stderr, "  ptr[{}] logical=0x{:x} owner={} offset={} remaining={} physical={}{}\n", arg.logical, ptr,
                        static_cast<const void *>(mem), offset, remaining, physicalIdx, ownerOffsetPointerAbi ? "+offset" : "");
           if (!ownerOffsetPointerAbi && offset != 0) {
             if (remaining == 0) POLYINVOKE_FATAL(PREFIX, "Interior pointer %" PRIuPTR " is at the end of its allocation", ptr);
@@ -988,10 +1001,10 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
     std::vector<void *> allSvmPtrs;
     const auto tracked = svmTracker ? svmTracker->pointers() : std::vector<void *>{};
     allSvmPtrs.reserve(types.size() + tracked.size());
-    for (cl_uint i = 0; i < types.size() - 1; ++i) {
-      if (types[i] != Type::Ptr) continue;
+    for (const auto &arg : packed) {
+      if (arg.type != Type::Ptr) continue;
       uintptr_t ptr = {};
-      std::memcpy(&ptr, args[i], byteOfType(Type::Ptr));
+      std::memcpy(&ptr, args[arg.logical], byteOfType(Type::Ptr));
       // NVIDIA OpenCL rejects null pointer args and null SVM declarations. Expanded source kernels recover
       // logical null from OpenCLNullPointerOffset, so declaring the physical stub does not alter program semantics.
       if (ptr) allSvmPtrs.push_back(reinterpret_cast<void *>(ptr));
@@ -1028,7 +1041,7 @@ void ClDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std:
                                   nullptr,                          //
                                   dimensions.global.sizes().data(), //
                                   dimensions.local.sizes().data(),  //
-                                  0, nullptr, cb ? &event : nullptr);
+                                  0, nullptr, &event);
   };
   const auto dimensions = cl_details::launchDimensions(policy.global, local);
   cl_int result = enqueue(dimensions);
@@ -1051,6 +1064,7 @@ void ClDeviceQueue::enqueueWaitBlocking() {
   POLYINVOKE_TRACE();
   CHECKED(clFinish(queue));
   pending = false;
+  drainEvents();
   mapAllSvmForHost();
 }
 bool ClDeviceQueue::quiescent() { return !pending && !(svm && *svm == 0 && svmTracker && svmTracker->anyDeviceOwned()); }

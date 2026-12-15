@@ -23,18 +23,18 @@ namespace {
 
 void selfAnchor() {}
 
-struct ProbeResult {
+struct ChildResult {
   int code;
   std::string stderrText;
 };
 
-ProbeResult probe(const std::string &testName, const std::vector<std::pair<std::string, std::string>> &env, unsigned secondsToWait = 0) {
+ChildResult runChild(const std::string &testName, const std::vector<std::pair<std::string, std::string>> &env, unsigned secondsToWait = 0) {
   std::deque<polyregion::env::ScopedEnv> scoped;
   scoped.emplace_back(polyregion::env::PolyinvokeTestLock, "0");
   for (const auto &[name, value] : env)
     scoped.emplace_back(name, value.c_str());
   llvm::SmallString<128> errorPath;
-  REQUIRE_FALSE(llvm::sys::fs::createTemporaryFile("polyrt-select-probe", "txt", errorPath));
+  REQUIRE_FALSE(llvm::sys::fs::createTemporaryFile("polyrt-select-child", "txt", errorPath));
   const auto self = llvm::sys::fs::getMainExecutable(nullptr, reinterpret_cast<void *>(&selfAnchor));
   const std::vector<llvm::StringRef> args{self, testName};
   std::string executionError;
@@ -56,10 +56,10 @@ std::vector<std::pair<std::string, std::string>> failingBackend(const char *stri
 
 } // namespace
 
-TEST_CASE("select probe: initialise", "[.probe]") { polyregion::polyrt::initialise(); }
+TEST_CASE("select child: initialise", "[.child]") { polyregion::polyrt::initialise(); }
 
 TEST_CASE("strict selection skips when the selected backend fails to initialise") {
-  const auto [code, errors] = probe("select probe: initialise", failingBackend("1"));
+  const auto [code, errors] = runChild("select child: initialise", failingBackend("1"));
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: Backend CUDA selected by POLYRT_PLATFORM failed to initialise (strict)")
@@ -67,7 +67,7 @@ TEST_CASE("strict selection skips when the selected backend fails to initialise"
 }
 
 TEST_CASE("non-strict selection continues without a platform when the backend fails to initialise") {
-  const auto [code, errors] = probe("select probe: initialise", failingBackend("0"));
+  const auto [code, errors] = runChild("select child: initialise", failingBackend("0"));
   INFO(errors);
   CHECK(code == 0);
 }
@@ -75,13 +75,13 @@ TEST_CASE("non-strict selection continues without a platform when the backend fa
 TEST_CASE("strict selection leaves an unrecognised platform to the fallback") {
   auto env = failingBackend("1");
   env.front().second = "none";
-  const auto [code, errors] = probe("select probe: initialise", env);
+  const auto [code, errors] = runChild("select child: initialise", env);
   INFO(errors);
   CHECK(code == 0);
 }
 
 TEST_CASE("skip names the features the device lacks, once per feature") {
-  const auto [code, errors] = probe("skip probe: device lacks required features", {{polyregion::env::PolyrtDebug, "0"}});
+  const auto [code, errors] = runChild("skip child: device lacks required features", {{polyregion::env::PolyrtDebug, "0"}});
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: stub lacks int64, fp64, fp16\n") != std::string::npos);
@@ -92,7 +92,7 @@ TEST_CASE("skip names the features the device lacks, once per feature") {
 }
 
 TEST_CASE("skip names the image format the device cannot load") {
-  const auto [code, errors] = probe("skip probe: device format differs from every image", {{polyregion::env::PolyrtDebug, "0"}});
+  const auto [code, errors] = runChild("skip child: device format differs from every image", {{polyregion::env::PolyrtDebug, "0"}});
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: stub cannot load Object images\n") != std::string::npos);
@@ -100,7 +100,7 @@ TEST_CASE("skip names the image format the device cannot load") {
 }
 
 TEST_CASE("skip without any offered image says so") {
-  const auto [code, errors] = probe("skip probe: nothing was offered", {{polyregion::env::PolyrtDebug, "0"}});
+  const auto [code, errors] = runChild("skip child: nothing was offered", {{polyregion::env::PolyrtDebug, "0"}});
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: no image offered\n") != std::string::npos);
@@ -108,14 +108,14 @@ TEST_CASE("skip without any offered image says so") {
 }
 
 TEST_CASE("skip without a device says so") {
-  const auto [code, errors] = probe("skip probe: no device", {{polyregion::env::PolyrtDebug, "0"}});
+  const auto [code, errors] = runChild("skip child: no device", {{polyregion::env::PolyrtDebug, "0"}});
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: no device\n") != std::string::npos);
   CHECK(errors.find(R"("outcome":"no-device")") != std::string::npos);
 }
 
-TEST_CASE("select probe: exit during transaction", "[.probe]") {
+TEST_CASE("select child: exit during transaction", "[.child]") {
   auto *context = polyregion::polyrt::currentContext();
   REQUIRE(context);
   REQUIRE(polyrt_context_acquire(context));
@@ -123,16 +123,16 @@ TEST_CASE("select probe: exit during transaction", "[.probe]") {
 }
 
 TEST_CASE("process exit does not wait on a transaction held by another thread") {
-  const auto [code, errors] = probe("select probe: exit during transaction", {}, 20);
+  const auto [code, errors] = runChild("select child: exit during transaction", {}, 20);
   INFO(errors);
   CHECK(code == 9);
 }
 
 #ifdef POLYRT_TESTS_POLYDCO
-TEST_CASE("select probe: polydco host fallback", "[.probe]") { polydco_host_fallback(); }
+TEST_CASE("select child: polydco host fallback", "[.child]") { polydco_host_fallback(); }
 
 TEST_CASE("polydco host fallback skips when host fallback is disabled") {
-  const auto [code, errors] = probe("select probe: polydco host fallback", {{polyregion::env::PolyrtHostFallback, "0"}});
+  const auto [code, errors] = runChild("select child: polydco host fallback", {{polyregion::env::PolyrtHostFallback, "0"}});
   INFO(errors);
   CHECK(code == 77);
   CHECK(errors.find("polyrt: no compatible target: polydco_host_fallback: no backend ran the loop and host fallback is disabled")
@@ -140,7 +140,7 @@ TEST_CASE("polydco host fallback skips when host fallback is disabled") {
 }
 
 TEST_CASE("polydco host fallback runs the host loop by default") {
-  const auto [code, errors] = probe("select probe: polydco host fallback", {{polyregion::env::PolyrtHostFallback, "1"}});
+  const auto [code, errors] = runChild("select child: polydco host fallback", {{polyregion::env::PolyrtHostFallback, "1"}});
   INFO(errors);
   CHECK(code == 0);
 }

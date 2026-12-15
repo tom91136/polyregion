@@ -130,11 +130,12 @@ std::vector<std::unique_ptr<Device>> HsaPlatform::enumerate() {
   std::vector<std::unique_ptr<Device>> devices;
   for (auto &[_, queueSize, agent] : agents) {
     if (agent.handle == hostAgent.handle) continue;
-    if (!HsaDevice::queryRegions(agent).complete()) {
+    if (const auto regions = HsaDevice::queryRegions(agent); !regions.complete()) {
       POLYINVOKE_TRACE();
       continue;
+    } else {
+      devices.push_back(std::make_unique<HsaDevice>(queueSize, hostAgent, agent, regions));
     }
-    devices.push_back(std::make_unique<HsaDevice>(queueSize, hostAgent, agent));
   }
   return devices;
 }
@@ -229,7 +230,7 @@ static polyregion::invoke::hsa::details::SymbolArgOffsetTable extractSymbolArgOf
   }
 }
 
-HsaDevice::HsaDevice(uint32_t queueSize, hsa_agent_t hostAgent, hsa_agent_t agent)
+HsaDevice::HsaDevice(uint32_t queueSize, hsa_agent_t hostAgent, hsa_agent_t agent, const Regions &regions)
     : queueSize(queueSize), hostAgent(hostAgent), agent(agent),
       store(
           PREFIX,
@@ -277,11 +278,9 @@ HsaDevice::HsaDevice(uint32_t queueSize, hsa_agent_t hostAgent, hsa_agent_t agen
         hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_PRODUCT_NAME), data);
       },
       64);
-  const auto gfxArch =
-      detail::allocateAndTruncate([&](const auto &data, const auto &) { hsa_agent_get_info(agent, HSA_AGENT_INFO_NAME, data); }, 64);
+  gfxArch = detail::allocateAndTruncate([&](const auto &data, const auto &) { hsa_agent_get_info(agent, HSA_AGENT_INFO_NAME, data); }, 64);
   deviceName = marketingName + "(" + gfxArch + ")";
 
-  const auto regions = queryRegions(agent);
   kernelArgRegion = regions.kernelArgRegion;
   deviceGlobalRegion = regions.deviceGlobalRegion;
   POLYINVOKE_TRACE();
@@ -312,7 +311,7 @@ PhysicalDevice HsaDevice::physicalDevice() {
   // XXX Fall back rather than collapse distinct agents onto pci(0,0,0,0) if the query is unsupported
   uint32_t bdfid = 0, domain = 0;
   if (hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_BDFID), &bdfid) != HSA_STATUS_SUCCESS)
-    return PhysicalDevice::synthetic(Backend::HSA, static_cast<int64_t>(std::hash<std::string>{}(deviceName)));
+    return PhysicalDevice::synthetic(Backend::HSA, deviceName);
   hsa_agent_get_info(agent, static_cast<hsa_agent_info_t>(HSA_AMD_AGENT_INFO_DOMAIN), &domain);
   return PhysicalDevice::pci(domain, static_cast<uint8_t>((bdfid >> 8) & 0xFF), static_cast<uint8_t>((bdfid >> 3) & 0x1F),
                              static_cast<uint8_t>(bdfid & 0x7));
@@ -395,13 +394,8 @@ std::vector<Property> HsaDevice::properties() {
 }
 std::vector<std::string> HsaDevice::features() {
   POLYINVOKE_TRACE();
-  const auto gfxArch =
-      detail::allocateAndTruncate([&](const auto &data, const auto &) { hsa_agent_get_info(agent, HSA_AGENT_INFO_NAME, data); }, 64);
   std::vector<std::string> out{"hsa", "amd", gfxArch};
-  const auto paging = pagingMode();
-  out.emplace_back(paging == PagingMode::System ? "xnack+" : "xnack-");
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(paging)));
-  if (paging == PagingMode::System) out.emplace_back("hmm");
+  out ^= concat(amd::pagingFeatures(pagingMode()));
   // XXX HSA exposes no direct hasDoubles/hasInt64Atomics query (unlike HIP's hipDeviceProp_t.arch).
   // In practice, gfx >= 7xx supports fp64 and global int64 atomics
   int gfx = 0;
@@ -450,14 +444,11 @@ void HsaDevice::freeDevice(uintptr_t ptr) {
 }
 std::optional<void *> HsaDevice::mallocShared(size_t size, Access access) {
   POLYINVOKE_TRACE();
-  if (size == 0) POLYINVOKE_FATAL(PREFIX, "Cannot malloc size of %zu", size);
-  void *data;
-  CHECKED("Allocate AMD memory pool", hsa_amd_memory_pool_allocate(deviceGlobalRegion, size, 0, &data));
-  return data;
+  return reinterpret_cast<void *>(mallocDevice(size, access));
 }
 void HsaDevice::freeShared(void *ptr) {
   POLYINVOKE_TRACE();
-  CHECKED("Release AMD memory pool", hsa_amd_memory_pool_free(ptr));
+  freeDevice(reinterpret_cast<uintptr_t>(ptr));
 }
 std::unique_ptr<DeviceQueue> HsaDevice::createQueue(const std::chrono::duration<int64_t> &timeout) {
   POLYINVOKE_TRACE();
@@ -503,7 +494,7 @@ HsaDeviceQueue::~HsaDeviceQueue() {
 }
 
 // Submit + sync-wait for one async copy. Cleanup runs on the calling thread, not via
-// `hsa_amd_signal_async_handler` — the async-handler thread can race a tight back-to-back
+// `hsa_amd_signal_async_handler`: the async-handler thread can race a tight back-to-back
 // `createSignal` and trigger SIGSEGV inside `hsa_signal_wait_scacquire` on later enqueues.
 // `hostUnlockHandle` is the locked-pointer returned by `hsa_amd_memory_lock`, or nullptr
 // for D2D where neither end is host memory.
@@ -542,14 +533,14 @@ void HsaDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, v
 void HsaDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
                                         std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
   POLYINVOKE_TRACE();
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
+  requireVoidReturn(PREFIX, types);
 
   auto [fn, argOffsets] = device.store.resolveFunction(moduleName, symbol, types);
 
-  if (argOffsets.size() < types.size() - 1) {
+  const auto packed = physicalArgs(types);
+  if (argOffsets.size() < packed.size()) {
     POLYINVOKE_FATAL(PREFIX, "Symbol `%s` expects at least %zu arguments (excluding launch metadata), %zu given", symbol.c_str(),
-                     argOffsets.size(), types.size());
+                     argOffsets.size(), packed.size());
   }
 
   uint64_t kernelObject;
@@ -578,25 +569,23 @@ void HsaDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std
   // Just to make sure future refactors don't break things.
   static_assert(std::is_same_v<std::decay_t<decltype(args)>::value_type, void *>);
 
-  if (!kernargAddress && args.size() - 1 != 0) {
-    POLYINVOKE_FATAL(PREFIX, "Kernarg address is NULL but we got %zu args to write", args.size() - 1);
+  if (!kernargAddress && !packed.empty()) {
+    POLYINVOKE_FATAL(PREFIX, "Kernarg address is NULL but we got %zu args to write", packed.size());
   }
   auto *data = reinterpret_cast<uint8_t *>(kernargAddress);
-  // Last arg is the return, void assertion should have been done before this.
-  for (size_t i = 0; i < args.size() - 1; ++i) {
-    if (argOffsets[i] >= kernargSegmentSize) {
+  for (const auto &arg : packed) {
+    if (argOffsets[arg.physical] >= kernargSegmentSize) {
       POLYINVOKE_FATAL(PREFIX, "Argument size out of bound, kernel expects %u bytes, argument %zu leads to overflow", kernargSegmentSize,
-                       i);
+                       arg.physical);
     }
-    if (types[i] == Type::Void) POLYINVOKE_FATAL(PREFIX, "Illegal argument type: %s", magic_enum::enum_name(types[i]).data());
     // XXX scratch (local) in HSA is a pointer of 4 bytes with the dynamic_shared_pointer kind
-    const size_t size = types[i] == Type::Scratch ? 4 : byteOfType(types[i]);
-    if (types[i] == Type::Scratch) {
+    const size_t size = arg.type == Type::Scratch ? 4 : byteOfType(arg.type);
+    if (arg.type == Type::Scratch) {
       // XXX In AMD ROCclr, the implementation of KernelBlitManager::setArgument writes the local memory size as an
       // argument here, but writing zero appears to have the same effect.
-      std::memset(data + argOffsets[i], 0, size);
+      std::memset(data + argOffsets[arg.physical], 0, size);
     } else {
-      std::memcpy(data + argOffsets[i], args[i], size);
+      std::memcpy(data + argOffsets[arg.physical], args[arg.logical], size);
     }
   }
   auto [block, sharedMem] = policy.local.value_or(std::pair{Dim3{}, 0});

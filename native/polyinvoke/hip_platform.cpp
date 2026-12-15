@@ -111,6 +111,7 @@ HipDevice::HipDevice(int ordinal)
           [&](auto &&) { POLYINVOKE_TRACE(); }) {
   POLYINVOKE_TRACE();
   CHECKED(hipDeviceGet(&device, ordinal));
+  CHECKED(hipGetDeviceProperties(&props, device));
   deviceName =
       detail::allocateAndTruncate([&](auto &&data, auto &&length) { CHECKED(hipDeviceGetName(data, static_cast<int>(length), device)); });
 }
@@ -125,47 +126,23 @@ std::string HipDevice::name() {
 }
 PhysicalDevice HipDevice::physicalDevice() {
   POLYINVOKE_TRACE();
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
   // XXX hipDeviceProp_t has no PCI function field; AMD GPUs are always function 0.
-  return PhysicalDevice::pci(static_cast<uint32_t>(prop.pciDomainID), static_cast<uint8_t>(prop.pciBusID),
-                             static_cast<uint8_t>(prop.pciDeviceID), 0);
+  return PhysicalDevice::pci(static_cast<uint32_t>(props.pciDomainID), static_cast<uint8_t>(props.pciBusID),
+                             static_cast<uint8_t>(props.pciDeviceID), 0);
 }
-size_t HipDevice::subgroupSize() {
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  return static_cast<size_t>(prop.warpSize);
-}
-size_t HipDevice::maxThreadsPerBlock() {
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  return static_cast<size_t>(prop.maxThreadsPerBlock);
-}
-size_t HipDevice::localMemoryBytes() {
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  return prop.sharedMemPerBlock;
-}
-size_t HipDevice::globalMemoryBytes() {
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  return prop.totalGlobalMem;
-}
-size_t HipDevice::computeUnits() {
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  return static_cast<size_t>(prop.multiProcessorCount);
-}
+size_t HipDevice::subgroupSize() { return static_cast<size_t>(props.warpSize); }
+size_t HipDevice::maxThreadsPerBlock() { return static_cast<size_t>(props.maxThreadsPerBlock); }
+size_t HipDevice::localMemoryBytes() { return props.sharedMemPerBlock; }
+size_t HipDevice::globalMemoryBytes() { return props.totalGlobalMem; }
+size_t HipDevice::computeUnits() { return static_cast<size_t>(props.multiProcessorCount); }
 bool HipDevice::sharedAddressSpace() {
   POLYINVOKE_TRACE();
   return false;
 }
 PagingMode HipDevice::pagingMode() {
   POLYINVOKE_TRACE();
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  if (prop.pageableMemoryAccess) return PagingMode::System;
-  return prop.managedMemory ? PagingMode::Managed : PagingMode::None;
+  if (props.pageableMemoryAccess) return PagingMode::System;
+  return props.managedMemory ? PagingMode::Managed : PagingMode::None;
 }
 bool HipDevice::singleEntryPerModule() {
   POLYINVOKE_TRACE();
@@ -181,17 +158,12 @@ std::vector<std::string> HipDevice::features() {
   POLYINVOKE_TRACE();
   // XXX Do not use hipDeviceGetAttribute and hipDeviceAttribute_t. AMD "reordered" the enums in ROCm 5.0
   // See https://docs.amd.com/bundle/ROCm_Release_Notes_v5.0/page/Breaking_Changes.html
-  hipDeviceProp_t prop;
-  CHECKED(hipGetDeviceProperties(&prop, device));
-  std::vector<std::string> out{"hip", "amd", "gfx" + std::to_string(prop.gcnArch)};
-  if (prop.arch.hasDoubles) out.emplace_back("fp64");
-  if (prop.arch.hasGlobalInt64Atomics) out.emplace_back("int64");
+  std::vector<std::string> out{"hip", "amd", "gfx" + std::to_string(props.gcnArch)};
+  if (props.arch.hasDoubles) out.emplace_back("fp64");
+  if (props.arch.hasGlobalInt64Atomics) out.emplace_back("int64");
   // XXX No prop field for fp16; gfx9 (Vega) >= have fp16, older parts emulate via fp32
-  if (prop.gcnArch >= 900) out.emplace_back("fp16");
-  const auto paging = pagingMode();
-  out.emplace_back(paging == PagingMode::System ? "xnack+" : "xnack-");
-  out.emplace_back(fmt::format("paging:{}", magic_enum::enum_name(paging)));
-  if (paging == PagingMode::System) out.emplace_back("hmm");
+  if (props.gcnArch >= 900) out.emplace_back("fp16");
+  out ^= concat(amd::pagingFeatures(pagingMode()));
   return out;
 }
 void HipDevice::loadModule(const std::string &name, const std::string &image) {
@@ -243,8 +215,34 @@ HipDevice::~HipDevice() { POLYINVOKE_TRACE(); }
 
 // ---
 
+const char *HipApi::prefix() { return PREFIX; }
+void HipApi::check(const hipError_t result) {
+  if (result != hipSuccess) POLYINVOKE_FATAL(PREFIX, "%s (code=%u): %s", hipGetErrorName(result), result, hipGetErrorString(result));
+}
+void HipApi::streamAddCallback(hipStream_t stream, void (*callback)(hipStream_t, hipError_t, void *), void *data) {
+  CHECKED(hipStreamAddCallback(stream, callback, data, 0));
+}
+void HipApi::streamSynchronize(const hipStream_t stream) { CHECKED(hipStreamSynchronize(stream)); }
+void HipApi::memcpyDtoDAsync(const uintptr_t dst, const uintptr_t src, const size_t size, const hipStream_t stream) {
+  CHECKED(hipMemcpyDtoDAsync(reinterpret_cast<hipDeviceptr_t>(dst), reinterpret_cast<hipDeviceptr_t>(src), size, stream));
+}
+void HipApi::memcpyHtoDAsync(const uintptr_t dst, const void *src, const size_t size, const hipStream_t stream) {
+  CHECKED(hipMemcpyHtoDAsync(reinterpret_cast<hipDeviceptr_t>(dst), const_cast<void *>(src), size, stream));
+}
+void HipApi::memcpyDtoHAsync(void *dst, const uintptr_t src, const size_t size, const hipStream_t stream) {
+  CHECKED(hipMemcpyDtoHAsync(dst, reinterpret_cast<hipDeviceptr_t>(src), size, stream));
+}
+void HipApi::launch(const hipFunction_t fn, const Dim3 grid, const Dim3 block, const size_t sharedMem, const hipStream_t stream,
+                    void *const *args) {
+  CHECKED(hipModuleLaunchKernel(fn,                        //
+                                grid.x, grid.y, grid.z,    //
+                                block.x, block.y, block.z, //
+                                sharedMem,                 //
+                                stream, const_cast<void **>(args), nullptr));
+}
+
 HipDeviceQueue::HipDeviceQueue(const std::chrono::duration<int64_t> &timeout, decltype(store) store)
-    : latch(timeout), store(store), timeout(timeout) {
+    : StreamDeviceQueue(timeout), store(store) {
   POLYINVOKE_TRACE();
   CHECKED(hipStreamCreate(&stream));
 }
@@ -253,20 +251,6 @@ HipDeviceQueue::~HipDeviceQueue() {
   const auto result = hipStreamDestroy(stream);
   if (result == hipError_t::hipErrorContextIsDestroyed) return;
   CHECKED(result);
-}
-void HipDeviceQueue::enqueueCallback(const MaybeCallback &cb) {
-  if (!cb) return;
-  POLYINVOKE_TRACE();
-  CHECKED(hipStreamAddCallback(
-      stream,
-      [](hipStream_t, hipError_t e, void *data) {
-        CHECKED(e);
-        detail::CountedCallbackHandler::instance().consume(data);
-      },
-      detail::CountedCallbackHandler::instance().createHandle([cb, token = latch.acquire()]() {
-        if (cb) (*cb)();
-      }),
-      0));
 }
 void HipDeviceQueue::waitStream() {
   const auto result = details::pollStreamUntil(
@@ -278,52 +262,21 @@ void HipDeviceQueue::waitStream() {
   }
   CHECKED(*result);
 }
-void HipDeviceQueue::enqueueDeviceToDeviceAsync(uintptr_t src, size_t srcOffset, uintptr_t dst, size_t dstOffset, size_t size,
-                                                const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  CHECKED(hipMemcpyDtoDAsync(reinterpret_cast<hipDeviceptr_t>(dst + dstOffset), reinterpret_cast<hipDeviceptr_t>(src + srcOffset), size,
-                             stream));
-  enqueueCallback(cb);
-}
-void HipDeviceQueue::enqueueHostToDeviceAsync(const void *src, uintptr_t dst, size_t dstOffset, size_t size, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  CHECKED(hipMemcpyHtoDAsync(reinterpret_cast<hipDeviceptr_t>(dst + dstOffset), const_cast<void *>(src), size, stream));
-  waitStream();
-  enqueueCallback(cb);
-}
-void HipDeviceQueue::enqueueDeviceToHostAsync(uintptr_t src, size_t srcOffset, void *dst, size_t size, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  CHECKED(hipMemcpyDtoHAsync(dst, reinterpret_cast<hipDeviceptr_t>(src + srcOffset), size, stream));
+void HipDeviceQueue::afterCopy() {
   // XXX hipStreamAddCallback can fire before a pageable async copy is host-visible; sync so a caller
   // waiting on the callback doesn't read stale data.
   waitStream();
-  enqueueCallback(cb);
 }
-void HipDeviceQueue::enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
-                                        std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) {
-  POLYINVOKE_TRACE();
-  if (types.back() != Type::Void)
-    POLYINVOKE_FATAL(PREFIX, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
-  auto *fn = store.resolveFunction(moduleName, symbol, types);
-  const auto grid = policy.global;
-  auto [block, sharedMem] = policy.local.value_or(std::pair{Dim3{}, 0});
-  auto args = detail::argDataAsPointers(types, argData);
-  CHECKED(hipModuleLaunchKernel(fn,                        //
-                                grid.x, grid.y, grid.z,    //
-                                block.x, block.y, block.z, //
-                                sharedMem,                 //
-                                stream, args.data(),       //
-                                nullptr));
+void HipDeviceQueue::afterLaunch() {
 // XXX HIP is available on Win32 but submitting hangs unless we "touch" the stream to get to dispatch...
 #ifdef _WIN32
   hipStreamQuery(stream);
 #endif
   waitStream();
-  enqueueCallback(cb);
 }
-void HipDeviceQueue::enqueueWaitBlocking() {
-  POLYINVOKE_TRACE();
-  waitStream();
+void HipDeviceQueue::waitBlocking() { waitStream(); }
+HipApi::Function HipDeviceQueue::resolveFunction(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types) {
+  return store.resolveFunction(moduleName, symbol, types);
 }
 
 #undef CHECKED

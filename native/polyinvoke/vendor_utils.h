@@ -7,6 +7,8 @@
 
 #include "aspartame/all.hpp"
 
+#include "polyinvoke/runtime.h"
+
 namespace polyregion::invoke {
 
 using namespace aspartame;
@@ -27,6 +29,12 @@ inline std::string normaliseVendor(std::string_view vendor) {
 }
 
 namespace amd {
+
+inline std::vector<std::string> pagingFeatures(const PagingMode paging) {
+  std::vector<std::string> out{paging == PagingMode::System ? "xnack+" : "xnack-", pagingFeature(paging)};
+  if (paging == PagingMode::System) out.emplace_back("hmm");
+  return out;
+}
 
 inline std::optional<int> amdgcn_code_object_version(const std::string &image) {
   // XXX e_ident[8] (EI_ABIVERSION) on an amdgcn ELF encodes the code object version: 2=COv4, 3=COv5, 4=COv6.

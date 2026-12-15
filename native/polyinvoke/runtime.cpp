@@ -29,6 +29,7 @@
 #include "polyinvoke/vulkan_platform.h"
 #include "polyinvoke/ze_platform.h"
 #include "polyregion/compat.h"
+#include "polyregion/env.h"
 #include "polyregion/env_keys.h"
 
 #include "libm.h"
@@ -72,11 +73,18 @@ void invoke::ArgBuffer::prepend(std::initializer_list<TypedPointer> args) {
 
 void invoke::init() { libm::exportAll(); }
 
+void invoke::requireVoidReturn(const char *prefix, const std::vector<Type> &types) {
+  if (types.back() != Type::Void)
+    POLYINVOKE_FATAL(prefix, "Non-void return type not supported: %s", magic_enum::enum_name(types.back()).data());
+}
+
+std::string invoke::pagingFeature(const PagingMode mode) { return fmt::format("paging:{}", magic_enum::enum_name(mode)); }
+
 std::variant<std::string, std::unique_ptr<invoke::Platform>> invoke::Platform::of(const Backend &b) {
   using namespace polyregion::invoke;
-  if (const char *raw = std::getenv(polyregion::env::PolyinvokeDisableBackends); raw && *raw) {
+  if (const auto raw = polyregion::env::get(polyregion::env::PolyinvokeDisableBackends)) {
     const auto needle = magic_enum::enum_name(b);
-    if (std::string_view(raw) ^ split(',') ^ contains(needle)) return std::string("disabled by POLYINVOKE_DISABLE_BACKENDS");
+    if (std::string_view(*raw) ^ split(',') ^ contains(needle)) return std::string("disabled by POLYINVOKE_DISABLE_BACKENDS");
   }
   switch (b) {
     case Backend::CUDA: return cuda::CudaPlatform::create();
@@ -124,7 +132,7 @@ std::shared_ptr<invoke::detail::CountingLatch::Token> invoke::detail::CountingLa
 }
 bool invoke::detail::CountingLatch::waitAll() {
   POLYINVOKE_TRACE();
-  const auto now = std::chrono::system_clock::now();
+  const auto now = std::chrono::steady_clock::now();
   std::unique_lock lock(mutex);
   return cv.wait_until(lock, now + timeout, [&] { return pending == 0; });
 }
@@ -134,6 +142,12 @@ invoke::detail::CountingLatch::~CountingLatch() {
     fmt::print(stderr, "Timed out with {} pending latches\n", pending.load());
     std::fflush(stderr);
   }
+}
+
+invoke::Callback invoke::countedCallback(const MaybeCallback &cb, detail::CountingLatch &latch) {
+  return [cb, token = latch.acquire()] {
+    if (cb) (*cb)();
+  };
 }
 
 void *invoke::detail::CountedCallbackHandler::createHandle(const Callback &cb) {

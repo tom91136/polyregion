@@ -13,11 +13,6 @@ namespace polyregion::polyrt {
 
 using namespace aspartame;
 
-struct JitPolicyChoice {
-  bool specialise;
-  bool admitted;
-};
-
 class AdaptiveJitPolicy {
   struct Observation {
     size_t hits;
@@ -53,11 +48,16 @@ class AdaptiveJitPolicy {
   }
 
 public:
+  struct Decision {
+    bool specialise;
+    bool admitted;
+  };
+
   explicit AdaptiveJitPolicy(const size_t hotThreshold = 3, const size_t variantLimit = 8, const size_t observationLimit = 0)
       : hotThreshold(std::max<size_t>(1, hotThreshold)), variantLimit(variantLimit),
         observationLimit(observationLimit ? observationLimit : std::max<size_t>(16, variantLimit * 4)) {}
 
-  JitPolicyChoice select(const std::string &kernel, const uint64_t key) {
+  Decision select(const std::string &kernel, const uint64_t key) {
     auto &state = kernels[kernel];
     if (!state.genericSeen) {
       state.genericSeen = true;

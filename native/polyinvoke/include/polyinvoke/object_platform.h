@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -25,6 +26,18 @@ using ReadLock = std::shared_lock<std::shared_mutex>;
 
 inline size_t hostConcurrency() { return std::max<size_t>(1, std::thread::hardware_concurrency()); }
 POLYREGION_EXPORT size_t hostMaxLanes();
+POLYREGION_EXPORT void spawnDetached(std::function<void()> body);
+
+template <typename F> void spawnWorkers(const size_t workers, const MaybeCallback &cb, F body) {
+  const auto pending = std::make_shared<std::atomic_size_t>(workers);
+  const auto run = std::make_shared<F>(std::move(body));
+  for (size_t worker = 0; worker < workers; ++worker) {
+    spawnDetached([=] {
+      (*run)(worker);
+      if (--*pending == 0 && cb) (*cb)();
+    });
+  }
+}
 
 class POLYREGION_EXPORT ObjectDevice : public Device {
 public:
@@ -60,20 +73,18 @@ protected:
     const size_t hw = hostConcurrency();
     const size_t workers = std::min(N, hw);
     const size_t chunk = (N + workers - 1) / workers;
-    const auto pending = std::make_shared<std::atomic_size_t>(workers);
-    for (size_t w = 0; w < workers; ++w) {
+    spawnWorkers(workers, cb, [=](const size_t w) {
       const size_t begin = w * chunk;
       const size_t end = std::min(N, begin + chunk);
-      std::thread([begin, end, cb, f, pending] {
-        for (size_t tid = begin; tid < end; ++tid)
-          f(tid);
-        if (--*pending == 0 && cb) (*cb)();
-      }).detach();
-    }
+      for (size_t tid = begin; tid < end; ++tid)
+        f(tid);
+    });
   }
 
   static void launchHost(const char *prefix, const Policy &policy, uint64_t abiAddr, uint64_t staticLocalBytesAddr, const MaybeCallback &cb,
                          std::function<void(size_t)> task);
+  void invokeHost(const char *prefix, uint64_t address, uint64_t abiAddr, uint64_t staticLocalBytesAddr, const std::vector<Type> &types,
+                  std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb);
 
 public:
   POLYREGION_EXPORT explicit ObjectDeviceQueue(const std::chrono::duration<int64_t> &timeout);
@@ -136,9 +147,13 @@ class POLYREGION_EXPORT RelocatableDeviceQueue final : public ObjectDeviceQueue 
   llvm::orc::ExecutionSession &es;
   char globalPrefix;
 
+  uint64_t resolveSymbol(const std::string &moduleName, const std::string &symbol, bool required);
+
 public:
   RelocatableDeviceQueue(const std::chrono::duration<int64_t> &timeout, decltype(objects) objects, decltype(mutex) mutex,
                          llvm::orc::ExecutionSession &es, char globalPrefix);
+  POLYREGION_EXPORT bool invokeEntryBlocking(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
+                                             std::vector<std::byte> argData) override;
   POLYREGION_EXPORT void enqueueInvokeAsync(const std::string &moduleName, const std::string &symbol, const std::vector<Type> &types,
                                             std::vector<std::byte> argData, const Policy &policy, const MaybeCallback &cb) override;
 };

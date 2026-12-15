@@ -16,6 +16,7 @@
   #include <unistd.h>
 
   #include <sys/mman.h>
+  #include <sys/resource.h>
   #include <sys/wait.h>
 
   #ifdef __APPLE__
@@ -49,7 +50,12 @@ std::string selfPath() {
   #endif
 }
 
-Outcome runScenario(const std::string &name) {
+void disableCoreDumps() {
+  struct rlimit noCore{};
+  setrlimit(RLIMIT_CORE, &noCore);
+}
+
+Outcome runScenario(const std::string &name, const bool expectSignal = false) {
   const auto self = selfPath();
   REQUIRE_FALSE(self.empty());
   int fds[2];
@@ -57,6 +63,7 @@ Outcome runScenario(const std::string &name) {
   const pid_t pid = fork();
   REQUIRE(pid >= 0);
   if (pid == 0) {
+    if (expectSignal) disableCoreDumps();
     dup2(fds[1], STDOUT_FILENO);
     dup2(fds[1], STDERR_FILENO);
     close(fds[0]);
@@ -301,7 +308,10 @@ TEST_CASE("guard scenario: guarded fault in a forked child aborts with a diagnos
   if (!guard::track(page(region), page(region) + guard::pageSize())) fail("track failed\n");
   guard::install(countingResolver);
   const pid_t pid = fork();
-  if (pid == 0) touchAndExit(region, 0);
+  if (pid == 0) {
+    disableCoreDumps();
+    touchAndExit(region, 0);
+  }
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
@@ -344,7 +354,7 @@ TEST_CASE("page guard re-asserts itself and chains to a later handler") {
 }
 
 TEST_CASE("page guard does not loop through a later handler that chains back to it") {
-  const auto outcome = runScenario("guard scenario: a later handler that chains back is not looped through");
+  const auto outcome = runScenario("guard scenario: a later handler that chains back is not looped through", true);
   size_t chained = 0;
   for (size_t at = outcome.output.find("chained"); at != std::string::npos; at = outcome.output.find("chained", at + 1))
     ++chained;
@@ -360,7 +370,7 @@ TEST_CASE("page guard forwards untracked SIGBUS") {
 }
 
 TEST_CASE("page guard leaves untracked faults to the default action") {
-  const auto outcome = runScenario("guard scenario: untracked fault without a handler takes the default action");
+  const auto outcome = runScenario("guard scenario: untracked fault without a handler takes the default action", true);
   INFO(outcome.output);
   CHECK(outcome.signal == ProtectionFault);
 }
@@ -392,7 +402,7 @@ TEST_CASE("page guard aborts a forked child that touches a guarded page") {
 }
 
 TEST_CASE("page guard reports a resolution the faulting thread blocks") {
-  const auto outcome = runScenario("guard scenario: a resolution blocked by the faulting thread is reported");
+  const auto outcome = runScenario("guard scenario: a resolution blocked by the faulting thread is reported", true);
   INFO(outcome.output);
   CHECK(outcome.signal == SIGALRM);
   CHECK(outcome.output.find("still resolving a guarded page fault at 0x") != std::string::npos);
