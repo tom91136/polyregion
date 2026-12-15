@@ -1,12 +1,30 @@
 cmake_minimum_required(VERSION 3.23)
 
-foreach(required OUT_DIR ONEDPL_COMMIT ONEDPL_SHA256 ROCTHRUST_COMMIT ROCTHRUST_SHA256
-                 ROCPRIM_COMMIT ROCPRIM_SHA256 CUDA_CCCL_VERSION CUDA_CCCL_PLATFORM
-                 CUDA_CCCL_SHA256 CUDA_CUDART_VERSION CUDA_CUDART_SHA256 CUDA_NVCC_VERSION CUDA_NVCC_SHA256)
-  if(NOT DEFINED ${required} OR NOT ${required})
-    message(FATAL_ERROR "${required} is required")
-  endif()
+# name|version field|staged destination: one list drives the required check, the worker arguments and the download.
+set(_vendor_inputs
+    ONEDPL|COMMIT|onedpl
+    ROCTHRUST|COMMIT|rocm/rocThrust
+    ROCPRIM|COMMIT|rocm/rocPRIM
+    CUDA_CCCL|VERSION|cuda_cccl
+    CUDA_CUDART|VERSION|.cuda-cudart
+    CUDA_NVCC|VERSION|.cuda-nvcc)
+
+if(NOT DEFINED OUT_DIR OR NOT OUT_DIR)
+  message(FATAL_ERROR "OUT_DIR is required")
+endif()
+foreach(input IN LISTS _vendor_inputs)
+  string(REPLACE "|" ";" fields "${input}")
+  list(GET fields 0 name)
+  list(GET fields 1 version_field)
+  foreach(required ${name}_${version_field} ${name}_SHA256)
+    if(NOT DEFINED ${required} OR NOT ${required})
+      message(FATAL_ERROR "${required} is required")
+    endif()
+  endforeach()
 endforeach()
+if(NOT DEFINED CUDA_CCCL_PLATFORM OR NOT CUDA_CCCL_PLATFORM)
+  message(FATAL_ERROR "CUDA_CCCL_PLATFORM is required")
+endif()
 
 if(NOT DEFINED ONEDPL_URL)
   set(ONEDPL_URL "https://codeload.github.com/uxlfoundation/oneDPL/tar.gz/${ONEDPL_COMMIT}")
@@ -200,12 +218,13 @@ if(SPECTRA_VENDOR_WORKER)
     file(REMOVE_RECURSE "${extracted}")
   endfunction()
 
-  download_and_extract(onedpl "${ONEDPL_URL}" "${ONEDPL_SHA256}" "${OUT_DIR}/onedpl")
-  download_and_extract(rocthrust "${ROCTHRUST_URL}" "${ROCTHRUST_SHA256}" "${OUT_DIR}/rocm/rocThrust")
-  download_and_extract(rocprim "${ROCPRIM_URL}" "${ROCPRIM_SHA256}" "${OUT_DIR}/rocm/rocPRIM")
-  download_and_extract(cuda_cccl "${CUDA_CCCL_URL}" "${CUDA_CCCL_SHA256}" "${OUT_DIR}/cuda_cccl")
-  download_and_extract(cuda_cudart "${CUDA_CUDART_URL}" "${CUDA_CUDART_SHA256}" "${OUT_DIR}/.cuda-cudart")
-  download_and_extract(cuda_nvcc "${CUDA_NVCC_URL}" "${CUDA_NVCC_SHA256}" "${OUT_DIR}/.cuda-nvcc")
+  foreach(input IN LISTS _vendor_inputs)
+    string(REPLACE "|" ";" fields "${input}")
+    list(GET fields 0 name)
+    list(GET fields 2 destination)
+    string(TOLOWER "${name}" label)
+    download_and_extract(${label} "${${name}_URL}" "${${name}_SHA256}" "${OUT_DIR}/${destination}")
+  endforeach()
   # clang needs include/, nvvm/libdevice, a version file and the ptxas/fatbinary it runs for device objects
   file(COPY "${OUT_DIR}/.cuda-cudart/include/" "${OUT_DIR}/.cuda-nvcc/include/" DESTINATION "${OUT_DIR}/cuda/include")
   file(COPY "${OUT_DIR}/.cuda-nvcc/nvvm/libdevice/" DESTINATION "${OUT_DIR}/cuda/nvvm/libdevice")
@@ -249,25 +268,15 @@ set(worker_args
     -DSPECTRA_VENDOR_WORKER=ON
     -DOUT_DIR=${staging}
     -DDOWNLOAD_CACHE=${download_cache}
-    -DONEDPL_COMMIT=${ONEDPL_COMMIT}
-    -DONEDPL_SHA256=${ONEDPL_SHA256}
-    -DROCTHRUST_COMMIT=${ROCTHRUST_COMMIT}
-    -DROCTHRUST_SHA256=${ROCTHRUST_SHA256}
-    -DROCPRIM_COMMIT=${ROCPRIM_COMMIT}
-    -DROCPRIM_SHA256=${ROCPRIM_SHA256}
-    -DCUDA_CCCL_VERSION=${CUDA_CCCL_VERSION}
-    -DCUDA_CCCL_PLATFORM=${CUDA_CCCL_PLATFORM}
-    -DCUDA_CCCL_SHA256=${CUDA_CCCL_SHA256}
-    -DCUDA_CUDART_VERSION=${CUDA_CUDART_VERSION}
-    -DCUDA_CUDART_SHA256=${CUDA_CUDART_SHA256}
-    -DCUDA_NVCC_VERSION=${CUDA_NVCC_VERSION}
-    -DCUDA_NVCC_SHA256=${CUDA_NVCC_SHA256}
-    -DONEDPL_URL=${ONEDPL_URL}
-    -DROCTHRUST_URL=${ROCTHRUST_URL}
-    -DROCPRIM_URL=${ROCPRIM_URL}
-    -DCUDA_CCCL_URL=${CUDA_CCCL_URL}
-    -DCUDA_CUDART_URL=${CUDA_CUDART_URL}
-    -DCUDA_NVCC_URL=${CUDA_NVCC_URL})
+    -DCUDA_CCCL_PLATFORM=${CUDA_CCCL_PLATFORM})
+foreach(input IN LISTS _vendor_inputs)
+  string(REPLACE "|" ";" fields "${input}")
+  list(GET fields 0 name)
+  list(GET fields 1 version_field)
+  foreach(field ${version_field} SHA256 URL)
+    list(APPEND worker_args "-D${name}_${field}=${${name}_${field}}")
+  endforeach()
+endforeach()
 execute_process(
   COMMAND "${CMAKE_COMMAND}" ${worker_args} -P "${CMAKE_CURRENT_LIST_FILE}"
   COMMAND_ECHO STDERR

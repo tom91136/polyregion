@@ -79,17 +79,6 @@ if(NOT SPECTRA_VENDOR_ONLY)
     endif()
     _spectra_target_location(_spectra_polytest Polyregion::polytest)
 
-    list(JOIN Polyregion_RUNTIME_LIBRARY_DIRS ":" _spectra_runtime_library_path)
-    if(APPLE)
-      set(_spectra_tool_library_env
-          "DYLD_FALLBACK_LIBRARY_PATH=${_spectra_runtime_library_path}:$ENV{DYLD_FALLBACK_LIBRARY_PATH}")
-    elseif(UNIX)
-      set(_spectra_tool_library_env
-          "LD_LIBRARY_PATH=${_spectra_runtime_library_path}:$ENV{LD_LIBRARY_PATH}")
-    else()
-      set(_spectra_tool_library_env "")
-    endif()
-
     set(_spectra_suite "${CMAKE_CURRENT_BINARY_DIR}/spectra.suite.env")
     set(_spectra_suite_profile "")
     if(SPECTRA_TEST_PROFILE)
@@ -149,6 +138,16 @@ if(NOT SPECTRA_VENDOR_ONLY)
     if(_spectra_ONEDPL STREQUAL "")
       set(_spectra_ONEDPL ${_spectra_profile_dpl})
     endif()
+    set(_spectra_implementations)
+    if(_spectra_CUDA_THRUST)
+      list(APPEND _spectra_implementations thrust)
+    endif()
+    if(_spectra_ROCTHRUST)
+      list(APPEND _spectra_implementations rocthrust)
+    endif()
+    if(_spectra_ONEDPL)
+      list(APPEND _spectra_implementations onedpl)
+    endif()
     set(_spectra_cuda_arch "${SPECTRA_CUDA_ARCH}")
     if(NOT _spectra_cuda_arch)
       set(_spectra_cuda_arch "${_spectra_profile_cuda_arch}")
@@ -185,20 +184,10 @@ if(NOT SPECTRA_VENDOR_ONLY)
   else()
     set(_spectra_package "${SPECTRA_PACKAGE_ROOT}/spectra/lib.polyast")
   endif()
-  set(_spectra_core_producers)
-  if(_spectra_CUDA_THRUST)
-    list(APPEND _spectra_core_producers thrust)
-  endif()
-  if(_spectra_ROCTHRUST)
-    list(APPEND _spectra_core_producers rocthrust)
-  endif()
-  if(_spectra_ONEDPL)
-    list(APPEND _spectra_core_producers onedpl)
-  endif()
   set(_spectra_core_package "${SPECTRA_PACKAGE_ROOT}/polyregion.core/lib.polyast")
   if(NOT SPECTRA_ENABLE_PACKAGE
      OR (SPECTRA_PREBUILT_PACKAGE AND NOT EXISTS "${_spectra_core_package}")
-     OR (NOT SPECTRA_PREBUILT_PACKAGE AND NOT _spectra_core_producers))
+     OR (NOT SPECTRA_PREBUILT_PACKAGE AND NOT _spectra_implementations))
     set(_spectra_core_package "")
   endif()
 
@@ -441,6 +430,22 @@ add_custom_target(
   VERBATIM
 )
 
+function(_spectra_prepare_overlay backend vendor out stamp_var)
+  set(stamp "${out}/.prepared")
+  add_custom_command(
+    OUTPUT "${stamp}"
+    COMMAND ${CMAKE_COMMAND} -DBACKEND=${backend} -DVENDOR_ROOT=${vendor} ${ARGN}
+            -DOUT_DIR=${out}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake
+    COMMAND ${CMAKE_COMMAND} -E touch "${stamp}"
+    DEPENDS "${_spectra_vendor_stamp}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake"
+    COMMENT "Preparing the derived ${backend} package overlay"
+    VERBATIM
+  )
+  set(${stamp_var} "${stamp}" PARENT_SCOPE)
+endfunction()
+
 if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
   file(GLOB_RECURSE _spectra_package_headers CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/include/polyregion/spectra/*.hpp")
@@ -455,17 +460,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
   if(SPECTRA_PREBUILT_PACKAGE)
     add_custom_target(spectra-package ALL DEPENDS "${_spectra_package}")
   else()
-    set(_spectra_producers)
-    if(_spectra_CUDA_THRUST)
-      list(APPEND _spectra_producers thrust)
-    endif()
-    if(_spectra_ROCTHRUST)
-      list(APPEND _spectra_producers rocthrust)
-    endif()
-    if(_spectra_ONEDPL)
-      list(APPEND _spectra_producers onedpl)
-    endif()
-    if(NOT _spectra_producers)
+    if(NOT _spectra_implementations)
       message(FATAL_ERROR "SPECTRA_ENABLE_PACKAGE requires at least one implementation")
     endif()
     if(NOT _spectra_vendor_platform)
@@ -479,19 +474,18 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
     if(SPECTRA_JAVA_HOME)
       set(_spectra_java_env "JAVA_HOME=${SPECTRA_JAVA_HOME}" "PATH=${SPECTRA_JAVA_HOME}/bin:$ENV{PATH}")
     endif()
-    file(GLOB_RECURSE _spectra_codegen_inputs CONFIGURE_DEPENDS
-         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/scala/*.scala" "${Polyregion_MAVEN_REPOSITORY}/*.jar")
-    add_custom_command(
-      OUTPUT "${_spectra_interface}" "${_spectra_core_interface}"
-      COMMAND ${CMAKE_COMMAND} -E env ${_spectra_java_env} "POLYREGION_DIST=${Polyregion_ROOT}"
-              bash "${CMAKE_CURRENT_SOURCE_DIR}/sbtx" -no-colors -batch -J-Dsbt.server.autostart=false
-              genSpectraInterface
-      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-      DEPENDS ${_spectra_codegen_inputs}
-              "${CMAKE_CURRENT_SOURCE_DIR}/build.sbt"
-              "${CMAKE_CURRENT_SOURCE_DIR}/project/build.properties"
-              "${CMAKE_CURRENT_SOURCE_DIR}/project/plugins.sbt"
-      COMMENT "Generating the Spectra and polyregion.core interface packages"
+    add_custom_target(
+      spectra-interface
+      COMMAND ${CMAKE_COMMAND}
+              -DSDK=${Polyregion_MAVEN_REPOSITORY}
+              -DSPECTRA_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+              -DDIGEST_FILE=${CMAKE_CURRENT_BINARY_DIR}/spectra-interface.digest
+              "-DOUTPUTS=${_spectra_interface};${_spectra_core_interface}"
+              -DSBTX=${CMAKE_CURRENT_SOURCE_DIR}/sbtx
+              "-DENV=${_spectra_java_env}"
+              -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/generate_spectra_interface.cmake
+      BYPRODUCTS "${_spectra_interface}" "${_spectra_core_interface}"
+      COMMENT "Checking the Spectra interface package"
       VERBATIM
     )
 
@@ -507,50 +501,17 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
     set(_spectra_rocthrust_overlay "${CMAKE_CURRENT_BINARY_DIR}/rocthrust-package-overlay")
     set(_spectra_onedpl_overlay "${CMAKE_CURRENT_BINARY_DIR}/onedpl-package-overlay")
     if(_spectra_CUDA_THRUST)
-      set(_spectra_cuda_overlay_stamp "${_spectra_cuda_overlay}/.prepared")
-      add_custom_command(
-        OUTPUT "${_spectra_cuda_overlay_stamp}"
-        COMMAND ${CMAKE_COMMAND} -DBACKEND=cuda -DVENDOR_ROOT=${SPECTRA_VENDOR_ROOT}/cuda_cccl/include
-                -DOUT_DIR=${_spectra_cuda_overlay}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake
-        COMMAND ${CMAKE_COMMAND} -E touch "${_spectra_cuda_overlay_stamp}"
-        DEPENDS "${_spectra_vendor_stamp}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake"
-        COMMENT "Preparing the derived CUDA package overlay"
-        VERBATIM
-      )
+      _spectra_prepare_overlay(cuda "${SPECTRA_VENDOR_ROOT}/cuda_cccl/include" "${_spectra_cuda_overlay}" _spectra_cuda_overlay_stamp)
     endif()
     if(_spectra_ROCTHRUST)
-      set(_spectra_rocthrust_overlay_stamp "${_spectra_rocthrust_overlay}/.prepared")
-      add_custom_command(
-        OUTPUT "${_spectra_rocthrust_overlay_stamp}"
-        COMMAND ${CMAKE_COMMAND} -DBACKEND=hip -DVENDOR_ROOT=${SPECTRA_VENDOR_ROOT}/rocm/rocThrust
-                -DROCPRIM_ROOT=${SPECTRA_VENDOR_ROOT}/rocm/rocPRIM/rocprim/include
-                -DOUT_DIR=${_spectra_rocthrust_overlay}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake
-        COMMAND ${CMAKE_COMMAND} -E touch "${_spectra_rocthrust_overlay_stamp}"
-        DEPENDS "${_spectra_vendor_stamp}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake"
-        COMMENT "Preparing the derived HIP package overlay"
-        VERBATIM
-      )
+      _spectra_prepare_overlay(hip "${SPECTRA_VENDOR_ROOT}/rocm/rocThrust" "${_spectra_rocthrust_overlay}" _spectra_rocthrust_overlay_stamp
+                               -DROCPRIM_ROOT=${SPECTRA_VENDOR_ROOT}/rocm/rocPRIM/rocprim/include)
     endif()
     if(_spectra_ONEDPL)
-      set(_spectra_onedpl_overlay_stamp "${_spectra_onedpl_overlay}/.prepared")
-      add_custom_command(
-        OUTPUT "${_spectra_onedpl_overlay_stamp}"
-        COMMAND ${CMAKE_COMMAND} -DBACKEND=dpl -DVENDOR_ROOT=${SPECTRA_VENDOR_ROOT}/onedpl/include
-                -DOUT_DIR=${_spectra_onedpl_overlay}
-                -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake
-        COMMAND ${CMAKE_COMMAND} -E touch "${_spectra_onedpl_overlay_stamp}"
-        DEPENDS "${_spectra_vendor_stamp}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_spectra_package_overlay.cmake"
-        COMMENT "Preparing the derived oneDPL package overlay"
-        VERBATIM
-      )
+      _spectra_prepare_overlay(dpl "${SPECTRA_VENDOR_ROOT}/onedpl/include" "${_spectra_onedpl_overlay}" _spectra_onedpl_overlay_stamp)
     endif()
 
-    foreach(_producer IN LISTS _spectra_producers)
+    foreach(_producer IN LISTS _spectra_implementations)
       set(_spectra_part_count 8)
       if(_producer STREQUAL "thrust")
         set(_source "${CMAKE_CURRENT_SOURCE_DIR}/src/implementation/thrust.cu")
@@ -609,7 +570,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
       foreach(_part RANGE 1 ${_spectra_part_count})
         list(APPEND _parts ${_part})
       endforeach()
-      if(_producer IN_LIST _spectra_core_producers)
+      if(_producer IN_LIST _spectra_implementations)
         list(APPEND _parts core)
       endif()
       foreach(_part IN LISTS _parts)
@@ -630,7 +591,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
           OUTPUT "${_program}"
           BYPRODUCTS "${_base}.o"
           COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/fragments"
-          COMMAND ${CMAKE_COMMAND} -E env ${_spectra_tool_library_env} "POLYPASS_PLUGINS=${_spectra_polypass}"
+          COMMAND ${CMAKE_COMMAND} -E env "POLYPASS_PLUGINS=${_spectra_polypass}"
                   "${_spectra_polycpp}" --driver "${_spectra_clangxx}"
                   -std=c++17 -w -DNDEBUG ${_part_flags}
                   -I ${CMAKE_CURRENT_SOURCE_DIR}/include -I ${CMAKE_CURRENT_SOURCE_DIR}/src/implementation
@@ -644,7 +605,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
         set(_linked "${_base}.package.polyast")
         add_custom_command(
           OUTPUT "${_linked}"
-          COMMAND ${CMAKE_COMMAND} -E env ${_spectra_tool_library_env} "POLYPASS_PLUGINS=${_spectra_polypass}"
+          COMMAND ${CMAKE_COMMAND} -E env "POLYPASS_PLUGINS=${_spectra_polypass}"
                   "${_spectra_polyc}" package link-fragment "--capabilities=${_capability}"
                   "${_part_interface}"
                   ${_part_index} "${_program}" "${_linked}"
@@ -665,7 +626,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
     add_custom_command(
       OUTPUT "${_spectra_package}"
       COMMAND ${CMAKE_COMMAND} -E make_directory "${SPECTRA_PACKAGE_ROOT}"
-      COMMAND ${CMAKE_COMMAND} -E env ${_spectra_tool_library_env} "POLYPASS_PLUGINS=${_spectra_polypass}"
+      COMMAND ${CMAKE_COMMAND} -E env "POLYPASS_PLUGINS=${_spectra_polypass}"
               "${_spectra_polyc}" package pack
               "${_spectra_interface}"
               "${SPECTRA_PACKAGE_ROOT}" ${_spectra_linked_fragments}
@@ -678,7 +639,7 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
       add_custom_command(
         OUTPUT "${_spectra_core_package}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${SPECTRA_PACKAGE_ROOT}"
-        COMMAND ${CMAKE_COMMAND} -E env ${_spectra_tool_library_env} "POLYPASS_PLUGINS=${_spectra_polypass}"
+        COMMAND ${CMAKE_COMMAND} -E env "POLYPASS_PLUGINS=${_spectra_polypass}"
                 "${_spectra_polyc}" package pack
                 "${_spectra_core_interface}"
                 "${SPECTRA_PACKAGE_ROOT}" ${_spectra_core_fragments}
@@ -710,6 +671,19 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
   endif()
   install(FILES "${_spectra_package}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/polyregion/packages/spectra"
           COMPONENT spectra-package)
+  set(_spectra_capabilities_file "${CMAKE_CURRENT_BINARY_DIR}/spectra-capabilities")
+  if(NOT SPECTRA_PREBUILT_PACKAGE)
+    file(GENERATE OUTPUT "${_spectra_capabilities_file}" CONTENT "${_spectra_qualified_capabilities}\n")
+  elseif(EXISTS "${_spectra_package_dir}/capabilities")
+    set(_spectra_capabilities_file "${_spectra_package_dir}/capabilities")
+  else()
+    set(_spectra_capabilities_file)
+  endif()
+  if(_spectra_capabilities_file)
+    install(FILES "${_spectra_capabilities_file}"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/polyregion/packages/spectra" RENAME capabilities
+            COMPONENT spectra-package)
+  endif()
   if(_spectra_core_package)
     install(FILES "${_spectra_core_package}" DESTINATION "${CMAKE_INSTALL_LIBDIR}/polyregion/packages/polyregion.core"
             COMPONENT spectra-package)
@@ -785,7 +759,8 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE_TESTS)
     elseif(_spectra_suite_kind STREQUAL "stdpar")
       set(_spectra_suite_extra "POLYTEST_VAR+=:spectra_packages=${SPECTRA_PACKAGE_ROOT}\n")
       set(_spectra_suite_stdpar
-          "{apple_target}-std=c++20 -fstdpar -fstdpar-mem=reflect -fstdpar-rt={stdpar_rt} -fstdpar-arch={spectra_arch}")
+          "{apple_target}-std=c++20 -fstdpar -fstdpar-mem=reflect -fstdpar-rt={stdpar_rt} -fstdpar-arch={spectra_arch} "
+          "-I${CMAKE_CURRENT_SOURCE_DIR}/test/stdpar")
       set(_spectra_suite_tests ${_spectra_stdpar_tests})
     else()
       set(_spectra_suite_extra "POLYTEST_VAR+=:spectra_packages=${SPECTRA_PACKAGE_ROOT}\n")
@@ -816,9 +791,11 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE_TESTS)
       string(APPEND _spectra_suite_text "POLYTEST_FILES+=:${_source}\n")
     endforeach()
     file(WRITE "${_spectra_suite_file}" "${_spectra_suite_text}")
-    polyregion_add_polytest_suite(${_spectra_suite_name} SUITE "${_spectra_suite_file}"
-                                  DEPENDS ${_spectra_suite_tests} ${_spectra_suite_package_deps})
+    polytest_discover_tests(Polyregion::polytest NAME_PREFIX ${_spectra_suite_name} SUITE "${_spectra_suite_file}"
+                            ENVIRONMENT "POLYTEST_SUITE=${_spectra_suite_file}"
+                            DEPENDS ${_spectra_suite_tests} ${_spectra_suite_package_deps})
     list(APPEND _spectra_discover_targets ${_spectra_suite_name}-discover)
+    list(APPEND _spectra_suite_files "${_spectra_suite_file}")
   endforeach()
   add_custom_target(spectra-test-discover)
   add_dependencies(spectra-test-discover ${_spectra_discover_targets})
@@ -847,7 +824,11 @@ if(NOT SPECTRA_VENDOR_ONLY AND SPECTRA_ENABLE_PACKAGE)
     string(APPEND _spectra_host_text "POLYTEST_FILES+=:${_source}\n")
   endforeach()
   file(WRITE "${_spectra_host_suite}" "${_spectra_host_text}")
-  polyregion_add_polytest_suite(spectra-host SUITE "${_spectra_host_suite}" DEPENDS ${_spectra_host_tests})
+  polytest_discover_tests(Polyregion::polytest NAME_PREFIX spectra-host SUITE "${_spectra_host_suite}"
+                          ENVIRONMENT "POLYTEST_SUITE=${_spectra_host_suite}" DEPENDS ${_spectra_host_tests})
+  list(APPEND _spectra_suite_files "${_spectra_host_suite}")
+  list(JOIN _spectra_suite_files "\n" _spectra_suite_list)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/spectra-suites.txt" "${_spectra_suite_list}\n")
   if(TARGET spectra-test-discover)
     add_dependencies(spectra-test-discover spectra-host-discover)
   endif()

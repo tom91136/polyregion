@@ -600,7 +600,7 @@ configure_package_config_file(
         cmake/PolyregionConfig.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/PolyregionConfig.cmake"
         INSTALL_DESTINATION lib/cmake/Polyregion)
-install(FILES "${CMAKE_CURRENT_BINARY_DIR}/PolyregionConfig.cmake" cmake/PolyregionPolytest.cmake
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/PolyregionConfig.cmake" cmake/polytest_discover.cmake
         DESTINATION lib/cmake/Polyregion
         COMPONENT polyregion-toolchain)
 

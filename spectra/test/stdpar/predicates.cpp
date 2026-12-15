@@ -21,13 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace {
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
-} // namespace
+#include "support.hpp"
 
 int main() {
   const auto par = std::execution::par_unseq;
@@ -35,7 +29,7 @@ int main() {
   const auto negative = [](const int x) { return x < 0; };
   const auto same = [](const int x, const int y) { return x == y; };
   const auto descending = [](const int x, const int y) { return x > y; };
-  for (const std::size_t n : {0u, 1u, 31u, 32u, 33u, 1u << 20}) {
+  for (const std::size_t n : edge_sizes({1u << 20})) {
     std::vector<int> a(n);
     for (std::size_t i = 0; i < n; ++i)
       a[i] = static_cast<int>((i * 7919) % 1009) - 500;

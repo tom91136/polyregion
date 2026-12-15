@@ -12,10 +12,11 @@
 #include <string>
 #include <vector>
 
+#include "support.hpp"
+
 int main() {
   const auto par = std::execution::par_unseq;
-  std::string failures;
-  for (const std::size_t n : {0u, 1u, 31u, 32u, 33u, 1000u}) {
+  for (const std::size_t n : edge_sizes({1000u})) {
     std::vector<int> v(n);
     std::generate(par, v.begin(), v.end(), [c = 0]() mutable { return c++; });
     for (std::size_t i = 0; i < n; ++i) {

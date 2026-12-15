@@ -10,6 +10,7 @@
 #endif
 
 #include <cstdint>
+#include <new>
 
 #include <thrust/adjacent_difference.h>
 #include <thrust/binary_search.h>
@@ -29,6 +30,7 @@
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/reverse_iterator.h>
 #include <thrust/logical.h>
+#include <thrust/memory.h>
 #include <thrust/merge.h>
 #include <thrust/mismatch.h>
 #include <thrust/partition.h>
@@ -47,6 +49,12 @@
 #include <thrust/transform_scan.h>
 #include <thrust/unique.h>
 
+#if defined(__HIP__)
+  #include <rocprim/rocprim.hpp>
+#else
+  #include <cub/util_ptx.cuh>
+#endif
+
 namespace spectra::implementation {
 
 template <class F, class... Args>
@@ -59,6 +67,141 @@ template <class T, class Map> struct element_map {
   __host__ __device__ T operator()(std::int64_t i) const { return element(map, i); }
 };
 
+template <class T, class Source, class Map> struct source_map {
+  Source in;
+  Map map;
+  __host__ __device__ T operator()(std::int64_t i) const { return map(in[i]); }
+};
+
+template <class T, class Source> struct source_element {
+  Source in;
+  __host__ __device__ T operator()(std::int64_t i) const { return in[i]; }
+};
+
+constexpr std::int32_t ordered_block = 256;
+constexpr std::int32_t ordered_warp = 32;
+constexpr std::int32_t ordered_warps = ordered_block / ordered_warp;
+constexpr std::int64_t ordered_tile_bytes = 65536;
+constexpr std::int64_t ordered_target_blocks = 1024;
+
+constexpr std::int32_t ordered_elements(int width) { return width == 8 ? 8 : 1; }
+
+inline void synchronise_device() {
+#if defined(__HIP__)
+  hipDeviceSynchronize();
+#else
+  cudaDeviceSynchronize();
+#endif
+}
+
+template <class T, std::int32_t Elements> std::int32_t ordered_rows(std::int64_t n) {
+  constexpr std::int64_t block_elements = std::int64_t(ordered_block) * Elements;
+  constexpr std::int64_t max_rows = sizeof(T) * block_elements < ordered_tile_bytes ? ordered_tile_bytes / (sizeof(T) * block_elements) : 1;
+  const std::int64_t single = (n + block_elements - 1) / block_elements;
+  if (single <= max_rows) return static_cast<std::int32_t>(single);
+  const std::int64_t spread = (n + block_elements * ordered_target_blocks - 1) / (block_elements * ordered_target_blocks);
+  return static_cast<std::int32_t>(spread < max_rows ? spread : max_rows);
+}
+
+template <class T> __device__ T shuffle_down(T value, std::int32_t offset) {
+#if defined(__HIP__)
+  return rocprim::warp_shuffle_down(value, offset, ordered_warp);
+#else
+  return cub::ShuffleDown<ordered_warp>(value, offset, ordered_warp - 1, 0xffffffffu);
+#endif
+}
+
+template <class T> struct shared_totals {
+  alignas(T) unsigned char bytes[ordered_warps * sizeof(T)];
+
+  __device__ void store(std::int32_t index, const T &value) { new (bytes + index * sizeof(T)) T(value); }
+  __device__ const T &load(std::int32_t index) const { return *reinterpret_cast<const T *>(bytes + index * sizeof(T)); }
+};
+
+template <class T, class Element, class Op, bool Final, std::int32_t Elements>
+__global__ void ordered_reduce_kernel(Element element_at, std::int64_t n, std::int32_t rows, Op op, T init, T *out) {
+  __shared__ shared_totals<T> totals;
+  const std::int32_t lane = threadIdx.x % ordered_warp;
+  const std::int32_t warp = threadIdx.x / ordered_warp;
+  constexpr std::int64_t stride = std::int64_t(ordered_warp) * Elements;
+  const std::int64_t span = stride * rows;
+  const std::int64_t tile = std::int64_t(ordered_warps) * span;
+  const std::int64_t begin = std::int64_t(blockIdx.x) * tile + std::int64_t(warp) * span;
+  const std::int64_t remaining = n - begin;
+  const std::int32_t row_count = remaining <= 0 ? 0 : remaining >= span ? rows : std::int32_t((remaining + stride - 1) / stride);
+  const auto load = [&](std::int32_t row, std::int32_t j) {
+    return element_at(begin + std::int64_t(row) * stride + std::int64_t(lane) * Elements + j);
+  };
+  T acc{};
+  bool have = false;
+  for (std::int32_t row = 0; row < row_count; ++row) {
+    const std::int64_t left = remaining - std::int64_t(row) * stride;
+    const std::int32_t lanes = left >= stride ? ordered_warp : std::int32_t((left + Elements - 1) / Elements);
+    T folded{};
+    if (lane < lanes) {
+      bool have_value = false;
+      for (std::int32_t j = 0; j < Elements; ++j) {
+        if (left - std::int64_t(lane) * Elements - j <= 0) break;
+        const T value = load(row, j);
+        if (!have_value) {
+          folded = value;
+          have_value = true;
+        } else {
+          folded = op(folded, value);
+        }
+      }
+    }
+    for (std::int32_t offset = 1; offset < ordered_warp; offset <<= 1) {
+      const T other = shuffle_down(folded, offset);
+      if (lane % (offset << 1) == 0 && lane + offset < lanes) folded = op(folded, other);
+    }
+    if (lane == 0) {
+      if (!have) {
+        acc = folded;
+        have = true;
+      } else {
+        acc = op(acc, folded);
+      }
+    }
+  }
+  if (lane == 0) totals.store(warp, acc);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    const std::int64_t left = n - std::int64_t(blockIdx.x) * tile;
+    const std::int32_t warps = left >= tile ? ordered_warps : std::int32_t((left + span - 1) / span);
+    T total = totals.load(0);
+    for (std::int32_t i = 1; i < warps; ++i)
+      total = op(total, totals.load(i));
+    if (Final) total = op(init, total);
+    out[blockIdx.x] = total;
+  }
+}
+
+template <class T> T *device_buffer(std::int64_t count) {
+  return static_cast<T *>(thrust::raw_pointer_cast(thrust::malloc(thrust::device, static_cast<std::size_t>(count) * sizeof(T))));
+}
+
+template <class T, class Element, class Op, std::int32_t Elements = ordered_elements(sizeof(T))>
+T ordered_reduce(std::int64_t n, T init, Element element_at, Op op) {
+  if (n <= 0) return init;
+  const std::int32_t rows = ordered_rows<T, Elements>(n);
+  const std::int64_t tile = std::int64_t(ordered_block) * Elements * rows;
+  const std::int64_t blocks = (n + tile - 1) / tile;
+  T *partial = device_buffer<T>(blocks);
+  if (blocks == 1) {
+    ordered_reduce_kernel<T, Element, Op, true, Elements><<<1, ordered_block>>>(element_at, n, rows, op, init, partial);
+    synchronise_device();
+    const T result = *thrust::device_ptr<T>(partial);
+    thrust::free(thrust::device, partial);
+    return result;
+  }
+  ordered_reduce_kernel<T, Element, Op, false, Elements>
+      <<<static_cast<unsigned>(blocks), ordered_block>>>(element_at, n, rows, op, init, partial);
+  const T result = ordered_reduce<T, source_element<T, const T *>, Op, Elements>(blocks, init, source_element<T, const T *>{partial}, op);
+  thrust::free(thrust::device, partial);
+  return result;
+}
+
 template <class Body> void core_for_each(std::int64_t n, Body body) {
   thrust::for_each_n(thrust::device, thrust::counting_iterator<std::int64_t>(0), n,
                      [=] __host__ __device__(std::int64_t i) { element(body, i); });
@@ -67,6 +210,12 @@ template <class Body> void core_for_each(std::int64_t n, Body body) {
 template <class T, class Map, class Combine>     //
 POLYREGION_SPECTRA_CORE_EXPORT(transform_reduce) //
     T core_transform_reduce(std::int64_t n, T init, Map map, Combine combine) {
+  return ordered_reduce(n, init, element_map<T, Map>{map}, combine);
+}
+
+template <class T, class Map, class Combine>               //
+POLYREGION_SPECTRA_CORE_EXPORT(transform_reduce_unordered) //
+    T core_transform_reduce_unordered(std::int64_t n, T init, Map map, Combine combine) {
   return thrust::transform_reduce(thrust::device, thrust::counting_iterator<std::int64_t>(0), thrust::counting_iterator<std::int64_t>(n),
                                   element_map<T, Map>{map}, init, combine);
 }
@@ -79,22 +228,22 @@ POLYREGION_SPECTRA_EXPORT(adjacent_difference) //
   thrust::copy_n(thrust::device, in, 1, out);
 }
 
+template <class T, class Pred> std::int32_t count_matching(const T *in, std::int32_t n, Pred pred) {
+  return thrust::transform_reduce(
+      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return pred(x) ? 1 : 0; }, std::int32_t{0},
+      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
+}
+
 template <class T, class Op>      //
 POLYREGION_SPECTRA_EXPORT(all_of) //
     bool all_of(const T *in, std::int32_t n, Op op) {
-  const auto count = thrust::transform_reduce(
-      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return op(x) ? 1 : 0; }, std::int32_t{0},
-      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
-  return count == n;
+  return count_matching(in, n, op) == n;
 }
 
 template <class T, class Op>      //
 POLYREGION_SPECTRA_EXPORT(any_of) //
     bool any_of(const T *in, std::int32_t n, Op op) {
-  const auto count = thrust::transform_reduce(
-      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return op(x) ? 1 : 0; }, std::int32_t{0},
-      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
-  return count != 0;
+  return count_matching(in, n, op) != 0;
 }
 
 template <class T, class Op>             //
@@ -124,17 +273,13 @@ POLYREGION_SPECTRA_EXPORT(copy_n) //
 template <class T, class Eq>     //
 POLYREGION_SPECTRA_EXPORT(count) //
     std::int32_t count(const T *in, std::int32_t n, T value, Eq eq) {
-  return thrust::transform_reduce(
-      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return eq(x, value) ? 1 : 0; }, std::int32_t{0},
-      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
+  return count_matching(in, n, [=] __host__ __device__(T x) { return eq(x, value); });
 }
 
 template <class T, class Op>        //
 POLYREGION_SPECTRA_EXPORT(count_if) //
     std::int32_t count_if(const T *in, std::int32_t n, Op op) {
-  return thrust::transform_reduce(
-      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return op(x) ? 1 : 0; }, std::int32_t{0},
-      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
+  return count_matching(in, n, op);
 }
 
 template <class T, class Op>     //
@@ -308,17 +453,18 @@ POLYREGION_SPECTRA_EXPORT(mismatch) //
 template <class T, class Op>       //
 POLYREGION_SPECTRA_EXPORT(none_of) //
     bool none_of(const T *in, std::int32_t n, Op op) {
-  const auto count = thrust::transform_reduce(
-      thrust::device, in, in + n, [=] __host__ __device__(T x) -> std::int32_t { return op(x) ? 1 : 0; }, std::int32_t{0},
-      [] __host__ __device__(std::int32_t a, std::int32_t b) { return a + b; });
-  return count == 0;
+  return count_matching(in, n, op) == 0;
+}
+
+template <class T, class Op> std::int32_t stable_partition_at(T *data, std::int32_t n, Op op) {
+  thrust::stable_sort(thrust::device, data, data + n, [=] __host__ __device__(const T &a, const T &b) { return op(a) && !op(b); });
+  return static_cast<std::int32_t>(thrust::partition_point(thrust::device, data, data + n, op) - data);
 }
 
 template <class T, class Op>         //
 POLYREGION_SPECTRA_EXPORT(partition) //
     std::int32_t partition(T *data, std::int32_t n, Op op) {
-  thrust::stable_sort(thrust::device, data, data + n, [=] __host__ __device__(const T &a, const T &b) { return op(a) && !op(b); });
-  return static_cast<std::int32_t>(thrust::partition_point(thrust::device, data, data + n, op) - data);
+  return stable_partition_at(data, n, op);
 }
 
 template <class T, class Op>               //
@@ -330,6 +476,12 @@ POLYREGION_SPECTRA_EXPORT(partition_point) //
 template <class T, class Op>      //
 POLYREGION_SPECTRA_EXPORT(reduce) //
     T reduce(const T *in, std::int32_t n, T init, Op op) {
+  return ordered_reduce(n, init, source_element<T, const T *>{in}, op);
+}
+
+template <class T, class Op>                //
+POLYREGION_SPECTRA_EXPORT(reduce_unordered) //
+    T reduce_unordered(const T *in, std::int32_t n, T init, Op op) {
   return thrust::reduce(thrust::device, in, in + n, init, op);
 }
 
@@ -393,19 +545,13 @@ POLYREGION_SPECTRA_EXPORT(replace_if) //
 template <class T>                 //
 POLYREGION_SPECTRA_EXPORT(reverse) //
     void reverse(T *data, std::int32_t n) {
-  thrust::for_each(thrust::device, thrust::make_counting_iterator<std::int32_t>(0), thrust::make_counting_iterator<std::int32_t>(n / 2),
-                   [=] __host__ __device__(std::int32_t i) {
-                     T value = data[i];
-                     data[i] = data[n - i - 1];
-                     data[n - i - 1] = value;
-                   });
+  thrust::reverse(thrust::device, data, data + n);
 }
 
 template <class T>                      //
 POLYREGION_SPECTRA_EXPORT(reverse_copy) //
     void reverse_copy(const T *in, std::int32_t n, T *out) {
-  thrust::for_each(thrust::device, thrust::make_counting_iterator<std::int32_t>(0), thrust::make_counting_iterator<std::int32_t>(n),
-                   [=] __host__ __device__(std::int32_t i) { out[i] = in[n - i - 1]; });
+  thrust::reverse_copy(thrust::device, in, in + n, out);
 }
 
 template <class T>                 //
@@ -483,8 +629,7 @@ POLYREGION_SPECTRA_EXPORT(sort_by_key) //
 template <class T, class Op>                //
 POLYREGION_SPECTRA_EXPORT(stable_partition) //
     std::int32_t stable_partition(T *data, std::int32_t n, Op op) {
-  thrust::stable_sort(thrust::device, data, data + n, [=] __host__ __device__(const T &a, const T &b) { return op(a) && !op(b); });
-  return static_cast<std::int32_t>(thrust::partition_point(thrust::device, data, data + n, op) - data);
+  return stable_partition_at(data, n, op);
 }
 
 template <class T, class Op>           //
@@ -532,6 +677,12 @@ POLYREGION_SPECTRA_EXPORT(transform_inclusive_scan) //
 template <class T, class U, class Map, class Op> //
 POLYREGION_SPECTRA_EXPORT(transform_reduce)      //
     U transform_reduce(const T *in, std::int32_t n, U init, Map map, Op op) {
+  return ordered_reduce(n, init, source_map<U, const T *, Map>{in, map}, op);
+}
+
+template <class T, class U, class Map, class Op>      //
+POLYREGION_SPECTRA_EXPORT(transform_reduce_unordered) //
+    U transform_reduce_unordered(const T *in, std::int32_t n, U init, Map map, Op op) {
   return thrust::transform_reduce(thrust::device, in, in + n, map, init, op);
 }
 

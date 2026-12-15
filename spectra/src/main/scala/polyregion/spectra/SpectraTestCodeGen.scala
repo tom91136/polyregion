@@ -2,24 +2,35 @@ package polyregion.spectra
 
 import java.nio.file.Path
 
-import polyregion.ast.PolyAST as p
+import polyregion.ast.{InterfaceCodeGen, PolyAST as p}
 
-private[spectra] object SpectraTestCodeGen {
+@SuppressWarnings(Array("scalafix:PackageNaming.redundant-prefix"))
+object SpectraTestCodeGen {
 
-  val Banner = "AUTO-GENERATED from polyregion.spectra.Spectra.interfaceDef via SpectraCodeGen. DO NOT EDIT."
+  val Banner: String = "AUTO-GENERATED from polyregion.spectra.Spectra.interfaceDef via SpectraCodeGen. DO NOT EDIT."
   private val declarations = Spectra.interfaceDef.declarations
 
-  private final class CppBlock private (val lines: List[String])
+  private def ordering: Map[String, String] = Map("op" -> "a < b")
+  private def equality: Map[String, String] = Map("eq" -> "a == b")
+
+  private val MirrorSuppressions = List(
+    "bonsai:data-clump",
+    "bonsai:unspecialised-function",
+    "bonsai:unused-return-value",
+    "scalafix:FilenameConventions.top-level-filename"
+  )
 
   private object CppBlock {
     def apply(source: String): CppBlock = new CppBlock(source.linesIterator.toList)
   }
 
+  private class CppBlock private (val lines: List[String])
+
   private case class SemanticCase(
       n: Int,
       setup: CppBlock, // C++ that declares + fills inputs/outputs, scalars, sizes, and the host ref
-      functors: Map[String, String] = Map(), // functor param name -> body (elem/pred: raw expr; mutate: statement)
-      verify: CppBlock                       // C++ that sets `bool ok` from device output / __r vs the ref
+      functors: Map[String, String] = Map.empty, // functor param name -> body (elem/pred: raw expr; mutate: statement)
+      verify: CppBlock                           // C++ that sets `bool ok` from device output / __r vs the ref
   )
 
   private enum SizeExpr {
@@ -33,12 +44,14 @@ private[spectra] object SpectraTestCodeGen {
   }
 
   private val boundarySizeProfile = List(SizeExpr.Around(32), SizeExpr.Around(256), SizeExpr.Fixed(777))
-  private val sizeSweptAlgorithms = Set(
+  private val SizeSweptAlgorithms = Set(
     "reduce",
+    "reduce_unordered",
     "transform",
     "inclusive_scan",
     "exclusive_scan",
     "transform_reduce",
+    "transform_reduce_unordered",
     "transform_inclusive_scan",
     "transform_exclusive_scan",
     "transform_binary",
@@ -49,8 +62,8 @@ private[spectra] object SpectraTestCodeGen {
     "for_each",
     "adjacent_difference"
   )
-  private val emptySizeAlgorithms = Set("min_element", "max_element", "minmax_element")
-  private val resultBoundedAlgorithms = Set(
+  private val EmptySizeAlgorithms = Set("min_element", "max_element", "minmax_element")
+  private val ResultBoundedAlgorithms = Set(
     "copy_if",
     "remove_copy",
     "remove_copy_if",
@@ -59,54 +72,64 @@ private[spectra] object SpectraTestCodeGen {
     "set_intersection",
     "set_union"
   )
-  private val multiGroupAlgorithms =
-    Set("find", "inclusive_scan", "exclusive_scan", "transform_inclusive_scan", "transform_exclusive_scan")
+  private val MultiGroupAlgorithms =
+    Set(
+      "find",
+      "reduce",
+      "transform_reduce",
+      "inclusive_scan",
+      "exclusive_scan",
+      "transform_inclusive_scan",
+      "transform_exclusive_scan"
+    )
 
   private case class WidthCase(types: List[String], label: String)
 
-  private val w4  = "spectra_test_value4"
-  private val w8  = "spectra_test_value8"
-  private val w12 = "spectra_test_value12"
+  private val Width4  = "spectra_test_value4"
+  private val Width8  = "spectra_test_value8"
+  private val Width12 = "spectra_test_value12"
 
   private def widthCase(types: String*): WidthCase =
-    WidthCase(types.toList, types.iterator.map(_.stripPrefix("spectra_test_value")).mkString("w", "-w", ""))
+    WidthCase(types.toList, types.view.map(_.stripPrefix("spectra_test_value")).mkString("w", "-w", ""))
 
   private def widthCases(arity: Int): List[WidthCase] = arity match {
-    case 1 => List(widthCase(w4), widthCase(w8), widthCase(w12))
+    case 1 => List(widthCase(Width4), widthCase(Width8), widthCase(Width12))
     case 2 =>
       List(
-        widthCase(w4, w4),
-        widthCase(w8, w8),
-        widthCase(w12, w12),
-        widthCase(w4, w8),
-        widthCase(w8, w12),
-        widthCase(w12, w4)
+        widthCase(Width4, Width4),
+        widthCase(Width8, Width8),
+        widthCase(Width12, Width12),
+        widthCase(Width4, Width8),
+        widthCase(Width8, Width12),
+        widthCase(Width12, Width4)
       )
     case 3 =>
       List(
-        widthCase(w4, w4, w4),
-        widthCase(w4, w8, w8),
-        widthCase(w4, w12, w12),
-        widthCase(w8, w4, w8),
-        widthCase(w8, w8, w12),
-        widthCase(w8, w12, w4),
-        widthCase(w12, w4, w12),
-        widthCase(w12, w8, w4),
-        widthCase(w12, w12, w8)
+        widthCase(Width4, Width4, Width4),
+        widthCase(Width4, Width8, Width8),
+        widthCase(Width4, Width12, Width12),
+        widthCase(Width8, Width4, Width8),
+        widthCase(Width8, Width8, Width12),
+        widthCase(Width8, Width12, Width4),
+        widthCase(Width12, Width4, Width12),
+        widthCase(Width12, Width8, Width4),
+        widthCase(Width12, Width12, Width8)
       )
     case other => sys.error(s"unsupported Spectra test type arity: $other")
   }
 
   private def testSizes(name: String, baseline: Int): List[Int] = {
-    val swept = if (sizeSweptAlgorithms(name)) boundarySizeProfile.flatMap(_.values) else Nil
-    val empty = if (emptySizeAlgorithms(name)) List(0) else Nil
-    val multi = if (multiGroupAlgorithms(name)) List(1 << 18) else Nil
+    val swept = if (SizeSweptAlgorithms(name)) boundarySizeProfile.flatMap(_.values) else Nil
+    val empty = if (EmptySizeAlgorithms(name)) List(0) else Nil
+    val multi = if (MultiGroupAlgorithms(name)) List(1 << 18) else Nil
     (swept ++ empty ++ multi).distinct.filterNot(_ == baseline)
   }
 
-  private val testHelpers =
+  private val testDefinitions =
     """using spectra_test_value4 = std::int32_t;
       #using spectra_test_value8 = std::int64_t;
+      #
+      #enum class spectra_test_run_mode { plain, captured, exact };
       #
       #template <class T> struct spectra_test_allocator {
       #  using value_type = T;
@@ -212,7 +235,7 @@ private[spectra] object SpectraTestCodeGen {
     s"""#pragma once
        |
        |// $Banner
-       |// Host-oracle comparison helpers shared by the generated Spectra API tests.
+       |// Host-oracle comparison functions shared by the generated Spectra API tests.
        |#include <cstddef>
        |#include <cstdint>
        |#include <cstdio>
@@ -235,7 +258,7 @@ private[spectra] object SpectraTestCodeGen {
        |  #define SPECTRA_TEST_FN
        |#endif
        |
-       |$testHelpers
+       |$testDefinitions
        |""".stripMargin
 
   private def indentBlock(block: CppBlock): String =
@@ -253,8 +276,7 @@ private[spectra] object SpectraTestCodeGen {
       name: String,
       signature: p.Type.Exec,
       body: String,
-      useOnedplKeyEqual: Boolean,
-      captured: Boolean
+      useOnedplKeyEqual: Boolean
   ): String = {
     val names = signature.args match {
       case Nil                       => Nil
@@ -269,12 +291,18 @@ private[spectra] object SpectraTestCodeGen {
       case rtn          => s"return ${cppType(rtn)}($body);"
     }
     val capturedResult = signature.rtn match {
-      case p.Type.Unit0 => s"live ? void($body) : void($body);"
-      case rtn          => s"return live ? ${cppType(rtn)}($body) : ${cppType(rtn)}($body);"
+      case p.Type.Unit0 => s"if (live) $body;"
+      case rtn          => s"return live ? ${cppType(rtn)}($body) : ${cppType(rtn)}{};"
     }
     val lambda =
-      if (captured) s"  const auto $name = [live] SPECTRA_TEST_FN($parameters) { $capturedResult };"
-      else s"  const auto $name = [] SPECTRA_TEST_FN($parameters) { $result };"
+      s"""  const auto $name = [&] {
+         |    if constexpr (spectra_test_run_mode::captured == Mode) {
+         |      const bool live = n >= 0;
+         |      return [live] SPECTRA_TEST_FN($parameters) { $capturedResult };
+         |    } else {
+         |      return [] SPECTRA_TEST_FN($parameters) { $result };
+         |    }
+         |  }();""".stripMargin
     if (useOnedplKeyEqual)
       s"""#if defined(SPECTRA_NATIVE_ONEDPL)
          |  const spectra_test_key_equal<${cppType(signature.args.head)}> $name{};
@@ -297,38 +325,37 @@ private[spectra] object SpectraTestCodeGen {
     case other        => s"const ${cppType(other)} __r = "
   }
 
-  private def callableArgs(decl: p.FunctionDecl): List[p.Arg] =
-    decl.args.collect { case arg @ p.Arg(p.Named(_, p.Type.Exec(_, _, _), _), _, _) => arg }
+  private def callableArgs(decl: p.FunctionDecl): List[(String, p.Type.Exec)] =
+    decl.args.collect { case p.Arg(p.Named(symbol, signature: p.Type.Exec, _), _, _) =>
+      (symbol, signature)
+    }
 
-  private def cppTestRun(decl: p.FunctionDecl, captured: Boolean, exact: Boolean, api: String): String = {
+  private def cppTestRun(decl: p.FunctionDecl, api: String): String = {
     val name = decl.name.last
     val sem  = oracles.getOrElse(name, sys.error(s"no test oracle for algo '$name'"))
-    val fns  = callableArgs(decl)
-    val fdecls = fns
-      .map(arg =>
+    val fdecls = callableArgs(decl)
+      .map { case (symbol, signature) =>
         cppTestFunctor(
-          arg.named.symbol,
-          arg.named.tpe.asInstanceOf[p.Type.Exec],
-          sem.functors.getOrElse(
-            arg.named.symbol,
-            sys.error(s"algo '$name': no functor body for '${arg.named.symbol}'")
-          ),
-          arg.named.symbol == "eq" && needsOnedplKeyEqual(name),
-          captured
+          symbol,
+          signature,
+          sem.functors.getOrElse(symbol, sys.error(s"algo '$name': no functor body for '$symbol'")),
+          symbol == "eq" && needsOnedplKeyEqual(name)
         )
-      )
+      }
       .mkString("\n")
-    val (runName, live) =
-      if (captured) ("run_captured", "\n  const bool live = n >= 0;")
-      else if (exact) ("run_exact", "\n  out = spectra_test_vector<T>(ref.size(), T(-1));")
-      else ("run", "")
-    val templateParams = decl.tpeVars.map(variable => s"class ${variable.name}").mkString(", ")
-    val templateArgs   = decl.tpeVars.map(_.name).mkString(", ")
+    val exact =
+      if (ResultBoundedAlgorithms(name))
+        "  if constexpr (spectra_test_run_mode::exact == Mode) out = spectra_test_vector<T>(ref.size(), T(-1));\n"
+      else ""
+    val templateParams =
+      (decl.tpeVars.map(variable => s"class ${variable.name}") :+ "spectra_test_run_mode Mode").mkString(", ")
+    val templateArgs = decl.tpeVars.map(_.name).mkString(", ")
+    val callArgs     = decl.args.map(arg => cppTestCallArg(arg)).mkString(", ")
     val call =
-      s"  ${cppTestRetCap(decl.rtn)}$api::$name<$templateArgs>(${decl.args.map(cppTestCallArg).mkString(", ")});"
-    s"""template <$templateParams> static bool $runName(const char *scenario, int n) {
-       |${indentBlock(sem.setup)}$live
-       |$fdecls
+      s"  ${cppTestRetCap(decl.rtn)}$api::$name<$templateArgs>($callArgs);"
+    s"""template <$templateParams> static bool run(const char *scenario, int n) {
+       |${indentBlock(sem.setup)}
+       |$exact$fdecls
        |$call
        |${indentBlock(sem.verify)}
        |  std::fprintf(stderr, "  %-24s<%-18s> %s\\n", "$name", scenario, ok ? "OK" : "MISMATCH");
@@ -354,28 +381,25 @@ private[spectra] object SpectraTestCodeGen {
            |#endif
            |""".stripMargin
       } else ""
+    def runCall(types: String, mode: String, label: String, n: Int): String =
+      s"  ok &= run<$types, spectra_test_run_mode::$mode>(\"$label\", $n);"
     val widths = widthCases(decl.tpeVars.size)
-    val typeCalls = widths
-      .map(width => s"  ok &= run<${width.types.mkString(", ")}>(\"${width.label}/n${sem.n}\", ${sem.n});")
+    val typeCalls =
+      widths.map(width => runCall(width.types.mkString(", "), "plain", s"${width.label}/n${sem.n}", sem.n))
     val baseline      = widths.head
     val baselineTypes = baseline.types.mkString(", ")
-    val sizeCalls = testSizes(name, sem.n)
-      .map(n => s"  ok &= run<$baselineTypes>(\"${baseline.label}/n$n\", $n);")
+    val sizeCalls     = testSizes(name, sem.n).map(n => runCall(baselineTypes, "plain", s"${baseline.label}/n$n", n))
     val capturedCalls =
       if (callableArgs(decl).isEmpty) Nil
       else
         (sem.n :: testSizes(name, sem.n).maxOption.toList).map(n =>
-          s"  ok &= run_captured<$baselineTypes>(\"${baseline.label}/n$n/captured\", $n);"
+          runCall(baselineTypes, "captured", s"${baseline.label}/n$n/captured", n)
         )
     val exactCalls =
-      if (resultBoundedAlgorithms(name))
-        List(s"  ok &= run_exact<${baseline.types.mkString(", ")}>(\"${baseline.label}/n${sem.n}/exact\", ${sem.n});")
+      if (ResultBoundedAlgorithms(name))
+        List(runCall(baselineTypes, "exact", s"${baseline.label}/n${sem.n}/exact", sem.n))
       else Nil
-    val runs = List(
-      Some(cppTestRun(decl, captured = false, exact = false, kind.api)),
-      Option.when(callableArgs(decl).nonEmpty)(cppTestRun(decl, captured = true, exact = false, kind.api)),
-      Option.when(resultBoundedAlgorithms(name))(cppTestRun(decl, captured = false, exact = true, kind.api))
-    ).flatten.mkString("\n\n")
+    val runs  = cppTestRun(decl, kind.api)
     val calls = (typeCalls ++ sizeCalls ++ capturedCalls ++ exactCalls).mkString("\n")
     val directives = List(s"case: $name") ++ Option.when(kind == CaseKind.Offload)("offload-only") ++ List(
       "do: polycpp {spectra_stdpar} -o {output} {input}",
@@ -449,11 +473,17 @@ private[spectra] object SpectraTestCodeGen {
     fortranZero = ".false.",
     cppType = "bool"
   )
-  private val surfaceUnit =
-    SurfaceValue(suffix = "unit", scalaType = "Unit", scalaZero = "()", fortranType = "", fortranZero = "", cppType = "void")
+  private val surfaceUnit = SurfaceValue(
+    suffix = "unit",
+    scalaType = "Unit",
+    scalaZero = "()",
+    fortranType = "",
+    fortranZero = "",
+    cppType = "void"
+  )
 
   private def surfaceMapping(decl: p.FunctionDecl): Map[String, SurfaceValue] = {
-    val base = Math.floorMod(decl.name.last.hashCode, surfaceValues.size)
+    val base = math.floorMod(decl.name.last.hashCode, surfaceValues.size)
     decl.tpeVars.zipWithIndex.map { case (variable, offset) =>
       variable.name -> surfaceValues((base + offset) % surfaceValues.size)
     }.toMap
@@ -471,9 +501,7 @@ private[spectra] object SpectraTestCodeGen {
     decl.tpeVars.map(variable => s"${variable.name}=w${mapping(variable.name).suffix}").mkString(", ")
 
   private def scalaSurfaceCallable(signature: p.Type.Exec, mapping: Map[String, SurfaceValue]): String = {
-    val parameters = signature.args.zipWithIndex
-      .map { case (tpe, index) => s"arg$index: ${surfaceValue(tpe, mapping).scalaType}" }
-      .mkString(", ")
+    val parameters = signature.args.map(tpe => s"_: ${surfaceValue(tpe, mapping).scalaType}").mkString(", ")
     s"($parameters) => ${surfaceValue(signature.rtn, mapping).scalaZero}"
   }
 
@@ -485,30 +513,38 @@ private[spectra] object SpectraTestCodeGen {
     case other                  => surfaceValue(other, mapping).scalaZero
   }
 
-  private def scalaSurface: String = {
+  private def scalaCompileTest: String = {
     val calls = declarations.map { decl =>
       val mapping = surfaceMapping(decl)
       val profile = surfaceProfile(decl, mapping)
       val comment = Option.when(profile.nonEmpty)(s"    // ${decl.name.last}: $profile\n").getOrElse("")
-      val args    = decl.args.map(scalaSurfaceArg(_, mapping))
-      val inline  = s"    spectra.${decl.name.last}(${args.mkString(", ")})"
+      val args    = decl.args.map(arg => scalaSurfaceArg(arg, mapping))
+      val inline  = s"    spectraSignatures.${decl.name.last}(${args.mkString(", ")})"
       val call =
         if (inline.length <= 120) inline
-        else s"    spectra.${decl.name.last}(\n${args.map("      " + _).mkString(",\n")}\n    )"
+        else s"    spectraSignatures.${decl.name.last}(\n${args.map("      " + _).mkString(",\n")}\n    )"
       comment + call
     }
+    val signatures = InterfaceCodeGen.scalaSignatures(Spectra.interfaceDef, "spectraSignatures")
     s"""package polyregion
        |
        |// $Banner
        |// Compile-only instantiations of every generated Scala declaration; runtime package coverage is separate.
-       |final case class SpectraSurfaceValue12(x: Int, y: Int, z: Int)
-       |
+       |@SuppressWarnings(
+       |  Array(
+       |${MirrorSuppressions.map(rule => s"    \"$rule\"").mkString(",\n")}
+       |  )
+       |)
+       |$signatures
+       |@SuppressWarnings(Array("bonsai:pure-discard"))
        |object check_surface {
-       |  def compile(): Unit = InterfaceSurfaceCheck.erase {
+       |  case class SpectraSurfaceValue12(x: Int, y: Int, z: Int)
+       |
+       |  def compile(): Unit = CompileTest.erase {
        |    val n        = 4
-       |    val values4  = new Array[Int](n)
-       |    val values8  = new Array[Long](n)
-       |    val values12 = new Array[SpectraSurfaceValue12](n)
+       |    val values4  = Array.ofDim[Int](n)
+       |    val values8  = Array.ofDim[Long](n)
+       |    val values12 = Array.ofDim[SpectraSurfaceValue12](n)
        |    val value4   = 0
        |    val value8   = 0L
        |    val value12  = SpectraSurfaceValue12(0, 0, 0)
@@ -584,7 +620,7 @@ private[spectra] object SpectraTestCodeGen {
         fortranSurfaceCallable(decl, arg, signature, mapping)
       }
     }
-    val calls = declarations.map(fortranSurfaceCall)
+    val calls = declarations.map(decl => fortranSurfaceCall(decl))
     s"""! $Banner
        |! Compile-only instantiations of every generated Fortran declaration; runtime package coverage is separate.
        |module spectra_surface_values
@@ -616,7 +652,7 @@ private[spectra] object SpectraTestCodeGen {
   private def cppSurfaceCallable(signature: p.Type.Exec, mapping: Map[String, SurfaceValue]): String = {
     val parameters = signature.args.map(tpe => surfaceValue(tpe, mapping).cppType).mkString(", ")
     val result     = surfaceValue(signature.rtn, mapping).cppType
-    val body       = if (signature.rtn == p.Type.Unit0) "" else s"return ${result}{}; "
+    val body       = if (signature.rtn == p.Type.Unit0) "" else s"return $result{}; "
     s"[]($parameters) -> $result { $body}"
   }
 
@@ -650,7 +686,7 @@ private[spectra] object SpectraTestCodeGen {
   }
 
   private def cppSurface: String = {
-    val calls = declarations.map(cppSurfaceCall)
+    val calls = declarations.map(decl => cppSurfaceCall(decl))
     s"""// $Banner
        |// clang-format off
        |// Compile-only instantiations of every host reference body; runtime coverage is in test/host.
@@ -679,6 +715,20 @@ private[spectra] object SpectraTestCodeGen {
   private val oracles: Map[String, SemanticCase] = Map(
     // --- reduce / scan / transform combine family (n=256, in[i]=i%7) ---
     "reduce" -> SemanticCase(
+      256,
+      CppBlock(
+        """spectra_test_vector<T> in(n);
+          |for (int i = 0; i < n; ++i)
+          |  in[i] = T(i + 1);
+          |const T init = T(3);
+          |T ref = init;
+          |for (int i = 0; i < n; ++i)
+          |  ref = in[i];""".stripMargin
+      ),
+      Map("op" -> "b"),
+      CppBlock("const bool ok = near_(__r, ref);")
+    ),
+    "reduce_unordered" -> SemanticCase(
       256,
       CppBlock(
         """spectra_test_vector<T> in(n);
@@ -742,6 +792,20 @@ private[spectra] object SpectraTestCodeGen {
       CppBlock("const bool ok = vecNear(out, ref, n);")
     ),
     "transform_reduce" -> SemanticCase(
+      256,
+      CppBlock(
+        """spectra_test_vector<T> in(n);
+          |for (int i = 0; i < n; ++i)
+          |  in[i] = T(i + 1);
+          |const U init = U(1);
+          |U ref = init;
+          |for (int i = 0; i < n; ++i)
+          |  ref = U(in[i] + T(1));""".stripMargin
+      ),
+      Map("map" -> "x + 1", "op" -> "b"),
+      CppBlock("const bool ok = near_(__r, ref);")
+    ),
+    "transform_reduce_unordered" -> SemanticCase(
       256,
       CppBlock(
         """spectra_test_vector<T> in(n);
@@ -900,7 +964,7 @@ private[spectra] object SpectraTestCodeGen {
           |ref = data;
           |std::sort(ref.begin(), ref.end());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = sameSeq(data, ref, n);")
     ),
     "stable_sort" -> SemanticCase(
@@ -912,7 +976,7 @@ private[spectra] object SpectraTestCodeGen {
           |ref = data;
           |std::stable_sort(ref.begin(), ref.end());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = sameSeq(data, ref, n);")
     ),
     "sort_by_key" -> SemanticCase(
@@ -928,7 +992,7 @@ private[spectra] object SpectraTestCodeGen {
           |  vref[i] = V(i * 2);
           |}""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = sameSeq(keys, kref, n) && sameSeq(values, vref, n);")
     ),
     "partition" -> SemanticCase(
@@ -1075,7 +1139,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  if (ref.empty() || ref.back() != data[i]) ref.push_back(data[i]);""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(data, ref, __r);")
     ),
     "unique_copy" -> SemanticCase(
@@ -1087,7 +1151,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  if (ref.empty() || ref.back() != in[i]) ref.push_back(in[i]);""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(out, ref, __r) && tailIs(out, __r, T(-1));")
     ),
     "merge" -> SemanticCase(
@@ -1101,7 +1165,7 @@ private[spectra] object SpectraTestCodeGen {
           |  b[i] = T(i);
           |std::merge(a.begin(), a.end(), b.begin(), b.end(), ref.begin());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = sameSeq(out, ref, na + nb);")
     ),
     "set_difference" -> SemanticCase(
@@ -1115,7 +1179,7 @@ private[spectra] object SpectraTestCodeGen {
           |  b[i] = T(i);
           |std::set_difference(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(ref));""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(out, ref, __r) && tailIs(out, __r, T(-1));")
     ),
     "set_intersection" -> SemanticCase(
@@ -1129,7 +1193,7 @@ private[spectra] object SpectraTestCodeGen {
           |  b[i] = T(i);
           |std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(ref));""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(out, ref, __r) && tailIs(out, __r, T(-1));")
     ),
     "set_union" -> SemanticCase(
@@ -1143,7 +1207,7 @@ private[spectra] object SpectraTestCodeGen {
           |  b[i] = T(i);
           |std::set_union(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(ref));""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(out, ref, __r) && tailIs(out, __r, T(-1));")
     ),
     // --- query: predicates / extrema / order (n=300) ---
@@ -1250,7 +1314,7 @@ private[spectra] object SpectraTestCodeGen {
           |  in[i] = T((i + 3) % 11);
           |const int ref = int(std::min_element(in.begin(), in.end()) - in.begin());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == ref;")
     ),
     "max_element" -> SemanticCase(
@@ -1261,7 +1325,7 @@ private[spectra] object SpectraTestCodeGen {
           |  in[i] = T((i + 3) % 11);
           |const int ref = int(std::max_element(in.begin(), in.end()) - in.begin());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == ref;")
     ),
     "minmax_element" -> SemanticCase(
@@ -1275,7 +1339,7 @@ private[spectra] object SpectraTestCodeGen {
           |const int min_ref = int(extrema.first - in.begin());
           |const int max_ref = int(extrema.second - in.begin());""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = min_out[0] == min_ref && max_out[0] == max_ref;")
     ),
     "is_sorted" -> SemanticCase(
@@ -1285,7 +1349,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  data[i] = T(i);""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = (__r == true);")
     ),
     "is_sorted_until" -> SemanticCase(
@@ -1301,7 +1365,7 @@ private[spectra] object SpectraTestCodeGen {
           |    break;
           |  }""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == ref;")
     ),
     // --- query: search / bounds (n=300) ---
@@ -1402,7 +1466,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int j = 0; j < nb; ++j)
           |  b[j] = T(2 * j);""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = (__r == true);")
     ),
     "lower_bound" -> SemanticCase(
@@ -1413,7 +1477,7 @@ private[spectra] object SpectraTestCodeGen {
           |  in[i] = T(i);
           |const T value = T(137);""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == 137;")
     ),
     "upper_bound" -> SemanticCase(
@@ -1424,7 +1488,7 @@ private[spectra] object SpectraTestCodeGen {
           |  in[i] = T(i);
           |const T value = T(137);""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = __r == 138;")
     ),
     "binary_search" -> SemanticCase(
@@ -1435,7 +1499,7 @@ private[spectra] object SpectraTestCodeGen {
           |  in[i] = T(i);
           |const T value = T(137);""".stripMargin
       ),
-      Map("op" -> "a < b"),
+      ordering,
       CppBlock("const bool ok = (__r == true);")
     ),
     // --- movement + concrete value ops (n=256, in[i]=(i*17+3)%97) ---
@@ -1446,7 +1510,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  in[i] = T((i * 17 + 3) % 97);""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(out, in, n);")
     ),
     "copy_n" -> SemanticCase(
@@ -1456,7 +1520,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  in[i] = T((i * 17 + 3) % 97);""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(out, in, n);")
     ),
     "reverse" -> SemanticCase(
@@ -1468,7 +1532,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[i] = data[n - 1 - i];""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(data, ref, n);")
     ),
     "reverse_copy" -> SemanticCase(
@@ -1480,7 +1544,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[i] = in[n - 1 - i];""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(out, ref, n);")
     ),
     "fill" -> SemanticCase(
@@ -1489,7 +1553,7 @@ private[spectra] object SpectraTestCodeGen {
         """spectra_test_vector<T> out(n, T(-1));
           |const T v = T(9);""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock(
         """bool ok = true;
           |for (int i = 0; i < n; ++i)
@@ -1502,7 +1566,7 @@ private[spectra] object SpectraTestCodeGen {
         """spectra_test_vector<T> out(n, T(-1));
           |const T v = T(5);""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock(
         """bool ok = true;
           |for (int i = 0; i < n; ++i)
@@ -1520,7 +1584,7 @@ private[spectra] object SpectraTestCodeGen {
           |ra = b;
           |rb = a;""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(a, ra, n) && sameSeq(b, rb, n);")
     ),
     "gather" -> SemanticCase(
@@ -1536,7 +1600,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[i] = in[map[i]];""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(out, ref, n);")
     ),
     "scatter" -> SemanticCase(
@@ -1552,7 +1616,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[map[i]] = in[i];""".stripMargin
       ),
-      Map(),
+      Map.empty,
       CppBlock("const bool ok = sameSeq(out, ref, n);")
     ),
     "count" -> SemanticCase(
@@ -1566,7 +1630,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  if (in[i] == value) ++ref;""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == ref;")
     ),
     "find" -> SemanticCase(
@@ -1583,7 +1647,7 @@ private[spectra] object SpectraTestCodeGen {
           |    break;
           |  }""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == ref;")
     ),
     "remove" -> SemanticCase(
@@ -1596,7 +1660,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  if (!(data[i] == value)) ref.push_back(data[i]);""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(data, ref, __r);")
     ),
     "remove_copy" -> SemanticCase(
@@ -1609,7 +1673,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  if (!(in[i] == value)) ref.push_back(in[i]);""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = __r == (int)ref.size() && sameSeq(out, ref, __r) && tailIs(out, __r, T(-1));")
     ),
     "replace" -> SemanticCase(
@@ -1622,7 +1686,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[i] = (io[i] == oldv) ? newv : io[i];""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = sameSeq(io, ref, n);")
     ),
     "replace_copy" -> SemanticCase(
@@ -1635,7 +1699,7 @@ private[spectra] object SpectraTestCodeGen {
           |for (int i = 0; i < n; ++i)
           |  ref[i] = (in[i] == oldv) ? newv : in[i];""".stripMargin
       ),
-      Map("eq" -> "a == b"),
+      equality,
       CppBlock("const bool ok = sameSeq(out, ref, n);")
     ),
     "replace_if" -> SemanticCase(
@@ -1698,8 +1762,8 @@ private[spectra] object SpectraTestCodeGen {
     require(missing.isEmpty, s"Spectra semantic test cases missing: ${missing.toList.sorted.mkString(", ")}")
     require(extra.isEmpty, s"Spectra semantic test cases have no declaration: ${extra.toList.sorted.mkString(", ")}")
     require(
-      sizeSweptAlgorithms.subsetOf(expected),
-      s"Spectra test size profiles have no declaration: ${(sizeSweptAlgorithms -- expected).toList.sorted.mkString(", ")}"
+      SizeSweptAlgorithms.subsetOf(expected),
+      s"Spectra test size profiles have no declaration: ${(SizeSweptAlgorithms -- expected).toList.sorted.mkString(", ")}"
     )
     declarations.foreach { decl =>
       val name = decl.name.last
@@ -1717,7 +1781,7 @@ private[spectra] object SpectraTestCodeGen {
     val testRoot = root.resolve("test/generated")
     val hostRoot = root.resolve("test/host")
     List(
-      root.resolve("test/scala/polyregion/check_surface.scala") -> scalaSurface,
+      root.resolve("test/scala/polyregion/check_surface.scala") -> scalaCompileTest,
       root.resolve("test/fortran/check_surface.f90")            -> fortranSurface,
       root.resolve("test/cpp/check_surface.cpp")                -> cppSurface,
       testRoot.resolve("support.hpp")                           -> cppTestHeader

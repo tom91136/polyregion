@@ -22,35 +22,12 @@
 #include <string>
 #include <vector>
 
-namespace {
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
-
-template <class T, class Par, class Seq> void check_out(const char *name, const std::size_t capacity, Par par, Seq seq) {
-  std::vector<T> ref(capacity);
-  const auto count = static_cast<std::size_t>(seq(ref.begin()) - ref.begin());
-  ref.resize(count);
-
-  std::vector<T> exact(count);
-  expect(name, par(exact.begin()) == exact.end() && exact == ref);
-
-  const T sentinel = static_cast<T>(12345);
-  std::vector<T> big(capacity + 5, sentinel);
-  bool ok = par(big.begin()) == big.begin() + static_cast<std::ptrdiff_t>(count);
-  ok = ok && std::equal(ref.begin(), ref.end(), big.begin());
-  for (std::size_t i = count; i < big.size(); ++i)
-    ok = ok && big[i] == sentinel;
-  expect(name, ok);
-}
-} // namespace
+#include "support.hpp"
 
 int main() {
   const auto par = std::execution::par_unseq;
   const auto greater = [](const int x, const int y) { return x > y; };
-  for (const std::size_t n : {0u, 1u, 31u, 32u, 33u, 1000u}) {
+  for (const std::size_t n : edge_sizes({1000u})) {
     const std::size_t m = n * 2 / 3 + 1;
     std::vector<int> a(n), b(m);
     for (std::size_t i = 0; i < n; ++i)

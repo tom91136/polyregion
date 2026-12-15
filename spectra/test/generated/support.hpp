@@ -1,7 +1,7 @@
 #pragma once
 
 // AUTO-GENERATED from polyregion.spectra.Spectra.interfaceDef via SpectraCodeGen. DO NOT EDIT.
-// Host-oracle comparison helpers shared by the generated Spectra API tests.
+// Host-oracle comparison functions shared by the generated Spectra API tests.
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +26,8 @@
 
 using spectra_test_value4 = std::int32_t;
 using spectra_test_value8 = std::int64_t;
+
+enum class spectra_test_run_mode { plain, captured, exact };
 
 template <class T> struct spectra_test_allocator {
   using value_type = T;

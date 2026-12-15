@@ -1,5 +1,7 @@
 ThisBuild / scalaVersion := "3.8.4"
 
+Global / localCacheDirectory := (file("target") / "sbt-cache").getAbsoluteFile
+
 lazy val genSpectra          = taskKey[Unit]("Generate the Spectra interfaces and C++ API tests.")
 lazy val genSpectraInterface = taskKey[Unit]("Generate only the Spectra interface package.")
 
@@ -19,12 +21,14 @@ lazy val commonSettings = Seq(
 )
 
 lazy val polyregionMaven: File = {
-  val dist = sys.props
-    .get("polyregion.dist")
-    .orElse(sys.env.get("POLYREGION_DIST"))
-    .getOrElse(sys.error("Set POLYREGION_DIST (or -Dpolyregion.dist) to a Polyregion dist"))
-  val repo = file(dist) / "share" / "polyregion" / "maven"
-  if (!repo.isDirectory) sys.error(s"Polyregion dist has no JVM SDK at $repo")
+  val repo = sys.props.get("polyregion.maven").map(path => file(path)).getOrElse {
+    val dist = sys.props
+      .get("polyregion.dist")
+      .orElse(sys.env.get("POLYREGION_DIST"))
+      .getOrElse(sys.error("Set -Dpolyregion.maven or -Dpolyregion.dist (or POLYREGION_DIST) to a Polyregion JVM SDK"))
+    file(dist) / "share" / "polyregion" / "maven"
+  }
+  if (!repo.isDirectory) sys.error(s"Polyregion JVM SDK not found at $repo")
   repo
 }
 
@@ -37,30 +41,56 @@ lazy val polyregionVersion: String =
     case other                => sys.error(s"Expected one bindgen version in $polyregionMaven, found $other")
   }
 
+lazy val polyregionSdkDigest: String = {
+  val files = (polyregionMaven ** "*").get().filter(_.isFile).sortBy(_.getPath)
+  Hash.toHex(Hash(files.map(f => s"${f.getPath} ${Hash.toHex(Hash(f))}").mkString("\n"))).take(16)
+}
+
+lazy val sdkSettings = Seq(
+  polyregionSdk := polyregionMaven.getAbsolutePath,
+  csrResolvers := {
+    val sdk = MavenCache("polyregion-sdk", file(polyregionSdk.value))
+    sdk +: csrResolvers.value.filterNot(_.name == "local")
+  },
+  updateCacheName := s"${updateCacheName.value}_${Hash.toHex(Hash(polyregionSdk.value)).take(8)}_$polyregionSdkDigest"
+)
+
 lazy val api = Project("spectraApi", file("test/scala"))
   .settings(
     commonSettings,
-    name := "spectra-api",
+    sdkSettings,
+    name                                           := "spectra-api",
+    libraryDependencies += "uk.ac.bristol.uob-hpc" %% "runtime-scala" % polyregionVersion,
     Compile / unmanagedSources ++= Seq(
       file("generated/scala/polyregion/spectra.scala"),
-      file("test/scala/polyregion/InterfaceSurfaceCheck.scala"),
+      file("test/scala/polyregion/CompileTest.scala"),
       file("test/scala/polyregion/check_surface.scala")
+    )
+  )
+
+lazy val javaApi = Project("spectraJavaApi", file("test/java"))
+  .settings(
+    commonSettings,
+    sdkSettings,
+    name             := "spectra-java-api",
+    autoScalaLibrary := false,
+    crossPaths       := false,
+    javacOptions ++= Seq("--release", "8", "-Xlint:all,-options", "-Werror", "-proc:none"),
+    libraryDependencies += "uk.ac.bristol.uob-hpc" %% "runtime-java" % polyregionVersion,
+    Compile / unmanagedSources ++= Seq(
+      file("generated/java/polyregion/Spectra.java"),
+      file("test/java/polyregion/check_surface.java")
     )
   )
 
 lazy val spectra = Project("spectra", file("."))
   .settings(
     commonSettings,
-    name          := "spectra",
-    polyregionSdk := polyregionMaven.getAbsolutePath,
-    csrResolvers := {
-      val sdk = MavenCache("polyregion-sdk", file(polyregionSdk.value))
-      sdk +: csrResolvers.value.filterNot(_.name == "local")
-    },
-    updateCacheName := s"${updateCacheName.value}_${Hash.toHex(Hash(polyregionSdk.value)).take(8)}",
+    sdkSettings,
+    name := "spectra",
     libraryDependencies ++= Seq(
-      "uk.ac.bristol.uob-hpc" %% "bindgen"           % polyregionVersion,
-      "org.scalameta"         %% "munit"             % "1.3.4" % Test
+      "uk.ac.bristol.uob-hpc" %% "bindgen" % polyregionVersion,
+      "org.scalameta"         %% "munit"   % "1.3.4" % Test
     ),
     genSpectra := Def.uncached {
       Def.taskDyn {
@@ -75,4 +105,4 @@ lazy val spectra = Project("spectra", file("."))
       }.value
     }
   )
-  .aggregate(api)
+  .aggregate(api, javaApi)

@@ -126,7 +126,7 @@ if(BACKEND STREQUAL "cuda")
     "cudaMemcpyHostToDevice,\n                             0"
     1)
   # Runtime failures are surfaced by Polyregion's remote operations; retaining
-  # Thrust's host-only system_error construction makes an unreachable error arm
+  # Thrust's host-only system_error construction makes an unreachable error branch
   # part of the package program and pulls in non-device exception machinery.
   replace_region(
     "thrust/system/cuda/detail/util.h"
@@ -176,7 +176,7 @@ elseif(BACKEND STREQUAL "hip")
     message(FATAL_ERROR "ROCPRIM_ROOT is required for the HIP package overlay")
   endif()
   # Polyregion remote allocation reports its own runtime failures. rocThrust's
-  # host-only bad_alloc arms are therefore unreachable package code, just as
+  # host-only bad_alloc branches are therefore unreachable package code, just as
   # their CCCL counterparts are in the CUDA overlay above.
   copy_and_replace(
     "thrust/system/hip/detail/malloc_and_free.h"
@@ -247,7 +247,7 @@ elseif(BACKEND STREQUAL "hip")
     "\n    0,\n"
     2)
   # rocThrust's device policy supplies only the default stream, but rocPRIM
-  # stores it in launch_plan before issuing the tuned trampoline launch. Keep a
+  # stores it before issuing the tuned trampoline launch. Keep a
   # single derived rocPRIM include identity and make that known-null stream
   # explicit so package lowering can continue rejecting arbitrary user streams.
   file(COPY "${ROCPRIM_ROOT}/rocprim" DESTINATION "${OUT_DIR}")
@@ -294,7 +294,7 @@ elseif(BACKEND STREQUAL "hip")
     "template<typename T, T... Vs>\nstruct constexpr_value_variant"
     "template<typename... T>\nstruct constexpr_type_variant"
     "template<typename T, T... Vs>\nstruct constexpr_value_variant\n{\n    using variant = std::variant<std::integral_constant<T, Vs>...>;\n\n    static variant create(T value)\n    {\n        static_assert(sizeof...(Vs) > 0, \"constexpr_value_variant requires an alternative\");\n        return create_impl<0, Vs...>(value);\n    }\n\nprivate:\n    template<std::size_t I, T V, T... Rest>\n    static variant create_impl(T value)\n    {\n        if(value == V)\n        {\n            return variant{std::in_place_index<I>};\n        }\n        if constexpr(sizeof...(Rest) > 0)\n        {\n            return create_impl<I + 1, Rest...>(value);\n        }\n        return variant{};\n    }\n};\n\n")
-  # Each optional below is assigned either by the matching architecture arm or
+  # Each optional below is assigned either by the matching architecture branch or
   # by the immediately preceding unknown-architecture fallback. value_or keeps
   # both bad_optional_access and libstdc++'s operator* assertion machinery out
   # of package host orchestration; its fallback repeats rocPRIM's own fallback.
@@ -365,7 +365,7 @@ elseif(BACKEND STREQUAL "hip")
     1)
   # Portable package execution uses rocPRIM's default hotfix policy. Its
   # process-global environment override and std::stoi exception path are not
-  # part of Spectra's package contract.
+  # part of what Spectra's package promises.
   replace_region(
     "rocprim/device/detail/ordered_block_id.hpp"
     "        // Try to parse the env var, if it fails fall back to the default option."
@@ -409,7 +409,7 @@ elseif(BACKEND STREQUAL "hip")
       "hipMemsetAsync(\\1 0)"
       "${fill_count}")
   endforeach()
-  # A handful of rocPRIM setup kernels bypass launch_plan and forward the same
+  # A handful of rocPRIM setup kernels forward the same
   # default policy stream directly through triple-chevron syntax.
   foreach(launch_file_count
           "rocprim/device/device_partition.hpp|1"
@@ -795,7 +795,7 @@ __supports_sub_group_size(const sycl::queue&, std::size_t)
 
 ]=])
   # Spectra packages require direct/USM memory. The remaining buffer-backed
-  # host-access arm is therefore unreachable, but compiling it into the package would import a
+  # host-access branch is therefore unreachable, but compiling it into the package would import a
   # temporary whose destructor performs a host/device transfer.
   replace_region(
     "oneapi/dpl/pstl/hetero/dpcpp/parallel_backend_sycl_utils.h"

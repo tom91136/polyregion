@@ -10,10 +10,11 @@ object Spectra {
   private val v = p.Type.Var("V")
 
   private def param(index: Int): p.Arg.SizeExpr            = p.Arg.SizeExpr.Param(index)
-  private def sum(lhs: Int, rhs: Int): p.Arg.SizeExpr      = p.Arg.SizeExpr.Add(param(lhs), param(rhs))
   private def min(lhs: Int, rhs: Int): p.Arg.SizeExpr      = p.Arg.SizeExpr.Min(param(lhs), param(rhs))
   private def result(size: p.Arg.SizeExpr): p.Arg.SizeExpr = p.Arg.SizeExpr.Result(size)
   private def elements(size: p.Arg.SizeExpr): p.Arg.Extent = p.Arg.Extent.Elements(size)
+
+  private val mergedSize: p.Arg.SizeExpr = p.Arg.SizeExpr.Add(param(1), param(3))
 
   private def buffer(
       name: String,
@@ -60,7 +61,17 @@ object Spectra {
       count("na"),
       read("b", size = param(3)),
       count("nb"),
-      write("out", size = sum(1, 3)),
+      write("out", size = mergedSize),
+      callable("op", List(t, t), p.Type.Bool1)
+    )
+
+  private def setOpArgs(outSize: p.Arg.SizeExpr): List[p.Arg] =
+    List(
+      read("a", size = param(1)),
+      count("na"),
+      read("b", size = param(3)),
+      count("nb"),
+      write("out", size = result(outSize)),
       callable("op", List(t, t), p.Type.Bool1)
     )
 
@@ -80,6 +91,27 @@ object Spectra {
       callable("op", List(t, t), p.Type.Bool1)
     )
 
+  private def unaryPredicateArgs(name: String, access: p.Arg.Access): List[p.Arg] =
+    List(buffer(name, t, access, param(1)), count("n"), callable("op", List(t), p.Type.Bool1))
+
+  private def binaryPredicateArgs(name: String, access: p.Arg.Access): List[p.Arg] =
+    List(buffer(name, t, access, param(1)), count("n"), callable("op", List(t, t), p.Type.Bool1))
+
+  private def copyArgs: List[p.Arg] =
+    List(read("in", size = param(1)), count("n"), write("out", size = param(1)))
+
+  private def outputArgs(last: p.Arg): List[p.Arg] =
+    List(write("out", size = param(1)), count("n"), last)
+
+  private def transformReduceArgs: List[p.Arg] =
+    List(
+      read("in", size = param(1)),
+      count("n"),
+      scalar("init", u),
+      callable("map", List(t), u),
+      callable("op", List(u, u), u)
+    )
+
   private val T: List[p.Type.Var]   = List(p.Type.Var("T"))
   private val TU: List[p.Type.Var]  = List(p.Type.Var("T"), p.Type.Var("U"))
   private val TUV: List[p.Type.Var] = List(p.Type.Var("T"), p.Type.Var("U"), p.Type.Var("V"))
@@ -88,6 +120,12 @@ object Spectra {
   private val declarations: List[p.FunctionDecl] = List(
     declaration(
       "reduce",
+      T,
+      List(read("in", size = param(1)), count("n"), scalar("init"), callable("op", List(t, t), t)),
+      t
+    ),
+    declaration(
+      "reduce_unordered",
       T,
       List(read("in", size = param(1)), count("n"), scalar("init"), callable("op", List(t, t), t)),
       t
@@ -119,31 +157,31 @@ object Spectra {
     declaration(
       "sort",
       T,
-      List(readWrite("data", size = param(1)), count("n"), callable("op", List(t, t), p.Type.Bool1)),
+      binaryPredicateArgs("data", p.Arg.Access.ReadWrite),
       p.Type.Unit0
     ),
     declaration(
       "count_if",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
     declaration(
       "min_element",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t, t), p.Type.Bool1)),
+      binaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
     declaration(
       "max_element",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t, t), p.Type.Bool1)),
+      binaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
     declaration(
       "find_if",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
     declaration(
@@ -161,40 +199,19 @@ object Spectra {
     declaration(
       "set_difference",
       T,
-      List(
-        read("a", size = param(1)),
-        count("na"),
-        read("b", size = param(3)),
-        count("nb"),
-        write("out", size = result(param(1))),
-        callable("op", List(t, t), p.Type.Bool1)
-      ),
+      setOpArgs(param(1)),
       p.Type.IntS32
     ),
     declaration(
       "set_intersection",
       T,
-      List(
-        read("a", size = param(1)),
-        count("na"),
-        read("b", size = param(3)),
-        count("nb"),
-        write("out", size = result(min(1, 3))),
-        callable("op", List(t, t), p.Type.Bool1)
-      ),
+      setOpArgs(min(lhs = 1, rhs = 3)),
       p.Type.IntS32
     ),
     declaration(
       "set_union",
       T,
-      List(
-        read("a", size = param(1)),
-        count("na"),
-        read("b", size = param(3)),
-        count("nb"),
-        write("out", size = result(sum(1, 3))),
-        callable("op", List(t, t), p.Type.Bool1)
-      ),
+      setOpArgs(mergedSize),
       p.Type.IntS32
     ),
     declaration(
@@ -235,7 +252,7 @@ object Spectra {
     declaration(
       "remove_if",
       T,
-      List(readWrite("data", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("data", p.Arg.Access.ReadWrite),
       p.Type.IntS32
     ),
     declaration(
@@ -285,21 +302,11 @@ object Spectra {
       ),
       p.Type.Unit0
     ),
-    declaration("copy", T, List(read("in", size = param(1)), count("n"), write("out", size = param(1))), p.Type.Unit0),
+    declaration("copy", T, copyArgs, p.Type.Unit0),
     declaration("reverse", T, List(readWrite("data", size = param(1)), count("n")), p.Type.Unit0),
-    declaration("fill", T, List(write("out", size = param(1)), count("n"), scalar("v")), p.Type.Unit0),
-    declaration(
-      "transform_reduce",
-      TU,
-      List(
-        read("in", size = param(1)),
-        count("n"),
-        scalar("init", u),
-        callable("map", List(t), u),
-        callable("op", List(u, u), u)
-      ),
-      u
-    ),
+    declaration("fill", T, outputArgs(scalar("v")), p.Type.Unit0),
+    declaration("transform_reduce", TU, transformReduceArgs, u),
+    declaration("transform_reduce_unordered", TU, transformReduceArgs, u),
     declaration(
       "transform_inclusive_scan",
       TU,
@@ -430,29 +437,29 @@ object Spectra {
     declaration(
       "all_of",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.Bool1
     ),
     declaration(
       "any_of",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.Bool1
     ),
     declaration(
       "none_of",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.Bool1
     ),
     declaration(
       "find_if_not",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
-    declaration("generate", T, List(write("out", size = param(1)), count("n"), callable("op", Nil, t)), p.Type.Unit0),
-    declaration("generate_n", T, List(write("out", size = param(1)), count("n"), callable("op", Nil, t)), p.Type.Unit0),
+    declaration("generate", T, outputArgs(callable("op", Nil, t)), p.Type.Unit0),
+    declaration("generate_n", T, outputArgs(callable("op", Nil, t)), p.Type.Unit0),
     declaration(
       "tabulate",
       T,
@@ -480,19 +487,19 @@ object Spectra {
     declaration(
       "partition",
       T,
-      List(readWrite("data", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("data", p.Arg.Access.ReadWrite),
       p.Type.IntS32
     ),
     declaration(
       "stable_partition",
       T,
-      List(readWrite("data", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("data", p.Arg.Access.ReadWrite),
       p.Type.IntS32
     ),
     declaration(
       "partition_point",
       T,
-      List(read("in", size = param(1)), count("n"), callable("op", List(t), p.Type.Bool1)),
+      unaryPredicateArgs("in", p.Arg.Access.Read),
       p.Type.IntS32
     ),
     declaration(
@@ -510,7 +517,7 @@ object Spectra {
     declaration(
       "stable_sort",
       T,
-      List(readWrite("data", size = param(1)), count("n"), callable("op", List(t, t), p.Type.Bool1)),
+      binaryPredicateArgs("data", p.Arg.Access.ReadWrite),
       p.Type.Unit0
     ),
     declaration(
@@ -534,16 +541,16 @@ object Spectra {
     declaration(
       "copy_n",
       T,
-      List(read("in", size = param(1)), count("n"), write("out", size = param(1))),
+      copyArgs,
       p.Type.Unit0
     ),
     declaration(
       "reverse_copy",
       T,
-      List(read("in", size = param(1)), count("n"), write("out", size = param(1))),
+      copyArgs,
       p.Type.Unit0
     ),
-    declaration("fill_n", T, List(write("out", size = param(1)), count("n"), scalar("v")), p.Type.Unit0),
+    declaration("fill_n", T, outputArgs(scalar("v")), p.Type.Unit0),
     declaration(
       "swap_ranges",
       T,

@@ -21,24 +21,13 @@
 #include <string>
 #include <vector>
 
+#include "support.hpp"
+
 namespace {
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
-
 template <class C, class Par, class Seq> void check_out(const char *name, const std::size_t capacity, Par par, Seq seq) {
   C ref(capacity), got(capacity);
   const auto expected = std::distance(ref.begin(), seq(ref.begin()));
   const auto actual = std::distance(got.begin(), par(got.begin()));
-  expect(name, actual == expected && std::equal(ref.begin(), std::next(ref.begin(), expected), got.begin()));
-}
-
-template <class C, class Par, class Seq> void check_inplace(const char *name, const C &a, Par par, Seq seq) {
-  C ref = a, got = a;
-  const auto expected = std::distance(ref.begin(), seq(ref));
-  const auto actual = std::distance(got.begin(), par(got));
   expect(name, actual == expected && std::equal(ref.begin(), std::next(ref.begin(), expected), got.begin()));
 }
 
@@ -98,7 +87,7 @@ int main(int argc, char **argv) {
   if (mode == "list") run<std::list<int>>(300);
   else if (mode == "multi") run<std::deque<int>>(10000);
   else
-    for (const std::size_t n : {0u, 1u, 31u, 32u, 33u})
+    for (const std::size_t n : edge_sizes())
       run<std::deque<int>>(n);
   std::printf("%s", failures.empty() ? "pass" : failures.c_str());
 }

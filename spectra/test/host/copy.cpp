@@ -13,7 +13,7 @@
 
 #include "support.hpp"
 
-template <class T> static bool run(const char *scenario, int n) {
+template <class T, spectra_test_run_mode Mode> static bool run(const char *scenario, int n) {
   spectra_test_vector<T> in(n), out(n, T(-1));
   for (int i = 0; i < n; ++i)
     in[i] = T((i * 17 + 3) % 97);
@@ -26,15 +26,15 @@ template <class T> static bool run(const char *scenario, int n) {
 
 int main() {
   bool ok = true;
-  ok &= run<spectra_test_value4>("w4/n256", 256);
-  ok &= run<spectra_test_value8>("w8/n256", 256);
-  ok &= run<spectra_test_value12>("w12/n256", 256);
-  ok &= run<spectra_test_value4>("w4/n31", 31);
-  ok &= run<spectra_test_value4>("w4/n32", 32);
-  ok &= run<spectra_test_value4>("w4/n33", 33);
-  ok &= run<spectra_test_value4>("w4/n255", 255);
-  ok &= run<spectra_test_value4>("w4/n257", 257);
-  ok &= run<spectra_test_value4>("w4/n777", 777);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n256", 256);
+  ok &= run<spectra_test_value8, spectra_test_run_mode::plain>("w8/n256", 256);
+  ok &= run<spectra_test_value12, spectra_test_run_mode::plain>("w12/n256", 256);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n31", 31);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n32", 32);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n33", 33);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n255", 255);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n257", 257);
+  ok &= run<spectra_test_value4, spectra_test_run_mode::plain>("w4/n777", 777);
   std::printf("%s", ok ? "pass" : "fail");
   return ok ? 0 : 1;
 }

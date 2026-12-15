@@ -1,15 +1,12 @@
 // SPECTRA_PART partitions the surface for parallel export; unset compiles everything.
 #if !defined(SPECTRA_PART) || SPECTRA_PART == 1
 SPECTRA_W(4)
-SPECTRA_VALUE(4)
 #endif
 #if !defined(SPECTRA_PART) || SPECTRA_PART == 2
 SPECTRA_W(8)
-SPECTRA_VALUE(8)
 #endif
 #if !defined(SPECTRA_PART) || SPECTRA_PART == 3
 SPECTRA_W(12)
-SPECTRA_VALUE(12)
 #endif
 
 #if !defined(SPECTRA_PART) || SPECTRA_PART == 4

@@ -42,6 +42,7 @@
     EXPORT_W(partition, T##W, fn<bool, T##W>)                                                                                              \
     EXPORT_W(partition_point, T##W, fn<bool, T##W>)                                                                                        \
     EXPORT_W(reduce, T##W, fn<T##W, T##W, T##W>)                                                                                           \
+    EXPORT_W(reduce_unordered, T##W, fn<T##W, T##W, T##W>)                                                                                 \
     EXPORT_W(remove, T##W, fn<bool, T##W, T##W>)                                                                                           \
     EXPORT_W(remove_copy, T##W, fn<bool, T##W, T##W>)                                                                                      \
     EXPORT_W(remove_copy_if, T##W, fn<bool, T##W>)                                                                                         \
@@ -69,14 +70,13 @@
     EXPORT_W(upper_bound, T##W, fn<bool, T##W, T##W>)                                                                                      \
   }
 
-#define SPECTRA_VALUE(W)
-
 #define SPECTRA_TU(TW, UW)                                                                                                                 \
   static void instantiate_w##TW##_w##UW() {                                                                                                \
     EXPORT_W(transform, T##TW, U##UW, fn<U##UW, T##TW>)                                                                                    \
     EXPORT_W(transform_exclusive_scan, T##TW, U##UW, fn<U##UW, T##TW>, fn2<U##UW, U##UW, U##UW>)                                           \
     EXPORT_W(transform_inclusive_scan, T##TW, U##UW, fn<U##UW, T##TW>, fn2<U##UW, U##UW, U##UW>)                                           \
     EXPORT_W(transform_reduce, T##TW, U##UW, fn<U##UW, T##TW>, fn2<U##UW, U##UW, U##UW>)                                                   \
+    EXPORT_W(transform_reduce_unordered, T##TW, U##UW, fn<U##UW, T##TW>, fn2<U##UW, U##UW, U##UW>)                                         \
   }
 
 #define SPECTRA_TUV(TW, UW, VW)                                                                                                            \
@@ -98,6 +98,5 @@
 #undef SPECTRA_BYKEY
 #undef SPECTRA_TUV
 #undef SPECTRA_TU
-#undef SPECTRA_VALUE
 #undef SPECTRA_W
 #undef EXPORT_W

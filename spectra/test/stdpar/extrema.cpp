@@ -22,13 +22,9 @@
 #include <utility>
 #include <vector>
 
+#include "support.hpp"
+
 namespace {
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
-
 template <class It> std::pair<std::ptrdiff_t, std::ptrdiff_t> offsets(const std::pair<It, It> &r, It base) {
   return {r.first - base, r.second - base};
 }
@@ -37,7 +33,7 @@ template <class It> std::pair<std::ptrdiff_t, std::ptrdiff_t> offsets(const std:
 int main() {
   const auto par = std::execution::par_unseq;
   const auto descending = [](const int x, const int y) { return x > y; };
-  for (const std::size_t n : {0u, 1u, 2u, 31u, 32u, 33u, 1u << 20}) {
+  for (const std::size_t n : edge_sizes({2u, 1u << 20})) {
     std::vector<int> ties(n);
     for (std::size_t i = 0; i < n; ++i)
       ties[i] = static_cast<int>((i * 7919 + 3) % 11);

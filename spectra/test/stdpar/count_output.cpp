@@ -23,14 +23,10 @@
 #include <string>
 #include <vector>
 
+#include "support.hpp"
+
 namespace {
 using Vec = std::vector<int>;
-
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
 
 const auto par = std::execution::par_unseq;
 const auto positive = [](const int x) { return x > 0; };

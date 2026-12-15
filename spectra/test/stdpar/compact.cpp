@@ -21,37 +21,7 @@
 #include <string>
 #include <vector>
 
-namespace {
-std::string failures;
-
-void expect(const char *name, const bool ok) {
-  if (!ok) failures += failures.empty() ? name : std::string(" ") + name;
-}
-
-template <class T, class Par, class Seq> void check_out(const char *name, const std::size_t n, Par par, Seq seq) {
-  std::vector<T> ref(n);
-  const auto count = static_cast<std::size_t>(seq(ref.begin()) - ref.begin());
-  ref.resize(count);
-
-  std::vector<T> exact(count);
-  expect(name, par(exact.begin()) == exact.end() && exact == ref);
-
-  const T sentinel = static_cast<T>(12345);
-  std::vector<T> big(n + 5, sentinel);
-  bool ok = par(big.begin()) == big.begin() + static_cast<std::ptrdiff_t>(count);
-  ok = ok && std::equal(ref.begin(), ref.end(), big.begin());
-  for (std::size_t i = count; i < big.size(); ++i)
-    ok = ok && big[i] == sentinel;
-  expect(name, ok);
-}
-
-template <class T, class Par, class Seq> void check_inplace(const char *name, const std::vector<T> &a, Par par, Seq seq) {
-  std::vector<T> ref = a, p = a;
-  const auto count = seq(ref) - ref.begin();
-  const auto got = par(p) - p.begin();
-  expect(name, got == count && std::equal(ref.begin(), ref.begin() + count, p.begin()));
-}
-} // namespace
+#include "support.hpp"
 
 int main() {
   const auto par = std::execution::par_unseq;
@@ -59,7 +29,7 @@ int main() {
   const auto never = [](const int) { return false; };
   const auto always = [](const int) { return true; };
   const auto same = [](const int x, const int y) { return x == y; };
-  for (const std::size_t n : {0u, 1u, 31u, 32u, 33u, 1u << 16}) {
+  for (const std::size_t n : edge_sizes({1u << 16})) {
     std::vector<int> a(n);
     std::vector<double> d(n);
     for (std::size_t i = 0; i < n; ++i) {

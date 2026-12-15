@@ -241,7 +241,7 @@ inline kernel_bundle<S> get_kernel_bundle(const context &, const std::vector<dev
   return {};
 }
 
-// math / bit helpers oneDPL names as sycl:: free functions
+// math / bit functions oneDPL names as sycl:: free functions
 template <typename T, typename U> auto min(T a, U b) { return a < b ? a : b; }
 template <typename T, typename U> auto max(T a, U b) { return a < b ? b : a; }
 // reinterpret through a pointer, not __builtin_bit_cast: package compilation lowers the builtin to poison (no BuiltinBitCastExpr
@@ -468,8 +468,8 @@ template <typename T, access::address_space Space = access::address_space::globa
 template <typename T> using local_raw_ptr = T __attribute__((address_space(3))) *;
 // Preserve work-group-local provenance through the wrapper. A plain `T *p` is modelled as Global by PolyAST;
 // use Clang's address-space-qualified pointer as well as the semantic annotation. The qualified type survives C++
-// template deduction (including `const P&` helper parameters), while the remapper maps target address space 3 to
-// PolyAST Local. This prevents oneDPL's merge helpers from silently rebuilding a Local iterator as Global.
+// template deduction (including `const P&` function parameters), while the remapper maps target address space 3 to
+// PolyAST Local. This prevents oneDPL's merge functions from silently rebuilding a Local iterator as Global.
 template <typename T> struct multi_ptr<T, access::address_space::local_space> {
   local_raw_ptr<T> p;
   multi_ptr(local_raw_ptr<T> ptr) : p(ptr) {}

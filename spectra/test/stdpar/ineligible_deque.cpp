@@ -16,10 +16,11 @@
 #include <string>
 #include <vector>
 
+#include "support.hpp"
+
 int main(int argc, char **argv) {
   const auto par = std::execution::par_unseq;
-  const auto sizes = argc > 1 ? std::vector<std::size_t>{10000} : std::vector<std::size_t>{0, 1, 31, 32, 33};
-  std::string failures;
+  const auto sizes = argc > 1 ? std::vector<std::size_t>{10000} : edge_sizes();
   for (const std::size_t n : sizes) {
     std::deque<int> d(n);
     for (std::size_t i = 0; i < n; ++i)
