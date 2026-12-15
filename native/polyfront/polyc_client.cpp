@@ -39,16 +39,11 @@ std::string clientExecutable(const std::string &explicitPath) {
 }
 
 std::vector<std::string> diagnosticLines(std::string diagnostic) {
-  std::vector<std::string> errors;
-  for (size_t offset = 0; offset <= diagnostic.size();) {
-    const auto end = diagnostic.find('\n', offset);
-    auto line = diagnostic.substr(offset, end - offset);
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (!line.empty()) errors.emplace_back(line);
-    if (end == std::string::npos) break;
-    offset = end + 1;
-  }
-  return errors;
+  return diagnostic ^ split('\n') ^ map([](auto line) {
+           if (!line.empty() && line.back() == '\r') line.pop_back();
+           return line;
+         })
+         ^ filter([](const auto &line) { return !line.empty(); });
 }
 
 bool writeFile(const llvm::StringRef path, const std::vector<uint8_t> &bytes, std::string &error) {
@@ -89,10 +84,7 @@ Checked<polyast::CompileBundle> invokeCompiler(const std::vector<uint8_t> &reque
   ownedArgs.emplace_back(inputPath.str());
   ownedArgs.insert(ownedArgs.end(), compileArgs.begin(), compileArgs.end());
   ownedArgs.emplace_back("--out=" + outputPath.str().str());
-  std::vector<llvm::StringRef> args;
-  args.reserve(ownedArgs.size());
-  for (const auto &arg : ownedArgs)
-    args.emplace_back(arg);
+  const auto args = ownedArgs | map([](const auto &arg) { return llvm::StringRef(arg); }) | to_vector();
   std::string executionError;
   const std::optional<llvm::StringRef> stderrFile =
       std::getenv(polyregion::env::PolyregionPassLog) ? std::nullopt : std::optional(errorPath.str());
@@ -121,19 +113,12 @@ Checked<polyast::CompileBundle> invokeCompiler(const std::vector<uint8_t> &reque
 } // namespace
 
 Checked<polyast::CompileBundle> compileProgram(const polyast::ProgramLinkRequest &request, const std::string &executable,
-                                               const compiletime::Target hostTarget, const std::string &hostArch,
-                                               const std::vector<std::pair<compiletime::Target, std::string>> &deviceTargets,
+                                               const compiletime::TargetSpec &hostTarget, const std::string &hostArch,
+                                               const std::vector<std::pair<compiletime::TargetSpec, std::string>> &deviceTargets,
                                                const std::optional<int> stackDepth, const std::vector<std::string> &archives) {
-  const auto host = compiletime::TargetSpec::findByCodegen(hostTarget);
-  if (!host) return {.value = {}, .errors = {fmt::format("unknown program host target {}", static_cast<int>(hostTarget))}};
-  std::vector<std::string> args{"--target=" + std::string(host->canonical), "--arch=" + hostArch};
-  std::string devices;
-  for (const auto &[target, arch] : deviceTargets) {
-    const auto device = compiletime::TargetSpec::findByCodegen(target);
-    if (!device) return {.value = {}, .errors = {fmt::format("unknown program device target {}", static_cast<int>(target))}};
-    if (!devices.empty()) devices += ',';
-    devices += std::string(device->canonical) + "@" + arch;
-  }
+  std::vector<std::string> args{"--target=" + std::string(hostTarget.canonical), "--arch=" + hostArch};
+  const auto devices =
+      deviceTargets | map([](const auto &target, const auto &arch) { return std::string(target.canonical) + "@" + arch; }) | mk_string(",");
   if (!devices.empty()) args.emplace_back("--devices=" + devices);
   if (stackDepth) args.emplace_back("--stack-depth=" + std::to_string(*stackDepth));
   if (!archives.empty()) args.emplace_back("--archives=" + joinPackageRoots(archives));

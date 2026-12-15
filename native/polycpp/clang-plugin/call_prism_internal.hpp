@@ -18,6 +18,10 @@ using CallPrism = Opt<MatchedCall> (*)(const clang::CallExpr &, const clang::Fun
 
 [[nodiscard]] Vector<Term::Any> lowerArguments(const clang::CallExpr &call, Remapper &self, Remapper::RemapContext &r);
 [[nodiscard]] Expr::Any unitAfterArguments(const clang::CallExpr &call, Remapper &self, Remapper::RemapContext &r);
+[[nodiscard]] Opt<MatchedCall> errorStatePrism(const clang::CallExpr &call, const clang::FunctionDecl &decl, std::string_view peek,
+                                               std::string_view get);
+[[nodiscard]] Opt<MatchedCall> ignoredCallPrism(const clang::CallExpr &call, const clang::FunctionDecl &decl, std::string_view errorName,
+                                                bool sink);
 [[nodiscard]] Term::Any packageContext();
 [[nodiscard]] Term::Select termToSelect(const Term::Any &term, Remapper::RemapContext &r);
 [[nodiscard]] Expr::Any referenceTerm(const Term::Any &term, Remapper::RemapContext &r);

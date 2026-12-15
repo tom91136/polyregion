@@ -17,7 +17,7 @@
 #pragma region offload-only
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_GENERIC_SCALAR_ATOMIC_CAS -fstdpar-emit-library={output}.polyast -x cuda --cuda-gpu-arch=sm_70 -nocudainc -nocudalib -fsyntax-only {input}
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct dim3 {
   unsigned x, y, z;

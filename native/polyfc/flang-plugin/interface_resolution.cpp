@@ -28,6 +28,7 @@
 #include "polyfront/package.hpp"
 #include "polyfront/package_program.hpp"
 #include "polyfront/polyc_client.hpp"
+#include "polyregion/conventions.h"
 #include "polyregion/program_import.hpp"
 
 #include "mlir_utils.h"
@@ -40,7 +41,7 @@ using namespace mlir;
 using namespace polyregion;
 using polyfront::package::Checked;
 
-constexpr llvm::StringLiteral InterfacePrefix = "polyregion_interface:";
+constexpr llvm::StringRef InterfacePrefix = conventions::InterfaceAnnotation;
 constexpr llvm::StringLiteral InterfaceCallee = "_QPpolyregion_interface";
 
 struct Identity {
@@ -104,10 +105,10 @@ Checked<Identity> interfaceIdentity(ModuleOp module, fir::CallOp call) {
 }
 
 void emitErrors(clang::DiagnosticsEngine &diag, Location location, const std::vector<std::string> &errors) {
-  for (const auto &error : errors) {
+  errors ^ for_each([&](const auto &error) {
     polyregion::polyfc::emit(diag, clang::DiagnosticsEngine::Error, "interface resolution at %0: %1", polyregion::polyfc::show(location),
                              error);
-  }
+  });
 }
 
 Checked<std::string> writeBitcode(const std::vector<int8_t> &bytes) {
@@ -155,8 +156,8 @@ linkGroups(const polyfront::Options &opts, const std::vector<polyast::Package> &
         function.decl.name = polyast::Sym({function.decl.name.fqn.front() + suffix});
     const auto request = polyast::ProgramLinkRequest(packages, polyfront::packageProgram(std::move(renamed), definitions),
                                                      group.capabilities, typeSizes, std::nullopt, group.logicalAddressing);
-    auto compiled = polyfront::package::compileProgram(request, opts.executable, compiletime::Target::Object_LLVM_HOST, "native",
-                                                       group.targets, opts.stackDepth, archives);
+    auto compiled = polyfront::package::compileProgram(request, opts.executable, compiletime::TargetSpec::host(), "native", group.targets,
+                                                       opts.stackDepth, archives);
     if (!compiled) return {{}, std::move(compiled.errors)};
     if (!compiled.value->unfit.empty()) {
       linked.unfit ^= concat(compiled.value->unfit);
@@ -242,15 +243,12 @@ void polyregion::polyfc::interface_resolution::resolveInterfaces(clang::Diagnost
     const std::vector<mlir::Type> allSourceTypes(function.getArgumentTypes().begin(), function.getArgumentTypes().end());
     const std::vector<mlir::Type> sourceTypes(allSourceTypes.begin(), allSourceTypes.begin() + logicalArgumentCount);
     const auto argumentTypes = sourceTypes ^ map([&](const auto type) { return remapper.handleType(type); });
-    std::vector<ProgramTypeSize> typeSizes;
-    for (size_t i = 0; i < sourceTypes.size(); ++i) {
-      const auto type = sourceTypes[i];
-      const auto &mapped = argumentTypes[i];
-      const auto source = llvm::dyn_cast<fir::ReferenceType>(type);
-      const auto concrete = mapped.template get<polyast::Type::Ptr>();
-      typeSizes.emplace_back(concrete ? concrete->comp : mapped,
-                             static_cast<int32_t>(layout.getTypeSize(source ? source.getEleTy() : type)));
-    }
+    auto typeSizes = sourceTypes ^ zip(argumentTypes) ^ map([&](const auto &type, const auto &mapped) {
+                       const auto source = llvm::dyn_cast<fir::ReferenceType>(type);
+                       const auto concrete = mapped.template get<polyast::Type::Ptr>();
+                       return ProgramTypeSize{concrete ? concrete->comp : mapped,
+                                              static_cast<int32_t>(layout.getTypeSize(source ? source.getEleTy() : type))};
+                     });
     const auto returnType = [&] {
       if (erasedResult) return polyast::Type::Nothing().widen();
       if (function.getNumResults() == 0) return polyast::Type::Unit0().widen();
@@ -277,11 +275,12 @@ void polyregion::polyfc::interface_resolution::resolveInterfaces(clang::Diagnost
       return;
     }
     selections.emplace_back(std::move(*selected.value));
-    if (std::find(archives.begin(), archives.end(), item.archive.path) == archives.end()) archives.emplace_back(item.archive.path);
+    archives.emplace_back(item.archive.path);
     roots.emplace_back(item.root);
-    for (const auto &size : item.typeSizes)
-      if (std::find(typeSizes.begin(), typeSizes.end(), size) == typeSizes.end()) typeSizes.emplace_back(size);
+    typeSizes ^= concat(item.typeSizes);
   }
+  archives = archives ^ distinct();
+  typeSizes = typeSizes ^ distinct();
   const auto packages = mergeSelections(selections ^ map([](const auto &selection) { return &selection; }));
   const auto entryNames = prepared ^ map([](const auto &item) { return item.entryName; });
   const auto linked = linkGroups(opts, packages, roots, entryNames, {}, typeSizes, archives, bitcodeFiles, {});
@@ -357,10 +356,8 @@ Value polyregion::polyfc::interface_resolution::emitPackageCall(OpBuilder &build
   const auto context = fir::CallOp::create(builder, loc, declare("polyrt_context_current", {}, {contextType}), ValueRange{}).getResult(0);
   entryArgs.emplace_back(context);
   entryTypes.emplace_back(contextType);
-  for (const auto argument : args) {
-    entryArgs.emplace_back(argument);
-    entryTypes.emplace_back(argument.getType());
-  }
+  entryArgs ^= concat(args);
+  entryTypes ^= concat(args ^ map([](const auto &argument) { return argument.getType(); }));
   const auto contextAcquire = declare("polyrt_context_acquire", {contextType}, {builder.getI1Type()});
   const auto contextRelease = declare("polyrt_context_release", {contextType}, {builder.getI1Type()});
   const auto contextAbort = declare("polyrt_abort", {}, {});
@@ -426,8 +423,7 @@ Value polyregion::polyfc::interface_resolution::emitPackageCall(OpBuilder &build
       requireAllLoaded(b, 0);
       callEntry(b, 0);
     } else {
-      std::vector<size_t> order(entries.size());
-      std::iota(order.begin(), order.end(), size_t{0});
+      std::vector<size_t> order = iota(size_t{0}) | take(entries.size()) | to_vector();
       std::stable_partition(order.begin(), order.end(), [&](const size_t group) { return !groupLoaded[group].empty(); });
       const std::function<void(OpBuilder &, size_t)> dispatch = [&](OpBuilder &at, const size_t position) {
         if (position == order.size()) {
@@ -501,11 +497,12 @@ std::optional<polyfront::package::Archive> polyregion::polyfc::interface_resolut
                                                                                                  const polyfront::Options &opts) {
   const auto roots =
       opts.libraryPath.empty() ? polyfront::package::packageRoots() : polyfront::package::splitPackageRoots(opts.libraryPath);
-  if (polyfront::package::packageFiles("polyregion.core", roots).empty()) return {};
-  auto loaded = polyfront::package::loadPackage("polyregion.core", roots);
+  if (polyfront::package::packageFiles(conventions::CorePackage, roots).empty()) return {};
+  auto loaded = polyfront::package::loadPackage(conventions::CorePackage, roots);
   if (!loaded) {
-    for (const auto &error : loaded.errors)
-      polyregion::polyfc::emit(diag, clang::DiagnosticsEngine::Error, "polyregion.core package: %0", error);
+    loaded.errors ^ for_each([&](const auto &error) {
+      polyregion::polyfc::emit(diag, clang::DiagnosticsEngine::Error, "%0 package: %1", conventions::CorePackage, error);
+    });
     return {};
   }
   return std::move(*loaded.value);

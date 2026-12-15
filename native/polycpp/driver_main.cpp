@@ -114,10 +114,12 @@ int main(int argc, const char *argv[]) {
   // XXX fused build has no external driver; --driver/POLYCPP_DRIVER are accepted but ignored.
   (void)args.popValue("--driver");
 #else
-  clangPath = resolveExternalDriver(args, polyregion::env::PolycppDriver, "clang++", execParentPath);
+  clangPath = resolveExternalDriver(args, polyregion::env::PolycppDriver, "clang++", execPath);
   if (clangPath.empty()) {
-    fmt::print(stderr, "[PolyCpp] Cannot locate driver executable at {}, manually specify the driver with `--driver <path_to_clang++>`\n",
-               execPath);
+    fmt::print(
+        stderr,
+        "[PolyCpp] No usable driver next to {} (it must exist and not be polycpp itself), specify one with `--driver <path_to_clang++>`\n",
+        execPath);
     return EXIT_FAILURE;
   }
 #endif
@@ -144,8 +146,7 @@ int main(int argc, const char *argv[]) {
                  append({"-isystem", polycppIncludePath});
                  const auto includeRoots =
                      opts->libraryPath.empty() ? package::packageRoots() : package::splitPackageRoots(opts->libraryPath);
-                 for (const auto &include : package::packageIncludeDirs(includeRoots))
-                   append({"-isystem", include});
+                 package::packageIncludeDirs(includeRoots) ^ for_each([&](const auto &include) { append({"-isystem", include}); });
                  if (opts->emitLibrary.empty()) append({"-include", "polystl/polystl.h"});
 
                  const auto debug = opts->verbose == StdParOptions::VerboseLevel::Debug;
@@ -165,23 +166,19 @@ int main(int argc, const char *argv[]) {
                      || mem != StdParOptions::MemKind::Direct
 #endif
                  ) {
+                   const auto pluginArg = [&](const auto &key, const auto &value) {
+                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", key, value)});
+                   };
                    append({"-Xclang", "-add-plugin", "-Xclang", "polycpp"});
-                   append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontExe, execPath)});
-                   append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontVerbose, debug ? "1" : "0")});
-                   append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontTargets, opts->targets)});
-                   if (opts->stackDepth)
-                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontStackDepth, *opts->stackDepth)});
-                   append({"-Xclang", "-plugin-arg-polycpp", "-Xclang",
-                           fmt::format("{}={}", PolyfrontJit, opts->jit != StdParOptions::LinkKind::Disabled ? "1" : "0")});
-                   if (!opts->emitLibrary.empty())
-                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontEmitLibrary, opts->emitLibrary)});
-                   if (!opts->libraryPath.empty())
-                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}={}", PolyfrontLibraryPath, opts->libraryPath)});
-                   if (!opts->libraryCapabilities.empty())
-                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang",
-                             fmt::format("{}={}", PolyfrontLibraryCapabilities, opts->libraryCapabilities)});
-                   if (opts->requireOffload)
-                     append({"-Xclang", "-plugin-arg-polycpp", "-Xclang", fmt::format("{}=1", PolyfrontRequireOffload)});
+                   pluginArg(PolyfrontExe, execPath);
+                   pluginArg(PolyfrontVerbose, debug ? "1" : "0");
+                   pluginArg(PolyfrontTargets, opts->targets);
+                   if (opts->stackDepth) pluginArg(PolyfrontStackDepth, *opts->stackDepth);
+                   pluginArg(PolyfrontJit, opts->jit != StdParOptions::LinkKind::Disabled ? "1" : "0");
+                   if (!opts->emitLibrary.empty()) pluginArg(PolyfrontEmitLibrary, opts->emitLibrary);
+                   if (!opts->libraryPath.empty()) pluginArg(PolyfrontLibraryPath, opts->libraryPath);
+                   if (!opts->libraryCapabilities.empty()) pluginArg(PolyfrontLibraryCapabilities, opts->libraryCapabilities);
+                   if (opts->requireOffload) pluginArg(PolyfrontRequireOffload, 1);
                  }
 
                  const auto compileOnly = std::vector{"-c", "-S", "-E", "-M", "-MM", "-MD", "-fsyntax-only"} //
@@ -210,7 +207,8 @@ int main(int argc, const char *argv[]) {
                      break;
                  }
 
-                 if (!compileOnly) {
+                 const auto configureLinkFlags = [&] {
+                   append(debugCompressionLinkFlags(opts->noCompress));
                    switch (mem) {
                      case StdParOptions::MemKind::Direct: break;
                      case StdParOptions::MemKind::Interpose: break;
@@ -253,10 +251,10 @@ int main(int argc, const char *argv[]) {
                        // XXX link libpolyreflect-rt so the per-TU malloc/free interposers resolve to
                        // its single `_rt_record` / `_rt_release` instance.
                        append(Driver::dynamicOriginLinkFlags(polycppLibPath, "polyreflect-rt"));
-                       // if (!opts->noCompress) append({"-Wl,--compress-debug-sections=zlib,--gc-sections"});
                        break;
                      }
                      case StdParOptions::LinkKind::Dynamic: {
+                       append(linuxSystemLinkFlags());
                        append(Driver::dynamicOriginLinkFlags(polycppLibPath, "polystl"));
                        append(Driver::dynamicOriginLinkFlags(polycppLibPath, "polyreflect-rt"));
                        append(appleDistLibcxxRpath(execParentPath));
@@ -273,7 +271,7 @@ int main(int argc, const char *argv[]) {
                    append(jitCompilerLinkFlags(opts->jit, polycppLibPath, compilerLibPath, /*needsCxxRuntime*/ false));
                    // XXX on macOS static libc++ so the interposer sees its internal allocations; last so it resolves
                    // against the user + polystl objects
-                   if (opts->mem == StdParOptions::MemKind::Reflect) {
+                   if (opts->mem == StdParOptions::MemKind::Reflect && opts->rt != StdParOptions::LinkKind::Dynamic) {
                      const auto toolchainBin = clangPath.empty() ? execParentPath : llvm::sys::path::parent_path(clangPath).str();
                      append(appleDistLibcxxStatic(joinPath(toolchainBin, "..", "lib")));
                    }
@@ -284,7 +282,8 @@ int main(int argc, const char *argv[]) {
                    // and Windows' 1 MB default (vs Linux's 8 MB) overflows on the -O0 frames of deeply-nested std::array kernels
                    append({"-Xlinker", "/STACK:8388608"});
 #endif
-                 }
+                 };
+                 if (!compileOnly) configureLinkFlags();
                }
 
 #ifdef __APPLE__

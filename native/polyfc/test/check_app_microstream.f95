@@ -3,9 +3,7 @@
 !CHECK do: polyfc {polyfc_defaults} {polyfc_stdpar} -DCHECK_NUM_KIND={num_kind} -o {output} {input}
 !CHECK do: {output} 1024 10
 
-#ifndef CHECK_NUM_KIND
-#define CHECK_NUM_KIND 8
-#endif
+#include "check_defaults.h"
 
 module stream
     implicit none

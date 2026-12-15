@@ -15,14 +15,17 @@ int main(int argc, const char **argv) {
   llvm::sys::path::remove_filename(siblingFixture);
   llvm::sys::path::append(siblingFixture, llvm::sys::path::filename(PackageFixture));
   const auto packageFixture = llvm::sys::fs::exists(siblingFixture) ? siblingFixture.str().str() : std::string(PackageFixture);
+  const auto profileDir = envOr(polyregion::env::PolytestProfileDir, POLYREGION_TEST_PROFILE_DIR);
   return runMain(
       argc, argv,
       DriverConfig{
           .driverPath = Driver,
           .binaryDir = BinaryDir,
+          .polyinfo = Polyinfo,
           .workDir = WorkDir,
           .testFiles = TestFiles,
-          .profileDir = envOr(polyregion::env::PolytestProfileDir, POLYREGION_TEST_PROFILE_DIR),
+          .profileDir = profileDir,
+          .profileEnvs = materialiseProfileEnvironment(loadProfileEnv(profileDir)),
           .archVar = "polyfc_arch",
           .defaultsVar = "polyfc_defaults",
           .defaultsLabelVar = "opt",

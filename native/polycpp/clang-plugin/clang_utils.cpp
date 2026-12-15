@@ -8,6 +8,7 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/ExprCXX.h"
+#include "clang/Basic/Builtins.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Lex/Lexer.h"
 
@@ -52,6 +53,16 @@ bool hasAnnotation(const clang::Decl *decl, const llvm::StringRef annotation) {
            const auto *ann = llvm::dyn_cast<clang::AnnotateAttr>(a);
            return ann && ann->getAnnotation() == annotation;
          });
+}
+
+bool isTrapBuiltin(const unsigned id) {
+  switch (static_cast<clang::Builtin::ID>(id)) {
+    case clang::Builtin::BI__builtin_unreachable:
+    case clang::Builtin::BI__builtin_trap:
+    case clang::Builtin::BI__builtin_verbose_trap:
+    case clang::Builtin::BI__builtin_debugtrap: return true;
+    default: return false;
+  }
 }
 
 clang::DeclRefExpr *mkDeclRef(const clang::ASTContext &C, clang::VarDecl *lhs) {

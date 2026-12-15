@@ -10,8 +10,7 @@
 #pragma region do: {package_fixture} --assert-function-substring-count {output}.polyast vendor::single#sig682934c66e12c5d9 1
 #pragma region do: {package_fixture} --assert-function-substring-count {output}.polyast #owner 2
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
-#define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
+#include "annotation_macros.h"
 
 struct POLYREGION_TYPE_VARIABLE("T4") T4 {
   int storage;

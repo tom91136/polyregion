@@ -30,6 +30,7 @@ target_link_options(polycpp-clang-plugin PRIVATE ${PLUGIN_LINK_OPTIONS})
 polyregion_strip_asan_on_darwin(polycpp-clang-plugin)
 target_link_libraries(polycpp-clang-plugin
         PRIVATE
+        polyc
         polycommon
         polyfront-options
         polyfront-polyc-client

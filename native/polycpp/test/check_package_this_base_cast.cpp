@@ -3,7 +3,7 @@
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-emit-library={output}.polyast -fsyntax-only {input}
 #pragma region do: {package_fixture} --assert-no-null-compare {output}.polyast
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct Value {
   int value;

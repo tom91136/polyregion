@@ -4,7 +4,7 @@
 #pragma region do: polycpp --polyc {output}.polyast --list-exports
 #pragma region requires@0: foo.implementation.redeclared
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 POLYREGION_EXPORT_AS("foo.implementation.redeclared") int redeclared(int x);
 POLYREGION_EXPORT_AS("foo.implementation.redeclared") int redeclared(const int x) { return x; }

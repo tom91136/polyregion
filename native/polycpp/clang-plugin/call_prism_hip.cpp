@@ -80,15 +80,9 @@ static Opt<MatchedCall> hipSleepScanState(const clang::CallExpr &call, const cla
                      .preservesExceptionMetadata = false};
 }
 
-static Opt<MatchedCall> hipIgnoredHelper(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
+static Opt<MatchedCall> hipIgnoredCall(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
   const auto name = decl.getQualifiedNameAsString();
-  const bool error = name == thrustThrowOnError && call.getNumArgs() >= 1;
-  const bool sink = name == thrustTerminateWithMessage;
-  if (!error && !sink) return {};
-  const auto *expression = &call;
-  return MatchedCall{
-      .lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) { return unitAfterArguments(*expression, self, r); }},
-      .preservesExceptionMetadata = false};
+  return ignoredCallPrism(call, decl, thrustThrowOnError, name == thrustTerminateWithMessage);
 }
 
 static Opt<MatchedCall> hipShuffle(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
@@ -218,14 +212,7 @@ static Opt<MatchedCall> hipRuntime(const clang::CallExpr &call, const clang::Fun
 }
 
 static Opt<MatchedCall> hipErrorState(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
-  const auto name = decl.getQualifiedNameAsString();
-  if (call.getNumArgs() != 0 || (name != "hipPeekAtLastError" && name != "hipGetLastError")) return {};
-  const auto *expression = &call;
-  return MatchedCall{.lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
-                       (void)lowerArguments(*expression, self, r);
-                       return Remapper::integralConstOfType(self.handleType(expression->getType(), r), 0);
-                     }},
-                     .preservesExceptionMetadata = false};
+  return errorStatePrism(call, decl, "hipPeekAtLastError", "hipGetLastError");
 }
 
 static Opt<MatchedCall> hipHostQuery(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
@@ -262,7 +249,7 @@ static Opt<MatchedCall> hipHostQuery(const clang::CallExpr &call, const clang::F
 
 Vector<CallPrism> hipPrisms() {
   return {hipSleepScanState, hipShuffle, hipBuiltin,    hipOcklIndex, hipBallot,
-          hipWaveVote,       hipRuntime, hipErrorState, hipHostQuery, hipIgnoredHelper};
+          hipWaveVote,       hipRuntime, hipErrorState, hipHostQuery, hipIgnoredCall};
 }
 
 } // namespace polyregion::polystl::call_prism

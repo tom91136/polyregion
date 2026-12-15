@@ -72,25 +72,28 @@ int main() {
   std::vector<Cell> cells(n, Cell{1, 0});
   for (int i = 0; i < n; ++i)
     if (i % Stride == Phase && CHECK_KIND != 3) cells[i].value = -1;
+  try {
 #if CHECK_KIND == 0 || CHECK_KIND == 3
-  std::for_each(std::execution::par_unseq, cells.begin(), cells.end(), [](Cell &c) {
-    assert(c.value >= 0);
-    c.done = 1;
-  });
+    std::for_each(std::execution::par_unseq, cells.begin(), cells.end(), [](Cell &c) {
+      assert(c.value >= 0);
+      c.done = 1;
+    });
 #elif CHECK_KIND == 1
-  std::transform_reduce(std::execution::par_unseq, cells.begin(), cells.end(), 0, std::plus<>(), [](Cell &c) {
-    assert(c.value >= 0);
-    c.done = 1;
-    return c.value;
-  });
+    std::transform_reduce(std::execution::par_unseq, cells.begin(), cells.end(), 0, std::plus<>(), [](Cell &c) {
+      assert(c.value >= 0);
+      c.done = 1;
+      return c.value;
+    });
 #elif CHECK_KIND == 2
-  std::for_each(std::execution::par_unseq, cells.begin(), cells.end(), [](Cell &c) {
-    if (c.value < 0) throw c.value;
-    c.done = 1;
-  });
+    std::for_each(std::execution::par_unseq, cells.begin(), cells.end(), [](Cell &c) {
+      if (c.value < 0) throw c.value;
+      c.done = 1;
+    });
 #else
   #error "CHECK_KIND undefined"
 #endif
+  } catch (...) {
+  }
   int completed = 0;
   for (const Cell &c : cells)
     completed += c.done;

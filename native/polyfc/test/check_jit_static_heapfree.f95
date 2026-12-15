@@ -5,9 +5,7 @@
 !CHECK requires: 42.0 7.0
 !CHECK stderr-count: 0 (type=HeapFree)
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
+#include "check_defaults.h"
 
 program test
     implicit none

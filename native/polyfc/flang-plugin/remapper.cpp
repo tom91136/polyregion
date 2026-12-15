@@ -120,7 +120,6 @@ static std::optional<Expr::Any> charGlobalStringConst(fir::GlobalOp g) {
 }
 
 const static polyfc::FBoxedNoneMirror FBoxedNoneM;
-const static polyfc::FDescExtraMirror FDescExtraM;
 const static polyfc::FDimMirror FDimM;
 
 polyfc::Remapper::Remapper(mlir::ModuleOp &M, mlir::DataLayout &L, mlir::Operation *perimeter, const std::vector<Named> &captureRoot)
@@ -262,10 +261,6 @@ Type::Any polyfc::Remapper::handleType(const mlir::Type type, const bool capture
              },
              [&](const fir::HeapType t) -> Type::Any { return handleType(t.getEleTy()); },
              [&](fir::SequenceType t) -> Type::Any {
-               // Bare fir.array (no enclosing fir.ref) shows up as an inline aggregate, e.g. a
-               // sized array field of a record type. handleSeq returns a Ptr (since fir.ref is
-               // handled above), but inline arrays need Type::Arr so struct GEP indexes the
-               // bytes that live alongside the other fields.
                if (!t.hasDynamicExtents() && !t.hasUnknownShape() && t.getDimension() == 1) {
                  return Type::Arr(memoryType(t.getEleTy()), static_cast<int32_t>(t.getConstantArraySize()), TypeSpace::Global());
                }
@@ -542,6 +537,15 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
     const auto r = newVar(handleValueAsScalar(x.getRhs()));
     witness(x.getResult(), Expr::IntrOp(ap(l, r).widen()));
   };
+  const auto unordered = [&](auto x, auto ap) -> void {
+    const auto l = newVar(handleValueAsScalar(x.getLhs()));
+    const auto r = newVar(handleValueAsScalar(x.getRhs()));
+    const auto ordered = newVar(Expr::IntrOp(ap(l, r).widen()).widen());
+    const auto lNan = newVar(Expr::IntrOp(Intr::LogicNeq(l, l)).widen());
+    const auto rNan = newVar(Expr::IntrOp(Intr::LogicNeq(r, r)).widen());
+    const auto nan = newVar(Expr::IntrOp(Intr::LogicOr(lNan, rNan)).widen());
+    witness(x.getResult(), Expr::IntrOp(Intr::LogicOr(ordered, nan)).widen());
+  };
   const auto compare = [&](mlir::arith::CmpIOp x, auto ap, const std::optional<mlir::IntegerType::SignednessSemantics> order) -> void {
     auto l = newVar(handleValueAsScalar(x.getLhs()));
     auto r = newVar(handleValueAsScalar(x.getRhs()));
@@ -575,8 +579,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
     witness(x.getResult(), Expr::Cast(newVar(handleValueAsScalar(x.getIn())), handleType(x.getType())).widen());
   };
 
-  // push(Term::Unit0Const().widen());
-
   const auto handled = llvm_shared::visitDyn0(
       op, //
       [&](mlir::arith::ConstantOp c) {
@@ -607,7 +609,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
       [&](fir::BoxDimsOp dims) {
         const auto boxSelect = handleValueAs<FBoxed>(dims.getVal());
         const auto rank = handleValueAs(dims.getDim());
-        // Expr::Index now requires Term::Any operands; bind the box-dims base and rank to atom Selects.
         const auto dimsBase = newVar(boxSelect.dims());
         const auto rankT = newVar(rank);
         const auto dim = newVar(Expr::Index(dimsBase, rankT, FDimMirror::tpe()).widen());
@@ -730,31 +731,34 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
             return;
           }
           case mlir::arith::CmpFPredicate::ONE: {
-            intr2(x, Bind<Intr::LogicNeq>());
+            const auto l = newVar(handleValueAsScalar(x.getLhs()));
+            const auto r = newVar(handleValueAsScalar(x.getRhs()));
+            const auto ne = newVar(Expr::IntrOp(Intr::LogicNeq(l, r)).widen());
+            const auto lOrdered = newVar(Expr::IntrOp(Intr::LogicEq(l, l)).widen());
+            const auto rOrdered = newVar(Expr::IntrOp(Intr::LogicEq(r, r)).widen());
+            const auto ordered = newVar(Expr::IntrOp(Intr::LogicAnd(lOrdered, rOrdered)).widen());
+            witness(x.getResult(), Expr::IntrOp(Intr::LogicAnd(ne, ordered)).widen());
             return;
           }
 
-          // XXX no-NaN-handling: treat unordered predicates as their ordered counterparts. Fortran
-          // code typically doesn't carry NaNs through these comparisons; if it does, the result
-          // matches "any predicate is true if either operand is NaN" which polyast can't express.
           case mlir::arith::CmpFPredicate::UEQ: {
-            intr2(x, Bind<Intr::LogicEq>());
+            unordered(x, Bind<Intr::LogicEq>());
             return;
           }
           case mlir::arith::CmpFPredicate::UGT: {
-            intr2(x, Bind<Intr::LogicGt>());
+            unordered(x, Bind<Intr::LogicGt>());
             return;
           }
           case mlir::arith::CmpFPredicate::UGE: {
-            intr2(x, Bind<Intr::LogicGte>());
+            unordered(x, Bind<Intr::LogicGte>());
             return;
           }
           case mlir::arith::CmpFPredicate::ULT: {
-            intr2(x, Bind<Intr::LogicLt>());
+            unordered(x, Bind<Intr::LogicLt>());
             return;
           }
           case mlir::arith::CmpFPredicate::ULE: {
-            intr2(x, Bind<Intr::LogicLte>());
+            unordered(x, Bind<Intr::LogicLte>());
             return;
           }
           case mlir::arith::CmpFPredicate::UNE: {
@@ -762,11 +766,19 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
             return;
           }
           case mlir::arith::CmpFPredicate::ORD: {
-            witness(x.getResult(), Expr::Any(Expr::Alias(dsl::integral(Type::Bool1(), true))));
+            const auto l = newVar(handleValueAsScalar(x.getLhs()));
+            const auto r = newVar(handleValueAsScalar(x.getRhs()));
+            const auto lOrdered = newVar(Expr::IntrOp(Intr::LogicEq(l, l)).widen());
+            const auto rOrdered = newVar(Expr::IntrOp(Intr::LogicEq(r, r)).widen());
+            witness(x.getResult(), Expr::IntrOp(Intr::LogicAnd(lOrdered, rOrdered)).widen());
             return;
           }
           case mlir::arith::CmpFPredicate::UNO: {
-            witness(x.getResult(), Expr::Any(Expr::Alias(dsl::integral(Type::Bool1(), false))));
+            const auto l = newVar(handleValueAsScalar(x.getLhs()));
+            const auto r = newVar(handleValueAsScalar(x.getRhs()));
+            const auto lNan = newVar(Expr::IntrOp(Intr::LogicNeq(l, l)).widen());
+            const auto rNan = newVar(Expr::IntrOp(Intr::LogicNeq(r, r)).widen());
+            witness(x.getResult(), Expr::IntrOp(Intr::LogicOr(lNan, rNan)).widen());
             return;
           }
         }
@@ -907,7 +919,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                 if (auto def = defs ^ get_maybe(*s); def && idx < def->members.size()) return def->members[idx];
               return std::nullopt;
             };
-            // The base type can be the record itself or a fir.ref/fir.box wrapping it.
             const auto resolved =         //
                 resolveFieldByIdx(baseTy) //
                 ^ or_else([&] { return baseTy.get<Type::Ptr>() ^ flat_map([&](const auto &p) { return resolveFieldByIdx(p.comp); }); });
@@ -979,23 +990,19 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                                 [&](const FVarMirror &) { witness(c.getResult(), from); });
           } else {
             from //
-                ^ foreach_partial(
-                    [&](const FVar &e) {
-                      // Expr::Cast now requires Term::Any.
-                      witness(c.getResult(), Expr::Cast(e.value.widen(), as).widen());
-                    },
-                    [&](const FBoxed &e) {
-                      // XXX cast the box's base pointer, not the loaded element. `index0` here
-                      // would emit `*(box.addr+0)` and produce a scalar typed as the ref - which
-                      // then breaks any downstream store/index/array-coor through the cast result.
-                      const auto addr = e.addr();
-                      if (addr.tpe() == as) witness(c.getResult(), addr);
-                      else witness(c.getResult(), Expr::Cast(newVar(addr), as).widen());
-                    },
-                    [&](const FBoxedNone &e) {
-                      poison(c.getResult(),
-                             fmt::format("Cast source is an FBoxNone ({}) but output type is not an FType {}", fRepr(e), repr(as)));
-                    });
+                ^ foreach_partial([&](const FVar &e) { witness(c.getResult(), Expr::Cast(e.value.widen(), as).widen()); },
+                                  [&](const FBoxed &e) {
+                                    // XXX cast the box's base pointer, not the loaded element. `index0` here
+                                    // would emit `*(box.addr+0)` and produce a scalar typed as the ref - which
+                                    // then breaks any downstream store/index/array-coor through the cast result.
+                                    const auto addr = e.addr();
+                                    if (addr.tpe() == as) witness(c.getResult(), addr);
+                                    else witness(c.getResult(), Expr::Cast(newVar(addr), as).widen());
+                                  },
+                                  [&](const FBoxedNone &e) {
+                                    poison(c.getResult(), fmt::format("Cast source is an FBoxNone ({}) but output type is not an FType {}",
+                                                                      fRepr(e), repr(as)));
+                                  });
           }
         } else {
           if (const auto tpe = fTypeOf(c.getType())) {
@@ -1083,15 +1090,11 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
                                     unlowered(fmt::format("_FortranAAssign rhs not supported: {}", fRepr(x)), a.getLoc());
                                   });
 
-            *lhs //
-                ^ foreach_total(
-                    [&](const Expr::Any &x) {
-                      // Stmt::Mut needs Term::Select lhs.
-                      push(Stmt::Mut(asSelectF(x), rhs0));
-                    },                                                               //
-                    [&](const FVar &x) { push(Stmt::Mut(x.value, rhs0)); },          //
-                    [&](const FBoxed &x) { push(update0(x.addr(), newVar(rhs0))); }, //
-                    [&](const FBoxedNone &x) { unlowered("_FortranAAssign lhs FBoxedNone not implemented", a.getLoc()); });
+            *lhs                                                                                  //
+                ^ foreach_total([&](const Expr::Any &x) { push(Stmt::Mut(asSelectF(x), rhs0)); }, //
+                                [&](const FVar &x) { push(Stmt::Mut(x.value, rhs0)); },           //
+                                [&](const FBoxed &x) { push(update0(x.addr(), newVar(rhs0))); },  //
+                                [&](const FBoxedNone &x) { unlowered("_FortranAAssign lhs FBoxedNone not implemented", a.getLoc()); });
           } else if (name == "_FortranACharacterCompareScalar1") {
             // lexicographic compare of two length-1 char substrings (s(i:i) == t(j:j)); the result is
             // checked against 0, so a signed byte difference carries the right sign
@@ -1216,8 +1219,6 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
           return;
         }
 
-        // offset = sum_i (((idx[i] - shift[i]) * sliceStep[i] + (sliceLB[i] - shift[i])) * stride_i)
-        // stride_i = product_{j<i} shape[j]
         Term::Any offset = Term::IntS64Const(0).widen();
         Term::Any stride = Term::IntS64Const(1).widen();
         for (size_t i = 0; i < ranks; ++i) {
@@ -1413,9 +1414,9 @@ void polyfc::Remapper::handleOp(mlir::Operation *op) {
           witness(x.getResults()[i], Expr::Any(Expr::Alias(accSels[i])));
       },
       [&](const fir::ResultOp r) {
-        // (no-op result, formerly emitted Stmt::Comment)
+        // no-op
       });
-  if (!handled && llvm::any_of(op->getResults(), [](const mlir::Value v) { return !v.use_empty(); }))
+  if (!handled && (op->getResults() | exists([](const mlir::Value v) { return !v.use_empty(); })))
     unlowered(fmt::format("unhandled op {} with used results", op->getName().getStringRef().str()), op->getLoc());
 }
 
@@ -1509,8 +1510,6 @@ polyfc::Remapper::DoConcurrentRegion polyfc::Remapper::createRegion( //
                                 return v                   //
                                        ^ fold_total(
                                            [](const Expr::Any &e) -> std::optional<Named> {
-                                             // The new Term::Select carries (root, steps, tpe). The "last" component
-                                             // is the leaf segment - either the last Field's name (with Select.tpe) or root.
                                              if (auto a = e.template get<Expr::Alias>()) {
                                                if (auto sel = a->ref.template get<Term::Select>()) {
                                                  if (auto p = sel->tpe.template get<Type::Ptr>()) {
@@ -1556,8 +1555,7 @@ polyfc::Remapper::DoConcurrentRegion polyfc::Remapper::createRegion( //
   const auto captures = r.captures | map([](const auto &value, const auto &select) {
                           const Named leafNamed(leafSymbol(select), select.tpe);
                           return DoConcurrentRegion::Capture{.named = leafNamed, //
-                                                             .value = value,     //
-                                                             .locality = DoConcurrentRegion::Locality::Default};
+                                                             .value = value};
                         }) //
                         | to_vector();
 
@@ -1609,11 +1607,10 @@ polyfc::Remapper::DoConcurrentRegion polyfc::Remapper::createRegion( //
     const auto resultType = typeOf(reduceResultDef);
     const Named lhs("#lhs", resultType), rhs("#rhs", resultType), out("#out", resultType);
     std::vector<Stmt::Any> combined{Stmt::Var(out, {}, /*isMutable*/ true)};
-    for (size_t index = 0; index < reduceFields.size(); ++index) {
-      const auto &field = reduceFields[index];
-      combined.emplace_back(Stmt::Mut(Select({out}, field), reductionOp(mapReductionKind(reduceOperations[index]),
-                                                                        field.tpe)(Select({lhs}, field), Select({rhs}, field))));
-    }
+    combined ^= concat(reduceFields ^ zip(reduceOperations) ^ map([&](const auto &field, const auto operation) -> Stmt::Any {
+                         return Stmt::Mut(Select({out}, field),
+                                          reductionOp(mapReductionKind(operation), field.tpe)(Select({lhs}, field), Select({rhs}, field)));
+                       }));
     combined.emplace_back(Stmt::Return(Expr::Alias(Term::Select(out, {}, resultType))));
     allFns.emplace_back(Function(
         FunctionDecl(combineName, {}, {}, std::vector<Arg>{Arg(lhs, {}), Arg(rhs, {})}, {}, {}, resultType, FunctionAffinity::Host()),

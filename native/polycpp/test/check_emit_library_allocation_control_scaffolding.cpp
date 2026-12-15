@@ -10,7 +10,7 @@
 
 #include <memory>
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct Payload {
   int value;

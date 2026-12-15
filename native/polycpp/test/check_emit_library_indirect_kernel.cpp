@@ -4,7 +4,7 @@
 #pragma region do: {package_fixture} --assert-offload-i32-constant {output}.polyast 9
 #pragma region do: {package_fixture} --assert-launch-dimensions-dereferenced {output}.polyast
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct dim3 {
   unsigned x, y, z;

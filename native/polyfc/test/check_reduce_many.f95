@@ -7,21 +7,10 @@
 !CHECK do: {output}
 !CHECK requires: T T T T
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
-
-#ifndef CHECK_KIND
-#define CHECK_KIND 4
-#endif
-
 #ifndef CHECK_SIZE
 #define CHECK_SIZE 1
 #endif
-
-#ifndef CHECK_ALLOC
-#define CHECK_ALLOC 1
-#endif
+#include "check_defaults.h"
 
 program test
     implicit none

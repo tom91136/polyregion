@@ -5,8 +5,7 @@
 #pragma region requires@0: foo.implementation.copy_w4
 #pragma region requires@1: foo.implementation.copy_w8
 
-#define POLYREGION_EXPORT_TEMPLATE(name) [[clang::annotate("polyregion_export_template:" name)]]
-#define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
+#include "annotation_macros.h"
 
 struct POLYREGION_TYPE_VARIABLE("T4:size=4") T4 {
   char value[4];

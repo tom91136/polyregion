@@ -11,10 +11,7 @@
 
 #ifdef PRODUCER
 
-  #define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
-  #define POLYREGION_IMPLEMENTS(name) [[clang::annotate("polyregion_implements:" name)]]
-  #define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
-  #define POLYREGION_CALLABLE_VARIABLE(name) [[clang::annotate("polyregion_callable_variable:" name)]]
+  #include "annotation_macros.h"
 
 namespace vendor {
 

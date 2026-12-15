@@ -12,10 +12,9 @@
 
 namespace polyregion::polyfront::package {
 
-[[nodiscard]] Checked<polyast::CompileBundle> compileProgram(const polyast::ProgramLinkRequest &request, const std::string &executable,
-                                                             compiletime::Target hostTarget, const std::string &hostArch,
-                                                             const std::vector<std::pair<compiletime::Target, std::string>> &deviceTargets,
-                                                             std::optional<int> stackDepth = {},
-                                                             const std::vector<std::string> &archives = {});
+[[nodiscard]] Checked<polyast::CompileBundle>
+compileProgram(const polyast::ProgramLinkRequest &request, const std::string &executable, const compiletime::TargetSpec &hostTarget,
+               const std::string &hostArch, const std::vector<std::pair<compiletime::TargetSpec, std::string>> &deviceTargets,
+               std::optional<int> stackDepth = {}, const std::vector<std::string> &archives = {});
 
 } // namespace polyregion::polyfront::package

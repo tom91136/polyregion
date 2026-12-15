@@ -18,6 +18,7 @@
 
 #include "aspartame/ext/llvm.hpp"
 
+#include "polyregion/conventions.h"
 #include "polyregion/types.h"
 
 #include "call_prism_internal.hpp"
@@ -38,17 +39,13 @@ constexpr std::string_view LegacySycl = "cl::sycl::";
   else return {};
   if (suffix.starts_with("_V")) {
     const auto end = suffix.find("::");
-    if (end != std::string_view::npos && end > 2) {
-      bool version = true;
-      for (size_t i = 2; i < end; ++i)
-        if (!std::isdigit(static_cast<unsigned char>(suffix[i]))) version = false;
-      if (version) suffix.remove_prefix(end + 2);
-    }
+    if (end != std::string_view::npos && end > 2)
+      if (suffix.substr(2, end - 2) ^ forall([](const char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
+        suffix.remove_prefix(end + 2);
   }
   return "sycl::" + std::string(suffix);
 }
 
-[[nodiscard]] bool syclName(const std::string_view name) { return normaliseSyclName(name).has_value(); }
 [[nodiscard]] bool syclNameIs(const std::string_view name, const std::string_view expected) {
   const auto normalised = normaliseSyclName(name);
   return normalised && *normalised == expected;
@@ -159,7 +156,8 @@ enum class PointerProvenance { Unknown, Local, Remote };
              const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attribute);
              if (!annotation) return false;
              const auto value = annotation->getAnnotation();
-             return value.starts_with("polyregion_export:") || value.starts_with("polyregion_export_template:");
+             return value.starts_with(polyregion::conventions::ExportAnnotation)
+                    || value.starts_with(polyregion::conventions::ExportTemplateAnnotation);
            });
   };
   if (annotated(function)) return true;
@@ -174,12 +172,13 @@ enum class PointerProvenance { Unknown, Local, Remote };
 
 [[nodiscard]] bool mayReassign(const clang::Stmt &statement, const clang::VarDecl &variable) {
   if (const auto *declarations = llvm::dyn_cast<clang::DeclStmt>(&statement))
-    for (const auto *declaration : declarations->decls())
-      if (const auto *alias = llvm::dyn_cast<clang::VarDecl>(declaration);
-          variable.getType()->isPointerType() && alias && alias->getType()->isReferenceType()
-          && !alias->getType().getNonReferenceType().isConstQualified() && alias->getInit()
-          && directVariable(alias->getInit()) == &variable)
-        return true;
+    if (declarations->decls() ^ exists([&](const auto *declaration) {
+          const auto *alias = llvm::dyn_cast<clang::VarDecl>(declaration);
+          return variable.getType()->isPointerType() && alias && alias->getType()->isReferenceType()
+                 && !alias->getType().getNonReferenceType().isConstQualified() && alias->getInit()
+                 && directVariable(alias->getInit()) == &variable;
+        }))
+      return true;
   if (const auto *binary = llvm::dyn_cast<clang::BinaryOperator>(&statement); binary && binary->isAssignmentOp())
     if (directVariable(binary->getLHS()) == &variable) return true;
   if (const auto *unary = llvm::dyn_cast<clang::UnaryOperator>(&statement)) {
@@ -353,10 +352,9 @@ static Opt<MatchedCall> syclUsm(const clang::CallExpr &call, const clang::Functi
   const auto *expression = &call;
   return MatchedCall{.lower = Lowering{[expression, allocate, generic, untypedGeneric, oneDplDeviceAllocate, temporary,
                                         semanticArguments](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
-                       Vector<Term::Any> arguments;
-                       arguments.reserve(semanticArguments);
-                       for (size_t i = 0; i < semanticArguments; ++i)
-                         arguments.emplace_back(r.newVar(self.handleExpr(expression->getArg(i), r)));
+                       const auto arguments = expression->arguments() | take(semanticArguments)
+                                              | map([&](const auto *argument) { return r.newVar(self.handleExpr(argument, r)); })
+                                              | to_vector();
                        if (!allocate) {
                          const auto rawPointer = Type::Ptr(Type::IntU8(), TypeSpace::Global()).widen();
                          const auto pointer = r.newVar(Remapper::conform(r, Expr::Alias(arguments[0]), rawPointer));
@@ -396,9 +394,8 @@ static Opt<MatchedCall> syclCollective(const clang::CallExpr &call, const clang:
             if (exclusive && !operation->is<AtomicOp::Add>()) raise("SYCL exclusive group scans currently support only addition");
             requireEffectFreeGroupArgument(*expression->getArg(0), self.context);
             Vector<Term::Any> arguments{Term::Unit0Const()};
-            arguments.reserve(expression->getNumArgs());
-            for (unsigned i = 1; i < expression->getNumArgs(); ++i)
-              arguments.emplace_back(r.newVar(self.handleExpr(expression->getArg(i), r)));
+            arguments ^= concat(expression->arguments() | drop(1)
+                                | map([&](const auto *argument) { return r.newVar(self.handleExpr(argument, r)); }) | to_vector());
             if (group != GroupKind::Workgroup) raise("SYCL group collective requires a work-group");
             const auto result = self.handleType(expression->getType(), r);
             const auto rawValue = arguments[1];
@@ -465,9 +462,8 @@ static Opt<MatchedCall> syclGroupOperation(const clang::CallExpr &call, const cl
       .lower = Lowering{[expression, barrier, shift, group, defaultFenceScope](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
         requireEffectFreeGroupArgument(*expression->getArg(0), self.context);
         Vector<Term::Any> arguments{Term::Unit0Const()};
-        arguments.reserve(expression->getNumArgs());
-        for (unsigned i = 1; i < expression->getNumArgs(); ++i)
-          arguments.emplace_back(r.newVar(self.handleExpr(expression->getArg(i), r)));
+        arguments ^= concat(expression->arguments() | drop(1)
+                            | map([&](const auto *argument) { return r.newVar(self.handleExpr(argument, r)); }) | to_vector());
         if (barrier) {
           if (!defaultFenceScope) raise("Explicit SYCL group_barrier fence scopes are not supported");
           if (group == GroupKind::Workgroup) return Expr::SpecOp(Spec::GpuBarrierAll());
@@ -729,12 +725,361 @@ static Opt<MatchedCall> syclDevice(const clang::CallExpr &call, const clang::Fun
       .preservesExceptionMetadata = false};
 }
 
+static Expr::Any lowerSyclSubmit(Remapper &self, Remapper::RemapContext &r, const clang::CXXMemberCallExpr *expression) {
+  if (expression->getNumArgs() < 1) return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
+  const auto *lambda = lambdaExpression(expression->getArg(0));
+  if (!lambda) raise("SYCL queue::submit currently requires a lambda command group");
+  if (containsReturn(*lambda->getBody())) raise("SYCL queue::submit command-group lambdas with explicit returns are unsupported");
+  for (const auto &capture : lambda->captures()) {
+    if (capture.getCaptureKind() == clang::LCK_StarThis) raise("SYCL queue::submit command-group lambdas cannot capture *this by value");
+    if (capture.capturesVariable()) {
+      const auto *variable = capture.getCapturedVar();
+      if (variable && variable->isInitCapture()) raise("SYCL queue::submit command-group lambda init-captures are unsupported");
+      if (capture.getCaptureKind() == clang::LCK_ByCopy && !lambda->getCallOperator()->isConst())
+        raise("SYCL queue::submit mutable command-group lambdas cannot capture variables by value");
+      if (capture.getCaptureKind() != clang::LCK_ByRef && capture.getCaptureKind() != clang::LCK_ByCopy)
+        raise("Unsupported SYCL queue::submit command-group lambda capture");
+    }
+  }
+  for (const auto *parameter : lambda->getCallOperator()->parameters()) {
+    const auto type = self.handleType(parameter->getType(), r);
+    const auto named = self.namedOfDecl(parameter, type);
+    if (const auto pointer = type.get<Type::Ptr>()) {
+      const auto referent = r.newVar(pointer->comp);
+      r.push(Stmt::Var(named, Expr::RefTo(Remapper::selectPath(r, {}, referent), {}, pointer->comp, TypeSpace::Global(), Region::Opaque()),
+                       true));
+    } else {
+      r.push(Stmt::Var(named, std::optional<Expr::Any>{}, true));
+    }
+  }
+  const auto previousCaptures = r.capturesInScope;
+  const auto previousCaptureValueBindings = r.captureValueBindings;
+  for (auto &&[capture, init] : lambda->captures() | zip(lambda->capture_inits())) {
+    const auto *variable = capture.getCapturedVar();
+    if (!variable) continue;
+    if (capture.getCaptureKind() == clang::LCK_ByRef) r.capturesInScope.emplace(variable);
+    else if (capture.getCaptureKind() == clang::LCK_ByCopy) {
+      const auto value = self.handleExpr(init, r);
+      const auto binding = r.newName(value.tpe());
+      r.push(Stmt::Var(binding, value, /*isMutable*/ false));
+      r.captureValueBindings.insert_or_assign(variable, binding);
+    }
+  }
+  self.handleStmt(lambda->getCallOperator()->getBody(), r);
+  r.capturesInScope = previousCaptures;
+  r.captureValueBindings = previousCaptureValueBindings;
+  return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
+}
+
+static Expr::Any lowerSyclMemcpy(Remapper &self, Remapper::RemapContext &r, const clang::CXXMemberCallExpr *expression) {
+  const auto arguments =
+      expression->arguments() | take(3) | map([&](const auto *argument) { return r.newVar(self.handleExpr(argument, r)); }) | to_vector();
+  const auto destination = arguments[0];
+  const auto source = arguments[1];
+  const auto bytes = r.newVar(Remapper::conform(r, Expr::Alias(arguments[2]), Type::IntU64()));
+  const auto destinationProvenance = pointerProvenance(expression->getArg(0));
+  const auto sourceProvenance = pointerProvenance(expression->getArg(1));
+  if (destinationProvenance == PointerProvenance::Unknown || sourceProvenance == PointerProvenance::Unknown)
+    raise("Cannot infer the direction of SYCL queue::memcpy at "
+          + expression->getBeginLoc().printToString(self.context.getSourceManager()));
+  if (destinationProvenance == PointerProvenance::Local && sourceProvenance == PointerProvenance::Local)
+    raise("SYCL queue::memcpy between local pointers is not supported");
+  const Direction::Any direction = [&]() -> Direction::Any {
+    if (destinationProvenance != PointerProvenance::Remote) return Direction::Any(Direction::RemoteToLocal());
+    if (sourceProvenance == PointerProvenance::Remote) return Direction::Any(Direction::RemoteToRemote());
+    return Direction::Any(Direction::LocalToRemote());
+  }();
+  r.push(
+      Stmt::Var(r.newVar(Type::Unit0()), Expr::SpecOp(Spec::RemoteMemcpy(packageContext(), destination, source, bytes, direction)), false));
+  return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
+}
+
+static Expr::Any lowerSyclParallelFor(Remapper &self, Remapper::RemapContext &r, const clang::CXXMemberCallExpr *expression) {
+  const clang::Expr *lambdaArgument = expression->getArg(expression->getNumArgs() - 1);
+  const auto *lambda = lambdaExpression(lambdaArgument);
+  if (!lambda) raise("SYCL handler::parallel_for currently requires a lambda kernel");
+  const auto *rangeArgument = expression->getArg(0)->IgnoreImplicit();
+  const auto *rangeRecord = rangeArgument->getType().getNonReferenceType()->getAsCXXRecordDecl();
+  const bool plainRange = !rangeRecord || !rangeRecord->getName().starts_with("nd_range");
+  const unsigned plainDimensions = [&]() -> unsigned {
+    if (plainRange && rangeRecord) return dimensionsOf(*rangeRecord);
+    if (plainRange) return 1;
+    return 0;
+  }();
+  const auto previousLogicalGlobalSizes = r.syclLogicalGlobalSizes;
+  r.syclLogicalGlobalSizes = iota(0u) | take(plainDimensions)
+                             | map([](const auto i) { return Named(fmt::format("#sycl_plain_range_count_{}", i), Type::IntU32()); })
+                             | to_vector();
+  const clang::FunctionDecl *operatorDecl = lambda->getCallOperator();
+  if (const auto *functionTemplate = operatorDecl->getDescribedFunctionTemplate()) {
+    const auto begin = functionTemplate->specializations().begin();
+    const auto end = functionTemplate->specializations().end();
+    if (begin == end || std::next(begin) != end) raise("SYCL generic kernel lambda does not have one unambiguous specialization");
+    operatorDecl = *begin;
+  }
+  const auto *previousEntryCapture = r.entryCapture;
+  const auto previousCaptures = r.capturesInScope;
+  const auto previousCaptureValueBindings = r.captureValueBindings;
+  r.entryCapture = lambda->getLambdaClass()->getCanonicalDecl();
+  r.capturesInScope.clear();
+  r.captureValueBindings.clear();
+  auto [kernelName, kernel] = self.handleCall(operatorDecl, r);
+  const auto logicalGlobalSizes = r.syclLogicalGlobalSizes;
+  r.syclLogicalGlobalSizes = previousLogicalGlobalSizes;
+  r.entryCapture = previousEntryCapture;
+  r.capturesInScope = previousCaptures;
+  r.captureValueBindings = previousCaptureValueBindings;
+  kernel->decl.affinity = FunctionAffinity::Offload();
+  kernel->convention = CallConvention::OffloadEntry();
+  const auto functionsByName = r.functions | values() | map([](const auto &fn) { return std::pair{fn->decl.name, fn}; }) | to<Map>();
+  std::unordered_set<Sym> inspected;
+  std::function<bool(const std::shared_ptr<Function> &)> requiresUniformWorkgroupClosure = [&](const std::shared_ptr<Function> &fn) {
+    if (!inspected.emplace(fn->decl.name).second) return false;
+    const bool direct = !fn->collect_all<Spec::GpuBarrierGlobal>().empty() || !fn->collect_all<Spec::GpuBarrierLocal>().empty()
+                        || !fn->collect_all<Spec::GpuBarrierAll>().empty() || !fn->collect_all<Spec::GpuSubgroupBarrier>().empty()
+                        || !fn->collect_all<Spec::GpuShuffleDown>().empty() || !fn->collect_all<Spec::GpuShuffleUp>().empty()
+                        || !fn->collect_all<Spec::GpuShuffleIdx>().empty() || !fn->collect_all<Spec::GpuShuffleXor>().empty()
+                        || !fn->collect_all<Spec::GpuVoteAny>().empty() || !fn->collect_all<Spec::GpuVoteAll>().empty()
+                        || !fn->collect_all<Spec::GpuBallot>().empty() || !fn->collect_all<Spec::GpuGroupReduce>().empty()
+                        || !fn->collect_all<Spec::GpuGroupInclusiveScan>().empty()
+                        || !fn->collect_all<Spec::GpuGroupExclusiveScan>().empty();
+    if (direct) return true;
+    return fn->collect_all<Expr::Invoke>() ^ exists([&](const Expr::Invoke &invoke) {
+             const auto reference = invoke.callee.get<Type::FnRef>();
+             if (!reference) return false;
+             const auto callee = functionsByName ^ get_maybe(reference->name);
+             return callee && requiresUniformWorkgroupClosure(*callee);
+           });
+  };
+  const bool requiresUniformWorkgroup = requiresUniformWorkgroupClosure(kernel);
+  const auto *kernelCall = operatorDecl;
+  if (kernelCall->getNumParams() != 1) raise("SYCL kernel_handler parameters are not supported");
+  const auto *itemRecord = kernelCall->getParamDecl(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
+  if (!itemRecord
+      || (!syclNameIs(itemRecord->getQualifiedNameAsString(), "sycl::item")
+          && !syclNameIs(itemRecord->getQualifiedNameAsString(), "sycl::nd_item")))
+    raise("SYCL kernel entry has an unexpected item parameter");
+  if (kernel->decl.args.size() != 2) raise("SYCL kernel entry has an unexpected remapped ABI");
+  {
+    const auto item = kernel->decl.args.back();
+    kernel->decl.args.pop_back();
+    kernel->body.insert(kernel->body.begin(), Stmt::Var(item.named, std::optional<Expr::Any>{}, true));
+  }
+  const auto u32 = Type::IntU32();
+  const auto findMemberPath = [&](const Type::Any &root, const std::function<bool(const Named &)> &predicate) {
+    std::function<Opt<Vector<Named>>(const Type::Any &, unsigned)> visit = [&](const Type::Any &type,
+                                                                               const unsigned depth) -> Opt<Vector<Named>> {
+      if (depth > 8) return {};
+      const auto structure = type.get<Type::Struct>();
+      if (!structure) return {};
+      if (const auto member = Remapper::findMember(r, *structure, predicate, "SYCL range storage")) return Vector<Named>{*member};
+      for (const auto &member : r.findStruct(fqcn(structure->name), "SYCL range storage")->members)
+        if (const auto suffix = visit(member.tpe, depth + 1)) return Vector<Named>{member} ^ concat(*suffix);
+      return {};
+    };
+    return visit(root, 0);
+  };
+  const auto storedExtent = [&](const Named &storage, const Type::Any &storageType, const Vector<std::string_view> &outerNames,
+                                const unsigned dimension) -> Term::Any {
+    Vector<Named> path;
+    Type::Any extentType = storageType;
+    if (!outerNames.empty()) {
+      const auto outer = findMemberPath(storageType, [&](const Named &member) {
+        return outerNames
+               ^ exists([&](const auto name) { return member.symbol == name || member.symbol.ends_with(fmt::format("::{}", name)); });
+      });
+      if (!outer) raise("SYCL nd_range is missing a global or local extent");
+      path = *outer;
+      extentType = path.back().tpe;
+    }
+    if (!extentType.is<Type::Arr>()) {
+      const auto array = findMemberPath(extentType, [&](const Named &member) {
+        const auto type = member.tpe.get<Type::Arr>();
+        return type && type->length > static_cast<int32_t>(dimension);
+      });
+      if (!array) raise("SYCL range extent storage is not an array");
+      path.insert(path.end(), array->begin(), array->end());
+      extentType = path.back().tpe;
+    }
+    const auto array = extentType.get<Type::Arr>();
+    if (!array || array->length <= static_cast<int32_t>(dimension)) raise("SYCL range extent dimension is out of bounds");
+    Vector<Named> prefix{storage};
+    prefix.insert(prefix.end(), path.begin(), path.end() - 1);
+    const auto selected = Remapper::selectPath(r, prefix, path.back());
+    return r.newVar(Expr::Cast(r.newVar(Expr::Index(selected, Term::IntU64Const(dimension), array->comp)), u32));
+  };
+  const auto rangeDimension = [&](const clang::Expr *range, unsigned dimension) -> Term::Any {
+    const clang::Expr *source = range->IgnoreImplicit();
+    for (bool peeled = true; peeled;) {
+      peeled = false;
+      source = source->IgnoreImplicit();
+      if (const auto *cast = llvm::dyn_cast<clang::CastExpr>(source); cast && cast->getType()->isRecordType()) {
+        source = cast->getSubExpr();
+        peeled = true;
+      } else if (const auto *temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(source)) {
+        source = temporary->getSubExpr();
+        peeled = true;
+      } else if (const auto *construct = llvm::dyn_cast<clang::CXXConstructExpr>(source);
+                 construct && construct->getNumArgs() >= 1 && construct->getArg(0)->getType()->isRecordType()) {
+        source = construct->getArg(0);
+        peeled = true;
+      }
+    }
+    if (const auto *construct = llvm::dyn_cast<clang::CXXConstructExpr>(source))
+      return dimension < construct->getNumArgs()
+                 ? r.newVar(Expr::Cast(r.newVar(self.handleExpr(construct->getArg(dimension)->IgnoreImplicit(), r)), u32))
+                 : Term::Any(Term::IntU32Const(1));
+    if (source->getType()->isRecordType()) raise("Stored SYCL ranges require structural extent extraction");
+    return dimension == 0 ? r.newVar(Expr::Cast(r.newVar(self.handleExpr(source, r)), u32)) : Term::Any(Term::IntU32Const(1));
+  };
+  Term::Any gridX = Term::IntU32Const(1), gridY = Term::IntU32Const(1), gridZ = Term::IntU32Const(1);
+  Term::Any blockX = Term::IntU32Const(1), blockY = Term::IntU32Const(1), blockZ = Term::IntU32Const(1);
+  Vector<Term::Any> plainRangeCounts;
+  const auto *range = expression->getArg(0)->IgnoreImplicit();
+  if (const auto *ndRange = llvm::dyn_cast<clang::CXXConstructExpr>(range);
+      ndRange && ndRange->getNumArgs() >= 2 && ndRange->getArg(0)->getType()->isRecordType()) {
+    const auto *global = ndRange->getArg(0);
+    const auto *local = ndRange->getArg(1);
+    blockX = rangeDimension(local, 0);
+    blockY = rangeDimension(local, 1);
+    blockZ = rangeDimension(local, 2);
+    gridX = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 0), blockX, u32)));
+    gridY = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 1), blockY, u32)));
+    gridZ = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 2), blockZ, u32)));
+  } else if (const auto *record = range->getType().getNonReferenceType()->getAsCXXRecordDecl();
+             record && record->getName().starts_with("nd_range")) {
+    const auto rangeType = self.handleType(range->getType(), r);
+    const auto storage = r.newVar(rangeType);
+    r.push(Stmt::Mut(Remapper::selectPath(r, {}, storage), Remapper::conform(r, self.handleExpr(range, r), rangeType)));
+    const auto global = Vector<std::string_view>{"g", "globalSize"};
+    const auto local = Vector<std::string_view>{"l", "localSize"};
+    const auto dimensions = dimensionsOf(*record);
+    blockX = storedExtent(storage, rangeType, local, 0);
+    gridX = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 0), blockX, u32)));
+    if (dimensions > 1) {
+      blockY = storedExtent(storage, rangeType, local, 1);
+      gridY = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 1), blockY, u32)));
+    }
+    if (dimensions > 2) {
+      blockZ = storedExtent(storage, rangeType, local, 2);
+      gridZ = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 2), blockZ, u32)));
+    }
+  } else {
+    if (requiresUniformWorkgroup) raise("SYCL plain-range kernels with work-group or subgroup synchronization are not supported");
+    const auto *plainRecord = range->getType().getNonReferenceType()->getAsCXXRecordDecl();
+    const auto dimensions = plainRecord ? dimensionsOf(*plainRecord) : 1;
+    const auto *rangeConstruct = llvm::dyn_cast<clang::CXXConstructExpr>(range);
+    const bool directRange = rangeConstruct && !(rangeConstruct->getNumArgs() == 1 && rangeConstruct->getArg(0)->getType()->isRecordType());
+    if (range->getType()->isRecordType() && !directRange) {
+      const auto rangeType = self.handleType(range->getType(), r);
+      const auto storage = r.newVar(rangeType);
+      r.push(Stmt::Mut(Remapper::selectPath(r, {}, storage), Remapper::conform(r, self.handleExpr(range, r), rangeType)));
+      plainRangeCounts =
+          iota(0u) | take(dimensions) | map([&](const auto i) { return storedExtent(storage, rangeType, {}, i); }) | to_vector();
+    } else plainRangeCounts = iota(0u) | take(dimensions) | map([&](const auto i) { return rangeDimension(range, i); }) | to_vector();
+    blockX = Term::IntU32Const([&]() -> uint32_t {
+      if (dimensions == 1) return static_cast<uint32_t>(program_meta::VkWorkgroupSizeXValue);
+      if (dimensions == 2) return 16;
+      return 8;
+    }());
+    blockY = Term::IntU32Const([&]() -> uint32_t {
+      if (dimensions == 1) return 1;
+      if (dimensions == 2) return 16;
+      return 8;
+    }());
+    blockZ = Term::IntU32Const(dimensions < 3 ? 1 : 4);
+    const auto groups = [&](const unsigned i, const Term::Any &block) -> Term::Any {
+      if (i >= plainRangeCounts.size()) return Term::Any(Term::IntU32Const(1));
+      const auto padding = block.get<Term::IntU32Const>();
+      if (!padding) raise("SYCL plain-range block size is not constant");
+      const auto quotient = r.newVar(Expr::IntrOp(Intr::Div(plainRangeCounts[i], block, u32)));
+      const auto remainder = r.newVar(Expr::IntrOp(Intr::Rem(plainRangeCounts[i], block, u32)));
+      const auto extra = r.newVar(Remapper::conform(r, Expr::IntrOp(Intr::LogicNeq(remainder, Term::IntU32Const(0))), Type::IntU32()));
+      return r.newVar(Expr::IntrOp(Intr::Add(quotient, extra, u32)));
+    };
+    gridX = groups(0, blockX);
+    gridY = groups(1, blockY);
+    gridZ = groups(2, blockZ);
+  }
+  const auto closureExpression = self.handleExpr(lambda, r);
+  const auto closure = r.newName(closureExpression.tpe());
+  r.push(Stmt::Var(closure, closureExpression, true));
+  const auto typeArguments = kernel->decl.tpeVars | map([](const auto &variable) { return variable.widen(); }) | to_vector();
+  uint64_t localElementBytes = 0;
+  Term::Any sharedBytes = Term::IntU32Const(0);
+  const auto closureType = closureExpression.tpe().get<Type::Struct>();
+  for (const auto &capture : lambda->getLambdaClass()->captures()) {
+    if (!capture.capturesVariable()) continue;
+    const auto *variable = llvm::dyn_cast<clang::VarDecl>(capture.getCapturedVar());
+    if (!variable) continue;
+    const auto *record = variable->getType().getCanonicalType()->getAsCXXRecordDecl();
+    const auto *specialization = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(record);
+    if (!specialization || specialization->getName() != "local_accessor" || specialization->getTemplateArgs().size() < 1
+        || specialization->getTemplateArgs().get(0).getKind() != clang::TemplateArgument::Type)
+      continue;
+    if (!closureType) raise("SYCL local_accessor capture requires a closure struct");
+    const uint64_t elementBytes = self.context.getTypeSizeInChars(specialization->getTemplateArgs().get(0).getAsType()).getQuantity();
+    if (elementBytes == 0) raise("SYCL local_accessor element has zero size");
+    localElementBytes = std::max(localElementBytes, elementBytes);
+    const auto bareName = variable->getName().str();
+    const auto accessor = Remapper::findMember(
+        r, *closureType, [&](const auto &member) { return Remapper::memberNamed(member, bareName); }, "local accessor closure");
+    if (!accessor) raise("SYCL local_accessor capture field is missing from the closure");
+    const auto accessorType = accessor->tpe.get<Type::Struct>();
+    if (!accessorType) raise("SYCL local_accessor capture field is not a struct");
+    const auto offset = Remapper::findMember(
+        r, *accessorType, [](const auto &member) { return Remapper::memberNamed(member, "__off"); }, "local accessor fields");
+    const auto count = Remapper::findMember(
+        r, *accessorType, [](const auto &member) { return Remapper::memberNamed(member, "__count"); }, "local accessor fields");
+    if (!offset || !count) raise("SYCL local_accessor storage is missing __off or __count");
+    const auto size = Term::IntU32Const(static_cast<uint32_t>(elementBytes));
+    const auto aligned = r.newVar(Expr::IntrOp(Intr::Mul(
+        r.newVar(Expr::IntrOp(Intr::Div(
+            r.newVar(Expr::IntrOp(Intr::Add(sharedBytes, Term::IntU32Const(static_cast<uint32_t>(elementBytes - 1)), u32))), size, u32))),
+        size, u32)));
+    const auto elementOffset = r.newVar(Expr::IntrOp(Intr::Div(aligned, size, u32)));
+    r.push(Stmt::Mut(Remapper::selectPath(r, {closure, *accessor}, *offset), Expr::Cast(elementOffset, offset->tpe)));
+    const auto elements = Remapper::selectPath(r, {closure, *accessor}, *count).widen();
+    const auto bytes = r.newVar(Expr::IntrOp(Intr::Mul(r.newVar(Expr::Cast(elements, u32)), size, u32)));
+    sharedBytes = r.newVar(Expr::IntrOp(Intr::Add(aligned, bytes, u32)));
+  }
+  std::vector<Term::Any> launchArguments{Remapper::selectPath(r, {}, closure).widen()};
+  if (!plainRangeCounts.empty()) {
+    Vector<Stmt::Any> guards;
+    for (unsigned i = 0; i < plainRangeCounts.size(); ++i) {
+      const auto count = logicalGlobalSizes.at(i);
+      const auto global = Named(fmt::format("#sycl_plain_range_global_{}", i), Type::IntU32());
+      const auto outside = Named(fmt::format("#sycl_plain_range_outside_{}", i), Type::Bool1());
+      kernel->decl.args.emplace_back(count);
+      guards.emplace_back(Stmt::Var(global, Expr::SpecOp(Spec::GpuGlobalIdx(Term::IntU32Const(i))), false));
+      guards.emplace_back(Stmt::Var(
+          outside, Expr::IntrOp(Intr::LogicGte(Remapper::selectPath(r, {}, global).widen(), Remapper::selectPath(r, {}, count).widen())),
+          false));
+      guards.emplace_back(Stmt::Cond(Remapper::selectPath(r, {}, outside).widen(), {Stmt::Return(Expr::Alias(Term::Unit0Const()))}, {}));
+      launchArguments.emplace_back(plainRangeCounts[i]);
+    }
+    kernel->body.insert(kernel->body.begin(), guards.begin(), guards.end());
+  }
+  const auto floor =
+      r.newVar(Expr::IntrOp(Intr::Mul(blockX, Term::IntU32Const(static_cast<uint32_t>(std::max<uint64_t>(localElementBytes, 16))), u32)));
+  const auto dynamicSharedBytes = r.newVar(Expr::IntrOp(Intr::Max(floor, sharedBytes, u32)));
+  const auto launch = Expr::SpecOp(Spec::RemoteLaunch(packageContext(), Term::Poison(Type::FnRef(Sym({kernelName}))), typeArguments, gridX,
+                                                      gridY, gridZ, blockX, blockY, blockZ, dynamicSharedBytes, launchArguments));
+  if (plainRangeCounts.empty()) return launch;
+  Term::Any empty = Term::Bool1Const(false);
+  for (const auto &count : plainRangeCounts) {
+    const auto zero = r.newVar(Expr::IntrOp(Intr::LogicEq(count, Term::IntU32Const(0))));
+    empty = r.newVar(Expr::IntrOp(Intr::LogicOr(empty, zero)));
+  }
+  r.push(Stmt::Cond(empty, {}, {Stmt::Var(r.newName(Type::Unit0()), launch, false)}));
+  return Expr::Alias(Term::Unit0Const());
+}
+
 static Opt<MatchedCall> syclQueue(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
   const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&decl);
   const auto *member = llvm::dyn_cast<clang::CXXMemberCallExpr>(&call);
   if (!method || !member) return {};
   const auto name = method->getName();
-  const auto owner = method->getParent()->getName();
   const auto qualifiedOwner = method->getParent()->getQualifiedNameAsString();
   const bool queue = syclNameIs(qualifiedOwner, "sycl::queue");
   const bool event = syclNameIs(qualifiedOwner, "sycl::event");
@@ -745,385 +1090,26 @@ static Opt<MatchedCall> syclQueue(const clang::CallExpr &call, const clang::Func
   const bool parallelFor = name == "parallel_for" && handler;
   if (!submit && !wait && !memcpy && !parallelFor) return {};
   const auto hasOnlyTrailingDefaults = [&](const size_t semanticArguments) {
-    if (call.getNumArgs() < semanticArguments) return false;
-    for (size_t i = semanticArguments; i < call.getNumArgs(); ++i)
-      if (!llvm::isa<clang::CXXDefaultArgExpr>(call.getArg(i))) return false;
-    return true;
+    return call.getNumArgs() >= semanticArguments && (call.arguments() | drop(semanticArguments) | forall([](const auto *argument) {
+                                                        return llvm::isa<clang::CXXDefaultArgExpr>(argument);
+                                                      }));
   };
   if (submit && !hasOnlyTrailingDefaults(1)) raise("Unsupported SYCL queue::submit overload");
   if (wait && !hasOnlyTrailingDefaults(0)) raise("Unsupported SYCL queue wait overload");
   if (memcpy && !hasOnlyTrailingDefaults(3)) raise("Unsupported SYCL queue::memcpy overload");
   if (parallelFor && call.getNumArgs() != 2) raise("Unsupported SYCL handler::parallel_for overload");
   const auto *expression = member;
-  return MatchedCall{
-      .lower = Lowering{[expression, submit, wait, memcpy, parallelFor](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
-        (void)r.newVar(self.handleExpr(expression->getImplicitObjectArgument(), r));
-        if (submit) {
-          if (expression->getNumArgs() < 1) return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
-          const auto *lambda = lambdaExpression(expression->getArg(0));
-          if (!lambda) raise("SYCL queue::submit currently requires a lambda command group");
-          if (containsReturn(*lambda->getBody())) raise("SYCL queue::submit command-group lambdas with explicit returns are unsupported");
-          for (const auto &capture : lambda->captures()) {
-            if (capture.getCaptureKind() == clang::LCK_StarThis)
-              raise("SYCL queue::submit command-group lambdas cannot capture *this by value");
-            if (capture.capturesVariable()) {
-              const auto *variable = capture.getCapturedVar();
-              if (variable && variable->isInitCapture()) raise("SYCL queue::submit command-group lambda init-captures are unsupported");
-              if (capture.getCaptureKind() == clang::LCK_ByCopy && !lambda->getCallOperator()->isConst())
-                raise("SYCL queue::submit mutable command-group lambdas cannot capture variables by value");
-              if (capture.getCaptureKind() != clang::LCK_ByRef && capture.getCaptureKind() != clang::LCK_ByCopy)
-                raise("Unsupported SYCL queue::submit command-group lambda capture");
-            }
-          }
-          for (const auto *parameter : lambda->getCallOperator()->parameters()) {
-            const auto type = self.handleType(parameter->getType(), r);
-            const auto named = self.namedOfDecl(parameter, type);
-            if (const auto pointer = type.get<Type::Ptr>()) {
-              const auto referent = r.newVar(pointer->comp);
-              r.push(Stmt::Var(named,
-                               Expr::RefTo(Remapper::selectPath(r, {}, referent), {}, pointer->comp, TypeSpace::Global(), Region::Opaque()),
-                               true));
-            } else {
-              r.push(Stmt::Var(named, std::optional<Expr::Any>{}, true));
-            }
-          }
-          const auto previousCaptures = r.capturesInScope;
-          const auto previousCaptureValueBindings = r.captureValueBindings;
-          for (auto &&[capture, init] : lambda->captures() | zip(lambda->capture_inits())) {
-            const auto *variable = capture.getCapturedVar();
-            if (!variable) continue;
-            if (capture.getCaptureKind() == clang::LCK_ByRef) r.capturesInScope.emplace(variable);
-            else if (capture.getCaptureKind() == clang::LCK_ByCopy) {
-              const auto value = self.handleExpr(init, r);
-              const auto binding = r.newName(value.tpe());
-              r.push(Stmt::Var(binding, value, /*isMutable*/ false));
-              r.captureValueBindings.insert_or_assign(variable, binding);
-            }
-          }
-          self.handleStmt(lambda->getCallOperator()->getBody(), r);
-          r.capturesInScope = previousCaptures;
-          r.captureValueBindings = previousCaptureValueBindings;
-          return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
-        }
-        if (wait) return Expr::SpecOp(Spec::RemoteSync(packageContext()));
-        if (memcpy) {
-          Vector<Term::Any> arguments;
-          arguments.reserve(3);
-          for (size_t i = 0; i < 3; ++i)
-            arguments.emplace_back(r.newVar(self.handleExpr(expression->getArg(i), r)));
-          const auto destination = arguments[0];
-          const auto source = arguments[1];
-          const auto bytes = r.newVar(Remapper::conform(r, Expr::Alias(arguments[2]), Type::IntU64()));
-          const auto destinationProvenance = pointerProvenance(expression->getArg(0));
-          const auto sourceProvenance = pointerProvenance(expression->getArg(1));
-          if (destinationProvenance == PointerProvenance::Unknown || sourceProvenance == PointerProvenance::Unknown)
-            raise("Cannot infer the direction of SYCL queue::memcpy at "
-                  + expression->getBeginLoc().printToString(self.context.getSourceManager()));
-          if (destinationProvenance == PointerProvenance::Local && sourceProvenance == PointerProvenance::Local)
-            raise("SYCL queue::memcpy between local pointers is not supported");
-          const Direction::Any direction = [&]() -> Direction::Any {
-            if (destinationProvenance != PointerProvenance::Remote) return Direction::Any(Direction::RemoteToLocal());
-            if (sourceProvenance == PointerProvenance::Remote) return Direction::Any(Direction::RemoteToRemote());
-            return Direction::Any(Direction::LocalToRemote());
-          }();
-          r.push(Stmt::Var(r.newVar(Type::Unit0()),
-                           Expr::SpecOp(Spec::RemoteMemcpy(packageContext(), destination, source, bytes, direction)), false));
-          return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
-        }
-        if (!parallelFor || expression->getNumArgs() < 2) return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
-        const clang::Expr *lambdaArgument = expression->getArg(expression->getNumArgs() - 1);
-        const auto *lambda = lambdaExpression(lambdaArgument);
-        if (!lambda) raise("SYCL handler::parallel_for currently requires a lambda kernel");
-        const auto *rangeArgument = expression->getArg(0)->IgnoreImplicit();
-        const auto *rangeRecord = rangeArgument->getType().getNonReferenceType()->getAsCXXRecordDecl();
-        const bool plainRange = !rangeRecord || !rangeRecord->getName().starts_with("nd_range");
-        const unsigned plainDimensions = [&]() -> unsigned {
-          if (plainRange && rangeRecord) return dimensionsOf(*rangeRecord);
-          if (plainRange) return 1;
-          return 0;
-        }();
-        const auto previousLogicalGlobalSizes = r.syclLogicalGlobalSizes;
-        r.syclLogicalGlobalSizes.clear();
-        for (unsigned i = 0; i < plainDimensions; ++i)
-          r.syclLogicalGlobalSizes.emplace_back(fmt::format("#sycl_plain_range_count_{}", i), Type::IntU32());
-        const clang::FunctionDecl *operatorDecl = lambda->getCallOperator();
-        if (const auto *functionTemplate = operatorDecl->getDescribedFunctionTemplate()) {
-          const auto begin = functionTemplate->specializations().begin();
-          const auto end = functionTemplate->specializations().end();
-          if (begin == end || std::next(begin) != end) raise("SYCL generic kernel lambda does not have one unambiguous specialization");
-          operatorDecl = *begin;
-        }
-        const auto *previousEntryCapture = r.entryCapture;
-        const auto previousCaptures = r.capturesInScope;
-        const auto previousCaptureValueBindings = r.captureValueBindings;
-        r.entryCapture = lambda->getLambdaClass()->getCanonicalDecl();
-        r.capturesInScope.clear();
-        r.captureValueBindings.clear();
-        auto [kernelName, kernel] = self.handleCall(operatorDecl, r);
-        const auto logicalGlobalSizes = r.syclLogicalGlobalSizes;
-        r.syclLogicalGlobalSizes = previousLogicalGlobalSizes;
-        r.entryCapture = previousEntryCapture;
-        r.capturesInScope = previousCaptures;
-        r.captureValueBindings = previousCaptureValueBindings;
-        kernel->decl.affinity = FunctionAffinity::Offload();
-        kernel->convention = CallConvention::OffloadEntry();
-        const auto functionsByName = r.functions | values() | map([](const auto &fn) { return std::pair{fn->decl.name, fn}; }) | to<Map>();
-        std::unordered_set<Sym> inspected;
-        std::function<bool(const std::shared_ptr<Function> &)> requiresUniformWorkgroupClosure = [&](const std::shared_ptr<Function> &fn) {
-          if (!inspected.emplace(fn->decl.name).second) return false;
-          const bool direct = !fn->collect_all<Spec::GpuBarrierGlobal>().empty() || !fn->collect_all<Spec::GpuBarrierLocal>().empty()
-                              || !fn->collect_all<Spec::GpuBarrierAll>().empty() || !fn->collect_all<Spec::GpuSubgroupBarrier>().empty()
-                              || !fn->collect_all<Spec::GpuShuffleDown>().empty() || !fn->collect_all<Spec::GpuShuffleUp>().empty()
-                              || !fn->collect_all<Spec::GpuShuffleIdx>().empty() || !fn->collect_all<Spec::GpuShuffleXor>().empty()
-                              || !fn->collect_all<Spec::GpuVoteAny>().empty() || !fn->collect_all<Spec::GpuVoteAll>().empty()
-                              || !fn->collect_all<Spec::GpuBallot>().empty() || !fn->collect_all<Spec::GpuGroupReduce>().empty()
-                              || !fn->collect_all<Spec::GpuGroupInclusiveScan>().empty()
-                              || !fn->collect_all<Spec::GpuGroupExclusiveScan>().empty();
-          if (direct) return true;
-          return fn->collect_all<Expr::Invoke>() ^ exists([&](const Expr::Invoke &invoke) {
-                   const auto reference = invoke.callee.get<Type::FnRef>();
-                   if (!reference) return false;
-                   const auto callee = functionsByName ^ get_maybe(reference->name);
-                   return callee && requiresUniformWorkgroupClosure(*callee);
-                 });
-        };
-        const bool requiresUniformWorkgroup = requiresUniformWorkgroupClosure(kernel);
-        const auto *kernelCall = operatorDecl;
-        if (kernelCall->getNumParams() != 1) raise("SYCL kernel_handler parameters are not supported");
-        const auto *itemRecord = kernelCall->getParamDecl(0)->getType().getNonReferenceType()->getAsCXXRecordDecl();
-        if (!itemRecord
-            || (!syclNameIs(itemRecord->getQualifiedNameAsString(), "sycl::item")
-                && !syclNameIs(itemRecord->getQualifiedNameAsString(), "sycl::nd_item")))
-          raise("SYCL kernel entry has an unexpected item parameter");
-        if (kernel->decl.args.size() != 2) raise("SYCL kernel entry has an unexpected remapped ABI");
-        {
-          const auto item = kernel->decl.args.back();
-          kernel->decl.args.pop_back();
-          kernel->body.insert(kernel->body.begin(), Stmt::Var(item.named, std::optional<Expr::Any>{}, true));
-        }
-        const auto u32 = Type::IntU32();
-        const auto findMemberPath = [&](const Type::Any &root, const std::function<bool(const Named &)> &predicate) {
-          std::function<Opt<Vector<Named>>(const Type::Any &, unsigned)> visit = [&](const Type::Any &type,
-                                                                                     const unsigned depth) -> Opt<Vector<Named>> {
-            if (depth > 8) return {};
-            const auto structure = type.get<Type::Struct>();
-            if (!structure) return {};
-            const auto definition = r.findStruct(fqcn(structure->name), "SYCL range storage");
-            for (const auto &member : definition->members)
-              if (predicate(member)) return Vector<Named>{member};
-            for (const auto &member : definition->members)
-              if (const auto suffix = visit(member.tpe, depth + 1)) return Vector<Named>{member} ^ concat(*suffix);
-            return {};
-          };
-          return visit(root, 0);
-        };
-        const auto storedExtent = [&](const Named &storage, const Type::Any &storageType, const Vector<std::string_view> &outerNames,
-                                      const unsigned dimension) -> Term::Any {
-          Vector<Named> path;
-          Type::Any extentType = storageType;
-          if (!outerNames.empty()) {
-            const auto outer = findMemberPath(storageType, [&](const Named &member) {
-              return outerNames
-                     ^ exists([&](const auto name) { return member.symbol == name || member.symbol.ends_with(fmt::format("::{}", name)); });
-            });
-            if (!outer) raise("SYCL nd_range is missing a global or local extent");
-            path = *outer;
-            extentType = path.back().tpe;
-          }
-          if (!extentType.is<Type::Arr>()) {
-            const auto array = findMemberPath(extentType, [&](const Named &member) {
-              const auto type = member.tpe.get<Type::Arr>();
-              return type && type->length > static_cast<int32_t>(dimension);
-            });
-            if (!array) raise("SYCL range extent storage is not an array");
-            path.insert(path.end(), array->begin(), array->end());
-            extentType = path.back().tpe;
-          }
-          const auto array = extentType.get<Type::Arr>();
-          if (!array || array->length <= static_cast<int32_t>(dimension)) raise("SYCL range extent dimension is out of bounds");
-          Vector<Named> prefix{storage};
-          prefix.insert(prefix.end(), path.begin(), path.end() - 1);
-          const auto selected = Remapper::selectPath(r, prefix, path.back());
-          return r.newVar(Expr::Cast(r.newVar(Expr::Index(selected, Term::IntU64Const(dimension), array->comp)), u32));
-        };
-        const auto rangeDimension = [&](const clang::Expr *range, unsigned dimension) -> Term::Any {
-          const clang::Expr *source = range->IgnoreImplicit();
-          for (bool peeled = true; peeled;) {
-            peeled = false;
-            source = source->IgnoreImplicit();
-            if (const auto *cast = llvm::dyn_cast<clang::CastExpr>(source); cast && cast->getType()->isRecordType()) {
-              source = cast->getSubExpr();
-              peeled = true;
-            } else if (const auto *temporary = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(source)) {
-              source = temporary->getSubExpr();
-              peeled = true;
-            } else if (const auto *construct = llvm::dyn_cast<clang::CXXConstructExpr>(source);
-                       construct && construct->getNumArgs() >= 1 && construct->getArg(0)->getType()->isRecordType()) {
-              source = construct->getArg(0);
-              peeled = true;
-            }
-          }
-          if (const auto *construct = llvm::dyn_cast<clang::CXXConstructExpr>(source))
-            return dimension < construct->getNumArgs()
-                       ? r.newVar(Expr::Cast(r.newVar(self.handleExpr(construct->getArg(dimension)->IgnoreImplicit(), r)), u32))
-                       : Term::Any(Term::IntU32Const(1));
-          if (source->getType()->isRecordType()) raise("Stored SYCL ranges require structural extent extraction");
-          return dimension == 0 ? r.newVar(Expr::Cast(r.newVar(self.handleExpr(source, r)), u32)) : Term::Any(Term::IntU32Const(1));
-        };
-        Term::Any gridX = Term::IntU32Const(1), gridY = Term::IntU32Const(1), gridZ = Term::IntU32Const(1);
-        Term::Any blockX = Term::IntU32Const(1), blockY = Term::IntU32Const(1), blockZ = Term::IntU32Const(1);
-        Vector<Term::Any> plainRangeCounts;
-        const auto *range = expression->getArg(0)->IgnoreImplicit();
-        if (const auto *ndRange = llvm::dyn_cast<clang::CXXConstructExpr>(range);
-            ndRange && ndRange->getNumArgs() >= 2 && ndRange->getArg(0)->getType()->isRecordType()) {
-          const auto *global = ndRange->getArg(0);
-          const auto *local = ndRange->getArg(1);
-          blockX = rangeDimension(local, 0);
-          blockY = rangeDimension(local, 1);
-          blockZ = rangeDimension(local, 2);
-          gridX = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 0), blockX, u32)));
-          gridY = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 1), blockY, u32)));
-          gridZ = r.newVar(Expr::IntrOp(Intr::Div(rangeDimension(global, 2), blockZ, u32)));
-        } else if (const auto *record = range->getType().getNonReferenceType()->getAsCXXRecordDecl();
-                   record && record->getName().starts_with("nd_range")) {
-          const auto rangeType = self.handleType(range->getType(), r);
-          const auto storage = r.newVar(rangeType);
-          r.push(Stmt::Mut(Remapper::selectPath(r, {}, storage), Remapper::conform(r, self.handleExpr(range, r), rangeType)));
-          const auto global = Vector<std::string_view>{"g", "globalSize"};
-          const auto local = Vector<std::string_view>{"l", "localSize"};
-          const auto dimensions = dimensionsOf(*record);
-          blockX = storedExtent(storage, rangeType, local, 0);
-          gridX = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 0), blockX, u32)));
-          if (dimensions > 1) {
-            blockY = storedExtent(storage, rangeType, local, 1);
-            gridY = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 1), blockY, u32)));
-          }
-          if (dimensions > 2) {
-            blockZ = storedExtent(storage, rangeType, local, 2);
-            gridZ = r.newVar(Expr::IntrOp(Intr::Div(storedExtent(storage, rangeType, global, 2), blockZ, u32)));
-          }
-        } else {
-          if (requiresUniformWorkgroup) raise("SYCL plain-range kernels with work-group or subgroup synchronization are not supported");
-          const auto *plainRecord = range->getType().getNonReferenceType()->getAsCXXRecordDecl();
-          const auto dimensions = plainRecord ? dimensionsOf(*plainRecord) : 1;
-          const auto *rangeConstruct = llvm::dyn_cast<clang::CXXConstructExpr>(range);
-          const bool directRange =
-              rangeConstruct && !(rangeConstruct->getNumArgs() == 1 && rangeConstruct->getArg(0)->getType()->isRecordType());
-          if (range->getType()->isRecordType() && !directRange) {
-            const auto rangeType = self.handleType(range->getType(), r);
-            const auto storage = r.newVar(rangeType);
-            r.push(Stmt::Mut(Remapper::selectPath(r, {}, storage), Remapper::conform(r, self.handleExpr(range, r), rangeType)));
-            for (unsigned i = 0; i < dimensions; ++i)
-              plainRangeCounts.emplace_back(storedExtent(storage, rangeType, {}, i));
-          } else
-            for (unsigned i = 0; i < dimensions; ++i)
-              plainRangeCounts.emplace_back(rangeDimension(range, i));
-          blockX = Term::IntU32Const([&]() -> uint32_t {
-            if (dimensions == 1) return static_cast<uint32_t>(program_meta::VkWorkgroupSizeXValue);
-            if (dimensions == 2) return 16;
-            return 8;
-          }());
-          blockY = Term::IntU32Const([&]() -> uint32_t {
-            if (dimensions == 1) return 1;
-            if (dimensions == 2) return 16;
-            return 8;
-          }());
-          blockZ = Term::IntU32Const(dimensions < 3 ? 1 : 4);
-          const auto groups = [&](const unsigned i, const Term::Any &block) -> Term::Any {
-            if (i >= plainRangeCounts.size()) return Term::Any(Term::IntU32Const(1));
-            const auto padding = block.get<Term::IntU32Const>();
-            if (!padding) raise("SYCL plain-range block size is not constant");
-            const auto quotient = r.newVar(Expr::IntrOp(Intr::Div(plainRangeCounts[i], block, u32)));
-            const auto remainder = r.newVar(Expr::IntrOp(Intr::Rem(plainRangeCounts[i], block, u32)));
-            const auto extra =
-                r.newVar(Remapper::conform(r, Expr::IntrOp(Intr::LogicNeq(remainder, Term::IntU32Const(0))), Type::IntU32()));
-            return r.newVar(Expr::IntrOp(Intr::Add(quotient, extra, u32)));
-          };
-          gridX = groups(0, blockX);
-          gridY = groups(1, blockY);
-          gridZ = groups(2, blockZ);
-        }
-        const auto closureExpression = self.handleExpr(lambda, r);
-        const auto closure = r.newName(closureExpression.tpe());
-        r.push(Stmt::Var(closure, closureExpression, true));
-        const auto typeArguments = kernel->decl.tpeVars | map([](const auto &variable) { return variable.widen(); }) | to_vector();
-        uint64_t localElementBytes = 0;
-        Term::Any sharedBytes = Term::IntU32Const(0);
-        const auto closureType = closureExpression.tpe().get<Type::Struct>();
-        for (const auto &capture : lambda->getLambdaClass()->captures()) {
-          if (!capture.capturesVariable()) continue;
-          const auto *variable = llvm::dyn_cast<clang::VarDecl>(capture.getCapturedVar());
-          if (!variable) continue;
-          const auto *record = variable->getType().getCanonicalType()->getAsCXXRecordDecl();
-          const auto *specialization = llvm::dyn_cast_or_null<clang::ClassTemplateSpecializationDecl>(record);
-          if (!specialization || specialization->getName() != "local_accessor" || specialization->getTemplateArgs().size() < 1
-              || specialization->getTemplateArgs().get(0).getKind() != clang::TemplateArgument::Type)
-            continue;
-          if (!closureType) raise("SYCL local_accessor capture requires a closure struct");
-          const uint64_t elementBytes = self.context.getTypeSizeInChars(specialization->getTemplateArgs().get(0).getAsType()).getQuantity();
-          if (elementBytes == 0) raise("SYCL local_accessor element has zero size");
-          localElementBytes = std::max(localElementBytes, elementBytes);
-          const auto closureDefinition = r.findStruct(fqcn(closureType->name), "local accessor closure");
-          const auto bareName = variable->getName().str();
-          const auto accessor = closureDefinition->members ^ find([&](const auto &member) {
-                                  return member.symbol == bareName || member.symbol.ends_with("::" + bareName);
-                                });
-          if (!accessor) raise("SYCL local_accessor capture field is missing from the closure");
-          const auto accessorType = accessor->tpe.get<Type::Struct>();
-          if (!accessorType) raise("SYCL local_accessor capture field is not a struct");
-          const auto accessorDefinition = r.findStruct(fqcn(accessorType->name), "local accessor fields");
-          const auto offset = accessorDefinition->members
-                              ^ find([](const auto &member) { return member.symbol == "__off" || member.symbol.ends_with("::__off"); });
-          const auto count = accessorDefinition->members
-                             ^ find([](const auto &member) { return member.symbol == "__count" || member.symbol.ends_with("::__count"); });
-          if (!offset || !count) raise("SYCL local_accessor storage is missing __off or __count");
-          const auto size = Term::IntU32Const(static_cast<uint32_t>(elementBytes));
-          const auto aligned = r.newVar(Expr::IntrOp(
-              Intr::Mul(r.newVar(Expr::IntrOp(Intr::Div(
-                            r.newVar(Expr::IntrOp(Intr::Add(sharedBytes, Term::IntU32Const(static_cast<uint32_t>(elementBytes - 1)), u32))),
-                            size, u32))),
-                        size, u32)));
-          const auto elementOffset = r.newVar(Expr::IntrOp(Intr::Div(aligned, size, u32)));
-          r.push(Stmt::Mut(Remapper::selectPath(r, {closure, *accessor}, *offset), Expr::Cast(elementOffset, offset->tpe)));
-          const auto elements = Remapper::selectPath(r, {closure, *accessor}, *count).widen();
-          const auto bytes = r.newVar(Expr::IntrOp(Intr::Mul(r.newVar(Expr::Cast(elements, u32)), size, u32)));
-          sharedBytes = r.newVar(Expr::IntrOp(Intr::Add(aligned, bytes, u32)));
-        }
-        std::vector<Term::Any> launchArguments{Remapper::selectPath(r, {}, closure).widen()};
-        if (!plainRangeCounts.empty()) {
-          Vector<Stmt::Any> guards;
-          for (unsigned i = 0; i < plainRangeCounts.size(); ++i) {
-            const auto count = logicalGlobalSizes.at(i);
-            const auto global = Named(fmt::format("#sycl_plain_range_global_{}", i), Type::IntU32());
-            const auto outside = Named(fmt::format("#sycl_plain_range_outside_{}", i), Type::Bool1());
-            kernel->decl.args.emplace_back(count);
-            guards.emplace_back(Stmt::Var(global, Expr::SpecOp(Spec::GpuGlobalIdx(Term::IntU32Const(i))), false));
-            guards.emplace_back(Stmt::Var(
-                outside,
-                Expr::IntrOp(Intr::LogicGte(Remapper::selectPath(r, {}, global).widen(), Remapper::selectPath(r, {}, count).widen())),
-                false));
-            guards.emplace_back(
-                Stmt::Cond(Remapper::selectPath(r, {}, outside).widen(), {Stmt::Return(Expr::Alias(Term::Unit0Const()))}, {}));
-            launchArguments.emplace_back(plainRangeCounts[i]);
-          }
-          kernel->body.insert(kernel->body.begin(), guards.begin(), guards.end());
-        }
-        const auto floor = r.newVar(
-            Expr::IntrOp(Intr::Mul(blockX, Term::IntU32Const(static_cast<uint32_t>(std::max<uint64_t>(localElementBytes, 16))), u32)));
-        const auto dynamicSharedBytes = r.newVar(Expr::IntrOp(Intr::Max(floor, sharedBytes, u32)));
-        const auto launch =
-            Expr::SpecOp(Spec::RemoteLaunch(packageContext(), Term::Poison(Type::FnRef(Sym({kernelName}))), typeArguments, gridX, gridY,
-                                            gridZ, blockX, blockY, blockZ, dynamicSharedBytes, launchArguments));
-        if (plainRangeCounts.empty()) return launch;
-        Term::Any empty = Term::Bool1Const(false);
-        for (const auto &count : plainRangeCounts) {
-          const auto zero = r.newVar(Expr::IntrOp(Intr::LogicEq(count, Term::IntU32Const(0))));
-          empty = r.newVar(Expr::IntrOp(Intr::LogicOr(empty, zero)));
-        }
-        r.push(Stmt::Cond(empty, {}, {Stmt::Var(r.newName(Type::Unit0()), launch, false)}));
-        return Expr::Alias(Term::Unit0Const());
-      }},
-      .preservesExceptionMetadata = false};
+  return MatchedCall{.lower =
+                         Lowering{[expression, submit, wait, memcpy, parallelFor](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
+                           (void)r.newVar(self.handleExpr(expression->getImplicitObjectArgument(), r));
+                           if (submit) return lowerSyclSubmit(self, r, expression);
+                           if (wait) return Expr::SpecOp(Spec::RemoteSync(packageContext()));
+                           if (memcpy) return lowerSyclMemcpy(self, r, expression);
+                           if (!parallelFor || expression->getNumArgs() < 2)
+                             return Expr::Alias(Term::Poison(self.handleType(expression->getType(), r)));
+                           return lowerSyclParallelFor(self, r, expression);
+                         }},
+                     .preservesExceptionMetadata = false};
 }
 
 Vector<CallPrism> syclPrisms() {

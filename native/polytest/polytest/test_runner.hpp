@@ -20,7 +20,7 @@ using namespace aspartame;
 // Modes:
 //   --list-ids               one id per line on stdout
 //   --run-task <id>          run a single task; exit 0/77/1
-//   --emit-ctest <file> --emit-prefix <p> --emit-binary <b> [--emit-workdir <w>]
+//   --emit-ctest <file> --emit-prefix <p> --emit-binary <b>
 //        [--emit-dist-ctest <f> --emit-dist-binary <b> --emit-dist-subdir <s>]
 //                            write CTestTestfile fragment(s) and exit
 //   (no args)                run all tasks in registration order
@@ -29,7 +29,7 @@ inline int runMain(int argc, char **argv) {
   defaultCacheDirsToCwd();
   std::string_view mode = "all";
   std::string_view target;
-  std::string emitFile, emitPrefix, emitBinary, emitWorkdir, emitDistFile, emitDistBinary, emitDistSubdir;
+  std::string emitFile, emitPrefix, emitBinary, emitDistFile, emitDistBinary, emitDistSubdir;
   auto next = [&](int &i) -> std::string { return i + 1 < argc ? argv[++i] : std::string{}; };
   for (int i = 1; i < argc; ++i) {
     const std::string_view a = argv[i];
@@ -42,7 +42,6 @@ inline int runMain(int argc, char **argv) {
       emitFile = next(i);
     } else if (a == "--emit-prefix") emitPrefix = next(i);
     else if (a == "--emit-binary") emitBinary = next(i);
-    else if (a == "--emit-workdir") emitWorkdir = next(i);
     else if (a == "--emit-dist-ctest") emitDistFile = next(i);
     else if (a == "--emit-dist-binary") emitDistBinary = next(i);
     else if (a == "--emit-dist-subdir") emitDistSubdir = next(i);
@@ -67,10 +66,9 @@ inline int runMain(int argc, char **argv) {
 
   if (mode == "emit") {
     const auto tasks = all ^ map([](const auto &t) { return CtestEntry{std::string(t.id), std::string(t.labels), {}}; });
-    emitCtestFragment(emitFile, emitPrefix, emitBinary, emitWorkdir, {}, tasks);
+    emitCtestFragment(emitFile, emitPrefix, emitBinary, {}, tasks);
     if (!emitDistFile.empty())
-      emitCtestFragment(emitDistFile, emitPrefix, emitDistBinary, {}, emitDistSubdir.empty() ? std::string{} : distEnv(emitDistSubdir),
-                        tasks);
+      emitCtestFragment(emitDistFile, emitPrefix, emitDistBinary, emitDistSubdir.empty() ? std::string{} : distEnv(emitDistSubdir), tasks);
     return 0;
   }
 
@@ -79,9 +77,6 @@ inline int runMain(int argc, char **argv) {
     int rc;
     try {
       rc = t.run();
-    } catch (const SkipRequested &) {
-      fmt::print(stderr, "[DONE] {} -> skip\n", t.id);
-      return 77;
     } catch (const RequireFailed &) {
       fmt::print(stderr, "[DONE] {} -> fail (REQUIRE)\n", t.id);
       return 1;

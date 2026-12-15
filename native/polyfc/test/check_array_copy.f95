@@ -7,21 +7,7 @@
 !CHECK do: {output}
 !CHECK requires: pass
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
-
-#ifndef CHECK_KIND
-#define CHECK_KIND 4
-#endif
-
-#ifndef CHECK_SIZE
-#define CHECK_SIZE 100
-#endif
-
-#ifndef CHECK_ALLOC
-#define CHECK_ALLOC 1
-#endif
+#include "check_defaults.h"
 
 program test
     implicit none

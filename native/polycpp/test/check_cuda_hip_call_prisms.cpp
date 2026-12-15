@@ -60,7 +60,7 @@
 
 #include <cstdint>
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 namespace cub {
 enum CacheModifier { LOAD_DEFAULT, STORE_DEFAULT };

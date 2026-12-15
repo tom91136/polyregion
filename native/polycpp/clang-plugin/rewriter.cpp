@@ -70,11 +70,11 @@ using namespace aspartame;
 
 namespace {
 
-constexpr llvm::StringLiteral packageExportPrefix = "polyregion_export:";
-constexpr llvm::StringLiteral packageExportTemplatePrefix = "polyregion_export_template:";
-constexpr llvm::StringLiteral packageImplementsPrefix = "polyregion_implements:";
-constexpr llvm::StringLiteral packageRequiresPrefix = "polyregion_requires:";
-constexpr llvm::StringLiteral typeVariablePrefix = "polyregion_type_variable:";
+constexpr llvm::StringRef packageExportPrefix = conventions::ExportAnnotation;
+constexpr llvm::StringRef packageExportTemplatePrefix = conventions::ExportTemplateAnnotation;
+constexpr llvm::StringRef packageImplementsPrefix = conventions::ImplementsAnnotation;
+constexpr llvm::StringRef packageRequiresPrefix = conventions::RequiresAnnotation;
+constexpr llvm::StringRef typeVariablePrefix = conventions::TypeVariableAnnotation;
 
 std::optional<unsigned> packageTypeWidth(const clang::TemplateArgument &argument) {
   if (argument.getKind() != clang::TemplateArgument::Type) return {};
@@ -111,7 +111,7 @@ PackageExportMetadata packageExportMetadata(const clang::FunctionDecl *decl, cla
     const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attr);
     if (!annotation) continue;
     const auto value = annotation->getAnnotation();
-    const auto parseSym = [&](const llvm::StringLiteral prefix, Vector<Sym> &out, const std::string_view kind) {
+    const auto parseSym = [&](const llvm::StringRef prefix, Vector<Sym> &out, const std::string_view kind) {
       if (!value.starts_with(prefix)) return false;
       const auto parts = value.drop_front(prefix.size()).str() ^ split('.');
       if (parts.empty() || parts ^ exists([](const auto &part) { return part.empty(); })) {
@@ -126,7 +126,7 @@ PackageExportMetadata packageExportMetadata(const clang::FunctionDecl *decl, cla
     if (parseSym(packageImplementsPrefix, implements, "implementation")) continue;
     if (!value.starts_with(packageRequiresPrefix)) continue;
     const auto capability = value.drop_front(packageRequiresPrefix.size());
-    if (capability.empty()) {
+    if (capability.empty() || capability.contains('@')) {
       emit(diag, annotation->getLocation(), clang::DiagnosticsEngine::Level::Error,
            POLYREGION_DIAG_POLYSTL "Malformed package capability: %0", value.str());
       invalid = true;
@@ -162,13 +162,9 @@ PackageExportMetadata packageExportMetadata(const clang::FunctionDecl *decl, cla
     const auto *arguments = decl->getTemplateSpecializationArgs();
     if (!arguments) return {.name = {}, .implements = implementation, .requiredCapabilities = capabilities, .invalid = false};
     auto name = templates.front();
-    bool foundWidth = false;
-    for (const auto &argument : arguments->asArray())
-      if (const auto width = packageTypeWidth(argument)) {
-        name.fqn.back() += "_w" + std::to_string(*width);
-        foundWidth = true;
-      }
-    if (!foundWidth) {
+    const auto widths = arguments->asArray() | collect([](const auto &argument) { return packageTypeWidth(argument); }) | to_vector();
+    name.fqn.back() += widths ^ mk_string("", [](const auto width) { return "_w" + std::to_string(width); });
+    if (widths.empty()) {
       emit(diag, decl->getBeginLoc(), clang::DiagnosticsEngine::Level::Error,
            POLYREGION_DIAG_POLYSTL "Package export template specialization has no sized type-variable argument: %0",
            decl->getQualifiedNameAsString());
@@ -211,20 +207,21 @@ struct Failure {
 } // namespace
 
 constexpr static auto offloadFunctionName = "__polyregion_offload__";
-constexpr static llvm::StringLiteral interfaceAnnotation = "polyregion_interface:";
-constexpr static llvm::StringLiteral interfaceFallbackAnnotation = "polyregion_interface_fallback";
+constexpr static llvm::StringRef interfaceAnnotation = conventions::InterfaceAnnotation;
+constexpr static llvm::StringRef interfaceFallbackAnnotation = conventions::InterfaceFallbackAnnotation;
+constexpr static llvm::StringRef interfaceContextAnnotation = conventions::InterfaceContextAnnotation;
 constexpr static llvm::StringLiteral hostAlgorithmAnnotation = "polystl_host_algorithm";
 constexpr static llvm::StringLiteral hostFallbackAnnotation = "polystl_host_fallback";
 
 namespace {
-struct InterfaceSite {
+struct InterfaceCall {
   clang::CallExpr *call;
   clang::FunctionDecl *callee;
   std::string packageName;
   std::string declaration;
   clang::SourceLocation origin;
 };
-struct InterfaceOutcome {
+struct CallOutcome {
   std::string text;
   bool hostRun;
 };
@@ -242,11 +239,10 @@ static std::optional<std::pair<std::string, std::string>> interfaceIdentity(cons
          });
 }
 
-static bool hasInterfaceFallback(const clang::FunctionDecl *decl) {
-  return decl->attrs() | exists([](const auto *attr) {
-           const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attr);
-           return annotation && annotation->getAnnotation() == interfaceFallbackAnnotation;
-         });
+static bool hasInterfaceFallback(const clang::FunctionDecl *decl) { return hasAnnotation(decl, interfaceFallbackAnnotation); }
+
+static size_t interfaceContextParameters(const clang::FunctionDecl *decl) {
+  return hasAnnotation(decl, interfaceContextAnnotation) ? 1 : 0;
 }
 
 struct HostFallbackCallFinder final : clang::RecursiveASTVisitor<HostFallbackCallFinder> {
@@ -264,9 +260,9 @@ static bool callsHostFallback(const clang::FunctionDecl *decl) {
   return finder.found;
 }
 
-static Vector<InterfaceSite> interfaceSites(clang::ASTContext &context) {
+static Vector<InterfaceCall> interfaceCalls(clang::ASTContext &context) {
   using namespace clang::ast_matchers;
-  Vector<InterfaceSite> results;
+  Vector<InterfaceCall> results;
   runMatch(
       context,
       [&](const MatchFinder::MatchResult &result) {
@@ -274,7 +270,7 @@ static Vector<InterfaceSite> interfaceSites(clang::ASTContext &context) {
         const auto *callee = result.Nodes.getNodeAs<clang::FunctionDecl>("interfaceDecl");
         if (call && callee)
           if (const auto identity = interfaceIdentity(callee))
-            results.emplace_back(InterfaceSite{.call = const_cast<clang::CallExpr *>(call),
+            results.emplace_back(InterfaceCall{.call = const_cast<clang::CallExpr *>(call),
                                                .callee = const_cast<clang::FunctionDecl *>(callee),
                                                .packageName = identity->first,
                                                .declaration = identity->second,
@@ -299,11 +295,7 @@ static void reportHostAlgorithms(clang::ASTContext &context, clang::DiagnosticsE
         const auto *call = result.Nodes.getNodeAs<clang::CallExpr>("hostAlgorithmCall");
         const auto *callee = result.Nodes.getNodeAs<clang::FunctionDecl>("hostAlgorithmDecl");
         if (!call || !callee || call->getNumArgs() == 0) return;
-        const auto host = callee->attrs() | exists([](const auto *attr) {
-                            const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attr);
-                            return annotation && annotation->getAnnotation() == hostAlgorithmAnnotation;
-                          });
-        if (!host) return;
+        if (!hasAnnotation(callee, hostAlgorithmAnnotation)) return;
         const auto *policy = call->getArg(0)->getType()->getAsCXXRecordDecl();
         if (policy && policy->getName() == "sequenced_policy") return;
         if (requireOffload) rejectHostRun(D, call->getExprLoc(), callee->getName());
@@ -315,34 +307,34 @@ static void reportHostAlgorithms(clang::ASTContext &context, clang::DiagnosticsE
       callExpr(callee(functionDecl(hasAttr(clang::attr::Annotate)).bind("hostAlgorithmDecl"))).bind("hostAlgorithmCall"));
 }
 
-static Vector<const clang::FunctionDecl *> interfaceCallableIdentities(const InterfaceSite &site) {
-  Vector<const clang::FunctionDecl *> identities;
-  identities.reserve(site.call->getNumArgs());
-  for (size_t i = 0; i < site.call->getNumArgs(); ++i) {
-    const auto *argument = site.call->getArg(i)->IgnoreUnlessSpelledInSource();
-    const auto *record = argument->getType()->getAsCXXRecordDecl();
-    const clang::FunctionDecl *callable = nullptr;
-    if (record) {
-      if (record->isLambda()) callable = record->getLambdaCallOperator();
-      else {
-        const auto methods = record->methods() | filter([](const auto *method) {
-                               return method->getOverloadedOperator() == clang::OO_Call && method->doesThisDeclarationHaveABody();
-                             })
-                             | to_vector();
-        if (methods.size() == 1) callable = methods.front();
-      }
-    } else if (argument->getType()->isFunctionPointerType()) {
-      const clang::Expr *referenced = argument->IgnoreParenImpCasts();
-      if (const auto *address = llvm::dyn_cast<clang::UnaryOperator>(referenced); address && address->getOpcode() == clang::UO_AddrOf)
-        referenced = address->getSubExpr()->IgnoreParenImpCasts();
-      if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(referenced)) callable = llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
-    }
-    identities.emplace_back(callable ? callable->getCanonicalDecl() : nullptr);
+static Vector<const clang::FunctionDecl *> callableCandidates(const clang::Expr *argument) {
+  Vector<const clang::FunctionDecl *> candidates;
+  const auto *record = argument->getType()->getAsCXXRecordDecl();
+  if (record) {
+    if (record->isLambda()) candidates.emplace_back(record->getLambdaCallOperator());
+    else
+      candidates ^= concat(record->methods() ^ filter([](const auto *method) {
+                             return method->getOverloadedOperator() == clang::OO_Call && method->doesThisDeclarationHaveABody();
+                           }));
+  } else if (argument->getType()->isFunctionPointerType()) {
+    const clang::Expr *referenced = argument->IgnoreParenImpCasts();
+    if (const auto *address = llvm::dyn_cast<clang::UnaryOperator>(referenced); address && address->getOpcode() == clang::UO_AddrOf)
+      referenced = address->getSubExpr()->IgnoreParenImpCasts();
+    if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(referenced))
+      if (const auto *function = llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl())) candidates.emplace_back(function);
   }
-  return identities;
+  return candidates;
 }
 
-static std::string interfaceKey(const clang::CompilerInstance &CI, clang::ASTNameGenerator &names, const InterfaceSite &site) {
+static Vector<const clang::FunctionDecl *> interfaceCallableIdentities(const InterfaceCall &site) {
+  return site.call->arguments() | drop(interfaceContextParameters(site.callee)) | map([&](const auto *argument) {
+           const auto callables = callableCandidates(argument->IgnoreUnlessSpelledInSource());
+           return callables.size() == 1 ? callables.front()->getCanonicalDecl() : nullptr;
+         })
+         | to_vector();
+}
+
+static std::string interfaceKey(const clang::CompilerInstance &CI, clang::ASTNameGenerator &names, const InterfaceCall &site) {
   llvm::MD5 md5;
   md5.update(CI.getFrontendOpts().Inputs.empty() ? llvm::StringRef{} : CI.getFrontendOpts().Inputs.front().getFile());
   md5.update(site.packageName);
@@ -353,7 +345,7 @@ static std::string interfaceKey(const clang::CompilerInstance &CI, clang::ASTNam
 
 namespace {
 struct PreparedInterfaceCall {
-  InterfaceSite site;
+  InterfaceCall site;
   const polyfront::package::Archive *archive;
   std::vector<Type::Any> argumentTypes;
   std::vector<ProgramTypeSize> typeSizes;
@@ -365,14 +357,15 @@ struct PreparedInterfaceCall {
 } // namespace
 
 static std::optional<PreparedInterfaceCall> prepareInterfaceCall(const clang::CompilerInstance &CI, clang::ASTContext &C,
-                                                                 clang::ASTNameGenerator &names, const InterfaceSite &site,
+                                                                 clang::ASTNameGenerator &names, const InterfaceCall &site,
                                                                  const polyfront::package::Archive &archive) {
   auto &D = CI.getDiagnostics();
   Remapper remapper(C);
   Remapper::RemapContext context;
   std::vector<Type::Any> argumentTypes;
   std::vector<ProgramTypeSize> typeSizes;
-  for (const auto *parameter : site.callee->parameters()) {
+  const auto leading = interfaceContextParameters(site.callee);
+  for (const auto *parameter : site.callee->parameters().drop_front(leading)) {
     const auto type = remapper.handleType(parameter->getType(), context);
     argumentTypes.emplace_back(type);
     const auto sized = parameter->getType()->isPointerType() ? parameter->getType()->getPointeeType() : parameter->getType();
@@ -381,30 +374,16 @@ static std::optional<PreparedInterfaceCall> prepareInterfaceCall(const clang::Co
     if (!sizeKey.is<Type::Nothing>() && sizeInBytes > 0) typeSizes.emplace_back(sizeKey, sizeInBytes);
   }
   std::unordered_set<std::string> boundCallables;
-  for (size_t i = 0; i < site.call->getNumArgs(); ++i) {
+  for (size_t i = leading; i < site.call->getNumArgs(); ++i) {
     const auto *argument = site.call->getArg(i)->IgnoreUnlessSpelledInSource();
     const auto *record = argument->getType()->getAsCXXRecordDecl();
-    const clang::FunctionDecl *callable = nullptr;
-    if (record) {
-      if (record->isLambda()) callable = record->getLambdaCallOperator();
-      else {
-        const auto methods = record->methods() | filter([](const auto *method) {
-                               return method->getOverloadedOperator() == clang::OO_Call && method->doesThisDeclarationHaveABody();
-                             })
-                             | to_vector();
-        if (methods.size() > 1) {
-          emit(D, argument->getExprLoc(), clang::DiagnosticsEngine::Error,
-               POLYREGION_DIAG_POLYSTL "library callable has an ambiguous operator()");
-          return {};
-        }
-        callable = methods | head_maybe() | get_or_else(static_cast<clang::CXXMethodDecl *>(nullptr));
-      }
-    } else if (argument->getType()->isFunctionPointerType()) {
-      const clang::Expr *referenced = argument->IgnoreParenImpCasts();
-      if (const auto *address = llvm::dyn_cast<clang::UnaryOperator>(referenced); address && address->getOpcode() == clang::UO_AddrOf)
-        referenced = address->getSubExpr()->IgnoreParenImpCasts();
-      if (const auto *ref = llvm::dyn_cast<clang::DeclRefExpr>(referenced)) callable = llvm::dyn_cast<clang::FunctionDecl>(ref->getDecl());
+    const auto callables = callableCandidates(argument);
+    if (callables.size() > 1) {
+      emit(D, argument->getExprLoc(), clang::DiagnosticsEngine::Error,
+           POLYREGION_DIAG_POLYSTL "library callable has an ambiguous operator()");
+      return {};
     }
+    const auto *callable = callables | head_maybe() | get_or_else(static_cast<clang::FunctionDecl *>(nullptr));
     if (!callable) continue;
     if (callable->isTemplated()) {
       emit(D, argument->getExprLoc(), clang::DiagnosticsEngine::Error,
@@ -422,7 +401,7 @@ static std::optional<PreparedInterfaceCall> prepareInterfaceCall(const clang::Co
                                                               return select.root.symbol == conventions::ThisReceiver;
                                                             })));
     function->decl = function->decl.withArgs(args).withReceiver(stateful ? receiver : Opt<Arg>{}).withAffinity(FunctionAffinity::Host());
-    argumentTypes[i] = stateful ? remapper.handleType(argument->getType(), context) : Type::FnRef(function->decl.name).widen();
+    argumentTypes[i - leading] = stateful ? remapper.handleType(argument->getType(), context) : Type::FnRef(function->decl.name).widen();
   }
   const auto returnType = remapper.handleType(site.callee->getReturnType(), context);
   if (!site.callee->getReturnType()->isVoidType())
@@ -484,14 +463,15 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
   auto &S = CI.getSema();
   std::vector<clang::QualType> entryTypes;
   std::vector<clang::Expr *> entryArgs;
-  auto *contextFn = mkExternCFn(C, "polyrt_context_current", C.VoidPtrTy, {});
-  auto *contextArg = mkCall(C, contextFn, {});
+  const auto leading = interfaceContextParameters(site.callee);
+  auto *contextArg =
+      leading ? mkLoad(C, site.callee->getParamDecl(0)) : mkCall(C, mkExternCFn(C, "polyrt_context_current", C.VoidPtrTy, {}), {});
   entryTypes.emplace_back(C.VoidPtrTy);
   entryArgs.emplace_back(contextArg);
   clang::VarDecl *resultDecl = nullptr;
   for (size_t index = 0; index < argumentTypes.size(); ++index) {
     if (program::importArgumentMode(argumentTypes[index]) == program::ImportArgumentMode::OmittedCallable) continue;
-    auto *parameter = site.callee->getParamDecl(index);
+    auto *parameter = site.callee->getParamDecl(index + leading);
     if (program::importArgumentMode(argumentTypes[index]) == program::ImportArgumentMode::DirectPointer) {
       entryTypes.emplace_back(parameter->getType());
       entryArgs.emplace_back(mkLoad(C, parameter));
@@ -509,6 +489,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
   }
   auto *contextAcquire = mkExternCppFn(C, "polyrt_context_acquire_or_throw", C.VoidTy, {C.VoidPtrTy});
   auto *contextRelease = mkExternCppFn(C, "polyrt_context_release_or_throw", C.VoidTy, {C.VoidPtrTy});
+  auto *rethrowAssert = mkExternCFn(C, "polyregion_polystl_rethrow_package_assert", C.VoidTy, {C.BoolTy});
   auto *fallback = hasInterfaceFallback(site.callee) ? site.callee->getBody() : nullptr;
   const auto boolLit = [&](const bool value) { return new (C) clang::CXXBoolLiteralExpr(value, C.BoolTy, {}); };
   std::vector<clang::Stmt *> statements;
@@ -520,6 +501,7 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
     boundDecl->setInit(boolLit(false));
     statements.emplace_back(new (C) clang::DeclStmt(clang::DeclGroupRef(boundDecl), {}, {}));
   }
+  statements.emplace_back(mkCall(C, rethrowAssert, {boolLit(true)}));
   statements.emplace_back(mkCall(C, contextAcquire, {contextArg}));
   const auto protectedBegin = statements.size();
   auto *remoteLoad = mkExternCFn(C, "polyrt_remote_load", C.BoolTy,
@@ -569,33 +551,35 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
            });
   };
   const auto requireAllLoaded = [&](const size_t group) {
-    std::vector<clang::Stmt *> required;
-    for (const auto &[moduleName, loaded] : groupLoaded[group])
-      required.emplace_back(
-          mkCall(C, requireLoaded, {contextArg, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, moduleName)), mkLoad(C, loaded)}));
-    return required;
+    return groupLoaded[group] | map([&](const auto &moduleName, const auto &loaded) -> clang::Stmt * {
+             return mkCall(C, requireLoaded,
+                           {contextArg, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, moduleName)), mkLoad(C, loaded)});
+           })
+           | to_vector();
   };
   const auto entryCall = [&](const size_t group) {
     return mkCall(C, mkExternCFn(C, groups[group].entryName, C.VoidTy, entryTypes), entryArgs);
   };
   if (!fallback && groups.size() == 1) {
-    for (auto *required : requireAllLoaded(0))
-      statements.emplace_back(required);
+    statements ^= concat(requireAllLoaded(0));
     statements.emplace_back(entryCall(0));
+    statements.emplace_back(mkCall(C, rethrowAssert, {boolLit(false)}));
   } else {
-    std::vector<size_t> order(groups.size());
-    std::iota(order.begin(), order.end(), size_t{0});
+    auto order = iota(size_t{0}) | take(groups.size()) | to_vector();
     std::stable_partition(order.begin(), order.end(), [&](const size_t group) { return !groupLoaded[group].empty(); });
     clang::Stmt *chain = nullptr;
     if (!fallback) chain = clang::CompoundStmt::Create(C, requireAllLoaded(order.back()), {}, {}, {});
     else {
       auto *remoteFallback = mkExternCFn(C, "polyrt_remote_fallback", C.VoidTy, {constCharStarTy(C)});
-      const std::vector<clang::Stmt *> miss{
-          mkCall(C, remoteFallback, {mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, site.declaration))})};
+      // the explicit-context fallback body decides per context, so the process-wide policy is not consulted
+      const std::vector<clang::Stmt *> miss =
+          leading ? std::vector<clang::Stmt *>{}
+                  : std::vector<clang::Stmt *>{
+                        mkCall(C, remoteFallback, {mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, site.declaration))})};
       chain = clang::CompoundStmt::Create(C, miss, {}, {}, {});
     }
     for (const auto group : order ^ reverse()) {
-      std::vector<clang::Stmt *> run{entryCall(group)};
+      std::vector<clang::Stmt *> run{entryCall(group), mkCall(C, rethrowAssert, {boolLit(false)})};
       if (fallback) run.emplace_back(S.CreateBuiltinBinOp({}, clang::BO_Assign, mkDeclRef(C, boundDecl), boolLit(true)).get());
       chain = clang::IfStmt::Create(C, {}, clang::IfStatementKind::Ordinary, nullptr, nullptr, allLoaded(group), {}, {},
                                     clang::CompoundStmt::Create(C, run, {}, {}, {}), {}, chain);
@@ -629,20 +613,20 @@ static void materializeInterfaceCall(const clang::CompilerInstance &CI, clang::A
   site.callee->setBody(clang::CompoundStmt::Create(C, body, {}, {}, {}));
 }
 
-static void remarkInterfaceSite(clang::DiagnosticsEngine &D, const InterfaceSite &site, const std::string &outcome) {
+static void remarkInterfaceCall(clang::DiagnosticsEngine &D, const InterfaceCall &site, const std::string &outcome) {
   emit(D, site.origin, clang::DiagnosticsEngine::Remark, POLYREGION_DIAG_POLYSTL "%0 %1", site.declaration, outcome);
 }
 
-static void reportInterfaceOutcome(clang::DiagnosticsEngine &D, const InterfaceSite &site, const std::string &outcome, const bool hostRun,
-                                   const bool requireOffload) {
+static void reportCallOutcome(clang::DiagnosticsEngine &D, const InterfaceCall &site, const std::string &outcome, const bool hostRun,
+                              const bool requireOffload) {
   if (requireOffload && hostRun) rejectHostRun(D, site.origin, site.callee->getName());
-  else remarkInterfaceSite(D, site, outcome);
+  else remarkInterfaceCall(D, site, outcome);
 }
 
 static void compileInterfaceCalls(const polyfront::Options &opts, clang::CompilerInstance &CI, clang::ASTContext &C,
                                   const std::vector<PreparedInterfaceCall> &prepared,
                                   polystl::PackageProgramBitcodes &packageProgramBitcodes,
-                                  std::map<const clang::FunctionDecl *, InterfaceOutcome> &outcomes) {
+                                  std::map<const clang::FunctionDecl *, CallOutcome> &outcomes) {
   if (prepared.empty()) return;
   auto &D = CI.getDiagnostics();
   const auto entryTarget = polyfront::objectTargetFor(CI.getTarget().getTriple());
@@ -723,10 +707,10 @@ static void compileInterfaceCalls(const polyfront::Options &opts, clang::Compile
     size_t group;
     size_t index;
   };
-  std::vector<Task> tasks;
-  for (size_t group = 0; group < groups.size(); ++group)
-    for (const auto index : pending[group])
-      tasks.push_back({group, index});
+  const auto tasks =
+      groups | zip_with_index<size_t>()
+      | flat_map([&](const auto &, const auto group) { return pending[group] ^ map([&](const auto index) { return Task{group, index}; }); })
+      | to_vector();
   llvm::StdThreadPool pool(llvm::hardware_concurrency(env::jobs(env::PolycJobs, 1)));
   std::vector<std::shared_future<std::unique_ptr<CompileResult>>> futures;
   for (const auto &task : tasks)
@@ -736,15 +720,16 @@ static void compileInterfaceCalls(const polyfront::Options &opts, clang::Compile
     results[tasks[at].index][tasks[at].group] = std::move(*futures[at].get());
   const auto consume = [&](const PreparedInterfaceCall &item, GroupResults results) {
     const auto location = item.site.call->getExprLoc();
-    if (const auto failed = std::find_if(results.begin(), results.end(), [](const auto &result) { return !result; });
-        failed != results.end()) {
-      emit(D, location, clang::DiagnosticsEngine::Error, POLYREGION_DIAG_POLYSTL "%0", failed->errors ^ mk_string("; "));
+    if (const auto failed = results ^ find_cref([](const auto &result) { return !result; })) {
+      const auto &failure = failed->get();
+      emit(D, location, clang::DiagnosticsEngine::Error, POLYREGION_DIAG_POLYSTL "%0", failure.errors ^ mk_string("; "));
       return;
     }
     const auto fallback = hasInterfaceFallback(item.site.callee);
-    std::vector<size_t> bound;
-    for (size_t group = 0; group < results.size(); ++group)
-      if (results[group].value->unfit.empty()) bound.emplace_back(group);
+    const auto bound = results | zip_with_index<size_t>() | collect([](const auto &result, const auto group) -> Opt<size_t> {
+                         return result.value->unfit.empty() ? Opt<size_t>{group} : Opt<size_t>{};
+                       })
+                       | to_vector();
     if (bound.empty()) {
       const auto reasons = results ^ flat_map([](const auto &result) { return result.value->unfit; }) ^ distinct() ^ mk_string("; ");
       if (!fallback) {
@@ -753,15 +738,15 @@ static void compileInterfaceCalls(const polyfront::Options &opts, clang::Compile
       }
       const auto outcome = "uses the inline body: " + reasons;
       const auto hostRun = callsHostFallback(item.site.callee);
-      reportInterfaceOutcome(D, item.site, outcome, hostRun, opts.requireOffload);
-      outcomes.emplace(item.site.callee->getCanonicalDecl(), InterfaceOutcome{outcome, hostRun});
+      reportCallOutcome(D, item.site, outcome, hostRun, opts.requireOffload);
+      outcomes.emplace(item.site.callee->getCanonicalDecl(), CallOutcome{outcome, hostRun});
       return;
     }
     const auto implementations = bound ^ flat_map([&](const auto group) { return results[group].value->implementations; }) ^ distinct();
     const auto outcome =
         "bound to " + item.site.packageName + (implementations.empty() ? std::string{} : " (" + (implementations ^ mk_string(", ")) + ")");
-    remarkInterfaceSite(D, item.site, outcome);
-    outcomes.emplace(item.site.callee->getCanonicalDecl(), InterfaceOutcome{outcome, false});
+    remarkInterfaceCall(D, item.site, outcome);
+    outcomes.emplace(item.site.callee->getCanonicalDecl(), CallOutcome{outcome, false});
     std::vector<BoundInterfaceGroup> boundGroups;
     for (const auto group : bound) {
       auto &compiled = results[group].value;
@@ -962,6 +947,11 @@ void insertKernelImage(clang::DiagnosticsEngine &D, clang::Sema &S, clang::ASTCo
                                                                      polyregion::runtime::LayoutAttrs::Primitive)),
                                               /*memberCount */ mkIntLit(C, C.getSizeType(), 0),
                                               /*member      */ mkNullPtrLit(C, *TypeLayoutTy),
+                                              /*tag         */ mkIntLit(C, C.getSizeType(), 0),
+                                              mkIntLit(C, C.getSizeType(), 0),
+                                              mkIntLit(C, C.getSizeType(), 0),
+                                              mkIntLit(C, C.getSizeType(), 0),
+                                              mkIntLit(C, C.getSizeType(), 0),
                                           })};
                  });
         }) //
@@ -974,6 +964,7 @@ void insertKernelImage(clang::DiagnosticsEngine &D, clang::Sema &S, clang::ASTCo
                         auto attrs = polyregion::runtime::LayoutAttrs::None;
                         if (isSelfOpaque(sl)) attrs |= polyregion::runtime::LayoutAttrs::SelfOpaque;
                         if (isOpaque(sl, table)) attrs |= polyregion::runtime::LayoutAttrs::Opaque;
+                        const auto tag = unionTagWords(bundle.unionTags ^ get_maybe(sl.name));
                         return mkInitList(C, TypeLayoutTyNoConst,
                                           {
                                               /*name        */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, sl.name)), //
@@ -982,6 +973,11 @@ void insertKernelImage(clang::DiagnosticsEngine &D, clang::Sema &S, clang::ASTCo
                                               /*attrs       */ mkIntLit(C, C.getSizeType(), to_underlying(attrs)),             //
                                               /*memberCount */ mkIntLit(C, C.getSizeType(), sl.members.size()),                //
                                               /*member      */ mkNullPtrLit(C, *AggregateMemberTy), // XXX assigned later
+                                              /*tag         */ mkIntLit(C, C.getSizeType(), tag[0]),
+                                              mkIntLit(C, C.getSizeType(), tag[1]),
+                                              mkIntLit(C, C.getSizeType(), tag[2]),
+                                              mkIntLit(C, C.getSizeType(), tag[3]),
+                                              mkIntLit(C, C.getSizeType(), tag[4]),
                                           });
                       }) | to_vector());
 
@@ -1056,21 +1052,24 @@ void insertKernelImage(clang::DiagnosticsEngine &D, clang::Sema &S, clang::ASTCo
 
   const auto interfaceLayoutIdx = bundle.layouts | index_where([&](const auto &exported, const auto &) { return exported; });
 
-  auto *kernelBundleDecl = mkStaticVarDecl(
-      C, c.calleeDecl, "__kb", KernelBundleTy.withConst(),
-      {
-          /*moduleName         */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.moduleName)),
-          /*objectCount        */ mkIntLit(C, C.getSizeType(), bundle.objects.size()),
-          /*objects            */ mkArrayToPtrDecay(C, C.getPointerType(*KernelObjectTy), mkDeclRef(C, kernelObjectArrayDecl)),
-          /*structCount        */ mkIntLit(C, C.getSizeType(), bundle.layouts.size()),
-          /*structs            */ mkArrayToPtrDecay(C, C.getPointerType(*TypeLayoutTy), mkDeclRef(C, structTypeLayoutArrayDecl)),
-          /*interfaceLayoutIdx */ mkIntLit(C, C.getSizeType(), interfaceLayoutIdx),
-          /*metadata           */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.metadata)),
-          /*mirrorId           */ mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.mirrorId)),
-          /*prelude           */ mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, "prelude"))->getPointeeType()),
-          /*postlude          */ mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, "postlude"))->getPointeeType()),
-          /*asserts           */ new (C) clang::CXXBoolLiteralExpr(bundle.asserts, C.BoolTy, {}),
-      });
+  using runtime::KernelBundleField;
+  std::array<clang::Expr *, static_cast<size_t>(KernelBundleField::Count)> bundleInit{};
+  const auto initField = [&](const KernelBundleField field, clang::Expr *expr) { bundleInit[static_cast<size_t>(field)] = expr; };
+  const auto nullFnPtr = [&](const char *name) { return mkNullPtrLit(C, (*typeOfFieldWithName(KernelBundleTy, name))->getPointeeType()); };
+  initField(KernelBundleField::ModuleName, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.moduleName)));
+  initField(KernelBundleField::ObjectCount, mkIntLit(C, C.getSizeType(), bundle.objects.size()));
+  initField(KernelBundleField::Objects, mkArrayToPtrDecay(C, C.getPointerType(*KernelObjectTy), mkDeclRef(C, kernelObjectArrayDecl)));
+  initField(KernelBundleField::StructCount, mkIntLit(C, C.getSizeType(), bundle.layouts.size()));
+  initField(KernelBundleField::Structs, mkArrayToPtrDecay(C, C.getPointerType(*TypeLayoutTy), mkDeclRef(C, structTypeLayoutArrayDecl)));
+  initField(KernelBundleField::InterfaceLayoutIdx, mkIntLit(C, C.getSizeType(), interfaceLayoutIdx));
+  initField(KernelBundleField::Metadata, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.metadata)));
+  initField(KernelBundleField::MirrorId, mkArrayToPtrDecay(C, constCharStarTy(C), mkStrLit(C, bundle.mirrorId)));
+  initField(KernelBundleField::Prelude, nullFnPtr("prelude"));
+  initField(KernelBundleField::Postlude, nullFnPtr("postlude"));
+  initField(KernelBundleField::Asserts, new (C) clang::CXXBoolLiteralExpr(bundle.asserts, C.BoolTy, {}));
+  if (bundleInit ^ exists([](const auto *expr) { return expr == nullptr; })) raise("KernelBundle initialiser misses a field");
+
+  auto *kernelBundleDecl = mkStaticVarDecl(C, c.calleeDecl, "__kb", KernelBundleTy.withConst(), {bundleInit.begin(), bundleInit.end()});
 
   // embed the host mirroring BC
   Opt<clang::VarDecl *> hostBcDecl;
@@ -1249,10 +1248,8 @@ void OffloadRewriteConsumer::HandleTranslationUnit(clang::ASTContext &C) {
                                 name += ">";
                                 return name;
                               });
-              // Source locations alone collide across template instantiations (miniBUDE's
-              // `fasten_main<PPWI>` has the same line numbers for every PPWI). The runtime's
-              // flat moduleName->object map keeps the first kernel and silently mis-dispatches
-              // the rest. Disambiguate with the lambda's CXXRecordDecl ID.
+              // source locations collide across template instantiations (fasten_main<PPWI>), and the runtime's
+              // flat moduleName->object map keeps the first kernel and mis-dispatches the rest; add the record ID
               moduleId += fmt::format("@{:x}", c.functorDecl->getParent()->getID());
 
               const auto bundle = compileRegion(opts, C, D, moduleId, *c.functorDecl,
@@ -1287,8 +1284,8 @@ void OffloadRewriteConsumer::HandleTranslationUnit(clang::ASTContext &C) {
   clang::ASTNameGenerator interfaceNames(C);
   const auto packageRoots =
       opts.libraryPath.empty() ? polyfront::package::packageRoots() : polyfront::package::splitPackageRoots(opts.libraryPath);
-  std::vector<InterfaceSite> repeatedInterfaces;
-  const auto sites = interfaceSites(C);
+  std::vector<InterfaceCall> repeatedInterfaces;
+  const auto sites = interfaceCalls(C);
   std::optional<SpecialisationPathVisitor> specialisations;
   if (!sites.empty()) specialisations.emplace(C);
   for (auto site : sites) {
@@ -1298,12 +1295,12 @@ void OffloadRewriteConsumer::HandleTranslationUnit(clang::ASTContext &C) {
       const auto hostRun = callsHostFallback(site.callee);
       if (polyfront::package::packageFiles(site.packageName, packageRoots).empty()) {
         if (hostRun)
-          reportInterfaceOutcome(D, site, "uses the inline body: no " + site.packageName + " package on the library path", hostRun,
-                                 opts.requireOffload);
+          reportCallOutcome(D, site, "uses the inline body: no " + site.packageName + " package on the library path", hostRun,
+                            opts.requireOffload);
         continue;
       }
       if (!C.getLangOpts().CXXExceptions) {
-        reportInterfaceOutcome(D, site, "uses the inline body: -fno-exceptions", hostRun, opts.requireOffload);
+        reportCallOutcome(D, site, "uses the inline body: -fno-exceptions", hostRun, opts.requireOffload);
         continue;
       }
     }
@@ -1334,11 +1331,11 @@ void OffloadRewriteConsumer::HandleTranslationUnit(clang::ASTContext &C) {
     if (auto prepared = prepareInterfaceCall(CI, C, interfaceNames, site, found->second))
       preparedInterfaces.emplace_back(std::move(*prepared));
   }
-  std::map<const clang::FunctionDecl *, InterfaceOutcome> interfaceOutcomes;
-  compileInterfaceCalls(opts, CI, C, preparedInterfaces, *packageProgramBitcodes, interfaceOutcomes);
+  std::map<const clang::FunctionDecl *, CallOutcome> callOutcomes;
+  compileInterfaceCalls(opts, CI, C, preparedInterfaces, *packageProgramBitcodes, callOutcomes);
   for (const auto &site : repeatedInterfaces)
-    if (const auto outcome = interfaceOutcomes.find(site.callee->getCanonicalDecl()); outcome != interfaceOutcomes.end())
-      reportInterfaceOutcome(D, site, outcome->second.text, outcome->second.hostRun, opts.requireOffload);
+    if (const auto outcome = callOutcomes.find(site.callee->getCanonicalDecl()); outcome != callOutcomes.end())
+      reportCallOutcome(D, site, outcome->second.text, outcome->second.hostRun, opts.requireOffload);
 }
 
 std::unique_ptr<clang::ASTConsumer>

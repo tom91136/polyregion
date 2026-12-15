@@ -6,7 +6,7 @@
 #pragma region do: {package_fixture} --assert-function-substring-count {output}.polyast #kernel_nested_kernel 2
 #pragma region do: {package_fixture} --assert-function-substring-count {output}.polyast #kernel_packed_kernel 2
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct dim3 {
   unsigned x, y, z;

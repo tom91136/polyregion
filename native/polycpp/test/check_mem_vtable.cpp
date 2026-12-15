@@ -42,7 +42,6 @@ int main() {
   auto data = static_cast<int *>(malloc(size * sizeof(int)));
   std::memset(data, -1, size * sizeof(int));
   Base *instance = new Derived(data, size);
-  //  auto laundered = instance; //std::launder(instance);
 
   auto result = instance->foo(42);
   instance->bar();

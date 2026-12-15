@@ -48,15 +48,14 @@ inline bool entryNeedsErrorBuffer(const polyast::CompileResult &r) {
   return r.entryArgs ^ exists([](const auto &n) { return n.symbol == conventions::ErrorArg; });
 }
 
-inline std::optional<compiletime::Target> objectTargetFor(const llvm::Triple &triple,
-                                                          const llvm::Triple &host = llvm::Triple(llvm::sys::getProcessTriple())) {
+inline std::optional<compiletime::TargetSpec> objectTargetFor(const llvm::Triple &triple,
+                                                              const llvm::Triple &host = llvm::Triple(llvm::sys::getProcessTriple())) {
   switch (triple.getArch()) {
-    case llvm::Triple::x86_64: return compiletime::Target::Object_LLVM_x86_64;
-    case llvm::Triple::aarch64: return compiletime::Target::Object_LLVM_AArch64;
-    case llvm::Triple::arm: return compiletime::Target::Object_LLVM_ARM;
+    case llvm::Triple::x86_64: return compiletime::TargetSpec::findByName("x86_64");
+    case llvm::Triple::aarch64: return compiletime::TargetSpec::findByName("aarch64");
+    case llvm::Triple::arm: return compiletime::TargetSpec::findByName("arm");
     case llvm::Triple::riscv64:
-    case llvm::Triple::ppc64le:
-      return triple.getArch() == host.getArch() ? std::optional(compiletime::Target::Object_LLVM_HOST) : std::nullopt;
+    case llvm::Triple::ppc64le: return triple.getArch() == host.getArch() ? std::optional(compiletime::TargetSpec::host()) : std::nullopt;
     default: return {};
   }
 }
@@ -100,10 +99,8 @@ inline bool objectLayoutsCompatible(const llvm::Module &source, const llvm::Data
       return false;
     return type->subtypes() ^ forall([&](llvm::Type *subtype) { return visit(subtype); });
   };
-  for (auto *type : source.getIdentifiedStructTypes())
-    if (!visit(type)) return false;
-  for (const auto &global : source.globals())
-    if (!visit(global.getValueType())) return false;
+  if (!(source.getIdentifiedStructTypes() ^ forall([&](auto *type) { return visit(type); }))) return false;
+  if (!(source.globals() ^ forall([&](const auto &global) { return visit(global.getValueType()); }))) return false;
   for (const auto &function : source) {
     if (!visit(function.getFunctionType())) return false;
     for (const auto &instruction : llvm::instructions(function)) {
@@ -138,18 +135,18 @@ struct KernelBundle {
   bool asserts = false;
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string program{};
+  std::unordered_map<std::string, polyast::UnionTag> unionTags{};
 };
 
 inline KernelBundle recorded(KernelBundle bundle) {
-  auto images = nlohmann::json::array();
-  for (const auto &object : bundle.objects)
-    images.push_back(imageJson(object.kind, object.format, object.features));
-  recordImages(bundle.moduleName, images);
+  recordImages(bundle.moduleName, bundle.objects | map([](const auto &object) {
+                                    return imageJson(object.kind, object.format, object.features);
+                                  }) | to_vector());
   return bundle;
 }
 
 struct Options {
-  using Target = std::pair<compiletime::Target, std::string>;
+  using Target = std::pair<compiletime::TargetSpec, std::string>;
 
   bool verbose = false;
   bool jit = false;
@@ -195,10 +192,10 @@ struct Options {
         if (auto s = polyregion::compiletime::TargetSpec::findByName(archAndFeatures->first); s) {
           archAndFeatures->second //
               ^ split(',')        //
-              ^ for_each([&](const auto &feature) { opts.targets.emplace_back(s->codegen, feature); });
+              ^ for_each([&](const auto &feature) { opts.targets.emplace_back(*s, feature); });
         } else errors.emplace_back("Unknown arch " + archAndFeatures->first);
       }
-      opts.targets = opts.targets ^ distinct();
+      opts.targets = opts.targets ^ distinct_by([](const auto &t) { return std::pair{t.first.codegen, t.second}; });
     } else errors.emplace_back("target argument missing");
     if (errors.empty()) return opts;
     else return errors;
@@ -228,10 +225,20 @@ struct Options {
   }
 };
 
-static std::variant<std::string, polyast::CompileResult> compileProgram(const polyfront::Options &opts,    //
-                                                                        const polyast::Program &p,         //
-                                                                        const compiletime::Target &target, //
-                                                                        const std::string &arch,           //
+inline KernelObject kernelObjectOf(const Options &opts, const compiletime::TargetSpec &target, const std::string &arch) {
+  return KernelObject{.format = target.moduleFormat,
+                      .kind = target.platformKind(),
+                      .features = passes::jitFeaturesFor(target.codegen, arch),
+                      .moduleImage = {},
+                      .target = target.codegen,
+                      .arch = arch,
+                      .pipelineSpec = passes::arenaPassesFor(target.codegen, arch, opts.stackDepth)};
+}
+
+static std::variant<std::string, polyast::CompileResult> compileProgram(const polyfront::Options &opts,        //
+                                                                        const polyast::Program &p,             //
+                                                                        const compiletime::TargetSpec &target, //
+                                                                        const std::string &arch,               //
                                                                         const std::vector<std::string> &extraArgs = {}) {
   auto data = polyast::hashed_program_to_msgpack(p);
 
@@ -259,11 +266,9 @@ static std::variant<std::string, polyast::CompileResult> compileProgram(const po
     file.flush();
   }
 
-  const auto canonical = polyregion::compiletime::TargetSpec::findByCodegen(target);
-  if (!canonical) return std::string("Unknown codegen target ordinal: ") + std::to_string(static_cast<int>(target));
-  std::vector<llvm::StringRef> args{
-      //
-      "", "--polyc", inputPath.str(), "--out", outputPath.str(), "--target", std::string_view(canonical->canonical), "--arch", arch};
+  std::vector<llvm::StringRef> args{//
+                                    "",         "--polyc",        inputPath.str(), "--out", outputPath.str(),
+                                    "--target", target.canonical, "--arch",        arch};
   extraArgs ^ append_to(args);
 
   if (opts.verbose) {
@@ -294,7 +299,7 @@ struct HostMirrorResult {
 static HostMirrorResult compileHostMirror(const polyfront::Options &opts,  //
                                           const polyast::Program &program, //
                                           const std::string &passSpec) {
-  auto result = compileProgram(opts, program, compiletime::Target::Object_LLVM_HOST, "native", {"--host-mirroring", "--passes", passSpec});
+  auto result = compileProgram(opts, program, compiletime::TargetSpec::host(), "native", {"--host-mirroring", "--passes", passSpec});
   if (auto *err = std::get_if<std::string>(&result)) return {*err, {}};
   const auto &r = std::get<polyast::CompileResult>(result);
   if (r.binary) return {std::nullopt, std::string(reinterpret_cast<const char *>(r.binary->data()), r.binary->size())};
@@ -309,7 +314,7 @@ struct ManagedHostMirror {
 
 static ManagedHostMirror compileManagedHostMirror(const Options &opts, const polyast::Program &program, const runtime::PlatformKind kind,
                                                   const std::string &moduleId) {
-  const auto managed = [](const auto &t, const auto &) { return runtime::targetPlatformKind(t) == runtime::PlatformKind::Managed; };
+  const auto managed = [](const auto &t, const auto &) { return t.platformKind() == runtime::PlatformKind::Managed; };
   if (kind != runtime::PlatformKind::Managed || !(opts.targets ^ exists(managed))) return {};
   // physical backends (cuda/hsa Compiletime mirror) consume this host prelude; binding-slot targets
   // marshal through the runtime arena and ignore it

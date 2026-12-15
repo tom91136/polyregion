@@ -166,17 +166,15 @@ polytest_configure_suite(polyfc-tests
         DRIVER "${LLVM_DIST_DIR}/bin/flang-new"
         LIB "$<TARGET_FILE:polydco>"
         LIBRARY_PATH "$<TARGET_FILE_DIR:polydco>"
-        INCLUDE "${CMAKE_SOURCE_DIR}/../$<TARGET_NAME:polydco>/include:${CMAKE_SOURCE_DIR}/$<TARGET_NAME:polyinvoke>/include:${CMAKE_SOURCE_DIR}/include:${CMAKE_SOURCE_DIR}/include"
-        GLOB "check_*.*"
+        INCLUDE "${CMAKE_SOURCE_DIR}/../$<TARGET_NAME:polydco>/include:${CMAKE_SOURCE_DIR}/$<TARGET_NAME:polyinvoke>/include:${CMAKE_SOURCE_DIR}/include"
+        GLOB "check_*.f95"
         PACKAGE_FIXTURE "$<TARGET_FILE:polycpp-package-fixture>"
+        POLYINFO "$<TARGET_FILE:polyinfo>"
         TEST_FILES_OUT _polyfc_test_files)
+add_dependencies(polyfc-tests polyinfo)
 
 # Running `strip` on macOS drops even more stuff than just compiling with -dead_strip.
 if (APPLE)
-    #    add_custom_command(
-    #            TARGET PolySTLPlugin POST_BUILD
-    #            COMMAND strip
-    #            ARGS -SXx $<TARGET_FILE:PolySTLPlugin>)
     add_custom_command(
             TARGET polyfc POST_BUILD
             COMMAND strip

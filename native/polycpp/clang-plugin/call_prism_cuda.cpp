@@ -9,6 +9,8 @@
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
 
+#include "aspartame/ext/llvm.hpp"
+
 #include "call_prism_internal.hpp"
 
 namespace polyregion::polystl::call_prism {
@@ -46,9 +48,11 @@ constexpr std::string_view thrustUninitializedCopyN = "thrust::cuda_cub::uniniti
 [[nodiscard]] Opt<uint32_t> firstIntegralTemplateArgument(const clang::FunctionDecl &decl) {
   const auto *arguments = decl.getTemplateSpecializationArgs();
   if (!arguments) return {};
-  for (const auto &argument : arguments->asArray())
-    if (argument.getKind() == clang::TemplateArgument::Integral) return static_cast<uint32_t>(argument.getAsIntegral().getZExtValue());
-  return {};
+  return arguments->asArray() ^ collect_first([](const auto &argument) -> Opt<uint32_t> {
+           return argument.getKind() == clang::TemplateArgument::Integral
+                      ? Opt<uint32_t>{static_cast<uint32_t>(argument.getAsIntegral().getZExtValue())}
+                      : Opt<uint32_t>{};
+         });
 }
 
 [[nodiscard]] bool validLogicalWarpWidth(const uint64_t width) { return width > 0 && width <= 32 && (width & (width - 1)) == 0; }
@@ -156,17 +160,14 @@ static Opt<MatchedCall> cubThreadAccess(const clang::CallExpr &call, const clang
   return MatchedCall{.lower = Lowering{[expression, load](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
                        const auto arguments = lowerArguments(*expression, self, r);
                        const auto result = self.handleType(expression->getType(), r);
-                       Opt<size_t> pointerIndex;
-                       Opt<size_t> valueIndex;
-                       for (size_t i = 0; i < arguments.size(); ++i)
-                         if (arguments[i].tpe().is<Type::Ptr>() && !pointerIndex) pointerIndex = i;
-                       if (pointerIndex && !load) {
-                         for (size_t i = 0; i < arguments.size(); ++i)
-                           if (i != *pointerIndex) {
-                             valueIndex = i;
-                             break;
-                           }
-                       }
+                       const auto pointerIndex =
+                           arguments ^ index_where_maybe([](const auto &argument) { return argument.tpe().template is<Type::Ptr>(); });
+                       const auto valueIndex =
+                           pointerIndex && !load
+                               ? arguments | zip_with_index<size_t>() | collect_first([&](const auto &, const auto index) -> Opt<size_t> {
+                                   return index != *pointerIndex ? Opt<size_t>{index} : Opt<size_t>{};
+                                 })
+                               : Opt<size_t>{};
                        if (!pointerIndex || (!load && !valueIndex)) raise("CUB thread access has no compatible pointer/value arguments");
                        const auto pointee = arguments[*pointerIndex].tpe().get<Type::Ptr>()->comp;
                        if (load)
@@ -371,18 +372,17 @@ static Opt<MatchedCall> cubWarpScan(const clang::CallExpr &call, const clang::Fu
              && clang::ASTContext::hasSameType(candidate->getReturnType().getCanonicalType().getUnqualifiedType(), resultType);
     };
     const clang::CXXMethodDecl *fallback = nullptr;
+    const auto consider = [&](const clang::CXXMethodDecl *candidate) {
+      if (exact(candidate)) return true;
+      if (!fallback && candidate && candidate->getNumParams() == 2) fallback = candidate;
+      return false;
+    };
     for (const auto *method : operationRecord->methods()) {
       if (method->getOverloadedOperator() != clang::OO_Call) continue;
       if (const auto *functionTemplate = method->getDescribedFunctionTemplate()) {
-        for (const auto *specialisation : functionTemplate->specializations()) {
-          const auto *candidate = llvm::dyn_cast<clang::CXXMethodDecl>(specialisation);
-          if (exact(candidate)) return candidate;
-          if (!fallback && candidate && candidate->getNumParams() == 2) fallback = candidate;
-        }
-      } else {
-        if (exact(method)) return method;
-        if (!fallback && method->getNumParams() == 2) fallback = method;
-      }
+        for (const auto *specialisation : functionTemplate->specializations())
+          if (const auto *candidate = llvm::dyn_cast<clang::CXXMethodDecl>(specialisation); consider(candidate)) return candidate;
+      } else if (consider(method)) return method;
     }
     // Function-template call operators are owned by their FunctionTemplateDecl and
     // are therefore not necessarily exposed by CXXRecordDecl::methods().
@@ -390,11 +390,8 @@ static Opt<MatchedCall> cubWarpScan(const clang::CallExpr &call, const clang::Fu
       const auto *functionTemplate = llvm::dyn_cast<clang::FunctionTemplateDecl>(memberDecl);
       const auto *method = functionTemplate ? llvm::dyn_cast<clang::CXXMethodDecl>(functionTemplate->getTemplatedDecl()) : nullptr;
       if (!method || method->getOverloadedOperator() != clang::OO_Call) continue;
-      for (const auto *specialisation : functionTemplate->specializations()) {
-        const auto *candidate = llvm::dyn_cast<clang::CXXMethodDecl>(specialisation);
-        if (exact(candidate)) return candidate;
-        if (!fallback && candidate && candidate->getNumParams() == 2) fallback = candidate;
-      }
+      for (const auto *specialisation : functionTemplate->specializations())
+        if (const auto *candidate = llvm::dyn_cast<clang::CXXMethodDecl>(specialisation); consider(candidate)) return candidate;
     }
     return fallback;
   }();
@@ -412,26 +409,12 @@ static Opt<MatchedCall> cubWarpScan(const clang::CallExpr &call, const clang::Fu
         const auto operation = r.newVar(self.handleExpr(expression->getArg(1), r));
         const auto firstLane = r.newVar(self.handleExpr(expression->getArg(2), r));
         const auto offset = r.newVar(self.handleExpr(expression->getArg(3), r));
-        for (unsigned i = 4; i < expression->getNumArgs(); ++i)
-          (void)r.newVar(self.handleExpr(expression->getArg(i), r));
+        expression->arguments() | drop(4) | for_each([&](const auto *argument) { (void)r.newVar(self.handleExpr(argument, r)); });
         const auto selected = receiver.get<Term::Select>();
         if (!selected) raise("CUB WarpScan receiver is not selectable");
         const auto field = [&](const std::string_view name) -> Term::Any {
-          auto steps = selected->steps;
-          auto structure = selected->tpe.get<Type::Struct>();
-          if (!structure)
-            if (const auto pointer = selected->tpe.get<Type::Ptr>()) {
-              structure = pointer->comp.get<Type::Struct>();
-              if (structure) steps.emplace_back(PathStep::Deref());
-            }
-          if (!structure) raise("CUB WarpScan receiver is not a struct");
-          const auto definition = r.findStruct(fqcn(structure->name), "CUB WarpScan field");
-          const auto member = definition->members ^ find([&](const auto &candidate) {
-                                return candidate.symbol == name || candidate.symbol.ends_with(fmt::format("::{}", name));
-                              });
-          if (!member) raise(fmt::format("CUB WarpScan receiver has no {} field", name));
-          steps.emplace_back(PathStep::Field(member->symbol));
-          return Term::Select(selected->root, std::move(steps), member->tpe);
+          return Remapper::selectMember(
+              r, *selected, [&](const auto &candidate) { return Remapper::memberNamed(candidate, name); }, true, "CUB WarpScan field");
         };
         const auto mask = field("member_mask");
         const auto lane = field("lane_id");
@@ -570,14 +553,7 @@ static Opt<MatchedCall> cudaSynchronise(const clang::CallExpr &call, const clang
 }
 
 static Opt<MatchedCall> cudaErrorState(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
-  const auto name = decl.getQualifiedNameAsString();
-  if (call.getNumArgs() != 0 || (name != "cudaPeekAtLastError" && name != "cudaGetLastError")) return {};
-  const auto *expression = &call;
-  return MatchedCall{.lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
-                       (void)lowerArguments(*expression, self, r);
-                       return Remapper::integralConstOfType(self.handleType(expression->getType(), r), 0);
-                     }},
-                     .preservesExceptionMetadata = false};
+  return errorStatePrism(call, decl, "cudaPeekAtLastError", "cudaGetLastError");
 }
 
 static Opt<MatchedCall> thrustTripleChevronLaunch(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
@@ -593,34 +569,14 @@ static Opt<MatchedCall> thrustTripleChevronLaunch(const clang::CallExpr &call, c
         const auto selected = receiver.get<Term::Select>();
         if (!selected) raise("Thrust triple-chevron launcher receiver is not selectable");
         const auto field = [&](const std::string_view name) -> Term::Any {
-          auto steps = selected->steps;
-          auto structure = selected->tpe.get<Type::Struct>();
-          if (!structure)
-            if (const auto pointer = selected->tpe.get<Type::Ptr>()) {
-              structure = pointer->comp.get<Type::Struct>();
-              if (structure) steps.emplace_back(PathStep::Deref());
-            }
-          if (!structure) raise("Thrust triple-chevron launcher receiver is not a struct");
-          const auto definition = r.findStruct(fqcn(structure->name), "Thrust triple-chevron launcher field");
-          const auto member = definition->members ^ find([&](const auto &candidate) {
-                                return candidate.symbol == name || candidate.symbol.ends_with(fmt::format("::{}", name));
-                              });
-          if (!member) raise(fmt::format("Thrust triple-chevron launcher has no {} field", name));
-          steps.emplace_back(PathStep::Field(member->symbol));
-          return Term::Select(selected->root, std::move(steps), member->tpe);
+          return Remapper::selectMember(
+              r, *selected, [&](const auto &candidate) { return Remapper::memberNamed(candidate, name); }, true,
+              "Thrust triple-chevron launcher field");
         };
         const auto dimension = [&](const Term::Any &value, const std::string_view axis) -> Term::Any {
-          const auto selectedDimension = termToSelect(value, r);
-          auto structure = selectedDimension.tpe.get<Type::Struct>();
-          if (!structure) raise("Thrust triple-chevron launch dimension is not a struct");
-          const auto definition = r.findStruct(fqcn(structure->name), "Thrust triple-chevron launch dimension");
-          const auto member = definition->members ^ find([&](const auto &candidate) {
-                                return candidate.symbol == axis || candidate.symbol.ends_with(fmt::format("::{}", axis));
-                              });
-          if (!member) raise(fmt::format("Thrust triple-chevron launch dimension has no {} field", axis));
-          auto steps = selectedDimension.steps;
-          steps.emplace_back(PathStep::Field(member->symbol));
-          return Term::Select(selectedDimension.root, std::move(steps), member->tpe);
+          return Remapper::selectMember(
+              r, termToSelect(value, r), [&](const auto &candidate) { return Remapper::memberNamed(candidate, axis); }, false,
+              "Thrust triple-chevron launch dimension");
         };
         const auto grid = field("grid");
         const auto block = field("block");
@@ -655,14 +611,14 @@ static Opt<MatchedCall> thrustTripleChevronLaunch(const clang::CallExpr &call, c
         if (kernelArgumentTypes && kernelArgumentTypes->size() != expression->getNumArgs() - 1)
           raise(fmt::format("Thrust triple-chevron launch has {} arguments but its kernel declares {}", expression->getNumArgs() - 1,
                             kernelArgumentTypes->size()));
-        Vector<Term::Any> launchArguments;
-        launchArguments.reserve(expression->getNumArgs() - 1);
-        for (unsigned i = 1; i < expression->getNumArgs(); ++i) {
-          auto lowered = self.handleExpr(expression->getArg(i), r);
-          if (kernelArgumentTypes) lowered = Remapper::conform(r, std::move(lowered), (*kernelArgumentTypes)[i - 1]);
-          const auto argument = r.newVar(std::move(lowered));
-          launchArguments.emplace_back(argument);
-        }
+        const auto launchArguments = expression->arguments() | drop(1) | zip_with_index<size_t>(1)
+                                     | map([&](const auto *argumentExpr, const auto index) {
+                                         auto lowered = self.handleExpr(argumentExpr, r);
+                                         if (kernelArgumentTypes)
+                                           lowered = Remapper::conform(r, std::move(lowered), (*kernelArgumentTypes)[index - 1]);
+                                         return r.newVar(std::move(lowered));
+                                       })
+                                     | to_vector();
         (void)r.newVar(
             Expr::SpecOp(Spec::RemoteLaunch(packageContext(), kernel, {}, dimension(grid, "x"), dimension(grid, "y"), dimension(grid, "z"),
                                             dimension(block, "x"), dimension(block, "y"), dimension(block, "z"), shared, launchArguments)));
@@ -745,26 +701,20 @@ static Opt<MatchedCall> cudaHostQuery(const clang::CallExpr &call, const clang::
       .preservesExceptionMetadata = false};
 }
 
-static Opt<MatchedCall> cudaIgnoredHelper(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
+static Opt<MatchedCall> cudaIgnoredCall(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
   const auto name = decl.getQualifiedNameAsString();
-  const bool error = name == thrustThrowOnError && call.getNumArgs() >= 1;
   const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&decl);
   const bool printInfo =
       method && method->getName() == "print_info"
       && (method->getParent()->getQualifiedNameAsString().find("thrust::cuda_cub::agent_launcher") != std::string::npos
           || method->getParent()->getQualifiedNameAsString().find("thrust::cuda_cub::core::AgentLauncher") != std::string::npos);
-  const bool sink = name == thrustTerminateWithMessage || name == cubVaPrintf || printInfo;
-  if (!error && !sink) return {};
-  const auto *expression = &call;
-  return MatchedCall{
-      .lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) { return unitAfterArguments(*expression, self, r); }},
-      .preservesExceptionMetadata = false};
+  return ignoredCallPrism(call, decl, thrustThrowOnError, name == thrustTerminateWithMessage || name == cubVaPrintf || printInfo);
 }
 
 Vector<CallPrism> cudaPrisms() {
-  return {cubLegacyShuffle, cubThreadAccess,  cudaAtomic,  cudaBitOperation, thrustRelocate, cubWarpScan,
-          cudaWarp,         cudaBarrier,      cudaRuntime, cudaSynchronise,  cudaErrorState, thrustTripleChevronLaunch,
-          cudaHostQuery,    cudaIgnoredHelper};
+  return {cubLegacyShuffle, cubThreadAccess, cudaAtomic,  cudaBitOperation, thrustRelocate, cubWarpScan,
+          cudaWarp,         cudaBarrier,     cudaRuntime, cudaSynchronise,  cudaErrorState, thrustTripleChevronLaunch,
+          cudaHostQuery,    cudaIgnoredCall};
 }
 
 } // namespace polyregion::polystl::call_prism

@@ -29,21 +29,9 @@ polyfront::KernelBundle polyfc::compileRegion( //
     const std::string &moduleId, const Remapper::DoConcurrentRegion &region) {
   using Level = clang::DiagnosticsEngine::Level;
   if (opts.jit) {
-    const auto jitObjects = opts.targets                                                                                            //
-                            | filter([&](const auto &target, const auto &) { return runtime::targetPlatformKind(target) == kind; }) //
-                            | collect([&](const auto &target, const auto &arch) -> std::optional<polyfront::KernelObject> {
-                                auto format = runtime::moduleFormatOf(target);
-                                if (!format) return std::nullopt;
-                                const auto pp = polyfront::passes::arenaPassesFor(target, arch, opts.stackDepth);
-                                polyfront::KernelObject ko;
-                                ko.format = *format;
-                                ko.kind = runtime::targetPlatformKind(target);
-                                ko.features = polyfront::passes::jitFeaturesFor(target, arch);
-                                ko.target = target;
-                                ko.arch = arch;
-                                ko.pipelineSpec = pp.size() >= 2 ? pp[1] : std::string{};
-                                return ko;
-                              }) //
+    const auto jitObjects = opts.targets                                                                                               //
+                            | filter([&](const auto &target, const auto &) { return target.platformKind() == kind; })                  //
+                            | map([&](const auto &target, const auto &arch) { return polyfront::kernelObjectOf(opts, target, arch); }) //
                             | to_vector();
     const auto packed = polyast::hashed_program_to_msgpack(region.program);
     const bool jitAsserts = !region.program.template collect_all<polyast::Spec::Assert>().empty();
@@ -58,16 +46,16 @@ polyfront::KernelBundle polyfc::compileRegion( //
                                                        std::string(packed.begin(), packed.end())});
   }
   const auto compiled =
-      opts.targets                                                                                            //
-      | filter([&](const auto &target, const auto &) { return runtime::targetPlatformKind(target) == kind; }) //
-      | collect([&](const auto &target, const auto &features) {                                               //
+      opts.targets                                                                              //
+      | filter([&](const auto &target, const auto &) { return target.platformKind() == kind; }) //
+      | collect([&](const auto &target, const auto &features) {                                 //
           return polyfront::compileProgram(opts, region.program, target, features,
-                                           polyfront::passes::arenaPassesFor(target, features, opts.stackDepth)) //
+                                           {"--passes", polyfront::passes::arenaPassesFor(target.codegen, features, opts.stackDepth)}) //
                  ^ fold_total([&](const polyast::CompileResult &r) -> std::optional<polyast::CompileResult> { return r; },
                               [&](const std::string &err) -> std::optional<polyast::CompileResult> {
                                 emit(diag, Level::Warning, //
                                      "%0 " POLYREGION_DIAG_POLYDCO "Frontend failed to compile program [%1, target=%2, features=%3]\n%4",
-                                     diagLoc, moduleId, std::string(magic_enum::enum_name(target)), features, err);
+                                     diagLoc, moduleId, std::string(magic_enum::enum_name(target.codegen)), features, err);
                                 return std::nullopt;
                               }) //
                  ^ map([&](const auto &x) { return std::tuple{target, features, x}; });
@@ -79,7 +67,7 @@ polyfront::KernelBundle polyfc::compileRegion( //
 
   const auto objects =
       compiled | collect([&](const auto &target, const auto &features, const auto &result) -> std::optional<polyfront::KernelObject> {
-        const auto targetName = std::string(magic_enum::enum_name(target));
+        const auto targetName = std::string(magic_enum::enum_name(target.codegen));
         emit(diag, Level::Remark, "%0 " POLYREGION_DIAG_POLYDCO "Compilation events for [%1, target=%2, features=%3]\n%4", //
              diagLoc, moduleId, targetName, features, repr(result));
         if (auto bin = result.binary) {
@@ -91,17 +79,12 @@ polyfront::KernelBundle polyfc::compileRegion( //
           else
             emit(diag, Level::Remark, "%0 " POLYREGION_DIAG_POLYDCO "Backend emitted binary (%1KB) [%2, target=%3, features=%4]", //
                  diagLoc, size, moduleId, targetName, features);
-          if (auto format = runtime::moduleFormatOf(target)) {
-            return polyfront::KernelObject{
-                *format,                              //
-                runtime::targetPlatformKind(target),  //
-                result.features,                      //
-                std::string(bin->begin(), bin->end()) //
-            };
-          } else
-            emit(diag, Level::Remark,
-                 "%0 " POLYREGION_DIAG_POLYDCO "Backend emitted binary for unknown target [%1, target=%2,features=%3]", //
-                 diagLoc, moduleId, targetName, features, result.messages);
+          return polyfront::KernelObject{
+              target.moduleFormat,                  //
+              target.platformKind(),                //
+              result.features,                      //
+              std::string(bin->begin(), bin->end()) //
+          };
         } else
           emit(diag, Level::Warning,
                "%0 " POLYREGION_DIAG_POLYDCO "Backend failed to compile program [%1, target=%2, features=%3]\nReason: %4", //
@@ -110,11 +93,7 @@ polyfront::KernelBundle polyfc::compileRegion( //
         return std::nullopt;
       }) //
       | to_vector();
-  // If targets were requested for this kind but every one failed, escalate to a hard error so
-  // the user sees the failure at compile time instead of an opaque "no compatible image" abort
-  // from the runtime later on.
-  const auto requestedForKind =
-      opts.targets ^ count([&](const auto &target, const auto &) { return runtime::targetPlatformKind(target) == kind; });
+  const auto requestedForKind = opts.targets ^ count([&](const auto &target, const auto &) { return target.platformKind() == kind; });
   if (requestedForKind > 0 && objects.empty()) {
     emit(diag, Level::Error,
          "%0 " POLYREGION_DIAG_POLYDCO

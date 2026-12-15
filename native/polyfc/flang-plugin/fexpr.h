@@ -8,10 +8,7 @@ namespace polyregion::polyfc {
 polyast::Expr::Any selectAny(const polyast::Expr::Any &base, const polyast::Named &that);
 
 struct FDescExtraMirror {
-  polyast::Named derivedType{"derivedType", polyast::Type::Ptr(polyast::Type::IntU8(), polyast::TypeSpace::Global())};
-  polyast::Named typeParamValue{"typeParamValue", polyast::Type::IntS64()};
   static polyast::Type::Struct tpe();
-  [[nodiscard]] polyast::StructDef def() const;
 };
 
 struct FDimMirror {
@@ -40,7 +37,7 @@ struct FBoxedMirror {
   [[nodiscard]] polyast::Type::Any comp() const;
   [[nodiscard]] polyast::Type::Struct tpe() const;
   [[nodiscard]] polyast::StructDef def() const;
-  friend bool operator==(const FBoxedMirror &lhs, const FBoxedMirror &rhs);
+  friend bool operator==(const FBoxedMirror &, const FBoxedMirror &) = default;
 };
 
 struct FVarMirror {
@@ -58,68 +55,68 @@ struct FBoxed {
   [[nodiscard]] polyast::Expr::Any addr() const;
   [[nodiscard]] polyast::Expr::Any dims() const;
   [[nodiscard]] polyast::Expr::Any dimAt(size_t rank) const;
-  friend bool operator==(const FBoxed &lhs, const FBoxed &rhs);
+  friend bool operator==(const FBoxed &, const FBoxed &) = default;
 };
 
 struct FBoxedNone {
   polyast::Expr::Any base;
-  friend bool operator==(const FBoxedNone &lhs, const FBoxedNone &rhs);
+  friend bool operator==(const FBoxedNone &, const FBoxedNone &) = default;
 };
 
 struct FBoxedNoneMirror {
   polyast::Named addr{"addr", polyast::Type::Ptr(polyast::Type::IntU8(), polyast::TypeSpace::Global())};
   static polyast::Type::Struct tpe();
   [[nodiscard]] polyast::StructDef def() const;
-  friend bool operator==(const FBoxedNoneMirror &lhs, const FBoxedNoneMirror &rhs);
+  friend bool operator==(const FBoxedNoneMirror &, const FBoxedNoneMirror &) = default;
 };
 
 struct FArrayCoord {
   polyast::Expr::Any array;
   polyast::Expr::Any offset;
   polyast::Type::Any comp;
-  friend bool operator==(const FArrayCoord &lhs, const FArrayCoord &rhs);
+  friend bool operator==(const FArrayCoord &, const FArrayCoord &) = default;
 };
 
 struct FFieldIndex {
   polyast::Named field{"invalid", polyast::Type::Nothing()};
-  friend bool operator==(const FFieldIndex &lhs, const FFieldIndex &rhs);
+  friend bool operator==(const FFieldIndex &, const FFieldIndex &) = default;
 };
 
 struct FTuple {
   std::vector<polyast::Expr::Any> values;
-  friend bool operator==(const FTuple &lhs, const FTuple &rhs);
+  friend bool operator==(const FTuple &, const FTuple &) = default;
 };
 
 struct FShapeShift {
   std::vector<polyast::Expr::Any> lowerBounds;
   std::vector<std::optional<polyast::Expr::Any>> extents;
   [[nodiscard]] size_t rank() const { return lowerBounds.size(); }
-  friend bool operator==(const FShapeShift &lhs, const FShapeShift &rhs);
+  friend bool operator==(const FShapeShift &, const FShapeShift &) = default;
 };
 
 struct FShift {
   std::vector<polyast::Expr::Any> lowerBounds;
   [[nodiscard]] size_t rank() const;
   [[nodiscard]] FShapeShift asShapeShift() const;
-  friend bool operator==(const FShift &lhs, const FShift &rhs);
+  friend bool operator==(const FShift &, const FShift &) = default;
 };
 
 struct FShape {
   std::vector<std::optional<polyast::Expr::Any>> extents;
   [[nodiscard]] size_t rank() const;
   [[nodiscard]] FShapeShift asShapeShift() const;
-  friend bool operator==(const FShape &lhs, const FShape &rhs);
+  friend bool operator==(const FShape &, const FShape &) = default;
 };
 
 struct FSlice {
   std::vector<polyast::Expr::Any> lowerBounds, upperBounds, strides;
   [[nodiscard]] size_t rank() const;
-  friend bool operator==(const FSlice &lhs, const FSlice &rhs);
+  friend bool operator==(const FSlice &, const FSlice &) = default;
 };
 
 struct FVar {
   polyast::Term::Select value;
-  friend bool operator==(const FVar &lhs, const FVar &rhs);
+  friend bool operator==(const FVar &, const FVar &) = default;
 };
 
 using FType = std::variant<FBoxedMirror,     //

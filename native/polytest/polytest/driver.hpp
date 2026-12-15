@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -8,9 +10,12 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,6 +38,7 @@
 #include "fire.hpp"
 #include "polytest/ctest_emit.hpp"
 #include "polytest/lit.hpp"
+#include "polytest/pch.hpp"
 #include "polytest/profile.hpp"
 #include "polytest/skip_proof.hpp"
 
@@ -53,9 +59,11 @@ using namespace aspartame;
 struct DriverConfig {
   std::string driverPath;
   std::string binaryDir;
+  std::string polyinfo;
   std::string workDir;
   std::vector<std::string> testFiles;
   std::string profileDir;
+  std::vector<std::string> profileEnvs;
   std::string archVar;
   // Each {label, value} variant produces one task; value binds to defaultsVar in templates,
   // label binds to defaultsLabelVar so the task display can show e.g. "opt=O0".
@@ -69,19 +77,28 @@ struct DriverConfig {
   std::string outputPrefix;
   std::string directive;
   bool cleanupOnSuccess;
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  std::string preamble = {};
   // binds targetVar to the value keyed by the compile target's canonical backend; unmapped targets are not tested
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::string targetVar = {};
   // NOLINTNEXTLINE(readability-redundant-member-init)
   std::vector<std::pair<std::string, std::string>> targetValues = {};
+  std::optional<unsigned> defaultTimeoutSecs = DefaultTimeoutSecs;
 };
+
+inline constexpr const char *OutputName = "out";
 
 enum class Mode : std::uint8_t { Offload, Passthrough };
 inline constexpr const char *modeName(Mode m) { return m == Mode::Offload ? "offload" : "passthrough"; }
 
 struct RunVariant {
+  std::string id;
+  std::string target;
   std::string suffix;
   std::vector<std::pair<std::string, std::string>> env;
+  std::vector<TestCase::Run> runs;
+  std::string display;
 };
 
 // ctest-name-safe: alnum + `_` + `-` kept, else hex-escaped so distinct inputs don't collide
@@ -98,10 +115,13 @@ struct Task {
   std::string testFile;
   std::string caseName;
   std::vector<std::pair<std::string, std::string>> variables;
+  std::string dir;
   std::string output;
   std::optional<std::string> compileFailure;
-  std::vector<TestCase::Run> runs; // templates already expanded against (variables + defaults + stdpar + input + output)
+  std::vector<TestCase::Run> runs;
   std::vector<RunVariant> variants;
+  std::optional<unsigned> timeoutSecs;
+  std::optional<pch::Spec> pchSpec = std::nullopt;
 
   [[nodiscard]] std::string display() const {
     return fmt::format("[{}] {}/{} {}", modeName(mode), extractTestName(testFile), caseName,
@@ -133,7 +153,9 @@ inline std::string archFor(const Task &t, const DriverConfig &cfg) {
          ^ get_or_else(std::string{});
 }
 
-inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg, bool preloadSanitizer) {
+inline std::string compileTargetFor(const Task &t, const DriverConfig &cfg) { return compileTargetOf(archFor(t, cfg)); }
+
+inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg, bool preloadSanitizer, const std::string &target) {
   std::vector<std::pair<std::string, std::string>> kvs;
   auto put = [&](std::string_view k, std::string_view v) {
     for (auto &e : kvs)
@@ -146,11 +168,9 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
   const auto putKv = [&](const std::string &kv) {
     if (const auto pair = kv ^ split_once('=')) put(pair->first, pair->second);
   };
-  if (t.mode == Mode::Passthrough)
-    for (const auto &kv : cfg.passthroughEnvs)
-      putKv(kv);
+  if (t.mode == Mode::Passthrough) cfg.passthroughEnvs ^ for_each(putKv);
   put(cfg.driverEnvVar, cfg.driverPath);
-  put(polyregion::env::PolyrtPlatform, archFor(t, cfg));
+  put(polyregion::env::PolyrtPlatform, target);
   put(polyregion::env::PolyrtHostFallback, "0");
   {
     llvm::SmallString<256> manifest(t.output + ".images");
@@ -164,13 +184,13 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
   put("__GL_SHADER_DISK_CACHE", "0");
   // XXX rusticl loads Mesa's LLVM in-process; the ICD loader pulls it in for ANY OpenCL target, clashing
   // with polydco/polystl's LLVM (two libLLVMSPIRVLib) -> bad_alloc. expose it only when it's selected
-  const bool rusticlTarget = archFor(t, cfg) ^ contains_slice("rusticl");
-  materialiseProfileEnvironment(loadProfileEnv(cfg.profileDir))                                         //
+  const bool rusticlTarget = target ^ contains_slice("rusticl");
+  cfg.profileEnvs                                                                                       //
       | filter([&](const auto &kv) { return rusticlTarget || !(kv ^ starts_with("RUSTICL_ENABLE=")); }) //
       | for_each(putKv);
   const char *const lockEnv = std::getenv(polyregion::env::PolyinvokeTestLock);
   const bool configuredLock = kvs | exists([&](const auto &entry) { return entry.first == polyregion::env::PolyinvokeTestLock; });
-  if (archFor(t, cfg) ^ starts_with("metal")) put(polyregion::env::PolyinvokeTestLock, "1");
+  if (target ^ starts_with("metal")) put(polyregion::env::PolyinvokeTestLock, "1");
   else if (lockEnv) put(polyregion::env::PolyinvokeTestLock, lockEnv);
   else if (!configuredLock) put(polyregion::env::PolyinvokeTestLock, "1");
   if (const char *const v = std::getenv("ASAN_OPTIONS")) put("ASAN_OPTIONS", v);
@@ -201,6 +221,7 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
                            "XDG_CACHE_HOME",
                            "POCL_CACHE_DIR",
                            "QEMU_LD_PREFIX",
+                           "QEMU_CPU",
                            "CUEW_LIB_PATH",
                            "HIPEW_LIB_PATH",
                            "HSAEW_LIB_PATH"})
@@ -208,14 +229,13 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
   for (const auto *name : {polyregion::env::PolyfrontLibraryPath, polyregion::env::PolyfrontLibraryCapabilities,
                            polyregion::env::PolyinvokeVulkanLib, "VK_LOADER_DEBUG"})
     if (const char *v = std::getenv(name)) put(name, v);
-  if (const auto a = archFor(t, cfg); a ^ starts_with("opencl")) put(polyregion::env::PolyinvokeDisableSvm, "1");
+  if (target ^ starts_with("opencl")) put(polyregion::env::PolyinvokeDisableSvm, "1");
   // XXX forward OCL_ICD_VENDORS (dropped by the wholesale child env) narrowed to one vendor: rusticl pulls
   // Mesa's LLVM in-process clashing with polystl's, so a pocl target must never see rusticl.icd (or vice versa)
   if (const char *vendors = std::getenv("OCL_ICD_VENDORS")) {
-    const auto a = archFor(t, cfg);
     const char *vendorIcd = [&]() -> const char * {
       if (rusticlTarget) return "rusticl.icd";
-      if (a ^ contains_slice("Portable")) return "pocl.icd";
+      if (target ^ contains_slice("Portable")) return "pocl.icd";
       return nullptr;
     }();
     if (vendorIcd) {
@@ -236,10 +256,9 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
   constexpr char VkIcdSeparator = ':';
 #endif
   if (const char *icds = std::getenv("VK_DRIVER_FILES") ? std::getenv("VK_DRIVER_FILES") : std::getenv("VK_ICD_FILENAMES")) {
-    const auto a = archFor(t, cfg);
     const char *want = [&]() -> const char * {
-      if (a ^ contains_slice("llvmpipe")) return "lvp_icd";
-      if (a ^ contains_slice("SwiftShader")) return "swiftshader";
+      if (target ^ contains_slice("llvmpipe")) return "lvp_icd";
+      if (target ^ contains_slice("SwiftShader")) return "swiftshader";
       return nullptr;
     }();
     if (want)
@@ -297,6 +316,39 @@ inline std::vector<std::string> baseEnvs(const Task &t, const DriverConfig &cfg,
   return kvs ^ map([](const auto &k, const auto &v) { return k + "=" + v; });
 }
 
+// a native windows process spells path lists with drive letters and semicolons, the shell does not
+inline std::string shellPath(const std::string &value) {
+  if (value.find_first_of(";\\") == std::string::npos) return value;
+  std::string out;
+  for (const auto &entry : value ^ split(';')) {
+    if (!out.empty()) out += ':';
+    if (entry.size() >= 2 && std::isalpha(static_cast<unsigned char>(entry[0])) && entry[1] == ':') {
+      out += '/';
+      out += static_cast<char>(std::tolower(static_cast<unsigned char>(entry[0])));
+      out += entry.substr(2);
+    } else {
+      out += entry;
+    }
+  }
+  std::replace(out.begin(), out.end(), '\\', '/');
+  return out;
+}
+
+inline std::vector<std::string> targetEnv(const DriverConfig &cfg, const std::string &target) {
+  const Task task{Mode::Offload, "", "", {}, "", "", std::nullopt, {}, {}, std::nullopt};
+  return baseEnvs(task, cfg, false, target)
+         ^ filter([](const auto &kv) { return !(kv ^ starts_with(std::string(polyregion::env::PolyfrontImageManifest) + "=")); })
+         // the calling shell already has what the target leaves alone
+         ^ filter([](const auto &kv) {
+             const auto pair = kv ^ split_once('=');
+             if (!pair) return true;
+             const std::string key(pair->first);
+             const char *inherited = std::getenv(key.c_str());
+             return !inherited || pair->second != inherited;
+           })
+         ^ map([](const auto &kv) { return kv ^ starts_with(std::string("PATH=")) ? std::string("PATH=") + shellPath(kv.substr(5)) : kv; });
+}
+
 inline std::string resolveBin(const std::string &name, const DriverConfig &cfg) {
   // XXX Prefer cwd for generated test binaries: a stale copy in binaryDir from a previous build would otherwise shadow the fresh one.
   const auto exists = [](llvm::StringRef p) -> std::optional<std::string> {
@@ -328,36 +380,22 @@ struct StepResult {
   std::string cmdline;
 };
 
-inline void removeArtifacts(const std::string &output) {
-  namespace fs = llvm::sys::fs;
-  const auto dir = llvm::sys::path::parent_path(output);
-  const auto stem = llvm::sys::path::filename(output).str() + ".";
-  std::vector<std::string> siblings;
-  std::error_code ec;
-  for (fs::directory_iterator it(dir.empty() ? "." : dir, ec), end; !ec && it != end; it.increment(ec))
-    if (llvm::sys::path::filename(it->path()).starts_with(stem)) siblings.emplace_back(it->path());
-  fs::remove(output);
-  siblings | for_each([](const auto &p) {
-    if (!fs::is_directory(p)) {
-      fs::remove(p);
-      return;
-    }
-    llvm::SmallString<256> absolute(p);
-    fs::make_absolute(absolute);
-    fs::remove_directories(absolute);
-  });
+inline void removeArtifacts(const std::string &dir) {
+  llvm::SmallString<256> absolute(dir);
+  llvm::sys::fs::make_absolute(absolute);
+  llvm::sys::fs::remove_directories(absolute);
 }
 
-inline StepResult runStep(const Task &task, const DriverConfig &cfg, const std::string &command) {
+inline StepResult runStep(const Task &task, const DriverConfig &cfg, const std::string &command, const std::string &target) {
   const auto fragments = command ^ words();
   auto [envBits, args] = fragments ^ span([](const auto &x) { return x ^ contains('='); });
 
-  auto envs =
-      baseEnvs(task, cfg, args ^ head_maybe() ^ exists([&](const auto &arg) { return arg == task.output; })) ^ filter([&](const auto &e) {
-        return !(envBits ^ exists([&](const auto &kv) {
-                   return kv ^ split_once('=') ^ exists([&](const auto &entry) { return e ^ starts_with(entry.first + "="); });
-                 }));
-      });
+  auto envs = baseEnvs(task, cfg, args ^ head_maybe() ^ exists([&](const auto &arg) { return arg == task.output; }), target) //
+              ^ filter([&](const auto &e) {
+                  return !(envBits ^ exists([&](const auto &kv) {
+                             return kv ^ split_once('=') ^ exists([&](const auto &entry) { return e ^ starts_with(entry.first + "="); });
+                           }));
+                });
   envs ^= concat(envBits);
 
   const std::vector<llvm::StringRef> envRefs = envs ^ map([](const auto &x) -> llvm::StringRef { return x; });
@@ -393,25 +431,64 @@ inline StepResult runStep(const Task &task, const DriverConfig &cfg, const std::
   return {.exitCode = code, .stdoutText = std::move(stdoutText), .stderrText = std::move(stderrText), .cmdline = std::move(cmdline)};
 }
 
-inline skip::Verdict skipVerdict(const Task &task, const DriverConfig &cfg, const std::string &stderrText) {
-  const auto selector = archFor(task, cfg);
-  std::optional<skip::Inventory> inventory;
-  if (compiletime::TargetSpec::parse(selector)) {
-    const std::vector<std::string> args{resolveBin("polyinfo", cfg), "--json", "--select", selector};
-    const auto envs = baseEnvs(task, cfg, false);
-    const std::vector<llvm::StringRef> envRefs = envs ^ map([](const auto &x) -> llvm::StringRef { return x; });
-    const std::vector<llvm::StringRef> argRefs = args ^ map([](const auto &x) -> llvm::StringRef { return x; });
-    const auto outPath = task.output + ".inventory";
-    const llvm::FileRemover outRemover(outPath);
-    std::string execErr;
-    if (llvm::sys::ExecuteAndWait(args[0], argRefs, envRefs, {std::nullopt, outPath, llvm::StringRef()}, 120, 0, &execErr) == 0)
-      inventory = skip::parseInventory(polyregion::read_string(outPath));
+inline std::optional<skip::Inventory> queryInventory(const std::string &selector, const std::string &polyinfo,
+                                                     const std::optional<std::vector<std::string>> &envs, const std::string &scratch) {
+  if (!compiletime::TargetSpec::parse(selector)) return std::nullopt;
+  const std::vector<std::string> args{polyinfo, "--json", "--select", selector};
+  const std::vector<llvm::StringRef> argRefs = args ^ map([](const auto &x) -> llvm::StringRef { return x; });
+  std::vector<llvm::StringRef> envRefs;
+  std::optional<llvm::ArrayRef<llvm::StringRef>> envArg;
+  if (envs) {
+    envRefs = *envs ^ map([](const auto &x) -> llvm::StringRef { return x; });
+    envArg = envRefs;
   }
+  const llvm::FileRemover outRemover(scratch);
+  std::string execErr;
+  if (llvm::sys::ExecuteAndWait(args[0], argRefs, envArg, {std::nullopt, scratch, llvm::StringRef()}, 120, 0, &execErr) != 0)
+    return std::nullopt;
+  return skip::parseInventory(polyregion::read_string(scratch));
+}
+
+inline std::vector<std::string> runFeaturesFromEnv() {
   std::vector<std::string> runFeatures;
   if (const char *const mirror = std::getenv(polyregion::env::PolyrtMirror); mirror && std::string_view(mirror) == "off")
     runFeatures.emplace_back(runtime::SystemPagingFeature);
+  return runFeatures;
+}
+
+inline std::string siblingPolyinfo(llvm::StringRef binDir) {
+  const auto found = llvm::sys::findProgramByName("polyinfo", {binDir});
+  return found ? *found : std::string();
+}
+
+inline skip::Verdict skipVerdict(const Task &task, const DriverConfig &cfg, const std::string &selector, const std::string &stderrText) {
+  if (cfg.polyinfo.empty()) return skip::reject("polyinfo not located for this suite");
+  const auto inventory = queryInventory(selector, cfg.polyinfo, baseEnvs(task, cfg, false, selector), task.output + ".inventory");
   const auto manifest = skip::parseManifest(polyregion::read_string(task.output + ".images"));
-  return skip::judge(selector, inventory, manifest, stderrText, runFeatures);
+  return skip::judge(selector, inventory, manifest, stderrText, runFeaturesFromEnv());
+}
+
+inline int runAudited(const std::string &selector, const std::string &imagesPath, const std::string &polyinfo,
+                      const std::vector<std::string> &command) {
+  if (command.empty()) return fmt::print(stderr, "polytest: no command to run\n"), 2;
+  const auto program = llvm::sys::findProgramByName(command[0]);
+  if (!program) return fmt::print(stderr, "polytest: cannot find {}\n", command[0]), 2;
+  llvm::SmallString<256> errPath;
+  if (llvm::sys::fs::createTemporaryFile("polytest-audit", "stderr", errPath)) return fmt::print(stderr, "polytest: no scratch file\n"), 2;
+  const llvm::FileRemover errRemover(errPath);
+  const std::vector<llvm::StringRef> argRefs = command ^ map([](const auto &x) -> llvm::StringRef { return x; });
+  std::string execErr;
+  const auto code =
+      llvm::sys::ExecuteAndWait(*program, argRefs, std::nullopt, {std::nullopt, std::nullopt, llvm::StringRef(errPath)}, 0, 0, &execErr);
+  const auto stderrText = polyregion::read_string(std::string(errPath));
+  std::fputs(stderrText.c_str(), stderr);
+  if (code != 77) return code < 0 ? 1 : code;
+  const auto inventory = queryInventory(selector, polyinfo, std::nullopt, std::string(errPath) + ".inventory");
+  const auto manifest = skip::parseManifest(polyregion::read_string(imagesPath));
+  const auto verdict = skip::judge(selector, inventory, manifest, stderrText, runFeaturesFromEnv());
+  if (!verdict.justified) return fmt::print(stderr, "[FAIL] unjustified skip (exit 77): {}\n", verdict.reason), 1;
+  reportSkip(llvm::sys::path::filename(command[0]).str(), verdict.reason);
+  return 77;
 }
 
 inline void absorbStep(TaskOutcome &o, StepResult &&r) {
@@ -450,50 +527,170 @@ inline bool checkStderrCounts(const TestCase::Run &run, TaskOutcome &o) {
   return true;
 }
 
+struct PchUse {
+  std::optional<std::string> path;
+  std::string state;
+  bool failed = false;
+};
+
+inline std::string firstDiagnostic(const std::string &text) {
+  return text ^ split('\n') ^ find([](const auto &line) { return line ^ contains_slice("error:"); })
+         ^ get_or_else(std::string("no diagnostic"));
+}
+
+inline std::vector<std::string> pchKey(const Task &task, const DriverConfig &cfg, const pch::Spec &spec) {
+  const auto exe = resolveBin(
+      spec.command ^ drop_while([](const auto &t) { return pch::isEnvBit(t); }) ^ head_maybe() ^ get_or_else(std::string{}), cfg);
+  llvm::SmallString<256> libs(llvm::sys::path::parent_path(exe));
+  llvm::sys::path::append(libs, "..", "lib", llvm::sys::path::stem(exe), "lib");
+  std::vector<std::string> binaries{exe, cfg.driverPath};
+  std::error_code ec;
+  for (llvm::sys::fs::directory_iterator it(libs, ec), end; !ec && it != end; it.increment(ec))
+    binaries.push_back(it->path());
+  const auto identity = binaries ^ sort() ^ map([](const auto &path) {
+                          const auto dep = pch::statDep(path);
+                          return dep ? fmt::format("binary {} {} {}", dep->path, dep->size, dep->mtime) : "binary " + path;
+                        });
+  return identity ^ append(fmt::format("mode {}", modeName(task.mode))) ^ append("header " + spec.header) ^ concat(spec.command);
+}
+
+// XXX not -MD: the driver then drops link-mode flags such as -pthread, which changes the LangOptions
+inline std::optional<std::string> buildPch(const Task &task, const DriverConfig &cfg, const pch::Spec &spec, const std::string &dir,
+                                           const std::string &key, const std::vector<std::string> &keyLines) {
+  const auto tmp = fmt::format("{}/{}.{}", dir, key, llvm::sys::Process::getProcessId());
+  const llvm::FileRemover depRemover(tmp + ".d"), pchRemover(tmp + ".pch"), imagesRemover(tmp + ".images");
+  Task buildTask = task;
+  buildTask.output = tmp;
+  const auto header = spec.header.empty() ? fmt::format("{}/empty.h", dir) : spec.header;
+  if (spec.header.empty()) std::ofstream(header, std::ios::app);
+  const auto command =
+      spec.command
+      ^ concat(std::vector<std::string>{"-Wno-unused-command-line-argument", "-Xclang", "-dependency-file", "-Xclang", tmp + ".d",
+                                        "-Xclang", "-MT", "-Xclang", tmp + ".pch", "-Xclang", "-sys-header-deps", "--precompile", "-x",
+                                        "c++-header", header, "-x", "none", "-o", tmp + ".pch"})
+      ^ mk_string(" ");
+  const auto built = runStep(buildTask, cfg, command, compileTargetFor(task, cfg));
+  const auto failed = [&](const std::string &reason) {
+    std::ofstream(fmt::format("{}/{}.failed", dir, key)) << command << "\n" << built.stderrText;
+    return std::optional{reason};
+  };
+  if (built.exitCode != 0 || !llvm::sys::fs::exists(tmp + ".pch"))
+    return failed(fmt::format("build exited {}: {}", built.exitCode, firstDiagnostic(built.stderrText)));
+  const auto paths = pch::parseDepfile(polyregion::read_string(tmp + ".d")) ^ map([](const auto &p) {
+                       llvm::SmallString<256> absolute(p);
+                       llvm::sys::fs::make_absolute(absolute);
+                       return std::string(absolute);
+                     });
+  const auto deps = paths ^ collect([](const auto &p) { return pch::statDep(p); });
+  if (deps.empty() || deps.size() != paths.size()) return failed("dependency list is empty or names a missing file");
+  const auto name =
+      fmt::format("{}-{}.pch", key,
+                  pch::digest(deps ^ mk_string("\n", [](const auto &d) { return fmt::format("{} {} {}", d.path, d.size, d.mtime); })));
+  const auto target = fmt::format("{}/{}", dir, name);
+  if (llvm::sys::fs::rename(tmp + ".pch", target) && !llvm::sys::fs::exists(target)) return failed("cannot publish " + name);
+  pch::writeManifest(fmt::format("{}/{}.manifest", dir, key), {keyLines, name, deps, {}}, pch::identifiersOf(paths));
+  llvm::sys::fs::remove(fmt::format("{}/{}.failed", dir, key));
+  return std::nullopt;
+}
+
+inline PchUse acquirePch(const Task &task, const DriverConfig &cfg) {
+  const char *const toggle = std::getenv(polyregion::env::PolytestPch);
+  if (!task.pchSpec || (toggle && toggle[0] == '0')) return {};
+  const auto &spec = *task.pchSpec;
+  llvm::SmallString<256> cwd;
+  llvm::sys::fs::current_path(cwd);
+  llvm::sys::path::append(cwd, cfg.outputPrefix + "pch");
+  const std::string dir(cwd);
+  if (dir ^ exists([](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }))
+    return {{}, "off: work dir path has whitespace"};
+  llvm::sys::fs::create_directories(dir);
+  const auto keyLines = pchKey(task, cfg, spec);
+  const auto key = pch::digest(keyLines ^ mk_string("\n"));
+  const auto base = fmt::format("{}/{}", dir, key);
+  const auto lookup = [&]() -> std::optional<pch::Manifest> {
+    auto manifest = pch::readManifest(base + ".manifest", spec.macros);
+    if (manifest && pch::fresh(*manifest, keyLines) && llvm::sys::fs::exists(fmt::format("{}/{}", dir, manifest->pch))) return manifest;
+    return std::nullopt;
+  };
+  auto manifest = lookup();
+  std::string state = "hit";
+  if (!manifest) {
+    static std::mutex builders;
+    const std::scoped_lock inProcess(builders);
+    const pch::FileLock lock(base + ".lock");
+    if (!(manifest = lookup())) {
+      if (const auto failure = buildPch(task, cfg, spec, dir, key, keyLines)) return {{}, "build failed: " + *failure, true};
+      manifest = lookup();
+      state = "built";
+    }
+  }
+  if (!manifest) return {{}, "build failed: manifest unreadable after build", true};
+  if (!manifest->macroReads.empty()) return {{}, "off: macro " + manifest->macroReads.front() + " is read by the preamble"};
+  return {fmt::format("{}/{}", dir, manifest->pch), state};
+}
+
+// XXX Mach-O debug maps and PDBs record the driver's randomly named temporary objects, so compare two objects instead
+#if defined(__APPLE__) || defined(_WIN32)
+inline constexpr bool ReproSampleObject = true;
+#else
+inline constexpr bool ReproSampleObject = false;
+#endif
+inline constexpr size_t ReproCompiles = ReproSampleObject ? 2 : 1;
+
+inline std::string reproSampleCommand(const std::vector<std::string> &toks, const std::string &out, const std::string &sample) {
+  const auto command = toks ^ mk_string(" ", [&](const auto &t) { return t == out ? sample : t; });
+#ifdef _WIN32
+  // Flang rejects this Clang-only flag and already emits reproducible objects
+  const bool isPolyfc = toks ^ exists([](const auto &t) { return t.ends_with("polyfc") || t.ends_with("polyfc.exe"); });
+  return command + (isPolyfc ? " -c" : " -mno-incremental-linker-compatible -c");
+#else
+  return command + " -c";
+#endif
+}
+
 inline TaskOutcome compileTask(const Task &task, const DriverConfig &cfg) {
   if (task.runs.empty()) return {};
-  removeArtifacts(task.output);
+  removeArtifacts(task.dir);
+  llvm::sys::fs::create_directories(task.dir);
   const auto start = std::chrono::steady_clock::now();
-  auto r = runStep(task, cfg, task.runs[0].command);
+  const auto target = compileTargetFor(task, cfg);
+  const auto toks = task.runs[0].command ^ split(' ');
+  const auto out = toks                                                            //
+                   | sliding(2, 1)                                                 //
+                   | fold_left(std::string{}, [](const auto &acc, const auto &w) { //
+                       return w.size() == 2 && w[0] == "-o" ? w[1] : acc;
+                     });
+  const char *reproEnv = std::getenv(polyregion::env::PolytestReproCheck);
+  const bool repro = !task.compileFailure && !out.empty() && !(reproEnv && reproEnv[0] == '0')
+                     && toks ^ exists([](const auto &t) { return t == "-fstdpar"; });
+  const auto &plain = task.runs[0].command;
+  const auto pchUse = acquirePch(task, cfg);
+  if (!pchUse.state.empty()) std::fprintf(stderr, "[polytest] pch %s: %s\n", pchUse.state.c_str(), task.display().c_str());
+  if (pchUse.failed) {
+    TaskOutcome o;
+    o.status = TaskStatus::Fail;
+    o.failReason = "pch " + pchUse.state;
+    return o;
+  }
+  const auto cmd = pchUse.path ? plain + " -include-pch " + *pchUse.path : plain;
+  auto r = runStep(task, cfg, cmd, target);
   const auto exit = r.exitCode;
   if (std::getenv(polyregion::env::PolyregionPassLog) && !r.stderrText.empty())
     std::fprintf(stderr, "[%s]\n%s\n", task.display().c_str(), r.stderrText.c_str());
   TaskOutcome o;
   std::string reproReason;
   std::optional<StepResult> reproFailure;
-  if (exit == 0 && !task.compileFailure)
-    if (const char *e = std::getenv(polyregion::env::PolytestReproCheck); !(e && e[0] == '0')) {
-      const auto &cmd = task.runs[0].command;
-      const auto toks = cmd ^ split(' ');
-      const auto out = toks                                                            //
-                       | sliding(2, 1)                                                 //
-                       | fold_left(std::string{}, [](const auto &acc, const auto &w) { //
-                           return w.size() == 2 && w[0] == "-o" ? w[1] : acc;
-                         });
-      const bool offloadCompile = toks ^ exists([](const auto &t) { return t == "-fstdpar"; });
-      if (!out.empty() && offloadCompile) {
-        // XXX macOS embeds a non-deterministic LC_UUID and ad-hoc code signature in linked executables, just compare objects here
-        const std::string obj = out + ".repro.o";
-#ifdef _WIN32
-        // Clang emits COFF timestamps by default; Flang rejects this Clang-only flag and already
-        // emits reproducible objects.
-        const bool isPolyfc = toks ^ exists([](const auto &t) { return t.ends_with("polyfc") || t.ends_with("polyfc.exe"); });
-        const char *reproFlags = isPolyfc ? " -c" : " -mno-incremental-linker-compatible -c";
-#else
-        constexpr const char *reproFlags = " -c";
-#endif
-        const auto objCmd = (toks ^ mk_string(" ", [&](const auto &t) { return t == out ? obj : t; })) + reproFlags;
-        auto r1 = runStep(task, cfg, objCmd);
-        const auto first = r1.exitCode == 0 ? polyregion::read_string(obj) : std::string{};
-        auto r2 = runStep(task, cfg, objCmd);
-        if (r1.exitCode != 0 || r2.exitCode != 0)
-          reproReason = fmt::format("repro -c compile failed (exit {}/{})", r1.exitCode, r2.exitCode),
-          reproFailure = r1.exitCode != 0 ? std::move(r1) : std::move(r2);
-        else if (first != polyregion::read_string(obj))
-          reproReason = "non-reproducible build: two compiles of the same source produced different objects";
-        llvm::sys::fs::remove(obj);
-      }
-    }
+  if (exit == 0 && repro) {
+    const std::string sample = ReproSampleObject ? out + ".repro.o" : out;
+    const auto rebuild = ReproSampleObject ? reproSampleCommand(toks, out, sample) : cmd;
+    const auto firstBuild = ReproSampleObject ? runStep(task, cfg, rebuild, target) : StepResult{};
+    const auto first = firstBuild.exitCode == 0 ? polyregion::read_string(sample) : std::string{};
+    if (auto again = firstBuild.exitCode != 0 ? firstBuild : runStep(task, cfg, rebuild, target); again.exitCode != 0)
+      reproReason = fmt::format("repro compile failed (exit {})", again.exitCode), reproFailure = std::move(again);
+    else if (first != polyregion::read_string(sample))
+      reproReason = "non-reproducible build: two compiles of the same source produced different outputs";
+    if (sample != out) llvm::sys::fs::remove(sample);
+  }
   if (reproFailure) absorbStep(o, std::move(*reproFailure));
   else absorbStep(o, std::move(r));
   o.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -508,28 +705,35 @@ inline TaskOutcome compileTask(const Task &task, const DriverConfig &cfg) {
   return o;
 }
 
-inline TaskOutcome runTask(const Task &task, const DriverConfig &cfg) {
+inline TaskOutcome runTask(const Task &task, const DriverConfig &cfg, const RunVariant &variant) {
   if (task.compileFailure) return {};
   TaskOutcome o;
   const auto start = std::chrono::steady_clock::now();
-  for (std::size_t i = 1; i < task.runs.size(); ++i) {
-    auto r = runStep(task, cfg, task.runs[i].command);
+  for (std::size_t i = 0; i < variant.runs.size(); ++i) {
+    const auto step = i + 1;
+    auto r = runStep(task, cfg, variant.runs[i].command, variant.target);
     const auto exit = r.exitCode;
     absorbStep(o, std::move(r));
+    if (const auto &failure = variant.runs[i].failure) {
+      if (exit == 0) o.status = TaskStatus::Fail, o.failReason = fmt::format("run step {} unexpectedly succeeded", step);
+      else if (o.stderrCapture.find(*failure) == std::string::npos)
+        o.status = TaskStatus::Fail, o.failReason = fmt::format("run step {} failed without expected diagnostic '{}'", step, *failure);
+      break;
+    }
     if (exit == 77) {
-      const auto verdict = skipVerdict(task, cfg, o.stderrCapture);
+      const auto verdict = skipVerdict(task, cfg, variant.target, o.stderrCapture);
       o.status = verdict.justified ? TaskStatus::Skip : TaskStatus::Fail;
       o.failReason = verdict.justified ? verdict.reason : "unjustified skip (exit 77): " + verdict.reason;
       break;
     }
     if (exit != 0) {
       o.status = TaskStatus::Fail;
-      o.failReason = fmt::format("run step {} failed (exit {})", i, exit);
+      o.failReason = fmt::format("run step {} failed (exit {})", step, exit);
       break;
     }
     const auto lines = o.stdoutCapture ^ split('\n');
-    if (!(task.runs[i].expect | forall([&](const auto &e) { return checkExpect(e, lines, o.stdoutCapture, o); }))) break;
-    if (!checkStderrCounts(task.runs[i], o)) break;
+    if (!(variant.runs[i].expect | forall([&](const auto &e) { return checkExpect(e, lines, o.stdoutCapture, o); }))) break;
+    if (!checkStderrCounts(variant.runs[i], o)) break;
   }
   o.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   return o;
@@ -537,8 +741,24 @@ inline TaskOutcome runTask(const Task &task, const DriverConfig &cfg) {
 
 } // namespace detail
 
+using detail::runAudited;
+
+// the name comes from the compile target alone, so it does not depend on how many devices are selected
+inline std::vector<Task> mergeByCompile(const std::vector<Task> &tasks, const DriverConfig &cfg) {
+  std::vector<Task> merged;
+  std::unordered_map<std::string, std::size_t> index;
+  for (const auto &t : tasks) {
+    const auto key = t.dir + '\0' + (t.runs.empty() ? std::string{} : t.runs[0].command);
+    if (const auto it = index.find(key); it != index.end()) merged[it->second].variants ^= concat(t.variants);
+    else index.emplace(key, merged.size()), merged.push_back(t);
+  }
+  for (auto &t : merged)
+    t.variables = t.variables ^ map([&](const auto &k, const auto &v) { return std::pair{k, k == cfg.archVar ? compileTargetOf(v) : v}; });
+  return merged;
+}
+
 inline std::vector<Task> enumerateTasks(const DriverConfig &cfg, bool offload, bool passthrough,
-                                        const std::vector<std::string> &caseFilters) {
+                                        const std::vector<std::string> &caseFilters, const std::string &source = {}) {
   auto mkArgStore = [](const std::vector<std::pair<std::string, std::string>> &xs) {
     fmt::dynamic_format_arg_store<fmt::format_context> s;
     xs | for_each([&](const auto &k, const auto &v) { s.push_back(fmt::arg(k.c_str(), v)); });
@@ -571,7 +791,6 @@ inline std::vector<Task> enumerateTasks(const DriverConfig &cfg, bool offload, b
            });
   };
 
-  // one Task per mode for a (case, matrix-row, defaults-variant) combination
   const auto tasksFor = [&](const std::string &file, const std::string &shortName, const auto &tc, const auto &vars,
                             const std::string &label, const std::string &value) {
     const auto varsWithLabel = vars ^ append(std::pair{cfg.defaultsLabelVar, label});
@@ -592,16 +811,22 @@ inline std::vector<Task> enumerateTasks(const DriverConfig &cfg, bool offload, b
       if (!targetValue) return std::vector<Task>{};
       targetVars.emplace_back(cfg.targetVar, *targetValue);
     }
-    const auto augmented = varsWithLabel //
-                           ^ concat(extraVars) ^ concat(targetVars)
-                           ^ concat(std::vector<std::pair<std::string, std::string>>{
-                               {cfg.defaultsVar, value},
-                               {cfg.stdpar.first, fmt::vformat(cfg.stdpar.second, mkArgStore(varsWithLabel ^ concat(targetVars)))},
-                               {"input", file},
-                               {"libm", libmFlag}});
-    const auto unevalStore = mkArgStore(augmented ^ append(std::pair{std::string("output"), std::string("<unevaluated>")}));
+    const auto augment = [&](const auto &bound) {
+      return bound //
+             ^ concat(extraVars) ^ concat(targetVars)
+             ^ concat(std::vector<std::pair<std::string, std::string>>{
+                 {cfg.defaultsVar, value},
+                 {cfg.stdpar.first, fmt::vformat(cfg.stdpar.second, mkArgStore(bound ^ concat(targetVars)))},
+                 {"input", file},
+                 {"libm", libmFlag}});
+    };
+    const auto compileVars =
+        varsWithLabel ^ map([&](const auto &k, const auto &v) { return std::pair{k, k == cfg.archVar ? compileTargetOf(v) : v}; });
+    const auto compileAugmented = augment(compileVars);
+    const auto augmented = augment(varsWithLabel);
+    const auto unevalStore = mkArgStore(compileAugmented ^ append(std::pair{std::string("output"), std::string("<unevaluated>")}));
     const auto runsCmd = tc.runs ^ mk_string("", [&](const auto &r) { return fmt::vformat(r.command, unevalStore); });
-    const auto varsKey = varsWithLabel ^ mk_string("|", [](const auto &k, const auto &v) { return k + "=" + v; });
+    const auto varsKey = compileVars ^ mk_string("|", [](const auto &k, const auto &v) { return k + "=" + v; });
     const auto runsHash = std::hash<std::string>{}(runsCmd + '\0' + varsKey + '\0' + tc.name);
     const auto arch = varsWithLabel                                                                                                     //
                       ^ collect_first([&](const auto &k, const auto &v) { return k == cfg.archVar ? std::optional{v} : std::nullopt; }) //
@@ -609,22 +834,41 @@ inline std::vector<Task> enumerateTasks(const DriverConfig &cfg, bool offload, b
     const bool physical = (arch ^ starts_with("cuda")) || (arch ^ starts_with("hsa")) || (arch ^ starts_with("hip"));
     const auto baseOutput =
         fmt::format("{}{}_{:08x}", cfg.outputPrefix, shortName.empty() ? "anon" : shortName, static_cast<std::uint32_t>(runsHash));
+    const auto pchSpec =
+        tc.runs.empty() || tc.compileFailure || cfg.preamble.empty()
+            ? std::optional<pch::Spec>{}
+            : pch::specFor(cfg.preamble, file, tc.runs[0].command, [&](const std::string &t) { return fmt::vformat(t, unevalStore); });
     const auto caseModes = tc.offloadOnly ? (modes ^ filter([](const auto &m) { return m == Mode::Offload; })) : modes;
     return caseModes ^ map([&](const auto &mode) -> Task {
-             std::vector<RunVariant> variants;
-             if (mode == Mode::Offload && physical)
-               variants = {RunVariant{.suffix = "", .env = {}},                                                   // compiletime (default)
-                           RunVariant{.suffix = "runtime", .env = {{std::string(env::PolyrtMirror), "runtime"}}}, // generic SMA walk
-                           RunVariant{.suffix = "usm", .env = {{std::string(env::PolyrtMirror), "off"}}}};        // USM; 77 if no USM
-             const auto output = fmt::format("{}_{}", baseOutput, modeName(mode));
+             const auto dir = fmt::format("{}_{}", baseOutput, modeName(mode));
+             const auto output = dir + "/" + OutputName;
+             const auto compileStore = mkArgStore(compileAugmented ^ append(std::pair{std::string("output"), output}));
              const auto store = mkArgStore(augmented ^ append(std::pair{std::string("output"), output}));
-             auto runs =
-                 tc.runs ^ map([&](const auto &r) { return TestCase::Run{fmt::vformat(r.command, store), r.expect, r.stderrCounts}; });
-             return {mode, file, tc.name, varsWithLabel, output, tc.compileFailure, std::move(runs), std::move(variants)};
+             const auto expand = [](const auto &r, const auto &bound) {
+               return TestCase::Run{fmt::vformat(r.command, bound), r.expect, r.stderrCounts, r.failure};
+             };
+             Task task{
+                 mode, file,          tc.name,           varsWithLabel,
+                 dir,  output,        tc.compileFailure, tc.runs ^ take(1) ^ map([&](const auto &r) { return expand(r, compileStore); }),
+                 {},   tc.timeoutSecs};
+             task.pchSpec = pchSpec;
+             const auto steps = tc.runs ^ drop(1) ^ map([&](const auto &r) { return expand(r, store); });
+             using Mirror = std::pair<std::string, std::vector<std::pair<std::string, std::string>>>;
+             const auto mirrors = mode == Mode::Offload && physical
+                                      ? std::vector<Mirror>{{"", {}}, // compiletime (default)
+                                                            {"runtime", {{std::string(env::PolyrtMirror), "runtime"}}}, // generic SMA walk
+                                                            {"usm", {{std::string(env::PolyrtMirror), "off"}}}}         // USM; 77 if no USM
+                                      : std::vector<Mirror>{{"", {}}};
+             task.variants = mirrors ^ map([&](const auto &suffix, const auto &mirrorEnv) {
+                               return RunVariant{task.id(), arch, suffix, mirrorEnv, steps, task.display()};
+                             });
+             return task;
            });
   };
 
-  const auto all = cfg.testFiles ^ flat_map([&](const auto &file) {
+  const auto files =
+      source.empty() ? cfg.testFiles : cfg.testFiles ^ filter([&](const auto &f) { return llvm::sys::path::filename(f) == source; });
+  const auto all = files ^ flat_map([&](const auto &file) {
                      std::ifstream src(file, std::ios::in | std::ios::binary);
                      const auto cases = TestCase::parseTestCase(src, cfg.directive, {{cfg.archVar, targets}});
                      const auto shortName = extractTestName(file);
@@ -638,12 +882,14 @@ inline std::vector<Task> enumerateTasks(const DriverConfig &cfg, bool offload, b
                             });
                    });
 
-  return all ^ distinct_by([&](const Task &t) -> std::string {
-           if (t.mode != Mode::Passthrough) return t.id();
-           return fmt::format("P|{}|{}|{}", t.testFile, t.caseName, t.variables ^ mk_string("|", [&](const auto &k, const auto &v) {
-                                                                      return k + "=" + (k == cfg.archVar ? v.substr(0, v.find('@')) : v);
-                                                                    }));
-         });
+  return mergeByCompile(all ^ distinct_by([&](const Task &t) -> std::string {
+                          if (t.mode != Mode::Passthrough) return t.id();
+                          return fmt::format("P|{}|{}|{}", t.testFile, t.caseName,
+                                             t.variables ^ mk_string("|", [&](const auto &k, const auto &v) {
+                                               return k + "=" + (k == cfg.archVar ? std::string{} : v);
+                                             }));
+                        }),
+                        cfg);
 }
 
 // NOLINTBEGIN(readability-redundant-member-init)
@@ -653,6 +899,7 @@ struct RunnerOptions {
   std::string compileTask = {};
   std::string runOnlyTask = {};
   std::string cleanupTask = {};
+  std::string source = {};
   int compileJobs = -1;
   bool verbose = false;
   bool offload = true;
@@ -660,30 +907,140 @@ struct RunnerOptions {
   bool list = false;
   bool listIds = false;
   bool listShards = false;
+  bool listBucketWeights = false;
+  std::string extraWeights = {};
   bool listTargets = false;
+  std::string targetEnv = {};
   std::string emitFile = {};
   std::string emitEnv = {};
   std::string emitPrefix = {};
   std::string emitBinary = {};
-  std::string emitWorkdir = {};
   std::string emitDistFile = {};
   std::string emitDistBinary = {};
   std::string emitDistEnv = {};
 };
 // NOLINTEND(readability-redundant-member-init)
 
+// a task hashes into one of ShardBuckets buckets; a slice is a set of buckets of one shard, so a compile group never splits
+inline constexpr unsigned ShardBuckets = 64;
+// one run entry is one compile or a tenth of one, so run entries track compile count
+inline constexpr std::size_t SliceRuns = 2000;
+
+inline unsigned bucketOf(std::string_view source) {
+  std::uint64_t h = 0xcbf29ce484222325ULL;
+  for (const unsigned char c : source)
+    h = (h ^ c) * 0x100000001b3ULL;
+  return static_cast<unsigned>((h ^ (h >> 32)) % ShardBuckets);
+}
+
+inline std::string sourceOf(const Task &t) { return std::string(llvm::sys::path::filename(t.testFile)); }
+
+inline std::string sliceLabel(const std::string &shard, unsigned bucket) { return fmt::format("{}~{:02}", shard, bucket); }
+
+inline unsigned sliceCount(std::size_t runs) {
+  return static_cast<unsigned>(std::clamp<std::size_t>((runs + SliceRuns - 1) / SliceRuns, 1, ShardBuckets));
+}
+
+struct Slice {
+  std::string id;
+  std::string shard;
+  std::string labels;
+};
+
+inline std::vector<std::vector<unsigned>> assignBuckets(const std::vector<std::size_t> &weights, unsigned count) {
+  std::vector<unsigned> order(weights.size());
+  for (unsigned b = 0; b < order.size(); ++b)
+    order[b] = b;
+  std::stable_sort(order.begin(), order.end(), [&](unsigned l, unsigned r) { return weights[l] > weights[r]; });
+  std::vector<std::vector<unsigned>> slices(count);
+  std::vector<std::size_t> load(count, 0);
+  for (const auto b : order) {
+    const auto lightest = load ^ index_of_min() ^ get_or_else(size_t{0});
+    slices[lightest].push_back(b);
+    load[lightest] += weights[b];
+  }
+  for (auto &bs : slices)
+    std::sort(bs.begin(), bs.end());
+  return slices;
+}
+
+inline Slice sliceOf(const std::string &shard, unsigned index, unsigned count, const std::vector<unsigned> &buckets) {
+  if (count == 1) return {shard, shard, fmt::format("^{}$", shard)};
+  return {fmt::format("{}.{}of{}", shard, index + 1, count), shard,
+          fmt::format("^{}~({})$", shard, buckets ^ mk_string("|", [](unsigned b) { return fmt::format("{:02}", b); }))};
+}
+
+using BucketWeights = std::unordered_map<std::string, std::vector<std::size_t>>;
+
+inline BucketWeights bucketWeights(const std::vector<Task> &tasks, const DriverConfig &cfg) {
+  BucketWeights weights;
+  for (const auto &t : tasks) {
+    if (detail::archFor(t, cfg).empty()) continue;
+    auto &w = weights.try_emplace(ctestSafe(detail::compileTargetFor(t, cfg)), ShardBuckets, 0).first->second;
+    w[bucketOf(sourceOf(t))] += t.variants.size();
+  }
+  return weights;
+}
+
+inline std::string formatBucketWeights(const BucketWeights &weights) {
+  auto shards = weights ^ keys() ^ to_vector();
+  std::sort(shards.begin(), shards.end());
+  std::string out;
+  for (const auto &shard : shards)
+    for (unsigned b = 0; b < ShardBuckets; ++b)
+      if (const auto runs = weights.at(shard)[b]; runs > 0) out += fmt::format("{}\t{}\t{}\n", shard, b, runs);
+  return out;
+}
+
+inline void addBucketWeights(BucketWeights &weights, const std::string &text) {
+  for (const auto &line : text ^ split('\n')) {
+    const auto fields = line ^ split('\t');
+    if (fields.size() != 3) continue;
+    const auto bucket = static_cast<unsigned>(std::stoul(fields[1]));
+    if (bucket >= ShardBuckets) throw std::runtime_error("polytest: bucket out of range in weights: " + line);
+    weights.try_emplace(fields[0], ShardBuckets, 0).first->second[bucket] += std::stoull(fields[2]);
+  }
+}
+
+inline std::vector<Slice> listSlices(const std::vector<std::string> &targets, const BucketWeights &weights) {
+  return targets ^ map([](const auto &t) { return ctestSafe(compileTargetOf(t)); }) ^ distinct() ^ flat_map([&](const auto &shard) {
+           const auto it = weights.find(shard);
+           const auto w = it == weights.end() ? std::vector<std::size_t>(ShardBuckets, 0) : it->second;
+           const auto n = sliceCount(w ^ sum());
+           const auto assigned = assignBuckets(w, n);
+           return assigned | zip_with_index<unsigned>()
+                  | map([&](const auto &buckets, const auto i) { return sliceOf(shard, i, n, buckets); }) | to_vector();
+         });
+}
+
+inline std::string runLabels(const RunVariant &v, unsigned bucket) {
+  if (v.target.empty()) return {};
+  const auto device = ctestSafe(v.target);
+  const auto compile = ctestSafe(compileTargetOf(v.target));
+  const auto slice = sliceLabel(compile, bucket);
+  return device == compile ? fmt::format("codegen;{};{}", device, slice) : fmt::format("codegen;{};{};{}", device, compile, slice);
+}
+
 inline void emitCtest(const std::vector<Task> &tasks, const DriverConfig &cfg, const std::string &file, const std::string &prefix,
-                      const std::string &binary, const std::string &workdir, const std::string &env) {
+                      const std::string &binary, const std::string &env) {
   const auto entries =
       tasks ^ map([&](const auto &t) {
-        const auto vs = t.variants ^ map([](const auto &v) {
-                          return std::pair{v.suffix, v.env ^ mk_string(";", [](const auto &k, const auto &val) { return k + "=" + val; })};
-                        });
+        const auto source = std::string(llvm::sys::path::filename(t.testFile));
+        const auto timeout = t.timeoutSecs ? t.timeoutSecs : cfg.defaultTimeoutSecs;
         const auto target = detail::archFor(t, cfg);
-        const auto labels = target.empty() ? std::string{} : "codegen;" + ctestSafe(target);
-        return CtestEntry{t.id(), labels, vs};
+        const auto bucket = bucketOf(source);
+        if (t.variants.size() == 1 && t.variants[0].suffix.empty())
+          return CtestEntry{t.id(), target.empty() ? std::string{} : runLabels(t.variants[0], bucket), {}, source, timeout};
+        const auto compile = ctestSafe(compileTargetOf(target));
+        const auto labels = target.empty() ? std::string{} : fmt::format("codegen;{};{}", compile, sliceLabel(compile, bucket));
+        const auto vs =
+            t.variants ^ map([&](const auto &v) {
+              return CtestVariant{v.suffix, v.env ^ mk_string(";", [](const auto &k, const auto &val) { return k + "=" + val; }), v.id,
+                                  runLabels(v, bucket)};
+            });
+        return CtestEntry{t.id(), labels, vs, source, timeout};
       });
-  emitCtestFragment(file, prefix, binary, workdir, env, entries);
+  emitCtestFragment(file, prefix, binary, env, entries);
 }
 
 inline const char *statusTag(TaskStatus s) {
@@ -695,37 +1052,63 @@ inline const char *statusTag(TaskStatus s) {
   return "?";
 }
 
+inline std::vector<const RunVariant *> deviceRuns(const Task &t) {
+  return t.variants ^ collect([](const auto &v) -> std::optional<const RunVariant *> {
+           return v.suffix.empty() ? std::optional<const RunVariant *>{&v} : std::optional<const RunVariant *>{};
+         });
+}
+
+inline std::vector<Task> selectTasks(const std::vector<Task> &tasks, const std::string &id) {
+  if (const auto whole = tasks ^ filter([&](const auto &t) { return t.id() == id; }); !whole.empty()) return whole;
+  return tasks ^ collect([&](const auto &t) -> std::optional<Task> {
+           const auto run = t.variants ^ filter([&](const auto &v) { return v.suffix.empty() && v.id == id; });
+           if (run.empty()) return std::nullopt;
+           auto only = t;
+           only.variants = run;
+           return only;
+         });
+}
+
 inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
   // XXX ROCr writes a ~150 MB gpucore.<pid> per GPU VM fault (honours RLIMIT_CORE)
   disableUncollectedCoreDumps();
+  if (!opts.targetEnv.empty()) {
+    detail::targetEnv(cfg, opts.targetEnv) | for_each([](const auto &kv) { std::fprintf(stdout, "%s\n", kv.c_str()); });
+    return 0;
+  }
   if (opts.listTargets) {
     loadTestTargets(cfg.profileDir) | for_each([](const auto &t) { std::fprintf(stdout, "%s\n", t.c_str()); });
     return 0;
   }
-  if (opts.listShards) {
-    loadTestTargets(cfg.profileDir)                           //
-            ^ map([](const auto &t) { return ctestSafe(t); }) //
-            ^ distinct()                                      //
-        | for_each([](const auto &s) { std::fprintf(stdout, "%s\n", s.c_str()); });
+  if (opts.listShards || opts.listBucketWeights) {
+    const auto tasks = enumerateTasks(cfg, opts.offload, opts.passthrough, opts.caseFilters, opts.source);
+    auto weights = bucketWeights(tasks, cfg);
+    if (opts.listBucketWeights) {
+      std::fputs(formatBucketWeights(weights).c_str(), stdout);
+      return 0;
+    }
+    if (!opts.extraWeights.empty()) addBucketWeights(weights, polyregion::read_string(opts.extraWeights));
+    listSlices(loadTestTargets(cfg.profileDir), weights)
+        | for_each([](const auto &s) { std::fprintf(stdout, "%s\t%s\t%s\n", s.id.c_str(), s.shard.c_str(), s.labels.c_str()); });
     return 0;
   }
-  auto allTasks = enumerateTasks(cfg, opts.offload, opts.passthrough, opts.caseFilters);
-  // single-task compile / run / cleanup, driven by ctest fixtures for shared-compile variant tasks
+  auto allTasks = enumerateTasks(cfg, opts.offload, opts.passthrough, opts.caseFilters, opts.source);
   const auto single = [&]() -> std::string {
     if (!opts.compileTask.empty()) return opts.compileTask;
     if (!opts.runOnlyTask.empty()) return opts.runOnlyTask;
     return opts.cleanupTask;
   }();
   if (!single.empty()) {
-    auto it = allTasks ^ find([&](const auto &t) { return t.id() == single; });
-    if (!it) return std::fprintf(stderr, "polytest: no task with id '%s'\n", single.c_str()), 1;
-    const Task &t = *it;
-    if (!opts.cleanupTask.empty()) {
-      detail::removeArtifacts(t.output);
+    const bool compiles = !opts.compileTask.empty(), cleans = !opts.cleanupTask.empty();
+    const auto selected =
+        compiles || cleans ? allTasks ^ filter([&](const auto &t) { return t.id() == single; }) : selectTasks(allTasks, single);
+    if (selected.empty()) return std::fprintf(stderr, "polytest: no task with id '%s'\n", single.c_str()), 1;
+    const Task &t = selected.front();
+    if (cleans) {
+      detail::removeArtifacts(t.dir);
       return 0;
     }
-    const bool isCompile = !opts.compileTask.empty();
-    const auto o = isCompile ? detail::compileTask(t, cfg) : detail::runTask(t, cfg);
+    const auto o = compiles ? detail::compileTask(t, cfg) : detail::runTask(t, cfg, *deviceRuns(t).front());
     if (o.status == TaskStatus::Fail) {
       if (!o.failReason.empty()) std::fprintf(stderr, "  reason: %s\n", o.failReason.c_str());
       if (!o.cmdline.empty()) std::fprintf(stderr, "  cmd: %s\n", o.cmdline.c_str());
@@ -735,14 +1118,11 @@ inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
     return o.status == TaskStatus::Pass ? 0 : 1;
   }
   if (!opts.runTask.empty()) {
-    auto it = allTasks ^ find([&](const auto &t) { return t.id() == opts.runTask; });
-    if (!it) {
+    allTasks = selectTasks(allTasks, opts.runTask);
+    if (allTasks.empty()) {
       std::fprintf(stderr, "polytest: no task with id '%s'\n", opts.runTask.c_str());
       return 1;
     }
-    Task only = std::move(const_cast<Task &>(*it));
-    allTasks.clear();
-    allTasks.push_back(std::move(only));
   }
   const auto &tasks = allTasks;
   if (tasks.empty()) {
@@ -750,7 +1130,7 @@ inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
     return 0;
   }
   if (opts.listIds) {
-    const auto ids = tasks ^ map([](const auto &t) { return t.id(); });
+    const auto ids = tasks ^ flat_map([](const auto &t) { return deviceRuns(t) ^ map([](const auto *v) { return v->id; }); });
     ids | for_each([](const auto &id) { std::fprintf(stdout, "%s\n", id.c_str()); });
     // XXX duplicate ids shadow tasks: ctest registers both names but --run-task resolves the first
     const auto groupedIds = ids ^ group_by([](const auto &id) { return id; });
@@ -762,17 +1142,22 @@ inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
     return dups.empty() ? 0 : 1;
   }
   if (!opts.emitFile.empty()) {
-    emitCtest(tasks, cfg, opts.emitFile, opts.emitPrefix, opts.emitBinary, opts.emitWorkdir, opts.emitEnv);
-    if (!opts.emitDistFile.empty()) emitCtest(tasks, cfg, opts.emitDistFile, opts.emitPrefix, opts.emitDistBinary, {}, opts.emitDistEnv);
+    emitCtest(tasks, cfg, opts.emitFile, opts.emitPrefix, opts.emitBinary, opts.emitEnv);
+    if (!opts.emitDistFile.empty()) emitCtest(tasks, cfg, opts.emitDistFile, opts.emitPrefix, opts.emitDistBinary, opts.emitDistEnv);
     return 0;
   }
   if (opts.list) {
-    tasks | for_each([](const auto &t) { std::fprintf(stdout, "%s\n", t.display().c_str()); });
+    tasks | for_each([](const auto &t) {
+      deviceRuns(t) | for_each([](const auto *v) { std::fprintf(stdout, "%s\n", v->display.c_str()); });
+    });
     return 0;
   }
 
-  const int jobs = opts.compileJobs > 0 ? opts.compileJobs : static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
-  std::fprintf(stderr, "polytest: %zu tasks; compile -j%d, run -j1\n", tasks.size(), jobs);
+  const auto requestedJobs =
+      opts.compileJobs > 0 ? static_cast<std::size_t>(opts.compileJobs) : std::max(1U, std::thread::hardware_concurrency());
+  const auto jobs = std::min(requestedJobs, tasks.size());
+  const auto runCount = tasks ^ fold_left(std::size_t{0}, [](const auto &acc, const auto &t) { return acc + deviceRuns(t).size(); });
+  std::fprintf(stderr, "polytest: %zu compiles, %zu runs; compile -j%zu, run -j1\n", tasks.size(), runCount, jobs);
 
   std::vector<TaskOutcome> compileOutcomes(tasks.size());
   std::atomic<std::size_t> nextIdx{0};
@@ -805,30 +1190,37 @@ inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
   };
   std::vector<std::thread> pool;
   pool.reserve(jobs);
-  for (int t = 0; t < jobs; ++t)
+  for (std::size_t t = 0; t < jobs; ++t)
     pool.emplace_back(worker);
   pool | for_each([](auto &t) { t.join(); });
   const auto compileSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - compileStart).count();
 
-  std::vector<TaskOutcome> finalOutcomes(tasks.size());
+  std::vector<TaskOutcome> finalOutcomes;
+  std::vector<std::string> finalDisplays;
   const auto runStart = std::chrono::steady_clock::now();
+  std::size_t runIdx = 0;
   for (std::size_t i = 0; i < tasks.size(); ++i) {
     const auto &co = compileOutcomes[i];
-    if (co.status != TaskStatus::Pass) {
-      finalOutcomes[i] = co;
-      if (co.status == TaskStatus::Skip) reportSkip(tasks[i].id(), co.failReason);
-      const char *label = co.status == TaskStatus::Skip ? "compile-skip" : "compile-fail";
-      std::fprintf(stderr, "[run %zu/%zu] %s %s (%s)\n", i + 1, tasks.size(), statusTag(co.status), tasks[i].display().c_str(), label);
-      continue;
+    bool cleanable = true;
+    for (const auto *variant : deviceRuns(tasks[i])) {
+      ++runIdx;
+      finalDisplays.push_back(variant->display);
+      if (co.status != TaskStatus::Pass) {
+        finalOutcomes.push_back(co);
+        cleanable = false;
+        if (co.status == TaskStatus::Skip) reportSkip(variant->id, co.failReason);
+        const char *label = co.status == TaskStatus::Skip ? "compile-skip" : "compile-fail";
+        std::fprintf(stderr, "[run %zu/%zu] %s %s (%s)\n", runIdx, runCount, statusTag(co.status), variant->display.c_str(), label);
+        continue;
+      }
+      const auto out = detail::runTask(tasks[i], cfg, *variant);
+      finalOutcomes.push_back(out);
+      if (out.status == TaskStatus::Skip) reportSkip(variant->id, out.failReason);
+      else if (out.status == TaskStatus::Fail) cleanable = false;
+      std::fprintf(stderr, "[run %zu/%zu] %s %s (%.2fs)\n", runIdx, runCount, statusTag(out.status), variant->display.c_str(), out.secs);
+      dumpDetails(out, /*includeStdout*/ true);
     }
-    const auto out = detail::runTask(tasks[i], cfg);
-    finalOutcomes[i] = out;
-    if (out.status == TaskStatus::Skip) reportSkip(tasks[i].id(), out.failReason);
-    std::fprintf(stderr, "[run %zu/%zu] %s %s (%.2fs)\n", i + 1, tasks.size(), statusTag(out.status), tasks[i].display().c_str(), out.secs);
-    dumpDetails(out, /*includeStdout*/ true);
-    if (cfg.cleanupOnSuccess && (out.status == TaskStatus::Pass || out.status == TaskStatus::Skip)) {
-      detail::removeArtifacts(tasks[i].output);
-    }
+    if (cfg.cleanupOnSuccess && cleanable) detail::removeArtifacts(tasks[i].dir);
   }
   const auto runSecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - runStart).count();
 
@@ -837,13 +1229,13 @@ inline int runTasks(const DriverConfig &cfg, const RunnerOptions &opts) {
   const auto skip = countBy(TaskStatus::Skip);
   const auto fail = countBy(TaskStatus::Fail);
   if (fail > 0) {
-    const auto failedDisplay = tasks                                                                              //
+    const auto failedDisplay = finalDisplays                                                                      //
                                | zip(finalOutcomes)                                                               //
                                | filter([](const auto &, const auto &o) { return o.status == TaskStatus::Fail; }) //
-                               | mk_string("\n", [](const auto &t, const auto &) { return "  - " + t.display(); });
+                               | mk_string("\n", [](const auto &d, const auto &) { return "  - " + d; });
     std::fprintf(stderr, "polytest: failures (%zu):\n%s\n", fail, failedDisplay.c_str());
   }
-  std::fprintf(stderr, "polytest: pass=%zu skip=%zu fail=%zu total=%zu compile=%.1fs run=%.1fs\n", pass, skip, fail, tasks.size(),
+  std::fprintf(stderr, "polytest: pass=%zu skip=%zu fail=%zu total=%zu compile=%.1fs run=%.1fs\n", pass, skip, fail, finalOutcomes.size(),
                compileSecs, runSecs);
   if (fail > 0) return 1;
   if (!opts.runTask.empty() && skip > 0) return 77;
@@ -862,18 +1254,23 @@ inline int fired_main( //
     fire::optional<std::string> compileTask = fire::arg({"--compile-task", "Compile one task by id, no run (ctest fixture setup)"}),
     fire::optional<std::string> runOnlyTask = fire::arg({"--run-only-task", "Run one already-compiled task by id, no compile"}),
     fire::optional<std::string> cleanupTask = fire::arg({"--cleanup-task", "Remove one task's binary (ctest fixture cleanup)"}),
+    fire::optional<std::string> source = fire::arg({"--source",
+                                                    "Enumerate only the test file with this name (with the single-task options)"}),
     int jobs = fire::arg({"-j", "--jobs", "Compile parallelism (default: hardware_concurrency)"}, -1),
     bool verbose = fire::arg({"-v", "--verbose", "Dump stdout/stderr for every task"}),
     bool offloadOnly = fire::arg({"--offload-only", "Skip passthrough mode"}),
     bool passthroughOnly = fire::arg({"--passthrough-only", "Skip offload mode"}),
     bool list = fire::arg({"-l", "--list", "Enumerate tasks (human-readable) and exit"}),
     bool listIds = fire::arg({"--list-ids", "Enumerate task ids (one per line) and exit"}),
-    bool listShards = fire::arg({"--list-shards", "Enumerate unique shard labels (one per line) and exit"}),
+    bool listShards = fire::arg({"--list-shards", "Enumerate slices (id, shard label, ctest -L regex; tab separated) and exit"}),
+    bool listBucketWeights = fire::arg({"--list-bucket-weights", "Enumerate run entries per shard and bucket (tab separated) and exit"}),
+    fire::optional<std::string> extraWeights = fire::arg({"--extra-weights", "Weights file of another suite to add (with --list-shards)"}),
     bool listTargets = fire::arg({"--list-targets", "Enumerate the profile's test targets (one per line) and exit"}),
+    fire::optional<std::string> targetEnv =
+        fire::arg({"--target-env", "Print the environment a test child gets for this target (KEY=VALUE per line) and exit"}),
     fire::optional<std::string> emitCtest = fire::arg({"--emit-ctest", "Write a CTestTestfile fragment to this path and exit"}),
     fire::optional<std::string> emitPrefix = fire::arg({"--emit-prefix", "ctest test-name prefix (with --emit-ctest)"}),
     fire::optional<std::string> emitBinary = fire::arg({"--emit-binary", "Binary ctest invokes (with --emit-ctest)"}),
-    fire::optional<std::string> emitWorkdir = fire::arg({"--emit-workdir", "WORKING_DIRECTORY for emitted tests"}),
     fire::optional<std::string> emitEnv = fire::arg({"--emit-env", "ENVIRONMENT for emitted tests (with --emit-ctest)"}),
     fire::optional<std::string> emitDistFile = fire::arg({"--emit-dist-ctest", "Also write a dist CTestTestfile fragment here"}),
     fire::optional<std::string> emitDistBinary = fire::arg({"--emit-dist-binary", "Binary for the dist fragment"}),
@@ -885,16 +1282,19 @@ inline int fired_main( //
                      .list = list,
                      .listIds = listIds,
                      .listShards = listShards,
+                     .listBucketWeights = listBucketWeights,
                      .listTargets = listTargets};
   if (caseFilter) opts.caseFilters.push_back(caseFilter.value());
   if (runTask) opts.runTask = runTask.value();
   if (compileTask) opts.compileTask = compileTask.value();
   if (runOnlyTask) opts.runOnlyTask = runOnlyTask.value();
   if (cleanupTask) opts.cleanupTask = cleanupTask.value();
+  if (source) opts.source = source.value();
+  if (targetEnv) opts.targetEnv = targetEnv.value();
+  if (extraWeights) opts.extraWeights = extraWeights.value();
   if (emitCtest) opts.emitFile = emitCtest.value();
   if (emitPrefix) opts.emitPrefix = emitPrefix.value();
   if (emitBinary) opts.emitBinary = emitBinary.value();
-  if (emitWorkdir) opts.emitWorkdir = emitWorkdir.value();
   if (emitEnv) opts.emitEnv = emitEnv.value();
   if (emitDistFile) opts.emitDistFile = emitDistFile.value();
   if (emitDistBinary) opts.emitDistBinary = emitDistBinary.value();

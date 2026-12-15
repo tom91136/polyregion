@@ -28,7 +28,7 @@ int main(int argc, char **argv) {
   const auto request = ProgramLinkRequest({Package(Interface(name, {}, {}), polyregion::polyfront::packageProgram({}, {}))},
                                           polyregion::polyfront::packageProgram({root}, {}), {}, {}, std::nullopt, false);
   const auto result =
-      polyregion::polyfront::package::compileProgram(request, {}, polyregion::compiletime::Target::Object_LLVM_HOST, "native", {});
+      polyregion::polyfront::package::compileProgram(request, {}, polyregion::compiletime::TargetSpec::host(), "native", {});
   if (result) return 3;
   const std::string expected = argv[expectedIndex];
   for (const auto &error : result.errors)

@@ -59,13 +59,13 @@ inline Program reconcileLaunchConstants(Program merged, const Program &device) {
     if (function.convention.is<CallConvention::OffloadEntry>()) continue;
     const auto hostBlockSize = detail::blockSize(function);
     if (!hostBlockSize) continue;
-    std::set<uint32_t> targets;
-    for (const auto &argument : function.decl.args) {
-      if (!detail::launchStateType(argument.named.tpe)) continue;
-      const auto key = canonicalName(argument.named.tpe);
-      if (ambiguous.contains(key)) continue;
-      if (const auto target = blockSizeByType.find(key); target != blockSizeByType.end()) targets.emplace(target->second);
-    }
+    const auto targets = function.decl.args | collect([&](const auto &argument) -> Opt<uint32_t> {
+                           if (!detail::launchStateType(argument.named.tpe)) return {};
+                           const auto key = canonicalName(argument.named.tpe);
+                           if (ambiguous.contains(key)) return {};
+                           return blockSizeByType ^ get_maybe(key);
+                         })
+                         | to<std::set>();
     if (targets.size() != 1 || *targets.begin() == hostBlockSize->second) continue;
     const auto target = *targets.begin();
     function = function.modify_all<Stmt::Var>([&](const auto &variable) {

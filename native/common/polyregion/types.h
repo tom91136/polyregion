@@ -167,12 +167,6 @@ struct POLYREGION_EXPORT TargetSpec {
     return spec;
   }
 
-  POLYREGION_RT_PROTECT static std::optional<TargetSpec> findByCodegen(Target t) {
-    for (const auto &s : registry())
-      if (s.codegen == t) return s;
-    return std::nullopt;
-  }
-
   POLYREGION_RT_PROTECT static std::optional<TargetSpec> findByName(std::string_view name) {
     const auto eq = [](std::string_view a, std::string_view b) {
       if (a.size() != b.size()) return false;
@@ -326,51 +320,6 @@ POLYREGION_RT_PROTECT static std::pair<std::vector<size_t>, size_t> std140Scalar
 } // namespace polyregion::runtime
 
 namespace polyregion::runtime {
-
-POLYREGION_RT_PROTECT static constexpr runtime::PlatformKind targetPlatformKind(const compiletime::Target &target) {
-  switch (target) {
-    case compiletime::Target::Object_LLVM_HOST:
-    case compiletime::Target::Object_LLVM_x86_64:
-    case compiletime::Target::Object_LLVM_AArch64:
-    case compiletime::Target::Object_LLVM_ARM:
-    case compiletime::Target::Source_C_C11: //
-      return runtime::PlatformKind::HostThreaded;
-    case compiletime::Target::Object_LLVM_NVPTX64:
-    case compiletime::Target::Object_LLVM_AMDGCN:
-    case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
-    case compiletime::Target::Object_LLVM_SPIRV64_Kernel:
-    case compiletime::Target::Object_LLVM_SPIRV_GLCompute:
-    case compiletime::Target::Source_C_OpenCL1_1:
-    case compiletime::Target::Source_C_OpenCL2_0:
-    case compiletime::Target::Source_C_Metal1_0: //
-      return runtime::PlatformKind::Managed;
-  }
-}
-
-POLYREGION_RT_PROTECT static constexpr std::optional<runtime::ModuleFormat> moduleFormatOf(const compiletime::Target &target) {
-  switch (target) {
-    case compiletime::Target::Object_LLVM_HOST:
-    case compiletime::Target::Object_LLVM_x86_64:
-    case compiletime::Target::Object_LLVM_AArch64:
-    case compiletime::Target::Object_LLVM_ARM: //
-      return runtime::ModuleFormat::Object;
-    case compiletime::Target::Object_LLVM_NVPTX64: //
-      return runtime::ModuleFormat::PTX;
-    case compiletime::Target::Object_LLVM_AMDGCN: //
-      return runtime::ModuleFormat::HSACO;
-    case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
-    case compiletime::Target::Object_LLVM_SPIRV64_Kernel: //
-      return runtime::ModuleFormat::SPIRV_Kernel;
-    case compiletime::Target::Object_LLVM_SPIRV_GLCompute: //
-      return runtime::ModuleFormat::SPIRV_GLCompute;
-    case compiletime::Target::Source_C_OpenCL1_1:
-    case compiletime::Target::Source_C_OpenCL2_0:
-    case compiletime::Target::Source_C_Metal1_0:
-    case compiletime::Target::Source_C_C11: //
-      return runtime::ModuleFormat::Source;
-  }
-  return {};
-}
 
 POLYREGION_RT_PROTECT inline const compiletime::TargetSpec &targetSpecOf(const compiletime::Target &target) {
   const auto &registry = compiletime::TargetSpec::registry();

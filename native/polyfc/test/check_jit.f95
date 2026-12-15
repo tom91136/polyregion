@@ -5,9 +5,7 @@
 !CHECK do: POLYREGION_CACHE_DIR=off POLYRT_JIT_SPECIALISE=1 POLYRT_JIT_SPECIALISE_HOT=1 {output}
 !CHECK requires: 42.0 7.0
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
+#include "check_defaults.h"
 
 program test
     implicit none

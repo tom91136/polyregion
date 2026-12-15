@@ -8,25 +8,7 @@
 !CHECK do: {output}
 !CHECK requires: 42.
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
-
-#ifndef CHECK_KIND
-#define CHECK_KIND 4
-#endif
-
-#ifndef CHECK_SIZE
-#define CHECK_SIZE 100
-#endif
-
-#ifndef CHECK_ALLOC_ARR
-#define CHECK_ALLOC_ARR 1
-#endif
-
-#ifndef CHECK_ALLOC_DERIVED
-#define CHECK_ALLOC_DERIVED 1
-#endif
+#include "check_defaults.h"
 
 module mod
     implicit none

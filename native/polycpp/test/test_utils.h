@@ -15,6 +15,8 @@
 #include "polystl/algorithm_impl.h"
 #include "polystl/polystl.h"
 
+#include "annotation_macros.h"
+
 inline bool polyregionTestEnvIsSet(const char *name) {
 #if defined(_WIN32)
   char *value = nullptr;

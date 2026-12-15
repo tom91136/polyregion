@@ -3,9 +3,7 @@
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-emit-library={output}.polyast -c -o {output}.o {input}
 #pragma region do: {package_fixture} --assert-struct-prefix-count {output}.polyast vendor::wrapper_ 2
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
-#define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
-#define POLYREGION_CALLABLE_VARIABLE(name) [[clang::annotate("polyregion_callable_variable:" name)]]
+#include "annotation_macros.h"
 
 struct POLYREGION_TYPE_VARIABLE("T4") T4 {
   int storage;

@@ -32,7 +32,6 @@ Term::Any letBind(Stmts &out, const std::string &hint, const Expr::Any &e) {
 }
 
 Stmts mappedInductionStmts(const Named &induction, const Term::Any &lowerBound, const Term::Any &step) {
-  // induction := lowerBound + (#i * step), all at induction.tpe
   Stmts out;
   const auto i = Term::Select(Named("#i", Long), {}, Long);
   const auto product = letBind(out, "iStep", Expr::IntrOp(Intr::Mul(i, step, induction.tpe)));
@@ -50,20 +49,20 @@ template <typename P> Stmts elementBody(const P &p) {
   return {elementBoundary(splice(mappedInductionStmts(p.induction, p.lowerBound, p.step), p.body))};
 }
 
+Function makeEntry(const std::string &fnName, Stmts body, std::vector<Arg> args) {
+  return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{}, std::move(args), {}, {}, Unit, FunctionAffinity::Offload()),
+                  std::move(body), FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+}
+
 } // namespace
 
-Stmt::Any parallel_ops::SingleVarReduction::partialVar() const {
-  // var target = init
-  return Stmt::Var(target, Expr::Alias(init), /*isMutable*/ true);
-}
+Stmt::Any parallel_ops::SingleVarReduction::partialVar() const { return Stmt::Var(target, Expr::Alias(init), /*isMutable*/ true); }
 Stmt::Any parallel_ops::SingleVarReduction::drainPartial(const Term::Select &lhs, const Term::Any &idx) const {
-  // lhs[idx] = target
   return Stmt::Update(lhs, idx, Term::Select(target, {}, target.tpe));
 }
 Stmt::Any parallel_ops::SingleVarReduction::drainPartial(const Term::Any &idx) const { return drainPartial(partialArray, idx); }
 
 Stmts parallel_ops::SingleVarReduction::applyPartial(const Term::Any &lhs, const Term::Any &idx) const {
-  // tmp = lhs[idx]; target = binOp(tmp, target)
   Stmts out;
   const auto loaded = letBind(out, "applyTmp", Expr::Index(lhs, idx, target.tpe));
   out.emplace_back(Stmt::Mut(Term::Select(target, {}, target.tpe), binaryOp(loaded, Term::Select(target, {}, target.tpe))));
@@ -90,10 +89,7 @@ Function parallel_ops::forEach(const std::string &fnName, const Named &capture, 
                const auto end = letBind(body, "end", Expr::Index(p.ends, "__tid"_(Long), Long));
                body.emplace_back(Stmt::ForRange(Named("#i", Long), begin, end, Term::IntS64Const(1), elementBody(p)));
                body.emplace_back(ret());
-               return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{},
-                                            std::vector<Arg>{Arg(capture, {}), Arg(Named("#unused", Ptr(Byte)), {})}, {}, {}, Unit,
-                                            FunctionAffinity::Offload()),
-                               body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+               return makeEntry(fnName, body, {Arg(capture, {}), Arg(Named("#unused", Ptr(Byte)), {})});
              },
              [&](const GPUParams &p) {
                Stmts body;
@@ -103,10 +99,7 @@ Function parallel_ops::forEach(const std::string &fnName, const Named &capture, 
                const auto gid = letBind(body, "gid", Expr::Cast(gidU, Long));
                body.emplace_back(Stmt::ForRange(Named("#i", Long), gid, p.tripCount, gs, elementBody(p)));
                body.emplace_back(ret());
-               return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{},
-                                            std::vector<Arg>{Arg(capture, {}), Arg(Named("#unused", Ptr(Byte)), {})}, {}, {}, Unit,
-                                            FunctionAffinity::Offload()),
-                               body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+               return makeEntry(fnName, body, {Arg(capture, {}), Arg(Named("#unused", Ptr(Byte)), {})});
              });
 }
 
@@ -116,21 +109,15 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
          ^ fold_total(
              [&](const CPUParams &p) {
                Stmts body;
-               for (const auto &r : reductions)
-                 body.emplace_back(r.partialVar());
+               body ^= concat(reductions ^ map([](const auto &r) { return r.partialVar(); }));
                const auto begin = letBind(body, "begin", Expr::Index(p.begins, "__tid"_(Long), Long));
                const auto end = letBind(body, "end", Expr::Index(p.ends, "__tid"_(Long), Long));
                body.emplace_back(Stmt::ForRange(Named("#i", Long), begin, end, Term::IntS64Const(1), elementBody(p)));
-               for (const auto &r : reductions)
-                 body.emplace_back(r.drainPartial("__tid"_(Long)));
+               body ^= concat(reductions ^ map([](const auto &r) { return r.drainPartial("__tid"_(Long)); }));
                body.emplace_back(ret());
-               return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{}, std::vector<Arg>{Arg(capture, {}), Arg(unmanaged, {})},
-                                            {}, {}, Unit, FunctionAffinity::Offload()),
-                               body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+               return makeEntry(fnName, body, {Arg(capture, {}), Arg(unmanaged, {})});
              },
              [&](const GPUParams &p) {
-               // GPU tree reduction: per-thread accumulate into target, drain to local memory, tree-reduce, drain group result.
-               // The local memory layout is contiguous; each reduction component lives at a thread-strided offset.
                const auto localMemArg = Named("#localMem", Ptr(Byte, TypeSpace::Local()));
                const auto localMemSel = Term::Select(localMemArg, {}, localMemArg.tpe);
 
@@ -139,17 +126,13 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                const auto gs = letBind(body, "gs", Expr::Cast(gsU, Long));
                const auto gidU = letBind(body, "gidU", call(Spec::GpuGlobalIdx(0_(UInt))));
                const auto gid = letBind(body, "gid", Expr::Cast(gidU, Long));
-               for (const auto &r : reductions)
-                 body.emplace_back(r.partialVar());
+               body ^= concat(reductions ^ map([](const auto &r) { return r.partialVar(); }));
                body.emplace_back(Stmt::ForRange(Named("#i", Long), gid, p.tripCount, gs, elementBody(p)));
 
                if (reductions.empty()) {
                  // XXX Skip the tree-reduce barrier loop: miscompiles on some SPIR-V targets at small workgroup sizes.
                  body.emplace_back(ret());
-                 return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{},
-                                              std::vector<Arg>{Arg(capture, {}), Arg(unmanaged, {}), Arg(localMemArg, {})}, {}, {}, Unit,
-                                              FunctionAffinity::Offload()),
-                                 body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+                 return makeEntry(fnName, body, {Arg(capture, {}), Arg(unmanaged, {}), Arg(localMemArg, {})});
                }
 
                const auto liU = letBind(body, "liU", call(Spec::GpuLocalIdx(0_(UInt))));
@@ -160,9 +143,7 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                Term::Any offset = letBind(body, "off", Expr::Alias(Term::IntS64Const(0)));
                std::vector<Named> localTargets;
                for (const auto &r : reductions) {
-                 // Slot size must match ManagedPartialReduction::allocatePartialsAsync
-                 // (typeSizeInBytes() * blockSize), or shared-memory access goes out of bounds
-                 // for mixed primitive widths.
+                 // slot size must match ManagedPartialReduction::allocatePartialsAsync (typeSizeInBytes() * blockSize)
                  const auto primSize = polyast::primitiveSize(r.target.tpe);
                  if (!primSize) raise(fmt::format("Unsupported reduction primitive type {}", polyast::repr(r.target.tpe)));
                  const Term::Any compSize = Term::IntS64Const(static_cast<int64_t>(*primSize));
@@ -176,16 +157,12 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                  offset = letBind(body, "off", Expr::IntrOp(Intr::Add(offset, stride, Long)));
                }
 
-               // localTgt[li] = target
-               for (size_t i = 0; i < reductions.size(); ++i) {
-                 const auto &r = reductions[i];
-                 body.emplace_back(
-                     Stmt::Update(Term::Select(localTargets[i], {}, localTargets[i].tpe), li, Term::Select(r.target, {}, r.target.tpe)));
-               }
+               body ^= concat(reductions ^ zip(localTargets) ^ map([&](const auto &r, const auto &localTarget) -> Stmt::Any {
+                                return Stmt::Update(Term::Select(localTarget, {}, localTarget.tpe), li,
+                                                    Term::Select(r.target, {}, r.target.tpe));
+                              }));
 
-               // Tree reduction. Stmt::While's condition is a Term, not an Expr; bind the
-               // predicate to a mutable named slot updated in the body, or LLVM folds the
-               // let-bound value into a constant and the loop never exits.
+               // the While predicate must live in a mutable slot updated in the body, or LLVM folds it and the loop never exits
                const Named offVar("#off", Long);
                body.emplace_back(Stmt::Var(offVar, Expr::IntrOp(Intr::Div(ls, Term::IntS64Const(2), Long)), /*isMutable*/ true));
                const Named whileCondVar(fresh("whileCond"), Bool);
@@ -214,7 +191,6 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
 
                body.emplace_back(Stmt::While(Term::Select(whileCondVar, {}, Bool), whileBody));
 
-               // if (li == 0) { partialArray[groupIdx] = localTgt[li] }
                const auto giU = letBind(body, "giU", call(Spec::GpuGroupIdx(0_(UInt))));
                const auto gi = letBind(body, "gi", Expr::Cast(giU, Long));
                const auto liEqZero = letBind(body, "liEqZero", Expr::IntrOp(Intr::LogicEq(li, Term::IntS64Const(0))));
@@ -228,9 +204,6 @@ Function parallel_ops::reduce(const std::string &fnName, const Named &capture, c
                body.emplace_back(Stmt::Cond(liEqZero, drainBody, {}));
                body.emplace_back(ret());
 
-               return Function(FunctionDecl(Sym({fnName}), {}, std::optional<Arg>{},
-                                            std::vector<Arg>{Arg(capture, {}), Arg(unmanaged, {}), Arg(localMemArg, {})}, {}, {}, Unit,
-                                            FunctionAffinity::Offload()),
-                               body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry());
+               return makeEntry(fnName, body, {Arg(capture, {}), Arg(unmanaged, {}), Arg(localMemArg, {})});
              });
 }

@@ -8,11 +8,14 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
 
 #include "polyregion/env.h"
 #include "polyregion/env_keys.h"
+#include "polyregion/io.hpp"
 
 #include "polytest/driver.hpp"
+#include "polytest/skip_report.hpp"
 
 using namespace polyregion::polytest;
 
@@ -28,10 +31,10 @@ struct Suite {
     return value;
   }
   [[nodiscard]] std::vector<std::string> all(const std::string &key) const {
-    std::vector<std::string> out;
-    for (const auto &[k, v] : values)
-      if (k == key) out.emplace_back(v ^ starts_with(":") ? v ^ drop(1) : v);
-    return out;
+    return values | collect([&](const auto &k, const auto &v) -> std::optional<std::string> {
+             return k == key ? std::optional<std::string>{v ^ starts_with(":") ? v ^ drop(1) : v} : std::nullopt;
+           })
+           | to_vector();
   }
   [[nodiscard]] std::vector<std::pair<std::string, std::string>> pairs(const std::string &key) const {
     return all(key) ^ collect([](const auto &v) { return v ^ split_once('='); });
@@ -54,6 +57,24 @@ void prependEnv(const char *name, const std::string &value, char separator) {
 } // namespace
 
 int main(int argc, const char **argv) {
+  if (argc > 5 && std::string_view(argv[1]) == "--audit-skip" && std::string_view(argv[4]) == "--") {
+    const auto self = llvm::sys::fs::getMainExecutable(argv[0], reinterpret_cast<void *>(&distPath));
+    const auto polyinfo = detail::siblingPolyinfo(llvm::sys::path::parent_path(self));
+    if (polyinfo.empty()) {
+      std::fprintf(stderr, "polytest: polyinfo not found beside the polytest binary\n");
+      return 2;
+    }
+    return runAudited(argv[2], argv[3], polyinfo, std::vector<std::string>(argv + 5, argv + argc));
+  }
+  if (argc == 3 && std::string_view(argv[1]) == "--skip-report") {
+    if (!llvm::sys::fs::exists(argv[2])) {
+      std::fprintf(stderr, "polytest: junit file does not exist: %s\n", argv[2]);
+      return 2;
+    }
+    const auto summary = summariseSkips(skippedTests(polyregion::read_string(argv[2])));
+    std::fputs(summary.text.c_str(), stdout);
+    return summary.unexplained == 0 ? 0 : 1;
+  }
   const char *suitePath = std::getenv(polyregion::env::PolytestSuite);
   if (!suitePath || !*suitePath) {
     std::fprintf(stderr, "polytest: %s must name a suite file\n", polyregion::env::PolytestSuite);
@@ -97,9 +118,11 @@ int main(int argc, const char **argv) {
                  DriverConfig{
                      .driverPath = suite.get("POLYTEST_DRIVER", distPath(root, {"bin", "clang++"}) + exeSuffix),
                      .binaryDir = bin,
+                     .polyinfo = detail::siblingPolyinfo(bin),
                      .workDir = suite.get("POLYTEST_WORK_DIR"),
                      .testFiles = suite.all("POLYTEST_FILES"),
                      .profileDir = profileDir,
+                     .profileEnvs = materialiseProfileEnvironment(loadProfileEnv(profileDir)),
                      .archVar = suite.get("POLYTEST_ARCH_VAR", "arch"),
                      .defaultsVar = "defaults",
                      .defaultsLabelVar = "variant",
@@ -113,5 +136,6 @@ int main(int argc, const char **argv) {
                      .cleanupOnSuccess = true,
                      .targetVar = suite.get("POLYTEST_TARGET_VAR"),
                      .targetValues = suite.pairs("POLYTEST_TARGET_VALUE"),
+                     .defaultTimeoutSecs = std::nullopt,
                  });
 }

@@ -143,6 +143,12 @@ struct Remapper {
   [[nodiscard]] std::string nameOfRecord(const clang::RecordType *tpe, RemapContext &r) const;
   [[nodiscard]] Named namedOfDecl(const clang::NamedDecl *decl, const Type::Any &tpe) const;
   [[nodiscard]] static Term::Select selectPath(RemapContext &r, const Vector<Named> &prefix, const Named &leaf);
+  [[nodiscard]] static bool memberNamed(const Named &member, std::string_view name);
+  [[nodiscard]] static Opt<Named> findMember(RemapContext &r, const Type::Struct &structure,
+                                             const std::function<bool(const Named &)> &predicate, const std::string &reason);
+  [[nodiscard]] static Term::Any selectMember(RemapContext &r, const Term::Select &base,
+                                              const std::function<bool(const Named &)> &predicate, bool derefIfPointer,
+                                              const std::string &reason);
   [[nodiscard]] static Vector<Stmt::Any> boundElementBody(Vector<Stmt::Any> body, const Type::Any &rtn);
   [[nodiscard]] Pair<std::string, std::shared_ptr<Function>> handleCall(const clang::FunctionDecl *decl, RemapContext &r);
   [[nodiscard]] Type::Any handleType(clang::QualType qual, RemapContext &r) const;
@@ -152,6 +158,7 @@ struct Remapper {
   [[nodiscard]] Opt<Expr::Any> lowerSpecialCall(const clang::CallExpr &call, const clang::FunctionDecl &decl, RemapContext &r);
   [[nodiscard]] bool specialCallPreservesExceptionMetadata(const clang::CallExpr &call, const clang::FunctionDecl &decl) const;
   [[nodiscard]] Type::Any annotateLocalSpace(const clang::ValueDecl *decl, RemapContext &r) const;
+  [[nodiscard]] Named namedField(RemapContext &r, const clang::FieldDecl *field) const;
   [[nodiscard]] std::shared_ptr<StructDef> handleRecord(const clang::RecordDecl *decl, RemapContext &r) const;
   [[nodiscard]] Expr::Any handleExpr(const clang::Expr *root, RemapContext &r);
   void handleStmt(const clang::Stmt *root, RemapContext &expr);

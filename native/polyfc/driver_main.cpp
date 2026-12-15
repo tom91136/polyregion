@@ -63,10 +63,12 @@ int main(int argc, const char *argv[]) {
   // XXX fused build has no external driver; --driver/POLYFC_DRIVER are accepted but ignored.
   (void)args.popValue("--driver");
 #else
-  flangPath = resolveExternalDriver(args, polyregion::env::PolyfcDriver, "flang-new", execParentPath);
+  flangPath = resolveExternalDriver(args, polyregion::env::PolyfcDriver, "flang-new", execPath);
   if (flangPath.empty()) {
-    fmt::print(stderr, "[PolyFC] Cannot locate driver executable at {}, manually specify the driver with `--driver <path_to_flang-new>`\n",
-               execPath);
+    fmt::print(
+        stderr,
+        "[PolyFC] No usable driver next to {} (it must exist and not be polyfc itself), specify one with `--driver <path_to_flang-new>`\n",
+        execPath);
     return EXIT_FAILURE;
   }
 #endif
@@ -113,6 +115,7 @@ int main(int argc, const char *argv[]) {
                  const auto compileOnly =
                      std::vector{"-c", "-S", "-E", "-M", "-fsyntax-only"} ^ exists([&](const auto &flag) { return args.has(flag); });
                  if (!compileOnly) {
+                   append(debugCompressionLinkFlags(opts->noCompress));
                    // XXX flang has no clang -fplugin / -fpass-plugin equivalent; both Interpose and
                    // Reflect run at link time via LLD's LTO codegen. The Interpose pass rewrites
                    // malloc / operator new uses regardless of whether the rewrite happens per-TU or
@@ -171,7 +174,6 @@ int main(int argc, const char *argv[]) {
                          }
                        }
 #endif
-                       // if (!opts->noCompress) append({"-Wl,--compress-debug-sections=zlib,--gc-sections"});
                        break;
                      }
                      case StdParOptions::LinkKind::Dynamic: {
@@ -201,10 +203,9 @@ int main(int argc, const char *argv[]) {
                remaining ^= distinct_by_if([](const auto &x) { return x.starts_with("-Wl,-rpath,"); }, [](const auto &x) { return x; });
 #endif
 
-               for (auto [k, v] : envs)
-                 polyregion::env::put(k, v.c_str(), true);
+               envs ^ for_each([](const auto &k, const auto &v) { polyregion::env::put(k, v.c_str(), true); });
 #ifdef POLYREGION_FUSED_DRIVER
-               // Probe install-relative paths first so the binary works both installed and
+               // Try install-relative paths first so the binary works both installed and
                // from the build tree.
                auto firstWith = [](llvm::StringRef sentinel, std::initializer_list<std::string> roots) -> std::string {
                  for (const auto &root : roots)

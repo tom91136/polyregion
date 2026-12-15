@@ -370,10 +370,10 @@ int main(int argc, char **argv) {
     };
     const auto pointerUpdates =
         program.collect_all<Stmt::Update>() ^ count([](const auto &update) { return update.value.tpe().template is<Type::Ptr>(); });
-    const auto preservedHostHelper = program.functions ^ exists([](const auto &function) {
-                                       return fqcn(function.decl.name).find("application::basic_ostream_count") != std::string::npos
-                                              && !function.template collect_all<Intr::Add>().empty();
-                                     });
+    const auto preservedHostFunction = program.functions ^ exists([](const auto &function) {
+                                         return fqcn(function.decl.name).find("application::basic_ostream_count") != std::string::npos
+                                                && !function.template collect_all<Intr::Add>().empty();
+                                       });
     const auto indexedAsmOutput =
         program.collect_all<Stmt::Update>() ^ exists([](const auto &update) {
           return update.lhs.root.symbol.find("extracted") != std::string::npos && update.value.tpe().template is<Type::IntU32>();
@@ -390,36 +390,36 @@ int main(int argc, char **argv) {
                                             const auto pointer = variable.expr->tpe().template get<Type::Ptr>();
                                             return pointer && pointer->comp == variable.name.tpe;
                                           });
-    const auto hasRawErrorStateHelper =
+    const auto hasRawErrorStateFunction =
         program.functions ^ exists([](const auto &function) {
           const auto name = fqcn(function.decl.name);
           return name.find("cudaPeekAtLastError") != std::string::npos || name.find("cudaGetLastError") != std::string::npos
                  || name.find("hipPeekAtLastError") != std::string::npos || name.find("hipGetLastError") != std::string::npos;
         });
-    const auto hasRawDeviceOrdinalHelper =
+    const auto hasRawDeviceOrdinalFunction =
         program.functions ^ exists([](const auto &function) {
           const auto name = fqcn(function.decl.name);
           return name == "cudaGetDevice" || name.ends_with("::cudaGetDevice") || name == "hipGetDevice" || name.ends_with("::hipGetDevice");
         });
-    const auto hasRawHipArchitectureHelper = program.functions ^ exists([](const auto &function) {
-                                               const auto name = fqcn(function.decl.name);
-                                               return name.find("rocprim::detail::host_target_arch") != std::string::npos
-                                                      || name.find("rocprim::detail::get_device_arch") != std::string::npos;
-                                             });
+    const auto hasRawHipArchitectureFunction = program.functions ^ exists([](const auto &function) {
+                                                 const auto name = fqcn(function.decl.name);
+                                                 return name.find("rocprim::detail::host_target_arch") != std::string::npos
+                                                        || name.find("rocprim::detail::get_device_arch") != std::string::npos;
+                                               });
     // CUB ThreadLoad/ThreadStore and rocPRIM's polling wrappers stay volatile. The direct HIP pair retains
     // its atomic semantics, joining atomicAdd and atomicCAS as the second RMW/CAS pair.
-    const auto valid = program.collect_all<Spec::RemoteAlloc>().size() == 2 && program.collect_all<Spec::RemoteFree>().size() == 2
-                       && shuffleDowns.size() == 1 && shuffleDowns ^ forall(logicalWidth) && shuffleUps.size() == 4
-                       && (shuffleUps ^ count(logicalWidth)) >= 2 && shuffleIndices.size() == 1 && (shuffleIndices ^ forall(logicalWidth))
-                       && shuffleXors.size() == 2 && program.collect_all<Spec::GpuBallot>().size() == 3
-                       && program.collect_all<Spec::GpuSubgroupBarrier>().size() == 1
-                       && program.collect_all<Spec::GpuFenceLocal>().size() == 1 && program.collect_all<Spec::GpuFenceGlobal>().size() == 1
-                       && program.collect_all<Spec::GpuFenceAll>().size() == 1 && program.collect_all<Spec::GpuVolatileLoad>().size() == 2
-                       && program.collect_all<Spec::GpuVolatileStore>().size() == 2 && program.collect_all<Spec::GpuAtomicRMW>().size() == 2
-                       && program.collect_all<Spec::GpuAtomicCAS>().size() == 2 && program.collect_all<Spec::GpuSubgroupSize>().empty()
-                       && !program.collect_all<Spec::GpuLaneIdx>().empty() && pointerUpdates >= 2 && preservedHostHelper && indexedAsmOutput
-                       && cudaDeviceQueries == 2 && launches == 1 && conformedLaunchArguments && pointerInitialisedValues == 0
-                       && !hasRawErrorStateHelper && !hasRawDeviceOrdinalHelper && !hasRawHipArchitectureHelper;
+    const auto valid =
+        program.collect_all<Spec::RemoteAlloc>().size() == 2 && program.collect_all<Spec::RemoteFree>().size() == 2
+        && shuffleDowns.size() == 1 && shuffleDowns ^ forall(logicalWidth) && shuffleUps.size() == 4
+        && (shuffleUps ^ count(logicalWidth)) >= 2 && shuffleIndices.size() == 1 && (shuffleIndices ^ forall(logicalWidth))
+        && shuffleXors.size() == 2 && program.collect_all<Spec::GpuBallot>().size() == 3
+        && program.collect_all<Spec::GpuSubgroupBarrier>().size() == 1 && program.collect_all<Spec::GpuFenceLocal>().size() == 1
+        && program.collect_all<Spec::GpuFenceGlobal>().size() == 1 && program.collect_all<Spec::GpuFenceAll>().size() == 1
+        && program.collect_all<Spec::GpuVolatileLoad>().size() == 2 && program.collect_all<Spec::GpuVolatileStore>().size() == 2
+        && program.collect_all<Spec::GpuAtomicRMW>().size() == 2 && program.collect_all<Spec::GpuAtomicCAS>().size() == 2
+        && program.collect_all<Spec::GpuSubgroupSize>().empty() && !program.collect_all<Spec::GpuLaneIdx>().empty() && pointerUpdates >= 2
+        && preservedHostFunction && indexedAsmOutput && cudaDeviceQueries == 2 && launches == 1 && conformedLaunchArguments
+        && pointerInitialisedValues == 0 && !hasRawErrorStateFunction && !hasRawDeviceOrdinalFunction && !hasRawHipArchitectureFunction;
     if (!valid)
       llvm::errs() << "Unexpected CUDA/HIP prism counts: alloc=" << program.collect_all<Spec::RemoteAlloc>().size()
                    << " free=" << program.collect_all<Spec::RemoteFree>().size() << " shuffle-down=" << shuffleDowns.size()
@@ -435,11 +435,11 @@ int main(int argc, char **argv) {
                    << " atomic-cas=" << program.collect_all<Spec::GpuAtomicCAS>().size()
                    << " subgroup-size=" << program.collect_all<Spec::GpuSubgroupSize>().size()
                    << " lane-index=" << program.collect_all<Spec::GpuLaneIdx>().size() << " pointer-updates=" << pointerUpdates
-                   << " pointer-initialised-values=" << pointerInitialisedValues << " host-helper=" << preservedHostHelper
+                   << " pointer-initialised-values=" << pointerInitialisedValues << " host-function=" << preservedHostFunction
                    << " indexed-asm-output=" << indexedAsmOutput << " launches=" << launches
                    << " conformed-launch-arguments=" << conformedLaunchArguments
-                   << " raw-device-ordinal-helper=" << hasRawDeviceOrdinalHelper
-                   << " raw-hip-architecture-helper=" << hasRawHipArchitectureHelper << '\n';
+                   << " raw-device-ordinal-function=" << hasRawDeviceOrdinalFunction
+                   << " raw-hip-architecture-function=" << hasRawHipArchitectureFunction << '\n';
     return valid ? 0 : 17;
   }
   if (argc == 3 && std::string(argv[1]) == "--assert-native-cuda-semantics") {
@@ -482,7 +482,7 @@ int main(int argc, char **argv) {
                                                         return selection.root.symbol == "#context";
                                                       });
                                           });
-    // The device helper occurs in both phase fragments, hence two exchanges and four compare-exchanges after merge.
+    // The device function occurs in both phase fragments, hence two exchanges and four compare-exchanges after merge.
     const auto valid = program.collect_all<Spec::GpuLocalIdx>().size() >= 3 && program.collect_all<Spec::GpuGroupIdx>().size() >= 3
                        && program.collect_all<Spec::GpuLocalSize>().size() >= 3 && program.collect_all<Spec::GpuGroupSize>().size() >= 3
                        && program.collect_all<Spec::GpuAtomicCAS>().size() == 4 && program.collect_all<Spec::GpuAtomicRMW>().size() == 5
@@ -694,7 +694,7 @@ int main(int argc, char **argv) {
                           .widen()}),
                 ret()},
                FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::RegularCall());
-  const auto transformReduceName = Sym({"polyregion", "core", "transform_reduce"});
+  const auto transformReduceName = Sym({"polyregion", "core", "transform_reduce_unordered"});
   const auto transformReduceDecl =
       FunctionDecl(transformReduceName, {Type::Var("T")}, {},
                    {Arg(Named("n", i64), {}), Arg(Named("init", t), {}), Arg(Named("map", Type::Exec({}, {i64}, t)), {}),
@@ -706,7 +706,7 @@ int main(int argc, char **argv) {
   const auto [mapReceiverDecl, mapReceiver] = callableReceiver("map", "Map");
   const auto [combineReceiverDecl, combineReceiver] = callableReceiver("combine", "Combine");
   const auto transformReduceImplementation =
-      Function(FunctionDecl(Sym({"polyregion", "core", "host", "transform_reduce"}),
+      Function(FunctionDecl(Sym({"polyregion", "core", "host", "transform_reduce_unordered"}),
                             {*value.get<Type::Var>(), Type::Var("Map"), Type::Var("Combine")}, {},
                             {Arg(Named("n", i64), {}), Arg(Named("init", value), {}), Arg(Named("map", Type::Var("Map")), {}),
                              Arg(Named("combine", Type::Var("Combine")), {})},
@@ -846,8 +846,8 @@ int main(int argc, char **argv) {
         positive("positive", Type::Bool1()), bytes("bytes", Type::IntU64()), raw("raw", Type::Ptr(Type::IntU8(), TypeSpace::Global())),
         out("out", valuePtr), capture("capture", reduceCaptureType), resultRef("resultRef", valuePtr);
     return Function(
-        FunctionDecl(Sym({"polyregion", "core", "device", "transform_reduce"}), {*value.get<Type::Var>(), mapType, combineType}, {},
-                     {Arg(context, {}), Arg(n, {}), Arg(init, {}), Arg(map, {}), Arg(combine, {})}, {}, {}, value,
+        FunctionDecl(Sym({"polyregion", "core", "device", "transform_reduce_unordered"}), {*value.get<Type::Var>(), mapType, combineType},
+                     {}, {Arg(context, {}), Arg(n, {}), Arg(init, {}), Arg(map, {}), Arg(combine, {})}, {}, {}, value,
                      FunctionAffinity::Host()),
         {local(result, Expr::Alias(selected(init)), true), local(positive, Expr::IntrOp(Intr::LogicGt(selected(n), Term::IntS64Const(0)))),
          Stmt::Cond(selected(positive),
@@ -920,10 +920,7 @@ int main(int argc, char **argv) {
     llvm::sys::path::append(programPath, programName);
     const std::vector<std::string> ownedArgs{
         executable, "package", "link", interfacePath.str().str(), packageRoot, programPath.str().str()};
-    std::vector<llvm::StringRef> args;
-    args.reserve(ownedArgs.size());
-    for (const auto &arg : ownedArgs)
-      args.emplace_back(arg);
+    const auto args = ownedArgs ^ map([](const auto &arg) -> llvm::StringRef { return arg; });
     return llvm::sys::ExecuteAndWait(executable, args);
   };
   if (const int result = link("interface.polyast", "program.polyast"); result != 0) return result;

@@ -42,8 +42,7 @@
 #pragma region compile-fails: SYCL exclusive group scans currently support only addition
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_EXCLUSIVE_BITWISE_SCAN -fstdpar-emit-library={output}.polyast -fsyntax-only {input}
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
-#define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
+#include "annotation_macros.h"
 
 struct POLYREGION_TYPE_VARIABLE("Element") Element {
   int value;

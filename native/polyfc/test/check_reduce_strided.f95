@@ -8,14 +8,6 @@
 !CHECK do: {output}
 !CHECK requires: T T T T
 
-#ifndef CHECK_TYPE
-#define CHECK_TYPE integer
-#endif
-
-#ifndef CHECK_KIND
-#define CHECK_KIND 4
-#endif
-
 #ifndef CHECK_LOWER
 #define CHECK_LOWER 1
 #endif
@@ -27,6 +19,7 @@
 #ifndef CHECK_STEP
 #define CHECK_STEP 2
 #endif
+#include "check_defaults.h"
 
 program test
     implicit none

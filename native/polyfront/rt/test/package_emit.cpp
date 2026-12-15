@@ -87,10 +87,7 @@ Checked<Archive> linkPackage(const PackageLinkRequest &request, const std::strin
       return {{}, {"cannot write package program input"}};
     ownedArgs.emplace_back(programPath.str());
   }
-  std::vector<llvm::StringRef> args;
-  args.reserve(ownedArgs.size());
-  for (const auto &arg : ownedArgs)
-    args.emplace_back(arg);
+  const auto args = ownedArgs | map([](const auto &arg) { return llvm::StringRef(arg); }) | to_vector();
   std::string executionError;
   const int code =
       llvm::sys::ExecuteAndWait(executable, args, std::nullopt, {std::nullopt, std::nullopt, errorPath.str()}, 0, 0, &executionError);
@@ -146,10 +143,7 @@ PackResult packFragment(const Interface &interface, const Program &program) {
   const auto executable = polycExecutable();
   const std::vector<std::string> ownedArgs{
       executable, "package", "pack", interfacePath.str().str(), output.path.str().str(), fragmentPath.str().str()};
-  std::vector<llvm::StringRef> args;
-  args.reserve(ownedArgs.size());
-  for (const auto &arg : ownedArgs)
-    args.emplace_back(arg);
+  const auto args = ownedArgs | map([](const auto &arg) { return llvm::StringRef(arg); }) | to_vector();
   std::string executionError;
   const auto code =
       llvm::sys::ExecuteAndWait(executable, args, std::nullopt, {std::nullopt, std::nullopt, errorPath.str()}, 0, 0, &executionError);
@@ -350,6 +344,28 @@ TEST_CASE("package selection and packing reject a malformed implementation paylo
   CHECK(validated.errors ^ exists([](const auto &error) { return error ^ contains_slice("cannot decode package implementation"); }));
 }
 
+TEST_CASE("package selection rejects a target-qualified required capability") {
+  TemporaryDirectory root;
+  const auto value = fixture(7);
+  const auto qualified = value.program.functions.front().withRequiredCapabilities({"foo.thrust@cuda"});
+  const auto raw = hashed_program_to_msgpack(Program({}, {qualified}, {}, PassPhase::Initial(), {}));
+  const auto compressed = detail::compress(raw);
+  REQUIRE(compressed);
+  const detail::EncodedImplementation implementation{"foo.bar.apply", "foo.implementation.apply", detail::encodeHeader(qualified),
+                                                     raw.size(), *compressed.value};
+  const auto encoded = detail::encodeArchive(value.interface, {implementation});
+  REQUIRE(encoded);
+  llvm::SmallString<128> path(root.path);
+  llvm::sys::path::append(path, "qualified.polyast");
+  REQUIRE(writeBytes(path, *encoded.value));
+
+  const auto archive = loadPackageFile(path.str().str());
+  REQUIRE(archive);
+  const auto selected = loadPackageSelection(*archive.value, "foo.bar.apply");
+  REQUIRE_FALSE(selected);
+  CHECK(selected.errors ^ exists([](const auto &error) { return error ^ contains_slice("malformed capability `foo.thrust@cuda`"); }));
+}
+
 TEST_CASE("package archive decoding rejects inconsistent indexes") {
   TemporaryDirectory root;
   const auto value = fixture(7);
@@ -506,11 +522,11 @@ TEST_CASE("package archive drops functions outside every implementation closure"
   functions.reserve(4097);
   functions.emplace_back(implementationDecl, std::vector<Stmt::Any>{}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
                          CallConvention::RegularCall(), publicName);
-  for (int i = 0; i < 4096; ++i) {
-    const auto decl = publicDecl.withName(Sym({"helper", std::to_string(i)}));
-    functions.emplace_back(decl, std::vector<Stmt::Any>{}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
-                           CallConvention::RegularCall());
-  }
+  functions ^= concat(iota(int{0}, 4096) | map([&](const int i) {
+                        return Function(publicDecl.withName(Sym({"callee", std::to_string(i)})), std::vector<Stmt::Any>(),
+                                        FunctionVisibility::Internal(), FunctionFpMode::Relaxed(), CallConvention::RegularCall());
+                      })
+                      | to_vector());
   const auto request = PackageLinkRequest(Interface(Sym({"large"}), {publicDecl}, {}),
                                           {PackageFragment("large", packageProgram(std::move(functions), {}))}, {}, false);
   const auto result = linkPackage(request, root.path.str().str());
@@ -637,25 +653,25 @@ TEST_CASE("package emission rejects an incomplete implementation closure") {
   const auto i32 = Type::IntS32().widen();
   const auto x = NamedBuilder(Named("x", i32));
   const auto implementation = incomplete.program.functions.front().withBody(
-      {ret(Expr::Invoke(Type::FnRef(Sym({"foo", "implementation", "helper"})), {}, {}, {x}, i32).widen())});
+      {ret(Expr::Invoke(Type::FnRef(Sym({"foo", "implementation", "callee"})), {}, {}, {x}, i32).widen())});
   incomplete.program = packageProgram({implementation}, {});
   const auto result = emitPackage(incomplete, root.path.str().str());
   REQUIRE_FALSE(result);
-  CHECK(result.errors == std::vector<std::string>{"implementation closure references absent function `foo.implementation.helper`"});
+  CHECK(result.errors == std::vector<std::string>{"implementation closure references absent function `foo.implementation.callee`"});
 }
 
-TEST_CASE("package emission deduplicates identical implementation helpers") {
+TEST_CASE("package emission deduplicates identical implementation callees") {
   TemporaryDirectory root;
   auto ambiguous = fixture(1);
   const auto i32 = Type::IntS32().widen();
   const auto x = NamedBuilder(Named("x", i32));
-  const auto helperName = Sym({"foo", "implementation", "helper"});
-  const auto helperDecl = FunctionDecl(helperName, {}, {}, {Arg(Named("x", i32), {})}, {}, {}, i32, FunctionAffinity::Host());
-  const auto helper =
-      Function(helperDecl, {ret(x)}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(), CallConvention::RegularCall());
+  const auto calleeName = Sym({"foo", "implementation", "callee"});
+  const auto calleeDecl = FunctionDecl(calleeName, {}, {}, {Arg(Named("x", i32), {})}, {}, {}, i32, FunctionAffinity::Host());
+  const auto callee =
+      Function(calleeDecl, {ret(x)}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(), CallConvention::RegularCall());
   const auto implementation =
-      ambiguous.program.functions.front().withBody({ret(Expr::Invoke(Type::FnRef(helperName), {}, {}, {x}, i32).widen())});
-  ambiguous.program = packageProgram({implementation, helper, helper}, {});
+      ambiguous.program.functions.front().withBody({ret(Expr::Invoke(Type::FnRef(calleeName), {}, {}, {x}, i32).widen())});
+  ambiguous.program = packageProgram({implementation, callee, callee}, {});
   const auto result = emitPackage(ambiguous, root.path.str().str());
   REQUIRE(result);
   const auto selected = loadPackageSelection(*result.value, "foo.bar.apply");
@@ -663,19 +679,19 @@ TEST_CASE("package emission deduplicates identical implementation helpers") {
   CHECK(selected.value->program.functions.size() == 2);
 }
 
-TEST_CASE("package emission validates helper declarations") {
+TEST_CASE("package emission validates callee declarations") {
   TemporaryDirectory root;
   auto invalid = fixture(1);
   const auto i32 = Type::IntS32().widen();
-  const auto helperName = Sym({"foo", "implementation", "helper"});
-  const auto helperDecl =
-      FunctionDecl(helperName, {}, {}, {Arg(Named("x", Type::Var("Missing")), {})}, {}, {}, i32, FunctionAffinity::Host());
-  const auto helper = Function(helperDecl, {ret(Term::IntS32Const(0))}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
+  const auto calleeName = Sym({"foo", "implementation", "callee"});
+  const auto calleeDecl =
+      FunctionDecl(calleeName, {}, {}, {Arg(Named("x", Type::Var("Missing")), {})}, {}, {}, i32, FunctionAffinity::Host());
+  const auto callee = Function(calleeDecl, {ret(Term::IntS32Const(0))}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
                                CallConvention::RegularCall());
   const auto x = NamedBuilder(Named("x", i32));
   const auto implementation =
-      invalid.program.functions.front().withBody({ret(Expr::Invoke(Type::FnRef(helperName), {}, {}, {x}, i32).widen())});
-  invalid.program = packageProgram({implementation, helper}, {});
+      invalid.program.functions.front().withBody({ret(Expr::Invoke(Type::FnRef(calleeName), {}, {}, {x}, i32).widen())});
+  invalid.program = packageProgram({implementation, callee}, {});
   const auto result = emitPackage(invalid, root.path.str().str());
   REQUIRE_FALSE(result);
   CHECK(result.errors ^ exists([](const auto &error) { return error ^ contains_slice("undeclared type variable `Missing`"); }));
@@ -687,13 +703,13 @@ TEST_CASE("package emission distinguishes structural symbols in implementation c
   const auto i32 = Type::IntS32().widen();
   const auto presentName = Sym({"a.b"});
   const auto absentName = Sym({"a", "b"});
-  const auto helperDecl = FunctionDecl(presentName, {}, {}, {}, {}, {}, i32, FunctionAffinity::Host());
-  const auto helper = Function(helperDecl, {ret(Term::IntS32Const(0))}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
+  const auto calleeDecl = FunctionDecl(presentName, {}, {}, {}, {}, {}, i32, FunctionAffinity::Host());
+  const auto callee = Function(calleeDecl, {ret(Term::IntS32Const(0))}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
                                CallConvention::RegularCall());
   const auto implementation = incomplete.program.functions.front().withBody(
       {Stmt::Var(Named("present", i32), Expr::Invoke(Type::FnRef(presentName), {}, {}, {}, i32), false),
        Stmt::Var(Named("absent", i32), Expr::Invoke(Type::FnRef(absentName), {}, {}, {}, i32), false), ret(Term::IntS32Const(0))});
-  incomplete.program = packageProgram({implementation, helper}, {});
+  incomplete.program = packageProgram({implementation, callee}, {});
   const auto result = emitPackage(incomplete, root.path.str().str());
   REQUIRE_FALSE(result);
   CHECK(result.errors == std::vector<std::string>{"implementation closure references absent function `a.b`"});
@@ -728,6 +744,42 @@ TEST_CASE("package emission deduplicates identical struct definitions") {
   const auto selected = loadPackageSelection(*result.value, polyregion::polyast::fqcn(publicDecl.name));
   REQUIRE(selected);
   CHECK(selected.value->program.defs.size() == 1);
+}
+
+TEST_CASE("package root search rejects missing and ambiguous packages") {
+  TemporaryDirectory first;
+  TemporaryDirectory second;
+  const auto value = fixture(1);
+  REQUIRE(emitPackage(value, first.path.str().str()));
+  REQUIRE(emitPackage(value, second.path.str().str()));
+  const std::vector<std::string> roots{first.path.str().str(), second.path.str().str()};
+
+  const auto ambiguous = loadPackage("foo", roots);
+  REQUIRE_FALSE(ambiguous);
+  CHECK(ambiguous.errors == std::vector<std::string>{"library `foo` is ambiguous across 2 package roots"});
+
+  const auto missing = loadPackage("missing", roots);
+  REQUIRE_FALSE(missing);
+  CHECK(missing.errors == std::vector<std::string>{"no package is available for library `missing`"});
+
+  const auto noRoots = loadPackage("foo", {});
+  REQUIRE_FALSE(noRoots);
+  CHECK(noRoots.errors == std::vector<std::string>{"no package is available for library `foo`"});
+}
+
+TEST_CASE("package root search rejects a package whose identity differs from its directory") {
+  TemporaryDirectory root;
+  const auto encoded = detail::encodeArchive(Interface(Sym({"bar"}), {}, {}), {});
+  REQUIRE(encoded);
+  llvm::SmallString<128> directory(root.path);
+  llvm::sys::path::append(directory, "foo");
+  REQUIRE_FALSE(llvm::sys::fs::create_directory(directory));
+  llvm::sys::path::append(directory, PackageName);
+  REQUIRE(writeBytes(directory, *encoded.value));
+
+  const auto result = loadPackage("foo", {root.path.str().str()});
+  CHECK_FALSE(result);
+  CHECK(result.errors == std::vector<std::string>{"package identity differs: expected `foo`, got `bar`"});
 }
 
 #ifndef _WIN32

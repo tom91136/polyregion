@@ -22,8 +22,6 @@ using namespace aspartame;
 
 [[noreturn]] void unlowered(const std::string &reason, mlir::Location loc);
 
-// a `do concurrent ... reduce(...)` rewritten for polyregion.core.transform_reduce: the loop lists its reduce operators, and the
-// body's final store of each per-iteration accumulator into its host result slot names that accumulator's result field
 inline constexpr llvm::StringLiteral CoreReduceAttr = "polyfc.core_reduce";
 inline constexpr llvm::StringLiteral CoreReduceResultAttr = "polyfc.core_reduce_result";
 
@@ -73,12 +71,9 @@ struct Remapper {
 
   struct DoConcurrentRegion {
 
-    enum class Locality : uint8_t { Default, Local, LocalInit, Reduce, Shared };
-
     struct Capture {
       polyast::Named named;
       mlir::Value value;
-      Locality locality;
     };
 
     struct Reduction {

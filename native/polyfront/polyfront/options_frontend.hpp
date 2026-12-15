@@ -6,7 +6,10 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Object/ObjectFile.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 
 #include "aspartame/all.hpp"
@@ -74,6 +77,37 @@ inline std::vector<std::string> appleDistLibcxxStatic(const std::string &distLib
 #else
   (void)distLibDir;
   return {};
+#endif
+}
+
+inline bool distLibcxxExportsAbi(const std::string &distLibDir) {
+#ifdef __APPLE__
+  auto buffer = llvm::MemoryBuffer::getFile(joinPath(distLibDir, "libc++.dylib"));
+  if (!buffer) return false;
+  auto object = llvm::object::ObjectFile::createObjectFile((*buffer)->getMemBufferRef());
+  if (!object) {
+    llvm::consumeError(object.takeError());
+    return false;
+  }
+  for (const auto &symbol : (*object)->symbols()) {
+    auto name = symbol.getName();
+    if (!name) {
+      llvm::consumeError(name.takeError());
+      continue;
+    }
+    auto flags = symbol.getFlags();
+    if (!flags) {
+      llvm::consumeError(flags.takeError());
+      continue;
+    }
+    if (*name == "___cxa_throw" && !(*flags & llvm::object::SymbolRef::SF_Undefined)
+        && ((*flags & llvm::object::SymbolRef::SF_Exported) || (*flags & llvm::object::SymbolRef::SF_Indirect)))
+      return true;
+  }
+  return false;
+#else
+  (void)distLibDir;
+  return false;
 #endif
 }
 
@@ -145,13 +179,17 @@ struct CliArgs {
 };
 
 // Locates the external driver in priority order: `--driver <path>`, ${envVar},
-// then ${execParent}/<coLocatedName>(.exe). Returns "" if none found.
-inline std::string resolveExternalDriver(CliArgs &args, const char *envVar, const std::string &coLocatedName,
-                                         const std::string &execParentPath) {
-  if (auto driverArg = args.popValue("--driver")) return *driverArg;
-  if (const char *driverEnv = std::getenv(envVar)) return driverEnv;
-  if (auto coLocated = joinPath(execParentPath, executableName(coLocatedName)); llvm::sys::fs::exists(coLocated)) return coLocated;
-  return {};
+// then ${execParent}/<coLocatedName>(.exe). Returns "" if none found or if it is the running executable.
+inline std::string resolveExternalDriver(CliArgs &args, const char *envVar, const std::string &coLocatedName, const std::string &execPath) {
+  const auto driver = [&]() -> std::string {
+    if (auto driverArg = args.popValue("--driver")) return *driverArg;
+    if (const char *driverEnv = std::getenv(envVar)) return driverEnv;
+    if (auto coLocated = joinPath(llvm::sys::path::parent_path(execPath), executableName(coLocatedName)); llvm::sys::fs::exists(coLocated))
+      return coLocated;
+    return {};
+  }();
+  // XXX a driver that is this executable would spawn itself without bound
+  return llvm::sys::fs::equivalent(driver, execPath) ? std::string{} : driver;
 }
 
 struct Driver {
@@ -319,6 +357,23 @@ struct StdParOptions {
   }
 };
 
+// older glibc keeps pthread, dl and rt outside libc
+inline std::vector<std::string> linuxSystemLinkFlags() {
+  std::vector<std::string> out;
+#ifdef __linux__
+  out ^= concat(std::vector<std::string>{"-pthread", "-ldl", "-lrt"});
+#endif
+  return out;
+}
+
+inline std::vector<std::string> debugCompressionLinkFlags([[maybe_unused]] bool noCompress) {
+#if defined(_WIN32) || defined(__APPLE__)
+  return {};
+#else
+  return noCompress ? std::vector<std::string>{} : std::vector<std::string>{"-Wl,--compress-debug-sections=zlib"};
+#endif
+}
+
 // A merged archive cannot carry CMake's non-archive link dependencies, so its client link provides them.
 inline std::vector<std::string> staticArchiveLinkFlags([[maybe_unused]] const std::string &llvmLibPath,
                                                        [[maybe_unused]] bool needsCxxRuntime) {
@@ -339,10 +394,7 @@ inline std::vector<std::string> staticArchiveLinkFlags([[maybe_unused]] const st
 #elif !defined(_WIN32)
   if (needsCxxRuntime) out ^= concat(std::vector<std::string>{"-lstdc++", "-lm"});
 #endif
-#ifdef __linux__
-  // Older glibc/sysroots keep pthread, dl and rt separate.
-  out ^= concat(std::vector<std::string>{"-pthread", "-ldl", "-lrt"});
-#endif
+  out ^= concat(linuxSystemLinkFlags());
 #if defined(POLYREGION_ASAN_BUILD) && !defined(_WIN32)
   // The static archives are built from the sanitizer-instrumented native objects;
   // their client link must therefore provide the same ASan/UBSan shared runtimes.
@@ -420,6 +472,9 @@ inline std::vector<std::string> jitCompilerLinkFlags(StdParOptions::LinkKind jit
 #endif
       out ^= append(joinPath(libsPath, staticLibraryName("polyc-jit-static")));
       out ^= concat(staticArchiveLinkFlags(llvmLibPath, needsCxxRuntime));
+#ifdef __APPLE__
+      if (!distLibcxxExportsAbi(llvmLibPath)) out ^= concat(std::vector<std::string>{"-lc++abi"});
+#endif
       break;
     }
     case StdParOptions::LinkKind::Disabled: break;
@@ -443,18 +498,6 @@ inline std::string dynamicLibSuffix() {
   return "dylib";
 #elif defined(_WIN32)
   return "dll";
-#else
-  #error "Unsupported platform"
-#endif
-}
-
-inline std::string staticLibSuffix() {
-#ifdef __linux__
-  return "a";
-#elif defined(__APPLE__)
-  return "a";
-#elif defined(_WIN32)
-  return "lib";
 #else
   #error "Unsupported platform"
 #endif

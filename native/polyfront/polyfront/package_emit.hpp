@@ -124,9 +124,9 @@ inline Checked<EncodedImplementation> encodeImplementation(const PackageIndex &i
 
 inline Checked<std::vector<EncodedImplementation>> encodeImplementations(const polyast::Package &package) {
   const PackageIndex packageIndex(package);
-  std::vector<const polyast::Function *> roots;
-  for (const auto &function : package.program.functions)
-    if (function.implements) roots.emplace_back(&function);
+  const auto roots = package.program.functions ^ collect([](const auto &function) -> std::optional<const polyast::Function *> {
+                       return function.implements ? std::optional<const polyast::Function *>{&function} : std::nullopt;
+                     });
   std::vector<std::optional<EncodedImplementation>> encoded(roots.size());
   std::vector<std::string> errors;
   std::mutex errorsMutex;
@@ -188,21 +188,32 @@ inline Checked<std::vector<uint8_t>> encodeArchive(const polyast::Interface &int
   const auto interfaceRaw = polyast::interface_to_msgpack(interface);
   auto interfaceCompressed = compress(interfaceRaw);
   if (!interfaceCompressed) return {.value = {}, .errors = std::move(interfaceCompressed.errors)};
-  size_t indexSize = 0;
-  for (const auto &item : encoded)
-    indexSize += 4 + item.declaration.size() + 4 + item.implementation.size() + 4 + item.header.size() + 8 + 8 + 8;
-  uint64_t offset = sizeof(ArchiveMagic) + 4 + 8 + 8 + 4 + indexSize + interfaceCompressed.value->size();
 
-  std::vector<ArchiveEntry> entries;
-  entries.reserve(encoded.size());
-  for (const auto &item : encoded) {
-    entries.emplace_back(ArchiveEntry{.declaration = item.declaration,
-                                      .implementation = item.implementation,
-                                      .header = item.header,
-                                      .offset = offset,
-                                      .compressedSize = item.compressed.size(),
-                                      .uncompressedSize = item.rawSize});
-    offset += item.compressed.size();
+  auto entries = encoded ^ map([](const auto &item) {
+                   return ArchiveEntry{.declaration = item.declaration,
+                                       .implementation = item.implementation,
+                                       .header = item.header,
+                                       .offset = 0,
+                                       .compressedSize = item.compressed.size(),
+                                       .uncompressedSize = item.rawSize};
+                 });
+  const auto appendIndex = [](std::vector<uint8_t> &out, const ArchiveEntry &entry) {
+    appendString(out, entry.declaration);
+    appendString(out, entry.implementation);
+    appendBytes(out, entry.header);
+    appendU64(out, entry.offset);
+    appendU64(out, entry.compressedSize);
+    appendU64(out, entry.uncompressedSize);
+  };
+  std::vector<uint8_t> index;
+  for (const auto &entry : entries)
+    appendIndex(index, entry);
+  uint64_t offset = sizeof(ArchiveMagic) + 4 + 8 + 8 + 4 + index.size() + interfaceCompressed.value->size();
+  index.clear();
+  for (auto &entry : entries) {
+    entry.offset = offset;
+    offset += entry.compressedSize;
+    appendIndex(index, entry);
   }
 
   std::vector<uint8_t> out;
@@ -212,14 +223,7 @@ inline Checked<std::vector<uint8_t>> encodeArchive(const polyast::Interface &int
   appendU64(out, interfaceCompressed.value->size());
   appendU64(out, interfaceRaw.size());
   appendU32(out, static_cast<uint32_t>(entries.size()));
-  for (const auto &entry : entries) {
-    appendString(out, entry.declaration);
-    appendString(out, entry.implementation);
-    appendBytes(out, entry.header);
-    appendU64(out, entry.offset);
-    appendU64(out, entry.compressedSize);
-    appendU64(out, entry.uncompressedSize);
-  }
+  out.insert(out.end(), index.begin(), index.end());
   out.insert(out.end(), interfaceCompressed.value->begin(), interfaceCompressed.value->end());
   for (const auto &item : encoded)
     out.insert(out.end(), item.compressed.begin(), item.compressed.end());
@@ -250,8 +254,9 @@ inline Checked<ValidatedArchiveFragment> validateArchiveFragment(Archive archive
 class ArchiveBuilder {
 public:
   explicit ArchiveBuilder(polyast::Interface interface) : interface(std::move(interface)) {
-    for (size_t index = 0; index < this->interface.declarations.size(); ++index)
-      declarationsByName[this->interface.declarations[index].name].emplace_back(index);
+    declarationsByName = this->interface.declarations | zip_with_index<size_t>()
+                         | group_map([](const auto &declaration, const auto &) { return declaration.name; },
+                                     [](const auto &, const auto index) { return index; });
   }
 
   Checked<bool> addPackage(const polyast::Package &package) {
@@ -259,12 +264,7 @@ public:
     if (!declarations) return {.value = {}, .errors = std::move(declarations.errors)};
     auto additions = detail::encodeImplementations(package);
     if (!additions) return {.value = {}, .errors = std::move(additions.errors)};
-    const auto coveredNames = *additions.value | map([](const auto &addition) { return addition.declaration; }) | to<std::unordered_set>();
-    auto added = addEncoded(std::move(*additions.value));
-    if (added)
-      for (const auto index : *declarations.value)
-        if (coveredNames.contains(polyast::fqcn(interface.declarations[index].name))) coveredDeclarations.emplace(index);
-    return added;
+    return addEncodedAndCover(std::move(*additions.value), *declarations.value);
   }
 
   Checked<bool> addArchive(const ValidatedArchiveFragment &fragment) {
@@ -274,22 +274,15 @@ public:
     if (!archive.storage) return {.value = {}, .errors = {"package fragment `" + archive.path + "` has no backing storage"}};
     const auto data = archive.storage->getBuffer();
     const auto bytes = llvm::ArrayRef(reinterpret_cast<const uint8_t *>(data.data()), data.size());
-    std::vector<detail::EncodedImplementation> additions;
-    additions.reserve(archive.entries.size());
-    for (const auto &entry : archive.entries) {
-      const auto compressed = bytes.slice(static_cast<size_t>(entry.offset), static_cast<size_t>(entry.compressedSize));
-      additions.emplace_back(detail::EncodedImplementation{.declaration = entry.declaration,
-                                                           .implementation = entry.implementation,
-                                                           .header = entry.header,
-                                                           .rawSize = entry.uncompressedSize,
-                                                           .compressed = std::vector<uint8_t>(compressed.begin(), compressed.end())});
-    }
-    const auto coveredNames = additions | map([](const auto &addition) { return addition.declaration; }) | to<std::unordered_set>();
-    auto added = addEncoded(std::move(additions));
-    if (added)
-      for (const auto index : *declarations.value)
-        if (coveredNames.contains(polyast::fqcn(interface.declarations[index].name))) coveredDeclarations.emplace(index);
-    return added;
+    auto additions = archive.entries ^ map([&](const auto &entry) {
+                       const auto compressed = bytes.slice(static_cast<size_t>(entry.offset), static_cast<size_t>(entry.compressedSize));
+                       return detail::EncodedImplementation{.declaration = entry.declaration,
+                                                            .implementation = entry.implementation,
+                                                            .header = entry.header,
+                                                            .rawSize = entry.uncompressedSize,
+                                                            .compressed = std::vector<uint8_t>(compressed.begin(), compressed.end())};
+                     });
+    return addEncodedAndCover(std::move(additions), *declarations.value);
   }
 
   Checked<Archive> publishFile(const std::string &path) const {
@@ -360,9 +353,7 @@ private:
     for (const auto &declaration : fragment.declarations) {
       const auto sameName = declarationsByName.find(declaration.name);
       if (sameName != declarationsByName.end()) {
-        const auto exact = std::find_if(sameName->second.begin(), sameName->second.end(),
-                                        [&](const auto index) { return interface.declarations[index] == declaration; });
-        if (exact != sameName->second.end()) {
+        if (const auto exact = sameName->second ^ find([&](const auto index) { return interface.declarations[index] == declaration; })) {
           indexes.emplace_back(*exact);
           continue;
         }
@@ -393,14 +384,23 @@ private:
     return {.value = true, .errors = {}};
   }
 
+  Checked<bool> addEncodedAndCover(std::vector<detail::EncodedImplementation> additions, const std::vector<size_t> &declarationIndexes) {
+    const auto coveredNames = additions | map([](const auto &addition) { return addition.declaration; }) | to<std::unordered_set>();
+    auto added = addEncoded(std::move(additions));
+    if (added)
+      coveredDeclarations ^= concat(declarationIndexes ^ filter([&](const auto index) {
+                                      return coveredNames.contains(polyast::fqcn(interface.declarations[index].name));
+                                    }));
+    return added;
+  }
+
   std::vector<std::string> completenessErrors() const {
-    std::vector<std::string> errors;
-    for (size_t index = 0; index < interface.declarations.size(); ++index) {
-      const auto &declaration = interface.declarations[index];
-      const auto name = polyast::fqcn(declaration.name);
-      if (!coveredDeclarations.contains(index)) errors.emplace_back("public declaration `" + name + "` has no compatible implementation");
-    }
-    return errors;
+    return interface.declarations | zip_with_index<size_t>()
+           | collect([&](const auto &declaration, const auto index) -> std::optional<std::string> {
+               if (coveredDeclarations.contains(index)) return {};
+               return "public declaration `" + polyast::fqcn(declaration.name) + "` has no compatible implementation";
+             })
+           | to_vector();
   }
 
   polyast::Interface interface;

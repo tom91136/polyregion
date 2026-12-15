@@ -13,20 +13,11 @@
 #include "polyregion/enums.h"
 
 #include "call_prism_internal.hpp"
+#include "clang_utils.h"
 
 namespace polyregion::polystl::call_prism {
 
 using namespace aspartame;
-
-static bool isTrapBuiltin(const unsigned id) {
-  switch (static_cast<clang::Builtin::ID>(id)) {
-    case clang::Builtin::BI__builtin_unreachable:
-    case clang::Builtin::BI__builtin_trap:
-    case clang::Builtin::BI__builtin_verbose_trap:
-    case clang::Builtin::BI__builtin_debugtrap: return true;
-    default: return false;
-  }
-}
 
 static Opt<MatchedCall> addressOf(const clang::CallExpr &call, const clang::FunctionDecl &decl) {
   if (call.getNumArgs() != 1) return {};
@@ -110,13 +101,12 @@ static Opt<MatchedCall> minMaxInitList(const clang::CallExpr &call, const clang:
                                                    || tpe.is<Type::IntU32>() || tpe.is<Type::IntU64>() || tpe.is<Type::IntS8>()
                                                    || tpe.is<Type::IntS16>() || tpe.is<Type::IntS32>() || tpe.is<Type::IntS64>();
                        if (!orderedNumeric) raise("Initializer-list min/max requires an ordered numeric type, found " + repr(tpe));
-                       Vector<Term::Any> elements;
-                       elements.reserve(values->getNumInits());
-                       for (unsigned i = 0; i < values->getNumInits(); ++i) {
-                         const auto name = r.newName(tpe);
-                         r.push(Stmt::Var(name, Remapper::conform(r, self.handleExpr(values->getInit(i), r), tpe), false));
-                         elements.emplace_back(dsl::Select(Vector<Named>{}, name).widen());
-                       }
+                       const auto elements = values->inits() | map([&](const auto *init) {
+                                               const auto name = r.newName(tpe);
+                                               r.push(Stmt::Var(name, Remapper::conform(r, self.handleExpr(init, r), tpe), false));
+                                               return dsl::Select(Vector<Named>{}, name).widen();
+                                             })
+                                             | to_vector();
                        const auto result = r.newName(tpe);
                        r.push(Stmt::Var(result, Expr::Alias(elements.front()), /*isMutable*/ true));
                        const auto selected = dsl::Select(Vector<Named>{}, result);
@@ -285,21 +275,18 @@ static Opt<MatchedCall> standardVisit(const clang::CallExpr &call, const clang::
             }
             return;
           }
-          Vector<clang::QualType> alternativeTypes;
-          for (size_t i = 0; i < variants.size(); ++i)
-            alternativeTypes.emplace_back(variants[i].alternatives[selection[i]]);
+          const auto alternativeTypes = variants | zip_with_index<size_t>()
+                                        | map([&](const auto &variant, const auto i) { return variant.alternatives[selection[i]]; })
+                                        | to_vector();
           const clang::FunctionDecl *instantiation = operatorTemplate ? nullptr : closure->getLambdaCallOperator();
           if (operatorTemplate)
             for (const auto *candidate : operatorTemplate->specializations()) {
               const auto *arguments = candidate->getTemplateSpecializationArgs();
               if (!arguments || arguments->size() != alternativeTypes.size()) continue;
-              bool same = true;
-              for (unsigned i = 0; i < alternativeTypes.size(); ++i)
-                if (arguments->get(i).getKind() != clang::TemplateArgument::Type
-                    || !clang::ASTContext::hasSameType(arguments->get(i).getAsType(), alternativeTypes[i])) {
-                  same = false;
-                  break;
-                }
+              const bool same = arguments->asArray() | zip(alternativeTypes) | forall([&](const auto &argument, const auto &alternative) {
+                                  return argument.getKind() == clang::TemplateArgument::Type
+                                         && clang::ASTContext::hasSameType(argument.getAsType(), alternative);
+                                });
               if (same) {
                 instantiation = candidate;
                 break;
@@ -389,13 +376,11 @@ static const clang::Expr *peelAssertArgument(const clang::Expr *expression) {
 static Opt<std::string> assertTextArgument(const clang::Expr *expression) {
   const auto *literal = llvm::dyn_cast_or_null<clang::StringLiteral>(peelAssertArgument(expression));
   if (!literal) return {};
-  std::string text;
-  text.reserve(literal->getLength());
-  for (unsigned i = 0; i < literal->getLength(); ++i) {
-    const auto unit = literal->getCodeUnit(i);
-    text.push_back(unit < 0x80 ? static_cast<char>(unit) : '?');
-  }
-  return text;
+  return iota(0u) | take(literal->getLength()) | map([&](const auto i) {
+           const auto unit = literal->getCodeUnit(i);
+           return unit < 0x80 ? static_cast<char>(unit) : '?';
+         })
+         | mk_string("");
 }
 
 static Opt<int64_t> assertLineArgument(const clang::Expr *expression, const clang::ASTContext &context) {
@@ -449,14 +434,13 @@ static Opt<MatchedCall> platformAssert(const clang::CallExpr &call, const clang:
   if (function) message += *function + ": ";
   message += expression ? "Assertion `" + *expression + "' failed." : std::string(layout->fallback);
 
-  Vector<const clang::Expr *> evaluated;
-  for (unsigned i = 0; i < call.getNumArgs(); ++i) {
-    const auto *argument = call.getArg(i);
-    if (!assertTextArgument(argument) && !assertLineArgument(argument, context)) evaluated.emplace_back(argument);
-  }
+  const auto evaluated = call.arguments() | collect([&](const auto *argument) -> std::optional<const clang::Expr *> {
+                           if (assertTextArgument(argument) || assertLineArgument(argument, context)) return {};
+                           return argument;
+                         })
+                         | to_vector();
   return MatchedCall{.lower = Lowering{[message, evaluated](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
-                       for (const auto *argument : evaluated)
-                         (void)r.newVar(self.handleExpr(argument, r));
+                       evaluated ^ for_each([&](const auto *argument) { (void)r.newVar(self.handleExpr(argument, r)); });
                        (void)r.newVar(Expr::SpecOp(
                            Spec::Assert(Term::IntU32Const(static_cast<int32_t>(invoke::AssertCode::Assert)), Term::StringConst(message))));
                        return Expr::Alias(Term::Unit0Const());

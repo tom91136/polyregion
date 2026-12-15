@@ -52,8 +52,28 @@ void polyregion::polyfc::emitMirrorBcGlobal(ModuleOp &m, const std::string &bitc
   OpBuilder B(m);
   B.setInsertionPointToStart(m.getBody());
   const StringRef ref(bitcode.data(), bitcode.size());
-  LLVM::GlobalOp::create(B, uLoc(B), LLVM::LLVMArrayType::get(B.getI8Type(), ref.size()), true, LLVM::Linkage::External,
-                         fmt::format("{}_{}", conventions::reflect::MirrorBitcodeGlobal, ++id), B.getStringAttr(ref));
+  auto bc = LLVM::GlobalOp::create(B, uLoc(B), LLVM::LLVMArrayType::get(B.getI8Type(), ref.size()), true, LLVM::Linkage::External,
+                                   fmt::format("{}_{}", conventions::reflect::MirrorBitcodeGlobal, ++id), B.getStringAttr(ref));
+
+  constexpr auto used = "llvm.used";
+  std::vector<StringAttr> kept;
+  if (auto existing = m.lookupSymbol<LLVM::GlobalOp>(used)) {
+    existing.walk([&](LLVM::AddressOfOp addr) { kept.push_back(addr.getGlobalNameAttr().getAttr()); });
+    existing.erase();
+  }
+  kept.push_back(bc.getSymNameAttr());
+
+  const auto arrayTy = LLVM::LLVMArrayType::get(ptrTy(B), kept.size());
+  auto usedGlobal = LLVM::GlobalOp::create(B, uLoc(B), arrayTy, false, LLVM::Linkage::Appending, used, Attribute{});
+  usedGlobal.setSectionAttr(B.getStringAttr("llvm.metadata"));
+  B.createBlock(&usedGlobal.getRegion(), usedGlobal.getRegion().end(), {}, {});
+  B.setInsertionPointToEnd(&usedGlobal.getRegion().back());
+  Value array = LLVM::UndefOp::create(B, uLoc(B), arrayTy);
+  for (size_t i = 0; i < kept.size(); ++i) {
+    const Value addr = LLVM::AddressOfOp::create(B, uLoc(B), m.lookupSymbol<LLVM::GlobalOp>(kept[i].getValue()));
+    array = LLVM::InsertValueOp::create(B, uLoc(B), arrayTy, array, addr, llvm::ArrayRef<int64_t>{static_cast<int64_t>(i)});
+  }
+  LLVM::ReturnOp::create(B, uLoc(B), array);
 }
 
 mlir::LLVM::LLVMFuncOp polyregion::polyfc::defineFunc(ModuleOp &m, const std::string &name, const Type rtnTy,

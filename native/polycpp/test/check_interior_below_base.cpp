@@ -8,6 +8,7 @@
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -DCHECK_GLOBAL=1 -o {output} {input}
 #pragma region do: {output}
 #pragma region requires: pass
+#pragma region stderr-count: 0 polyreflect tracking is INACTIVE
 
 #include <cstdint>
 #include <cstdio>

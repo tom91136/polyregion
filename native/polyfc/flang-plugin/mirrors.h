@@ -12,14 +12,14 @@ namespace polyregion::polyfc {
 
 using namespace mlir;
 
-struct CharStarMirror final : AggregateMirror<1> {
+struct CharStarMirror final : AggregateMirror<1, CharStarMirror> {
   Field<LLVM::LLVMPointerType, 0> ptr;
   explicit CharStarMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 1> types() const override;
+  auto fields() const { return std::tie(ptr); }
 };
 
-struct AggregateMemberMirror final : AggregateMirror<8> {
+struct AggregateMemberMirror final : AggregateMirror<8, AggregateMemberMirror> {
   Field<LLVM::LLVMPointerType, 0> name;
   Field<IntegerType, 1> offsetInBytes;
   Field<IntegerType, 2> sizeInBytes;
@@ -31,22 +31,32 @@ struct AggregateMemberMirror final : AggregateMirror<8> {
 
   explicit AggregateMemberMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 8> types() const override;
+  auto fields() const {
+    return std::tie(name, offsetInBytes, sizeInBytes, ptrIndirection, componentSize, type, readOnly, resolvePtrSizeInBytes);
+  }
 };
 
-struct TypeLayoutMirror final : AggregateMirror<6> {
+struct TypeLayoutMirror final : AggregateMirror<11, TypeLayoutMirror> {
   Field<LLVM::LLVMPointerType, 0> name;
   Field<IntegerType, 1> sizeInBytes;
   Field<IntegerType, 2> alignmentInBytes;
   Field<IntegerType, 3> attrs;
   Field<IntegerType, 4> memberCount;
   Field<LLVM::LLVMPointerType, 5> members;
+  Field<IntegerType, 6> tagWidthInBytes;
+  Field<IntegerType, 7> tagOffsetInBytes;
+  Field<IntegerType, 8> tagMask;
+  Field<IntegerType, 9> tagValue;
+  Field<IntegerType, 10> tagTest;
   explicit TypeLayoutMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 6> types() const override;
+  auto fields() const {
+    return std::tie(name, sizeInBytes, alignmentInBytes, attrs, memberCount, members, tagWidthInBytes, tagOffsetInBytes, tagMask, tagValue,
+                    tagTest);
+  }
 };
 
-struct KernelObjectMirror final : AggregateMirror<12> {
+struct KernelObjectMirror final : AggregateMirror<12, KernelObjectMirror> {
   Field<IntegerType, 0> kind;
   Field<IntegerType, 1> format;
   Field<IntegerType, 2> featureCount;
@@ -61,33 +71,40 @@ struct KernelObjectMirror final : AggregateMirror<12> {
   Field<LLVM::LLVMPointerType, 11> program;
   explicit KernelObjectMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 12> types() const override;
+  auto fields() const {
+    return std::tie(kind, format, featureCount, features, imageLength, image, target, arch, pipelineSpec, opt, programLength, program);
+  }
 };
 
-struct KernelBundleMirror final : AggregateMirror<11> {
-  Field<LLVM::LLVMPointerType, 0> moduleName;
-  Field<IntegerType, 1> objectCount;
-  Field<LLVM::LLVMPointerType, 2> objects;
-  Field<IntegerType, 3> structCount;
-  Field<LLVM::LLVMPointerType, 4> structs;
-  Field<IntegerType, 5> interfaceLayoutIdx;
-  Field<LLVM::LLVMPointerType, 6> metadata;
-  Field<LLVM::LLVMPointerType, 7> mirrorId;
-  Field<LLVM::LLVMPointerType, 8> prelude;
-  Field<LLVM::LLVMPointerType, 9> postlude;
-  Field<IntegerType, 10> asserts;
+struct KernelBundleMirror final : AggregateMirror<static_cast<size_t>(runtime::KernelBundleField::Count), KernelBundleMirror> {
+  using F = runtime::KernelBundleField;
+  template <typename T, F Id> using BundleField = Field<T, static_cast<size_t>(Id)>;
+  BundleField<LLVM::LLVMPointerType, F::ModuleName> moduleName;
+  BundleField<IntegerType, F::ObjectCount> objectCount;
+  BundleField<LLVM::LLVMPointerType, F::Objects> objects;
+  BundleField<IntegerType, F::StructCount> structCount;
+  BundleField<LLVM::LLVMPointerType, F::Structs> structs;
+  BundleField<IntegerType, F::InterfaceLayoutIdx> interfaceLayoutIdx;
+  BundleField<LLVM::LLVMPointerType, F::Metadata> metadata;
+  BundleField<LLVM::LLVMPointerType, F::MirrorId> mirrorId;
+  BundleField<LLVM::LLVMPointerType, F::Prelude> prelude;
+  BundleField<LLVM::LLVMPointerType, F::Postlude> postlude;
+  BundleField<IntegerType, F::Asserts> asserts;
   explicit KernelBundleMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 11> types() const override;
+  auto fields() const {
+    return std::tie(moduleName, objectCount, objects, structCount, structs, interfaceLayoutIdx, metadata, mirrorId, prelude, postlude,
+                    asserts);
+  }
 };
 
-struct FReductionMirror final : AggregateMirror<3> {
+struct FReductionMirror final : AggregateMirror<3, FReductionMirror> {
   Field<IntegerType, 0> kind;
   Field<IntegerType, 1> type;
   Field<LLVM::LLVMPointerType, 2> dest;
   explicit FReductionMirror(ModuleOp &M);
   const char *typeName() const override;
-  std::array<Type, 3> types() const override;
+  auto fields() const { return std::tie(kind, type, dest); }
 };
 
 class PolyDCOMirror {

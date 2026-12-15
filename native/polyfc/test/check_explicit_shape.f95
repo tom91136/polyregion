@@ -4,9 +4,7 @@
 !CHECK do: {output}
 !CHECK requires: pass
 
-#ifndef CHECK_KIND
-#define CHECK_KIND 4
-#endif
+#include "check_defaults.h"
 
 module m
     implicit none

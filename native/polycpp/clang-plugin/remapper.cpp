@@ -50,8 +50,8 @@ const static auto EmptyStructMarker = Named(polyregion::conventions::EmptyStruct
 const static std::string This = polyregion::conventions::ThisReceiver;
 const static std::string Empty = "#empty";
 const static std::string CapturedThis = "#captured_this";
-const static llvm::StringLiteral TypeVariableAnnotation = "polyregion_type_variable:";
-const static llvm::StringLiteral CallableVariableAnnotation = "polyregion_callable_variable:";
+const static llvm::StringRef TypeVariableAnnotation = polyregion::conventions::TypeVariableAnnotation;
+const static llvm::StringRef CallableVariableAnnotation = polyregion::conventions::CallableVariableAnnotation;
 
 namespace {
 struct VariableMarker {
@@ -67,7 +67,7 @@ struct VariableMarker {
     const auto *annotation = llvm::dyn_cast<clang::AnnotateAttr>(attribute);
     if (!annotation) continue;
     const auto value = annotation->getAnnotation();
-    const auto parse = [&](const llvm::StringLiteral prefix, const bool callable) -> Opt<VariableMarker> {
+    const auto parse = [&](const llvm::StringRef prefix, const bool callable) -> Opt<VariableMarker> {
       if (!value.starts_with(prefix)) return {};
       auto payload = value.drop_front(prefix.size());
       std::optional<int32_t> exactSizeInBytes;
@@ -232,10 +232,8 @@ struct VariableMarker {
     const std::string_view symbol = member.symbol;
     const auto requested = unqualified(symbol);
     return [&unqualified, symbol, requested, allowUnqualified](const Named &candidate) {
-      // A member expression can retain the FieldDecl's template-specialisation owner while its base has already
-      // been canonicalised to an ABI-equivalent specialisation (notably CCCL's T* / const T* agent storage).
-      // Prefer the exact owner-qualified field across the inheritance chain before falling back to its unqualified
-      // spelling. Otherwise a hidden derived field can capture an access to an equally named base field.
+      // Prefer the exact owner-qualified field across the inheritance chain before the unqualified spelling:
+      // a member expression can keep the FieldDecl's template-specialisation owner while its base is canonicalised
       return candidate.symbol == symbol || (allowUnqualified && unqualified(candidate.symbol) == requested);
     };
   };
@@ -299,6 +297,34 @@ struct VariableMarker {
 
 Term::Select Remapper::selectPath(RemapContext &r, const Vector<Named> &prefix, const Named &leaf) { return select(r, prefix, leaf); }
 
+bool Remapper::memberNamed(const Named &member, const std::string_view name) {
+  return member.symbol == name || member.symbol.ends_with(fmt::format("::{}", name));
+}
+
+Opt<Named> Remapper::findMember(RemapContext &r, const Type::Struct &structure, const std::function<bool(const Named &)> &predicate,
+                                const std::string &reason) {
+  const auto definition = r.findStruct(fqcn(structure.name), reason);
+  return definition->members ^ find(predicate);
+}
+
+Term::Any Remapper::selectMember(RemapContext &r, const Term::Select &base, const std::function<bool(const Named &)> &predicate,
+                                 const bool derefIfPointer, const std::string &reason) {
+  auto steps = base.steps;
+  auto structure = base.tpe.get<Type::Struct>();
+  bool deref = false;
+  if (!structure && derefIfPointer)
+    if (const auto pointer = base.tpe.get<Type::Ptr>()) {
+      structure = pointer->comp.get<Type::Struct>();
+      deref = structure.has_value();
+    }
+  if (!structure) raise(fmt::format("{}: receiver is not a struct", reason));
+  const auto member = findMember(r, *structure, predicate, reason);
+  if (!member) raise(fmt::format("{}: no matching member in {}", reason, fqcn(structure->name)));
+  if (deref) steps.emplace_back(PathStep::Deref());
+  steps.emplace_back(PathStep::Field(member->symbol));
+  return Term::Select(base.root, std::move(steps), member->tpe);
+}
+
 static void defaultInitialiseStruct(Remapper::RemapContext &r, const Type::Struct &tpe, const Named &root) {
   if (auto def = r.structs ^ get_maybe(fqcn(tpe.name))) {
     // An empty struct has no source-level member to select. Backend struct allocation owns the synthetic placeholder
@@ -307,8 +333,6 @@ static void defaultInitialiseStruct(Remapper::RemapContext &r, const Type::Struc
     for (const auto &named : (*def)->members) {
       if (named.tpe.template is<Type::Struct>()) continue;
       if (const auto arr = named.tpe.template get<Type::Arr>()) {
-        // In-struct array storage (e.g. std::array<T,N>::_M_elems is `T[N]`); defaultValue would
-        // emit Term::Poison for the Arr, so zero each slot when the element is a primitive.
         if (arr->comp.template get<Type::Struct>()) continue;
         if (arr->comp.template is<Type::Ptr>()) continue;
         if (arr->comp.template is<Type::Arr>()) continue;
@@ -382,16 +406,14 @@ static Opt<Term::Any> findCharacterPointer(Remapper::RemapContext &r, const Term
   if (seen ^ contains(name)) return {};
   seen.insert(name);
   const auto def = r.findStruct(name, "standard exception string message");
-  for (const auto &member : def->members) {
-    auto base = value.get<Term::Select>();
-    if (!base) base = r.newVar(Expr::Alias(value)).get<Term::Select>();
-    if (!base) raise(fmt::format("Cannot inspect standard exception string storage {}", repr(value.tpe())));
-    auto steps = base->steps;
-    steps.emplace_back(PathStep::Field(member.symbol));
-    const auto selected = Term::Select(base->root, steps, member.tpe).widen();
-    if (const auto found = findCharacterPointer(r, selected, seen)) return found;
-  }
-  return {};
+  return def->members ^ collect_first([&](const auto &member) -> Opt<Term::Any> {
+           auto base = value.get<Term::Select>();
+           if (!base) base = r.newVar(Expr::Alias(value)).get<Term::Select>();
+           if (!base) raise(fmt::format("Cannot inspect standard exception string storage {}", repr(value.tpe())));
+           auto steps = base->steps;
+           steps.emplace_back(PathStep::Field(member.symbol));
+           return findCharacterPointer(r, Term::Select(base->root, steps, member.tpe).widen(), seen);
+         });
 }
 
 static bool supportedStdStringLayout(const clang::CXXRecordDecl *record) {
@@ -460,6 +482,46 @@ static void copyUnionStorage(Remapper::RemapContext &r, const Named &dst, const 
   else r.push(Stmt::Mut(lhs, Expr::Alias(rhs)));
 }
 
+[[nodiscard]] static const clang::FieldDecl *fieldOf(const clang::ValueDecl *member) {
+  if (const auto *indirect = llvm::dyn_cast_or_null<clang::IndirectFieldDecl>(member)) return indirect->getAnonField();
+  return llvm::dyn_cast_or_null<clang::FieldDecl>(member);
+}
+
+[[nodiscard]] static const clang::ValueDecl *memberNamed(clang::ASTContext &context, const clang::RecordDecl *record,
+                                                         const llvm::StringRef name) {
+  for (const auto *found : record->lookup(&context.Idents.get(name)))
+    if (const auto *member = llvm::dyn_cast<clang::ValueDecl>(found); fieldOf(member)) return member;
+  return nullptr;
+}
+
+// std string unions keep their discriminant in library fields: libc++ `__is_long_`, MSVC `_Myres` beside `_Bx`
+[[nodiscard]] static Opt<UnionTag> unionTag(clang::ASTContext &context, const clang::RecordDecl *decl) {
+  if (!decl->isUnion()) return {};
+  const auto bits = decl->fields() //
+                    | to_vector()  //
+                    | collect([&](const clang::FieldDecl *field) -> Opt<uint64_t> {
+                        const auto *const record = field->getType()->getAsRecordDecl();
+                        const auto *const flag = record ? memberNamed(context, record, "__is_long_") : nullptr;
+                        const auto *const bitField = fieldOf(flag);
+                        if (!bitField || !bitField->isBitField() || bitField->getBitWidthValue() != 1) return {};
+                        return context.getFieldOffset(field) + context.getFieldOffset(flag);
+                      }) //
+                    | to_vector();
+  if (!bits.empty() && (bits | forall([&](const auto &bit) { return bit == bits.front(); })))
+    return UnionTag(static_cast<int32_t>(bits.front() / 8), 1, static_cast<int64_t>(1U << (bits.front() % 8)), 0, UnionTagTest::Ne());
+  const auto *const owner = llvm::dyn_cast<clang::RecordDecl>(decl->getDeclContext());
+  if (!owner || decl->getName() != "_Bxty") return {};
+  const auto *const buffer = memberNamed(context, owner, "_Bx");
+  const auto *const capacity = memberNamed(context, owner, "_Myres");
+  const auto *const small = memberNamed(context, decl, "_Buf");
+  const auto *const smallType = small ? context.getAsConstantArrayType(small->getType()) : nullptr;
+  if (!buffer || !capacity || !smallType || buffer->getType()->getAsRecordDecl() != decl) return {};
+  const auto width = context.getTypeSizeInChars(capacity->getType()).getQuantity();
+  return UnionTag(static_cast<int32_t>((context.getFieldOffset(capacity) - context.getFieldOffset(buffer)) / 8),
+                  static_cast<int32_t>(width), width >= 8 ? int64_t{-1} : (int64_t{1} << (width * 8)) - 1,
+                  static_cast<int64_t>(smallType->getZExtSize()), UnionTagTest::Ge());
+}
+
 [[nodiscard]] static bool scalarType(const Type::Any &type) {
   const auto kind = type.kind();
   return kind.is<TypeKind::Integral>() || kind.is<TypeKind::Fractional>();
@@ -472,9 +534,8 @@ static void copyUnionStorage(Remapper::RemapContext &r, const Named &dst, const 
         if (!structure.isStruct() || structure.getStructNumBases() != 0) return false;
         const auto definition = r.structs ^ get_maybe(fqcn(current.name));
         if (!definition) return false;
-        // PolyAST gives an empty C++ record one synthetic byte so it remains a
-        // representable value type. Clang's APValue correctly has no fields;
-        // there is therefore nothing to initialise in that storage marker.
+        // PolyAST gives an empty C++ record one synthetic byte so it stays a representable value type;
+        // Clang's APValue has no fields, so there is nothing to initialise in that storage marker.
         if (structure.getStructNumFields() == 0 && (*definition)->members.size() == 1
             && (*definition)->members.front().symbol == EmptyStructMarker.symbol)
           return true;
@@ -550,7 +611,6 @@ void Remapper::RemapContext::push(const Stmt::Any &stmt) { stmts.push_back(stmt)
 void Remapper::RemapContext::push(const Vector<Stmt::Any> &xs) { stmts ^= concat(xs); }
 Named Remapper::RemapContext::newName(const Type::Any &tpe) { return {"_v" + std::to_string(++counter), tpe}; }
 Term::Any Remapper::RemapContext::newVar(const Expr::Any &expr) {
-  // Atomic Alias-wrapped terms can be used in-place; compound Exprs need a binding.
   if (const auto a = expr.template get<Expr::Alias>()) return a->ref;
   const auto var = Stmt::Var(newName(expr.tpe()), expr, /*isMutable*/ false);
   stmts.push_back(var);
@@ -627,16 +687,6 @@ static uint64_t maskForWidth(const uint64_t width, const uint64_t storageBits) {
   return (uint64_t{1} << width) - 1;
 }
 
-static constexpr bool isTrapBuiltin(unsigned id) {
-  switch (id) {
-    case clang::Builtin::BI__builtin_unreachable:
-    case clang::Builtin::BI__builtin_trap:
-    case clang::Builtin::BI__builtin_verbose_trap:
-    case clang::Builtin::BI__builtin_debugtrap: return true;
-    default: return false;
-  }
-}
-
 [[nodiscard]] static bool hostOnlyStub(const clang::FunctionDecl &decl, const std::string &name, const clang::ASTContext &context) {
   const auto stdOwned = name.starts_with("std::") || name.starts_with("__gnu_cxx::");
   const auto oneDplOwned = name.starts_with("oneapi::dpl::");
@@ -644,10 +694,11 @@ static constexpr bool isTrapBuiltin(unsigned id) {
                                                          "basic_streambuf", "__ostream_insert", "__stoa"};
   if (stdOwned && streamMarkers ^ exists([&](const auto marker) { return name.find(marker) != std::string::npos; })) return true;
   if (stdOwned && (decl.getOverloadedOperator() == clang::OO_LessLess || decl.getOverloadedOperator() == clang::OO_GreaterGreater))
-    for (const auto *parameter : decl.parameters()) {
-      const auto type = parameter->getType().getNonReferenceType().getUnqualifiedType().getAsString();
-      if (type.find("basic_ostream") != std::string::npos || type.find("basic_istream") != std::string::npos) return true;
-    }
+    if (decl.parameters() ^ exists([&](const auto *parameter) {
+          const auto type = parameter->getType().getNonReferenceType().getUnqualifiedType().getAsString();
+          return type.find("basic_ostream") != std::string::npos || type.find("basic_istream") != std::string::npos;
+        }))
+      return true;
   if (oneDplOwned && name.find("__lifetime_keeper") != std::string::npos) return true;
   if (stdOwned && decl.getName() == "_M_get_deleter") return true;
   const auto mentionsKeeper = [](const clang::QualType type) {
@@ -655,8 +706,7 @@ static constexpr bool isTrapBuiltin(unsigned id) {
     return spelling.find("oneapi::dpl::") != std::string::npos && spelling.find("__lifetime_keeper") != std::string::npos;
   };
   if (mentionsKeeper(decl.getReturnType())) return true;
-  for (const auto *parameter : decl.parameters())
-    if (mentionsKeeper(parameter->getType())) return true;
+  if (decl.parameters() ^ exists([&](const auto *parameter) { return mentionsKeeper(parameter->getType()); })) return true;
   if (const auto *method = llvm::dyn_cast<clang::CXXMethodDecl>(&decl); method && method->isInstance())
     if (mentionsKeeper(context.getCanonicalTagType(method->getParent()))) return true;
   return oneDplOwned && name.find("__queue_holder") != std::string::npos && decl.getName() == "__get_queue";
@@ -732,9 +782,8 @@ static Expr::Any adjustBasePointer(const Remapper &self, Remapper::RemapContext 
     }
     return current.tpe() == targetTpe ? current : r_.newVar(Expr::Cast(current, targetTpe));
   };
-  // Taking a reference already proves the source non-null, as does `this` or an unchecked cast. Keep that
-  // common path as a direct, stable local pointer so ArenaView can retain its identity; nullable pointer
-  // casts use the conditional below because C++ requires a null derived pointer to remain null.
+  // Taking a reference already proves the source non-null, as do `this` and an unchecked cast: keep that common
+  // path as a direct local pointer so ArenaView retains its identity. Nullable pointer casts use the conditional.
   if (sourceExpr.is<Expr::RefTo>() || cast.isGLValue() || cast.getCastKind() == clang::CK_UncheckedDerivedToBase
       || llvm::isa<clang::CXXThisExpr>(cast.getSubExpr()->IgnoreParenImpCasts()))
     return Expr::Alias(adjust(r));
@@ -830,14 +879,12 @@ static std::string lambdaCaptureName(const clang::CXXRecordDecl *lambda, const c
 
 static bool lambdaHasPackCollision(const clang::CXXRecordDecl *lambda) {
   if (!lambda || !lambda->isLambda()) return false;
-  for (const auto &capture : lambda->captures()) {
-    if (!capture.capturesVariable()) continue;
-    int sameName = 0;
-    for (const auto &other : lambda->captures())
-      if (other.capturesVariable() && other.getCapturedVar()->getName() == capture.getCapturedVar()->getName()) ++sameName;
-    if (sameName > 1) return true;
-  }
-  return false;
+  return lambda->captures() ^ exists([&](const auto &capture) {
+           return capture.capturesVariable() && (lambda->captures() ^ count([&](const auto &other) {
+                                                   return other.capturesVariable()
+                                                          && other.getCapturedVar()->getName() == capture.getCapturedVar()->getName();
+                                                 })) > 1;
+         });
 }
 
 [[nodiscard]] static std::string fieldDeclName(const clang::FieldDecl *field) {
@@ -871,10 +918,7 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
   if (rhsTpe.template is<Type::Var>() && targetTpe.template is<Type::Var>()) return expr;
 
   if (rhsTpe == targetTpe) {
-    // Handle decay
-    //   int rhs = /* */;
-    //   int lhs = rhs;
-    // no-op, lhs =:= rhs
+    // Handle decay: no-op, lhs =:= rhs
     return expr;
   }
 
@@ -886,9 +930,8 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
   std::optional<Term::Select> rhsSelectTermOpt = exprAlias ? exprAlias->ref.template get<Term::Select>() : std::optional<Term::Select>{};
   const Term::Select *rhsSelectTerm = rhsSelectTermOpt ? &*rhsSelectTermOpt : nullptr;
   if (tgtPtrTpe && tgtPtrTpe->comp == rhsTpe) {
-    // Bind an lvalue reference to its existing slot, or materialise a prvalue into a temporary
-    // slot first. The latter matters for pointer prvalues bound to T*&&: an opaque Ptr<T> ->
-    // Ptr<Ptr<T>> cast would reinterpret the pointee as the pointer slot.
+    // Bind an lvalue reference to its existing slot, or materialise a prvalue into a temporary first: an
+    // opaque Ptr<T> -> Ptr<Ptr<T>> cast would reinterpret the pointee as the pointer slot.
     if (rhsSelectTerm) return Expr::RefTo(*rhsSelectTerm, {}, rhsTpe, tgtPtrTpe->space, Region::Opaque());
     if (exprIndex) return Expr::RefTo(exprIndex->lhs, exprIndex->idx, exprIndex->comp, tgtPtrTpe->space, Region::Opaque());
     const auto bound = Stmt::Var(r.newName(rhsTpe), expr, /*isMutable*/ false);
@@ -906,18 +949,13 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
       const auto idx = r.newVar(Remapper::integralConstOfType(Type::IntS64(), 0));
       return Expr::RefTo(arrLval, idx, arr->comp, tgtPtrTpe->space, Region::Opaque());
     }
-    // Handle promote
-    //   int rhs = /* */;
-    //   int *lhs = &rhs;
-    // a prvalue (literal, computed value) has no storage to point at; bind it to a stack slot first.
-    // newVar short-circuits atomic aliases and would hand back the addressless term, so bind directly
+    // Handle promote (int *lhs = &rhs): a prvalue has no storage to point at, so bind it to a stack slot first.
+    // newVar short-circuits atomic aliases and would hand back the addressless term, so bind directly.
     const auto bound = Stmt::Var(r.newName(rhsTpe), expr, /*isMutable*/ false);
     r.push(bound);
     return Expr::RefTo(select(r, {}, bound.name), {}, rhsTpe, tgtPtrTpe->space, Region::Opaque());
   } else if (rhsPtrTpe && targetTpe == rhsPtrTpe->comp) {
-    // Handle decay
-    //   int &rhs = /* */;
-    //   int lhs = rhs; // lhs = rhs[0];
+    // Handle decay: lhs = rhs[0]
     const auto idxTerm = r.newVar(Remapper::integralConstOfType(Type::IntS64(), 0));
     return Expr::Index(r.newVar(expr), idxTerm, targetTpe);
   } else if (rhsPtrTpe && tgtPtrTpe) {
@@ -928,18 +966,15 @@ Expr::Any Remapper::conform(RemapContext &r, const Expr::Any &expr, const Type::
         if (rhsSelectTerm && !r.isEmpty(*rhsStruct)) {
           if (Vector<std::shared_ptr<StructDef>> chain;
               walkParents(r, *rhsStruct, [&](const auto &p) { return p.name == tgtStruct->name; }, chain)) {
-            // Build the augmented Select: existing path + base-of links to the target struct.
             Vector<PathStep::Any> steps = rhsSelectTerm->steps;
-            for (const auto &s : chain)
-              steps.emplace_back(PathStep::Field(baseMember(*s).symbol));
+            steps ^= concat(chain | map([&](const auto &s) { return PathStep::Field(baseMember(*s).symbol); }) | to_vector());
             const auto extended = Term::Select(rhsSelectTerm->root, steps, tgtStruct->widen());
             return Expr::RefTo(extended, {}, tgtStruct->widen(), tgtPtrTpe->space, Region::Opaque());
           }
         }
       }
     }
-    // Any other Ptr-to-Ptr coercion is a no-op under opaque pointers; without this, libstdc++'s
-    // `__aligned_membuf<T>::_M_addr()` returning storage as `void*` poisons _M_valptr's deref.
+    // other Ptr-to-Ptr coercions are no-ops under opaque pointers; libstdc++ _M_addr() returns storage as void*
     return Expr::Cast(r.newVar(expr), targetTpe);
   } else if (const auto rhsKind = rhsTpe.kind(), tgtKind = targetTpe.kind();
              (rhsKind.is<TypeKind::Integral>() || rhsKind.is<TypeKind::Fractional>())
@@ -1075,8 +1110,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
               | to_vector();
   const bool hostStub = emitPackageProgramMode && hostOnlyStub(*decl, decl->getQualifiedNameAsString(), context);
 
-  // Lower clang math builtins (__builtin_sqrtf etc) to Math:: nodes so polyc emits the LLVM
-  // intrinsic / libm call; otherwise <cmath> falls through to the empty-body unimplemented path.
   auto emitUnaryMath = [&](auto &r, const auto &mkOp) {
     if (args.size() != 1) {
       r.push(Stmt::Return(Expr::Alias(Term::Poison(rtnType))));
@@ -1090,6 +1123,14 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
       return;
     }
     r.push(Stmt::Return(Expr::MathOp(mkOp(select(r, {}, args[0].named), select(r, {}, args[1].named), rtnType))));
+  };
+  auto emitTernaryMath = [&](auto &r, const auto &mkOp) {
+    if (args.size() != 3) {
+      r.push(Stmt::Return(Expr::Alias(Term::Poison(rtnType))));
+      return;
+    }
+    r.push(Stmt::Return(
+        Expr::MathOp(mkOp(select(r, {}, args[0].named), select(r, {}, args[1].named), select(r, {}, args[2].named), rtnType))));
   };
   auto emitBinaryIntr = [&](auto &r, const auto &mkOp) {
     if (args.size() != 2) {
@@ -1126,8 +1167,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
         switch (static_cast<clang::Builtin::ID>(decl->getBuiltinID())) {
           case clang::Builtin::BImove:
           case clang::Builtin::BIforward: {
-            // std::move<T>(t) and std::forward<T>(t) lower to a Cast on their single value arg.
-            // A receiver shouldn't be present (these are free functions); guard the arg count too.
             if (args.size() != 1 || receiver) {
               r.push(Stmt::Return(Expr::Alias(Term::Poison(rtnType))));
               break;
@@ -1151,6 +1190,15 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
   case clang::Builtin::BI__builtin_##BASE:                                                                                                 \
   case clang::Builtin::BI__builtin_##BASE##l:                                                                                              \
     emitBinaryMath(r, [](const auto &x, const auto &y, const auto &t) { return Math::NODE(x, y, t); });                                    \
+    break;
+#define POLYC_TERNARY_MATH(BASE, NODE)                                                                                                     \
+  case clang::Builtin::BI##BASE##f:                                                                                                        \
+  case clang::Builtin::BI##BASE:                                                                                                           \
+  case clang::Builtin::BI##BASE##l:                                                                                                        \
+  case clang::Builtin::BI__builtin_##BASE##f:                                                                                              \
+  case clang::Builtin::BI__builtin_##BASE:                                                                                                 \
+  case clang::Builtin::BI__builtin_##BASE##l:                                                                                              \
+    emitTernaryMath(r, [](const auto &x, const auto &y, const auto &z, const auto &t) { return Math::NODE(x, y, z, t); });                 \
     break;
 #define POLYC_BINARY_INTR(BASE, NODE)                                                                                                      \
   case clang::Builtin::BI##BASE##f:                                                                                                        \
@@ -1186,11 +1234,13 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
             POLYC_BINARY_MATH(pow, Pow)
             POLYC_BINARY_MATH(atan2, Atan2)
             POLYC_BINARY_MATH(hypot, Hypot)
+            POLYC_TERNARY_MATH(fma, Fma)
             POLYC_BINARY_INTR(fmin, Min)
             POLYC_BINARY_INTR(fmax, Max)
 
 #undef POLYC_UNARY_MATH
 #undef POLYC_BINARY_MATH
+#undef POLYC_TERNARY_MATH
 #undef POLYC_BINARY_INTR
 
           case clang::Builtin::NotBuiltin:
@@ -1199,11 +1249,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
                 if (const auto structTpe = instancePtr->comp.get<Type::Struct>()) {
                   for (const clang::CXXCtorInitializer *init : ctor->inits()) { // handle CXXCtorInitializer here
                     if (init->isAnyMemberInitializer()) {
-                      const auto fieldNamed = [&](const clang::FieldDecl *field) {
-                        const auto owner = handleType(context.getCanonicalTagType(field->getParent()), r).template get<Type::Struct>();
-                        if (!owner) raise("Field owner is not a struct: " + field->getNameAsString());
-                        return Named(fieldSymbolName(field, fqcn(owner->name)), annotateLocalSpace(field, r));
-                      };
                       // an anonymous struct/union member initialises indirectly, so the leaf is reached through every
                       // enclosing anonymous record rather than named on the ctor's own struct
                       const auto chain = [&]() -> Vector<const clang::FieldDecl *> {
@@ -1214,9 +1259,10 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
                                }) //
                                | to_vector();
                       }();
-                      const auto leaf = fieldNamed(chain.back());
+                      const auto leaf = namedField(r, chain.back());
                       const auto tpe = leaf.tpe;
-                      const auto prefix = chain | take(chain.size() - 1) | map(fieldNamed) | prepend(receiver->named) | to_vector();
+                      const auto prefix = chain | take(chain.size() - 1) | map([&](const auto *field) { return namedField(r, field); })
+                                          | prepend(receiver->named) | to_vector();
                       const auto member = select(r, prefix, leaf);
                       const clang::Expr *memberInit = init->getInit();
                       while (const auto *const next = transparentExceptionExpr(memberInit))
@@ -1238,10 +1284,6 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
                     } else if (init->isBaseInitializer()) {
 
                       auto baseTpe = handleType(init->getInit()->getType(), r);
-                      // Empty bases were dropped from the derived struct's field list (see
-                      // EBO handling in handleRecord). Any chained ctor call into them would
-                      // reference a `#base_<Name>` field that no longer exists; the call itself
-                      // is a no-op anyway since the Base ctor body is empty. Skip it.
                       auto baseStruct = baseTpe.template get<Type::Struct>();
                       auto baseDef = baseStruct ? r.structs ^ get_maybe(fqcn(baseStruct->name)) : Opt<std::shared_ptr<StructDef>>{};
                       if (baseDef && r.emptyStruct(**baseDef)) {
@@ -1255,11 +1297,11 @@ Pair<std::string, std::shared_ptr<Function>> Remapper::handleCall(const clang::F
                                 if (baseFn->decl.args.size() == args.size() + 1 && receiver) {
                                   const auto thisArg = r.newVar(
                                       conform(r, Expr::Alias(select(r, {}, receiver->named)), baseFn->decl.args.front().named.tpe));
-                                  Vector<Term::Any> fwd;
-                                  fwd.reserve(args.size());
-                                  for (size_t i = 0; i < args.size(); ++i)
-                                    fwd.emplace_back(r.newVar(
-                                        conform(r, Expr::Alias(select(r, {}, args[i].named)), baseFn->decl.args[i + 1].named.tpe)));
+                                  const auto fwd = args | zip_with_index<size_t>() | map([&](const auto &arg, const auto index) {
+                                                     return r.newVar(conform(r, Expr::Alias(select(r, {}, arg.named)),
+                                                                             baseFn->decl.args[index + 1].named.tpe));
+                                                   })
+                                                   | to_vector();
                                   const auto _ = r.newVar(Expr::Invoke(Type::FnRef(Sym({baseName})), {}, {},
                                                                        Vector<Term::Any>{thisArg} ^ concat(fwd), Type::Unit0()));
                                 }
@@ -1430,10 +1472,11 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
     const auto globalCapture = canonical == r.entryCapture || (r.globalCaptures ^ contains(canonical));
     if (globalCapture) {
       r.globalCaptures.emplace(canonical);
-      for (const auto &[field, capture] : llvm::zip(lambda->fields(), lambda->captures()))
-        if (capture.getCaptureKind() == clang::LCK_ByCopy)
-          if (const auto *captured = field->getType()->getAsCXXRecordDecl(); captured && captured->isLambda())
-            r.globalCaptures.emplace(captured->getCanonicalDecl());
+      llvm::zip(lambda->fields(), lambda->captures()) | for_each([&](const auto &field, const auto &capture) {
+        if (capture.getCaptureKind() != clang::LCK_ByCopy) return;
+        if (const auto *captured = field->getType()->getAsCXXRecordDecl(); captured && captured->isLambda())
+          r.globalCaptures.emplace(captured->getCanonicalDecl());
+      });
     }
   }
   auto name = nameOfRecord(context.getCanonicalTagType(decl)->getAs<clang::RecordType>(), r);
@@ -1475,13 +1518,6 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
     for (const auto &argument : specialization->getTemplateArgs().asArray())
       collectTemplateArgument(argument);
 
-  // Insert an opaque stub eagerly. Self-referential types (e.g. std::list's `_List_node_base` whose
-  // `_M_next`/`_M_prev` are `_List_node_base*`) recurse through field types: handleType sees a
-  // pointer-to-self, calls handleType on the pointee, which calls handleRecord on the same decl.
-  // Without the stub, we'd recurse forever and overflow the stack. The recursive call only needs
-  // the *name* (we form `Type::Struct(name)` in handleType, never reading members), so an empty
-  // stub is enough to break the cycle. Members and parents are filled in below by overwriting the
-  // shared_ptr's contents in place.
   auto stub = std::make_shared<StructDef>(Sym({name}), templateVariables, Vector<Named>{}, std::vector<Type::Struct>{}, false);
   r.structs.emplace(name, stub);
 
@@ -1495,48 +1531,33 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
   }
   decl = def;
 
+  const auto emptyStructDef = [&] {
+    return get_or_emplace(r.structs, Empty, [](const auto &k) {
+      return std::make_shared<StructDef>(Sym({k}), std::vector<Type::Var>{}, Vector<Named>{}, std::vector<Type::Struct>{}, false);
+    });
+  };
+
   const auto resolveStruct = [&](const Vector<std::pair<std::shared_ptr<StructDef>, std::pair<size_t, size_t>>> &parents,
                                  const Vector<StructLayoutMember> &members,
                                  const Vector<std::shared_ptr<StructDef>> &catchableParents = {}) {
-    // For C/C++ sizeof(type{}) == 1
-    // However, compilers are allowed to do https://en.cppreference.com/w/cpp/language/ebo
-    //    struct N{};
-    //    struct K{};
-    //    struct M{ N n; };
-    //    struct M0{ char n; };
-    //    static_assert(sizeof(N) == 1);
-    //    static_assert(sizeof(K) == 1);
-    //    static_assert(sizeof(M) == 1);
-    //    static_assert(sizeof(M0) == 1);
-    //    struct A : N, K { M m; };
-    //    struct A0 : N, K { M0 m; };
-    //    static_assert(sizeof(A) == 2);  // 1)
-    //    static_assert(sizeof(A0) == 1); // 2)
-    // 1)  EBO is prohibited if one of the empty base classes is also the type or the base of the type of the first non-static data member
-    // 2)  MSVC : sizeof(A0) == 2 unless we add __declspec(empty_bases), EBO is is off without this
+    // C++ empty-base optimisation: an empty base occupies no bytes unless it is the type of the first
+    // non-static member; MSVC needs __declspec(empty_bases) for the other case
 
     r.parents.emplace(name, parents | keys() | to_vector());
 
     // For actual members, skip all EB classes so that EBO works
-    const auto inherited =
-        parents | map([&](const auto &p, const auto &offsetAndSize) {
-          const auto original = baseMember(*p);
-          if (!Remapper::RemapContext::emptyStruct(*p)) return std::pair{original, offsetAndSize};
-          const auto e = get_or_emplace(r.structs, Empty, [](const auto &k) {
-            return std::make_shared<StructDef>(Sym({k}), std::vector<Type::Var>{}, Vector<Named>{}, std::vector<Type::Struct>{}, false);
-          });
-          return std::pair{Named(original.symbol, Type::Struct(e->name, {})), offsetAndSize};
-        }) //
-        | to_vector();
+    const auto inherited = parents | map([&](const auto &p, const auto &offsetAndSize) {
+                             const auto original = baseMember(*p);
+                             if (!Remapper::RemapContext::emptyStruct(*p)) return std::pair{original, offsetAndSize};
+                             const auto e = emptyStructDef();
+                             return std::pair{Named(original.symbol, Type::Struct(e->name, {})), offsetAndSize};
+                           }) //
+                           | to_vector();
 
     const auto declCanonicalType = context.getCanonicalTagType(decl);
     const auto sizeInBytes = context.getTypeSizeInChars(declCanonicalType).getQuantity();
     const auto alignmentInBytes = context.getTypeAlignInChars(declCanonicalType).getQuantity();
-    // XXX A class with no own fields and only EBO'd empty bases (e.g. `std::multiplies<T> : binary_function<...>`)
-    // still has C++ sizeof == 1. If we emit it with only `#empty<>` base members, polyc's LLVM DataLayout
-    // sizes it as 0 -- which then misplaces every following field when this type is used as a non-base
-    // member (e.g. as a lambda capture before another non-empty capture). Inject the placeholder byte so
-    // the polyc-side struct picks up the 1-byte size that C++ ABI requires.
+    // XXX a class of only EBO'd empty bases has sizeof 1 but sizes as 0 in polyc's DataLayout; inject a placeholder byte
     const auto inheritedAllEmpty = !inherited.empty() && (inherited ^ forall([&](const auto &p, const auto &) {
                                                             auto s = p.tpe.template get<Type::Struct>();
                                                             return s && fqcn(s->name) == Empty;
@@ -1547,7 +1568,7 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
         emptyStruct ? std::vector{EmptyStructMarker}
                     : inherited | keys() | concat(members | map([](const auto &m) { return m.name; })) | to_vector(),
         catchableParents ^ map([](const auto &p) { return Type::Struct(p->name, std::vector<Type::Any>{}); }),
-        /*isUnion*/ decl->isUnion());
+        /*isUnion*/ decl->isUnion(), unionTag(context, decl));
     const auto layout = std::make_shared<StructLayout>(                               //
         name,                                                                         //
         sizeInBytes,                                                                  //
@@ -1572,18 +1593,13 @@ std::shared_ptr<StructDef> Remapper::handleRecord(const clang::RecordDecl *decl,
   };
 
   const auto resolveFields = [&] {
-    const auto emptyStruct = [&] {
-      return get_or_emplace(r.structs, Empty, [](const auto &k) {
-        return std::make_shared<StructDef>(Sym({k}), std::vector<Type::Var>{}, Vector<Named>{}, std::vector<Type::Struct>{}, false);
-      });
-    };
     Vector<StructLayoutMember> all;
     Map<std::string, size_t> bitfieldStorageIndices;
     for (const clang::FieldDecl *field : decl->fields()) {
       const auto fieldName = fieldSymbolName(field, name);
       if (!field->isBitField()) {
         if (field->isZeroSize(context)) {
-          const auto e = emptyStruct();
+          const auto e = emptyStructDef();
           all ^= append(
               StructLayoutMember{Named(fieldName, Type::Struct(e->name, {})), static_cast<int64_t>(context.getFieldOffset(field) / 8), 0});
         } else all ^= append(resolveField(field, fieldName, annotateLocalSpace(field, r)));
@@ -1761,11 +1777,9 @@ std::string Remapper::nameOfRecord(const clang::RecordType *tpe, RemapContext &r
         for (const auto &variable : handleType(capture.getCapturedVar()->getType(), r).collect_all<Type::Var>())
           if (!(r.callableVariables ^ contains(variable.name))) variables.emplace(variable.name);
       }
-      for (const auto &variable : variables)
-        nested += "$" + variable;
-      std::string fields;
-      for (const auto *field : lambda->fields())
-        fields += typeName(handleType(field->getType(), r)) + ",";
+      nested += variables ^ mk_string("", [](const auto &variable) { return "$" + variable; });
+      const auto fields =
+          lambda->fields() ^ mk_string("", [&](const auto *field) { return typeName(handleType(field->getType(), r)) + ","; });
       if (!fields.empty()) nested += "~" + hashSuffix(fields);
     }
     const bool packLambda = lambdaHasPackCollision(llvm::dyn_cast<clang::CXXRecordDecl>(tpe->getDecl()));
@@ -1816,6 +1830,14 @@ Type::Any Remapper::annotateLocalSpace(const clang::ValueDecl *decl, RemapContex
                          ^ fold([&](const auto &a) { return Type::Arr(a.comp, a.length, TypeSpace::Local()).widen(); },
                                 [&] { return tpe.is<Type::Struct>() ? Type::Arr(tpe, 1, TypeSpace::Local()).widen() : tpe; });
                 });
+}
+
+Named Remapper::namedField(RemapContext &r, const clang::FieldDecl *field) const {
+  const auto *const record = llvm::dyn_cast<clang::RecordDecl>(field->getDeclContext());
+  if (!record) raise("Field decl with non-record context: " + field->getNameAsString());
+  const auto owner = handleType(context.getCanonicalTagType(record), r).get<Type::Struct>();
+  if (!owner) raise("Field owner is not a struct: " + field->getNameAsString());
+  return Named(fieldSymbolName(field, fqcn(owner->name)), annotateLocalSpace(field, r));
 }
 
 Type::Any Remapper::handleType(clang::QualType qual, RemapContext &r) const {
@@ -1877,10 +1899,7 @@ Type::Any Remapper::handleType(clang::QualType qual, RemapContext &r) const {
       },
       [&](const clang::PointerType *tpe) { return refTpe(handleType(tpe->getPointeeType(), r), tpe->getPointeeType()); }, // T*
       [&](const clang::ConstantArrayType *tpe) {                                                                          // T[$N]
-        // Ptr no longer carries a length; sized C arrays lower to Type::Arr to preserve N. This
-        // matters for value-captured arrays in lambdas (e.g. `int xs[N]` under `[=]`) where the
-        // lambda struct stores the array inline, not a pointer.
-        return Type::Arr(handleType(tpe->getElementType(), r), //
+        return Type::Arr(handleType(tpe->getElementType(), r),                                                            //
                          static_cast<int32_t>(tpe->getSize().getZExtValue()), TypeSpace::Global());
       },
       [&](const clang::IncompleteArrayType *tpe) -> Type::Any {
@@ -1911,11 +1930,10 @@ Type::Any Remapper::handleType(clang::QualType qual, RemapContext &r) const {
 
 // base and member dtors run outside the body, so only the record's own body is left to reproduce
 [[nodiscard]] static bool destroysByBodyAlone(const clang::CXXRecordDecl *rd) {
-  for (const auto &base : rd->bases())
-    if (!destroysWithoutEffect(base.getType()->getAsCXXRecordDecl())) return false;
-  return rd->fields() ^ forall([](const clang::FieldDecl *field) {
-           return destroysWithoutEffect(field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl());
-         });
+  return (rd->bases() ^ forall([&](const auto &base) { return destroysWithoutEffect(base.getType()->getAsCXXRecordDecl()); }))
+         && (rd->fields() ^ forall([](const clang::FieldDecl *field) {
+               return destroysWithoutEffect(field->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl());
+             }));
 }
 
 [[nodiscard]] static bool destroysWithoutEffect(const clang::CXXRecordDecl *rd) {
@@ -1990,9 +2008,11 @@ Type::Any Remapper::handleType(clang::QualType qual, RemapContext &r) const {
     return carriesComposedStdExceptionWhat(conditional->getTrueExpr(), seen)
            || carriesComposedStdExceptionWhat(conditional->getFalseExpr(), seen);
   if (const auto *const construct = llvm::dyn_cast<clang::CXXConstructExpr>(expr))
-    for (const auto *const arg : construct->arguments())
-      if (derivesStdException(arg->getType().getNonReferenceType()->getAsCXXRecordDecl()) && carriesComposedStdExceptionWhat(arg, seen))
-        return true;
+    if (construct->arguments() ^ exists([&](const auto *arg) {
+          return derivesStdException(arg->getType().getNonReferenceType()->getAsCXXRecordDecl())
+                 && carriesComposedStdExceptionWhat(arg, seen);
+        }))
+      return true;
   return false;
 }
 
@@ -2076,13 +2096,18 @@ void Remapper::recordExceptionCode(const clang::Stmt &stmt, const Named &code, R
   r.exceptionCodes.emplace(exceptionMetadataKey(&stmt), code);
 }
 
-[[nodiscard]] static const clang::Expr *transparentExceptionExpr(const clang::Stmt *stmt) {
+[[nodiscard]] static const clang::Expr *exceptionExprWrapper(const clang::Stmt *stmt) {
   if (const auto *const x = llvm::dyn_cast<clang::ParenExpr>(stmt)) return x->getSubExpr();
   if (const auto *const x = llvm::dyn_cast<clang::ExprWithCleanups>(stmt)) return x->getSubExpr();
   if (const auto *const x = llvm::dyn_cast<clang::MaterializeTemporaryExpr>(stmt)) return x->getSubExpr();
   if (const auto *const x = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(stmt)) return x->getSubExpr();
-  if (const auto *const x = llvm::dyn_cast<clang::ImplicitCastExpr>(stmt)) return x->getSubExpr();
   if (const auto *const x = llvm::dyn_cast<clang::CXXFunctionalCastExpr>(stmt)) return x->getSubExpr();
+  return nullptr;
+}
+
+[[nodiscard]] static const clang::Expr *transparentExceptionExpr(const clang::Stmt *stmt) {
+  if (const auto *const x = exceptionExprWrapper(stmt)) return x;
+  if (const auto *const x = llvm::dyn_cast<clang::ImplicitCastExpr>(stmt)) return x->getSubExpr();
   if (const auto *const x = llvm::dyn_cast<clang::CXXDefaultArgExpr>(stmt)) return x->getExpr();
   if (const auto *const x = llvm::dyn_cast<clang::CXXDefaultInitExpr>(stmt)) return x->getExpr();
   if (const auto *const x = llvm::dyn_cast<clang::ConstantExpr>(stmt)) return x->getSubExpr();
@@ -2097,9 +2122,9 @@ void Remapper::recordExceptionCode(const clang::Stmt &stmt, const Named &code, R
   if (const auto *construct = llvm::dyn_cast<clang::CXXConstructExpr>(expr)) return construct->requiresZeroInitialization();
   if (const auto *init = llvm::dyn_cast<clang::InitListExpr>(expr)) {
     const auto *syntax = init->isSemanticForm() ? init->getSyntacticForm() : init;
-    return syntax && (syntax->getNumInits() == 0 || llvm::all_of(syntax->inits(), [](const auto *element) {
-                        return llvm::isa<clang::ImplicitValueInitExpr>(element);
-                      }));
+    return syntax
+           && (syntax->getNumInits() == 0
+               || (syntax->inits() ^ forall([](const auto *element) { return llvm::isa<clang::ImplicitValueInitExpr>(element); })));
   }
   return false;
 }
@@ -2155,14 +2180,9 @@ void Remapper::recordExceptionCode(const clang::Stmt &stmt, const Named &code, R
 }
 
 [[nodiscard]] static const clang::Expr *throwValue(const clang::Expr *expr) {
-  while (true) {
-    if (const auto *const x = llvm::dyn_cast<clang::ParenExpr>(expr)) expr = x->getSubExpr();
-    else if (const auto *const x = llvm::dyn_cast<clang::ExprWithCleanups>(expr)) expr = x->getSubExpr();
-    else if (const auto *const x = llvm::dyn_cast<clang::MaterializeTemporaryExpr>(expr)) expr = x->getSubExpr();
-    else if (const auto *const x = llvm::dyn_cast<clang::CXXFunctionalCastExpr>(expr)) expr = x->getSubExpr();
-    else if (const auto *const x = llvm::dyn_cast<clang::CXXBindTemporaryExpr>(expr)) expr = x->getSubExpr();
-    else return expr;
-  }
+  while (const auto *const next = exceptionExprWrapper(expr))
+    expr = next;
+  return expr;
 }
 
 [[nodiscard]] static std::string exceptionSourceName(clang::QualType type) {
@@ -2305,19 +2325,8 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
     }();
     if (chain.empty()) raise("Member expr on non-field member is not legal:" + repr(baseExpr));
 
-    auto fieldOwnerName = [&](const clang::FieldDecl *field) {
-      const auto *recordDecl = llvm::dyn_cast<clang::RecordDecl>(field->getDeclContext());
-      if (!recordDecl) raise("Field decl with non-record context: " + field->getNameAsString());
-      if (auto s = handleType(context.getCanonicalTagType(recordDecl), r).get<Type::Struct>()) return fqcn(s->name);
-      raise("Field owner is not a struct: " + field->getNameAsString());
-    };
-
-    auto sourceNamed = [&](const clang::FieldDecl *field) {
-      return Named(fieldSymbolName(field, fieldOwnerName(field)), annotateLocalSpace(field, r));
-    };
-
     const auto storageNamed = [&](const clang::FieldDecl *field) {
-      auto source = sourceNamed(field);
+      auto source = namedField(r, field);
       if (auto info = r.bitFields ^ get_maybe(source.symbol)) return info->storage;
       return source;
     };
@@ -2342,7 +2351,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
     const auto *const finalField = chain.back();
     const auto prefix = namesPath | concat(chain | take(chain.size() - 1) | map(storageNamed)) | to_vector();
 
-    const auto source = sourceNamed(finalField);
+    const auto source = namedField(r, finalField);
     if (auto info = r.bitFields ^ get_maybe(source.symbol)) {
       return MemberAccess{.prefix = prefix, .storage = info->storage, .bitField = *info};
     }
@@ -2785,7 +2794,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
       [&](const clang::UnaryExprOrTypeTraitExpr *expr) -> Expr::Any {
         if (expr->getKind() == clang::UETT_SizeOf) {
           const auto argumentType = expr->isArgumentType() ? expr->getArgumentType() : expr->getArgumentExpr()->getType();
-          return Expr::SizeOf(handleType(argumentType, r));
+          return conform(r, Expr::SizeOf(handleType(argumentType, r)), handleType(expr->getType(), r));
         }
         const auto tpe = handleType(expr->getType(), r);
         if (clang::Expr::EvalResult eval; expr->EvaluateAsInt(eval, context))
@@ -2793,8 +2802,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         failExpr();
         return Expr::Alias(Term::Poison(tpe));
       },
-      // Substituted non-type template param (e.g. PPWI): drop in the replacement value, otherwise
-      // `l < PPWI` lowers to `l < __poison__`.
       [&](const clang::SubstNonTypeTemplateParmExpr *expr) -> Expr::Any { return handleExpr(expr->getReplacement(), r); },
       [&](const clang::CXXBoolLiteralExpr *stmt) -> Expr::Any { return Expr::Alias(Term::Bool1Const(stmt->getValue())); },
       [&](const clang::BuiltinBitCastExpr *expr) -> Expr::Any {
@@ -2892,7 +2899,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             }
             return sourceExpr;
           }
-          // Ptr-to-ptr casts: no-op under opaque pointers, polyc's Cast handler returns the source.
           case clang::CK_BaseToDerived: //
           case clang::CK_BitCast:       //
           case clang::CK_AddressSpaceConversion: {
@@ -2915,8 +2921,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             if (bothStruct) return Expr::Cast(r.newVar(sourceExpr), targetTpe);
             return sourceExpr;
           }
-          // Materialise the implicit `x != 0` / `p != null`: polyc's LLVM backend requires `i1`
-          // for branches and would otherwise assert "May only branch on boolean predicates".
+          // polyc's LLVM backend asserts on non-i1 branch conditions, so materialise `x != 0`
           case clang::CK_IntegralToBoolean: {
             const auto z = r.newVar(integralConstOfType(sourceExpr.tpe(), 0));
             return Expr::IntrOp(Intr::LogicNeq(r.newVar(sourceExpr), z));
@@ -3151,7 +3156,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
       [&](const clang::AbstractConditionalOperator *expr) -> Expr::Any { // covers a?b:c and a?:c
         const auto *const record = expr->getType().getNonReferenceType()->getAsCXXRecordDecl();
         const auto valueTpe = handleType(expr->getType(), r);
-        // A conditional whose arms are glvalues is itself a glvalue. Preserve the selected
+        // A conditional whose branches are glvalues is itself a glvalue. Preserve the selected
         // storage address so a returned reference cannot point at this function's dead stack slot.
         const auto resultTpe = expr->isGLValue() ? handleType(context.getPointerType(expr->getType()), r) : valueTpe;
         const auto lhs = select(r, {}, r.newVar(resultTpe));
@@ -3169,7 +3174,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         }
         const auto conditionalStorage = expr->isGLValue() ? Opt<Named>{r.newName(valueTpe)} : Opt<Named>{};
         if (conditionalStorage) r.push(Stmt::Var(*conditionalStorage, std::optional<Expr::Any>{}, /*isMutable*/ true));
-        auto arm = [&](RemapContext &r_, const clang::Expr *source) -> Expr::Any {
+        auto branch = [&](RemapContext &r_, const clang::Expr *source) -> Expr::Any {
           const auto e = handleExpr(source, r_);
           if (conditionalWhat) {
             const auto what = findExceptionMetadata(source, r_.exceptionWhats);
@@ -3189,9 +3194,9 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
               raise(fmt::format("Unsupported conditional standard exception without code metadata: {}", pretty_string(source, context)));
             r_.push(Stmt::Mut(select(r_, {}, *conditionalCode), Expr::Alias(select(r_, {}, *code))));
           }
-          // Namespace-scope constants are folded to values, even when Clang models the source arm as a glvalue.
-          // `conform` would materialise such a value inside this arm and return its address through `lhs`; that
-          // address is dead as soon as the arm ends. Give any folded glvalue arm shared storage in the enclosing
+          // Namespace-scope constants are folded to values, even when Clang models the source branch as a glvalue.
+          // `conform` would materialise such a value inside this branch and return its address through `lhs`; that
+          // address is dead as soon as the branch ends. Give any folded glvalue branch shared storage in the enclosing
           // full-expression scope. Genuine lvalues still retain their original address.
           const auto alias = e.get<Expr::Alias>();
           const bool addressable = (alias && alias->ref.template get<Term::Select>()) || e.get<Expr::Index>();
@@ -3202,9 +3207,9 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           return conform(r_, e, lhs.tpe);
         };
         const auto condTerm = r.newVar(handleExpr(expr->getCond(), r));
-        const auto trueArm = r.scoped([&](auto &r_) { r_.push(Stmt::Mut(lhs, arm(r_, expr->getTrueExpr()))); });
-        const auto falseArm = r.scoped([&](auto &r_) { r_.push(Stmt::Mut(lhs, arm(r_, expr->getFalseExpr()))); });
-        r.push(Stmt::Cond(condTerm, trueArm, falseArm));
+        const auto trueBranch = r.scoped([&](auto &r_) { r_.push(Stmt::Mut(lhs, branch(r_, expr->getTrueExpr()))); });
+        const auto falseBranch = r.scoped([&](auto &r_) { r_.push(Stmt::Mut(lhs, branch(r_, expr->getFalseExpr()))); });
+        r.push(Stmt::Cond(condTerm, trueBranch, falseBranch));
         return Expr::Alias(lhs);
       },
       [&](const clang::DeclRefExpr *expr) -> Expr::Any {
@@ -3261,8 +3266,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           }
         }
 
-        // Inline namespace-scope constexpr / const-init refs; otherwise we'd Select an unbound
-        // name and polyc would reject it. Locals stay on the normal stack-lookup path.
         if (const auto *var = llvm::dyn_cast<clang::VarDecl>(decl); var && !var->isLocalVarDeclOrParm()) {
           const bool isConstantInit = var->isConstexpr() || var->getType().isConstQualified();
           if (isConstantInit) {
@@ -3307,9 +3310,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           if (!r.parent) {
             raise("Missing parent for expr: " + pretty_string(expr, context));
           }
-          // Lambda capture / this-member access: the parent struct's fields use unsuffixed source
-          // names (FieldDecl), but the outer VarDecl's declName may carry the shadow-disambiguation
-          // ID suffix. Strip it so the field lookup matches the struct definition.
           if (capturedField) {
             return Expr::Alias(select(r, {Named(This, Type::Ptr(Type::Struct(r.parent->name, {}), r.thisSpace))}, *capturedField));
           } else {
@@ -3321,39 +3321,19 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           const auto declName = Named(refDeclName, inferred ? *inferred : annotateLocalSpace(decl, r));
           return Expr::Alias(select(r, {}, declName));
         }
-
-        //        // handle decay `int &x = /* */; int y = x;`
-        //        if (auto declArrTpe = get_opt<Type::Ptr>(declType); declArrTpe && actual == declArrTpe->comp) {
-        //          //          return Expr::Index(declSelect, {integralConstOfType(Type::IntU64(), 0)}, actual);
-        //          return  (declSelect);
-        //        } else {
-        //          return  (declSelect);
-        //        }
       },
       [&](const clang::ArraySubscriptExpr *expr) -> Expr::Any {
         const auto idxExpr = r.newVar(handleExpr(expr->getIdx(), r));
         const auto baseExpr = handleExpr(expr->getBase(), r);
         const auto exprTpe = handleType(expr->getType(), r);
-        // A subscript always returns an lvalue, which is then cast to rvalue later if required.
-        // As such, we use RefTo (returning a Ptr) instead of Index. The backend handles the GEP
-        // shape per base type:
-        //   - Ptr[C]       -> &base[idx] (1-index GEP)
-        //   - Ptr[Ptr[C]]  -> array-of-pointers; same 1-index GEP
-        //   - Ptr[Arr[C]]  -> deref to [N x C] then [0, idx] GEP (handled in backend RefTo)
-        //   - Arr[C]       -> sized C array: [0, idx] GEP on the array type
         if (auto arrTpe = baseExpr.tpe().get<Type::Ptr>(); arrTpe) {
-          // Address-space of `&base[idx]` follows the base; otherwise indexing a `Local`/`shared`
-          // pointer would silently produce a `Global` pointer and the backend (NVPTX/AMDGCN)
-          // would emit generic loads/stores against a value that lives in shared memory.
+          // indexing keeps the base address space, otherwise NVPTX/AMDGCN emit generic accesses to shared memory
           const auto baseSpace = arrTpe->space;
           if (auto inner = arrTpe->comp.get<Type::Arr>(); inner && inner->comp == exprTpe) {
-            // Ptr[Arr[C]] => C
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, exprTpe, baseSpace, Region::Opaque());
           } else if (auto ref = arrTpe->comp.get<Type::Ptr>(); ref && ref->comp == exprTpe) {
-            // Ptr[Ptr[C]] => C
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, exprTpe, baseSpace, Region::Opaque());
           } else if (sameTypeShape(arrTpe->comp, exprTpe)) {
-            // Ptr[C] => C
             // As with unary dereference, keep any recursively inferred spaces on a pointer-valued C.
             return Expr::RefTo(r.newVar(baseExpr), idxExpr, arrTpe->comp, baseSpace, Region::Opaque());
           } else if (arrTpe->comp.get<Type::Ptr>() && exprTpe.get<Type::Ptr>()) {
@@ -3503,12 +3483,12 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           const bool conjunction = opcode == clang::BO_LAnd;
           const auto result = select(r, {}, r.newVar(handleType(expr->getType(), r)));
           const auto condition = r.newVar(conform(r, handleExpr(expr->getLHS(), r), Type::Bool1()));
-          const auto rhsArm = r.scoped(
+          const auto rhsBranch = r.scoped(
               [&](auto &nested) { nested.push(Stmt::Mut(result, conform(nested, handleExpr(expr->getRHS(), nested), result.tpe))); });
-          const auto shortArm = r.scoped([&](auto &nested) {
+          const auto shortBranch = r.scoped([&](auto &nested) {
             nested.push(Stmt::Mut(result, conform(nested, Expr::Alias(Term::Bool1Const(!conjunction)), result.tpe)));
           });
-          r.push(conjunction ? Stmt::Cond(condition, rhsArm, shortArm) : Stmt::Cond(condition, shortArm, rhsArm));
+          r.push(conjunction ? Stmt::Cond(condition, rhsBranch, shortBranch) : Stmt::Cond(condition, shortBranch, rhsBranch));
           return Expr::Alias(result);
         }
 
@@ -3608,8 +3588,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           case clang::BO_DivAssign: return Expr::Alias(opAssign(Intr::Div(cl(), cr(), compTpe)));
           case clang::BO_RemAssign: return Expr::Alias(opAssign(Intr::Rem(cl(), cr(), compTpe)));
           case clang::BO_AddAssign:
-            // Pointer +=/-= must rebase the pointer itself; the scalar opAssign path would
-            // write through it.
             if (const auto rebased = rebasePointer(lhs, rhs, tpe_)) {
               return Expr::Alias(*rebased);
             } else {
@@ -3742,16 +3720,16 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             raise(fmt::format("Unsupported std::string exception message layout: {}", pretty_string(arg, context)));
           };
 
-          Vector<Term::Any> evaluated;
-          evaluated.reserve(expr->getNumArgs());
-          for (const auto *arg : expr->arguments()) {
-            const auto *const argRecord = arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
-            if (derivesStdException(argRecord) || stdRecordNamed(argRecord, "error_code"))
-              if (const auto *call = unsupportedExceptionMetadataCall(*this, arg))
-                raise(
-                    fmt::format("Unsupported standard exception constructor argument without metadata: {}", pretty_string(call, context)));
-            evaluated.push_back(stdRecordNamed(argRecord, "basic_string") ? lowerStringMessage(arg) : r.newVar(handleExpr(arg, r)));
-          }
+          const auto evaluated =
+              expr->arguments() | map([&](const auto *arg) {
+                const auto *const argRecord = arg->getType().getNonReferenceType()->getAsCXXRecordDecl();
+                if (derivesStdException(argRecord) || stdRecordNamed(argRecord, "error_code"))
+                  if (const auto *call = unsupportedExceptionMetadataCall(*this, arg))
+                    raise(fmt::format("Unsupported standard exception constructor argument without metadata: {}",
+                                      pretty_string(call, context)));
+                return stdRecordNamed(argRecord, "basic_string") ? lowerStringMessage(arg) : r.newVar(handleExpr(arg, r));
+              })
+              | to_vector();
 
           Opt<Term::Any> message;
           Opt<Term::Any> codeValue;
@@ -3836,10 +3814,6 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
 
         if (const auto tpe = ctorTpe.get<Type::Struct>()) {
 
-          if (r.parent && r.ctorChain) {
-          } else {
-          }
-
           auto instance = [&]() -> Expr::Any {
             if (destination) {
               if (expr->requiresZeroInitialization()) defaultInitialiseStruct(r, *tpe, *destination);
@@ -3856,10 +3830,10 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             return Expr::RefTo(select(r, {}, allocated), {}, ctorTpe, TypeSpace::Global(), Region::Opaque());
           }();
 
-          Vector<Term::Any> ivArgs;
-          ivArgs.reserve(expr->getNumArgs());
-          for (size_t i = 0; i < expr->getNumArgs(); ++i)
-            ivArgs.emplace_back(r.newVar(conform(r, handleExpr(expr->getArg(i), r), fn->decl.args[i + 1].named.tpe)));
+          const auto ivArgs = expr->arguments() | zip_with_index<size_t>() | map([&](const auto *arg, const auto index) {
+                                return r.newVar(conform(r, handleExpr(arg, r), fn->decl.args[index + 1].named.tpe));
+                              })
+                              | to_vector();
           const auto thisArg = r.newVar(conform(r, instance, fn->decl.args.front().named.tpe));
           const auto _ = r.newVar(Expr::Invoke(Type::FnRef(Sym({name})), std::vector<Type::Any>{}, std::optional<Term::Any>{},
                                                std::vector<Term::Any>{thisArg} ^ concat(ivArgs), Type::Unit0()));
@@ -3877,10 +3851,10 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             if (expr->requiresZeroInitialization()) {
               if (const auto elementStruct = arr->comp.template get<Type::Struct>()) defaultInitialiseStruct(r, *elementStruct, element);
             }
-            Vector<Term::Any> ivArgs;
-            ivArgs.reserve(expr->getNumArgs());
-            for (size_t j = 0; j < expr->getNumArgs(); ++j)
-              ivArgs.emplace_back(r.newVar(conform(r, handleExpr(expr->getArg(j), r), fn->decl.args[j + 1].named.tpe)));
+            const auto ivArgs = expr->arguments() | zip_with_index<size_t>() | map([&](const auto *arg, const auto index) {
+                                  return r.newVar(conform(r, handleExpr(arg, r), fn->decl.args[index + 1].named.tpe));
+                                })
+                                | to_vector();
             const auto thisArg = r.newVar(conform(r, Expr::Alias(select(r, {}, element)), fn->decl.args.front().named.tpe));
             const auto _ = r.newVar(Expr::Invoke(Type::FnRef(Sym({name})), std::vector<Type::Any>{}, std::optional<Term::Any>{},
                                                  std::vector<Term::Any>{thisArg} ^ concat(ivArgs), Type::Unit0()));
@@ -3971,10 +3945,10 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
                 + std::to_string(expr->getNumArgs() + 1));
         }
         // Declaration arg 0 is the implicit `this`; explicit args are offset by 1.
-        Vector<Term::Any> ivArgs;
-        ivArgs.reserve(expr->getNumArgs());
-        for (size_t i = 0; i < expr->getNumArgs(); ++i)
-          ivArgs.emplace_back(r.newVar(conform(r, handleExpr(expr->getArg(i), r), fn->decl.args[i + 1].named.tpe)));
+        const auto ivArgs = expr->arguments() | zip_with_index<size_t>() | map([&](const auto *arg, const auto index) {
+                              return r.newVar(conform(r, handleExpr(arg, r), fn->decl.args[index + 1].named.tpe));
+                            })
+                            | to_vector();
 
         const auto actualReceiverTpe = fn->decl.args ^ collect_first([&](const auto &arg) -> Opt<Type::Any> {
                                          if (arg.named.tpe.template is<Type::Ptr>() && arg.named.symbol == This) return arg.named.tpe;
@@ -4006,10 +3980,8 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             raise(fmt::format("Unexpected operator on package element variable: {}", pretty_string(expr, context)));
           const auto callable = r.newVar(handleExpr(expr->getArg(0), r));
           const auto receiver = r.newVar(ref(callable));
-          Vector<Term::Any> arguments;
-          arguments.reserve(expr->getNumArgs() - 1);
-          for (size_t i = 1; i < expr->getNumArgs(); ++i)
-            arguments.emplace_back(r.newVar(handleExpr(expr->getArg(i), r)));
+          const auto arguments =
+              expr->arguments() | drop(1) | map([&](const auto *argument) { return r.newVar(handleExpr(argument, r)); }) | to_vector();
           return Expr::Invoke(receiverType->widen(), {}, receiver, arguments, handleType(expr->getCallReturnType(context), r));
         }
         if (!calleeFn) raise(fmt::format("Operator call with no resolvable callee: {}", pretty_string(expr, context)));
@@ -4025,10 +3997,10 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
           raise("Arg count mismatch, expected " + std::to_string(fn->decl.args.size()) + " but was " + std::to_string(expr->getNumArgs()));
         const auto receiver = r.newVar(handleExpr(expr->getArg(0), r));
         // Arg 0 is the receiver (handled above); explicit args line up with declaration args directly.
-        Vector<Term::Any> ivArgs;
-        ivArgs.reserve(expr->getNumArgs() - 1);
-        for (size_t i = 1; i < expr->getNumArgs(); ++i)
-          ivArgs.emplace_back(r.newVar(conform(r, handleExpr(expr->getArg(i), r), fn->decl.args[i].named.tpe)));
+        const auto ivArgs = expr->arguments() | drop(1) | zip_with_index<size_t>(1) | map([&](const auto *arg, const auto index) {
+                              return r.newVar(conform(r, handleExpr(arg, r), fn->decl.args[index].named.tpe));
+                            })
+                            | to_vector();
 
         // XXX member operators carry an implicit `this` (a Ptr arg); free/friend operators do not - arg 0 is the
         // receiver itself, so conform it to the first declaration argument.
@@ -4068,12 +4040,9 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         }
 
         const auto *config = expr->getConfig();
-        Vector<Term::Any> configValues;
-        if (config) {
-          configValues.reserve(config->getNumArgs());
-          for (const auto *argument : config->arguments())
-            configValues.emplace_back(r.newVar(handleExpr(argument, r)));
-        }
+        const auto configValues =
+            config ? config->arguments() | map([&](const auto *argument) { return r.newVar(handleExpr(argument, r)); }) | to_vector()
+                   : Vector<Term::Any>{};
         const auto dimension = [&](const Term::Any &value, const unsigned index) -> Term::Any {
           auto type = value.tpe().get<Type::Struct>();
           bool indirect = false;
@@ -4088,18 +4057,14 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
             if (index == 1) return "y";
             return "z";
           }();
-          const auto definition = r.findStruct(fqcn(type->name), "launch dimension");
-          const auto member = definition->members ^ find([&](const auto &candidate) {
-                                const std::string_view symbol = candidate.symbol;
-                                const auto separator = symbol.rfind("::");
-                                return (separator == std::string_view::npos ? symbol : symbol.substr(separator + 2)) == axis;
-                              });
-          if (!member) raise(fmt::format("Cannot find launch dimension {} in {}", axis, canonicalName(type->widen())));
-          const auto root = seedSelect(r, Expr::Alias(value));
-          auto steps = root.steps;
-          if (indirect) steps.emplace_back(PathStep::Deref());
-          steps.emplace_back(PathStep::Field(member->symbol));
-          return Term::Select(root.root, steps, member->tpe);
+          return selectMember(
+              r, seedSelect(r, Expr::Alias(value)),
+              [&](const auto &candidate) {
+                const std::string_view symbol = candidate.symbol;
+                const auto separator = symbol.rfind("::");
+                return (separator == std::string_view::npos ? symbol : symbol.substr(separator + 2)) == axis;
+              },
+              indirect, fmt::format("launch dimension {}", axis));
         };
         const auto configDimension = [&](const unsigned argument, const unsigned index) -> Term::Any {
           return configValues.size() > argument ? dimension(configValues[argument], index) : Term::Any(Term::IntU32Const(1));
@@ -4183,10 +4148,10 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
         if (fn->decl.args.size() != expr->getNumArgs())
           raise("Arg count mismatch for " + qualifiedName + ", expected " + std::to_string(fn->decl.args.size()) + " but was "
                 + std::to_string(expr->getNumArgs()));
-        Vector<Term::Any> ivArgs;
-        ivArgs.reserve(expr->getNumArgs());
-        for (size_t i = 0; i < expr->getNumArgs(); ++i)
-          ivArgs.emplace_back(r.newVar(conform(r, handleExpr(expr->getArg(i), r), fn->decl.args[i].named.tpe)));
+        const auto ivArgs = expr->arguments() | zip_with_index<size_t>() | map([&](const auto *arg, const auto index) {
+                              return r.newVar(conform(r, handleExpr(arg, r), fn->decl.args[index].named.tpe));
+                            })
+                            | to_vector();
         return Expr::Any(
             Expr::Invoke(Type::FnRef(Sym({name})), std::vector<Type::Any>{}, std::optional<Term::Any>{}, ivArgs, fn->decl.rtn));
       },
@@ -4232,7 +4197,7 @@ Expr::Any Remapper::handleExpr(const clang::Expr *root, RemapContext &r) {
       },
       [&](const clang::Expr *) { return failExpr(); });
   if (result) {
-    const auto expected = handleType(root->getType(), r);
+    (void)handleType(root->getType(), r);
     return *result;
   } else {
     raise("no");
@@ -4848,16 +4813,9 @@ void Remapper::handleStmt(const clang::Stmt *root, Remapper::RemapContext &r) {
           remaining = rest;
         }
         const auto compactInstruction = [](const llvm::StringRef instruction) {
-          std::string result;
-          result.reserve(instruction.size());
-          for (const auto c : instruction)
-            if (!std::isspace(static_cast<unsigned char>(c))) result.push_back(c);
-          return result;
+          return instruction | filter([](const char c) { return !std::isspace(static_cast<unsigned char>(c)); }) | mk_string("");
         };
-        std::vector<std::string> compactInstructions;
-        compactInstructions.reserve(asmInstructions.size());
-        for (const auto instruction : asmInstructions)
-          compactInstructions.emplace_back(compactInstruction(instruction));
+        const auto compactInstructions = asmInstructions ^ map(compactInstruction);
         if (llvm::StringRef(asmText).trim() == "trap;") {
           (void)r.newVar(Expr::SpecOp(Spec::Assert(Term::IntU32Const(1330795077), Term::StringConst("trap"))));
           return;

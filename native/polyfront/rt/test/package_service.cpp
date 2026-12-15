@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <unordered_set>
 
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
@@ -30,6 +31,8 @@ polyast::FunctionDecl transform(const polyast::Sym &name, const std::string &var
                        Arg(Named("out", pointer), {}, ArgBoundary(ArgAccess::Write(), extent)), Arg(Named("n", Type::IntS32()), {}, {})},
                       {}, {}, Type::Unit0(), FunctionAffinity::Host());
 }
+
+compiletime::TargetSpec namedTarget(const std::string_view name) { return *compiletime::TargetSpec::findByName(name); }
 
 polyast::Function variant(polyast::FunctionDecl decl, const polyast::Sym &publicName) {
   using namespace polyast;
@@ -79,9 +82,9 @@ TEST_CASE("program fragment merging rejects host entries missing device definiti
   CHECK(merged.errors ^ aspartame::exists([](const auto &error) { return error.find("missing offload entry") != std::string::npos; }));
 }
 
-TEST_CASE("program fragment merging keeps same-named host helpers distinct from device entries") {
+TEST_CASE("program fragment merging keeps same-named host callees distinct from device entries") {
   using namespace polyast;
-  const auto decl = FunctionDecl(Sym({"helper"}), {}, {}, {}, {}, {}, Type::Unit0(), FunctionAffinity::Host());
+  const auto decl = FunctionDecl(Sym({"callee"}), {}, {}, {}, {}, {}, Type::Unit0(), FunctionAffinity::Host());
   const auto host =
       polyfront::packageProgram({Function(decl, {Stmt::Return(Expr::Alias(Term::Unit0Const()))}, FunctionVisibility::Internal(),
                                           FunctionFpMode::Relaxed(), CallConvention::RegularCall())},
@@ -93,8 +96,28 @@ TEST_CASE("program fragment merging keeps same-named host helpers distinct from 
   const auto merged = polyfront::package::mergeProgramFragments(host, device);
   REQUIRE(merged);
   CHECK(merged.value->functions.size() == 2);
-  CHECK(merged.value->functions ^ aspartame::exists([](const auto &function) { return function.decl.name == Sym({"helper"}); }));
-  CHECK(merged.value->functions ^ aspartame::exists([](const auto &function) { return function.decl.name == Sym({"#device", "helper"}); }));
+  CHECK(merged.value->functions ^ aspartame::exists([](const auto &function) { return function.decl.name == Sym({"callee"}); }));
+  CHECK(merged.value->functions ^ aspartame::exists([](const auto &function) { return function.decl.name == Sym({"#device", "callee"}); }));
+}
+
+TEST_CASE("program fragment merging keeps same-named host and device callees with different ABIs distinct") {
+  using namespace polyast;
+  const auto name = Sym({"vendor", "callee"});
+  const auto hostDecl = FunctionDecl(name, {}, {}, {}, {}, {}, Type::Unit0(), FunctionAffinity::Host());
+  const auto deviceDecl = hostDecl.withAffinity(FunctionAffinity::Offload()).withArgs({Arg(Named("value", Type::IntS32()), {})});
+  const auto make = [](const FunctionDecl &decl) {
+    return Function(decl, {Stmt::Return(Expr::Alias(Term::Unit0Const()))}, FunctionVisibility::Internal(), FunctionFpMode::Relaxed(),
+                    CallConvention::RegularCall());
+  };
+  const auto merged = polyfront::package::mergeProgramFragments(polyfront::packageProgram({make(hostDecl)}, {}),
+                                                                polyfront::packageProgram({make(deviceDecl)}, {}));
+  REQUIRE(merged);
+  REQUIRE(merged.value->functions.size() == 2);
+  std::unordered_set<Sym> names;
+  for (const auto &function : merged.value->functions)
+    CHECK(names.insert(function.decl.name).second);
+  CHECK(merged.value->functions
+        ^ aspartame::exists([](const auto &function) { return function.decl.name == Sym({"#device", "vendor", "callee"}); }));
 }
 
 TEST_CASE("program fragment merging preserves overload signatures") {
@@ -123,7 +146,7 @@ TEST_CASE("program fragment struct renaming propagates through enclosing device 
   const auto hostB = StructDef(b, {}, {Named("nested", nestedA)}, {}, false);
   const auto deviceB = StructDef(b, {}, {Named("nested", nestedA)}, {}, false);
   const auto declaration =
-      FunctionDecl(Sym({"helper"}), {}, {}, {Arg(Named("value", bType), {})}, {}, {}, Type::Unit0(), FunctionAffinity::Offload());
+      FunctionDecl(Sym({"callee"}), {}, {}, {Arg(Named("value", bType), {})}, {}, {}, Type::Unit0(), FunctionAffinity::Offload());
   const auto function = Function(declaration, {Stmt::Return(Expr::Alias(Term::Unit0Const()))}, FunctionVisibility::Internal(),
                                  FunctionFpMode::Relaxed(), CallConvention::RegularCall());
   const auto merged = polyfront::package::mergeProgramFragments(polyfront::packageProgram({function}, {hostA, hostB}),
@@ -188,11 +211,11 @@ TEST_CASE("program fragment merging uses device layouts for host launch sizes") 
 TEST_CASE("linked package programs follow the consumer architecture") {
   using polyregion::compiletime::Target;
   const llvm::Triple x86("x86_64-unknown-linux-gnu"), riscv("riscv64-unknown-linux-gnu"), ppc("powerpc64le-unknown-linux-gnu");
-  CHECK(polyfront::objectTargetFor(llvm::Triple("x86_64-apple-darwin")) == Target::Object_LLVM_x86_64);
-  CHECK(polyfront::objectTargetFor(llvm::Triple("aarch64-apple-darwin")) == Target::Object_LLVM_AArch64);
-  CHECK(polyfront::objectTargetFor(llvm::Triple("armv7-unknown-linux-gnueabihf")) == Target::Object_LLVM_ARM);
-  CHECK(polyfront::objectTargetFor(riscv, riscv) == Target::Object_LLVM_HOST);
-  CHECK(polyfront::objectTargetFor(ppc, ppc) == Target::Object_LLVM_HOST);
+  CHECK(polyfront::objectTargetFor(llvm::Triple("x86_64-apple-darwin")) == compiletime::TargetSpec::findByName("x86_64"));
+  CHECK(polyfront::objectTargetFor(llvm::Triple("aarch64-apple-darwin")) == compiletime::TargetSpec::findByName("aarch64"));
+  CHECK(polyfront::objectTargetFor(llvm::Triple("armv7-unknown-linux-gnueabihf")) == compiletime::TargetSpec::findByName("arm"));
+  CHECK(polyfront::objectTargetFor(riscv, riscv) == std::optional(compiletime::TargetSpec::host()));
+  CHECK(polyfront::objectTargetFor(ppc, ppc) == std::optional(compiletime::TargetSpec::host()));
   CHECK_FALSE(polyfront::objectTargetFor(riscv, x86));
   CHECK(polyfront::objectCPUFor(llvm::Triple("aarch64-unknown-linux-gnu"), "", x86) == "generic");
   CHECK(polyfront::objectCPUFor(x86, "", x86) == "native");
@@ -245,8 +268,8 @@ TEST_CASE("package service links and compiles a typed consumer program") {
       Function(rootDecl, {}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::RegularCall(), publicName);
   const auto request =
       ProgramLinkRequest({pkg}, polyfront::packageProgram({root}, {}), {"gpu"}, {ProgramTypeSize(f32, 4)}, std::nullopt, false);
-  const auto compiled = polyfront::package::compileProgram(request, {}, compiletime::Target::Object_LLVM_HOST, "native",
-                                                           {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8);
+  const auto compiled =
+      polyfront::package::compileProgram(request, {}, compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 8);
   for (const auto &error : compiled.errors)
     UNSCOPED_INFO(error);
   REQUIRE(compiled);
@@ -255,6 +278,7 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   CHECK_FALSE(compiled.value->hostObject.empty());
   REQUIRE(compiled.value->remoteModules.size() == 1);
   CHECK_FALSE(compiled.value->remoteModules.front().image.empty());
+  CHECK(compiled.value->remoteModules.front().target == static_cast<int32_t>(compiletime::Target::Source_C_Metal1_0));
   CHECK(std::string(compiled.value->remoteModules.front().image.begin(), compiled.value->remoteModules.front().image.end())
             .find(compiled.value->remoteModules.front().moduleName)
         != std::string::npos);
@@ -263,14 +287,14 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   const auto distinctPackage = pkg.withProgram(polyfront::packageProgram({remoteImplementation, distinctKernel}, {}));
   const auto distinctRequest =
       ProgramLinkRequest({distinctPackage}, polyfront::packageProgram({root}, {}), {"gpu"}, {ProgramTypeSize(f32, 4)}, std::nullopt, false);
-  const auto distinct = polyfront::package::compileProgram(distinctRequest, {}, compiletime::Target::Object_LLVM_HOST, "native",
-                                                           {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8);
+  const auto distinct = polyfront::package::compileProgram(distinctRequest, {}, compiletime::TargetSpec::host(), "native",
+                                                           {{namedTarget("metal1_0"), "host"}}, 8);
   REQUIRE(distinct);
   REQUIRE(distinct.value->remoteModules.size() == 1);
   CHECK(distinct.value->remoteModules.front().moduleName != compiled.value->remoteModules.front().moduleName);
 
-  const auto distinctProfile = polyfront::package::compileProgram(request, {}, compiletime::Target::Object_LLVM_HOST, "native",
-                                                                  {{compiletime::Target::Source_C_Metal1_0, "host"}}, 9);
+  const auto distinctProfile =
+      polyfront::package::compileProgram(request, {}, compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 9);
   REQUIRE(distinctProfile);
   REQUIRE(distinctProfile.value->remoteModules.size() == 1);
   CHECK(distinctProfile.value->remoteModules.front().moduleName != compiled.value->remoteModules.front().moduleName);
@@ -282,7 +306,7 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   const auto compileWide = [&](std::vector<ProgramTypeSize> typeSizes) {
     return polyfront::package::compileProgram(
         ProgramLinkRequest({pkg}, polyfront::packageProgram({wideRoot}, {}), {"gpu"}, typeSizes, std::nullopt, false), {},
-        compiletime::Target::Object_LLVM_HOST, "native", {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8);
+        compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 8);
   };
   const auto unfit = compileWide({ProgramTypeSize(f64, 8)});
   for (const auto &error : unfit.errors)
@@ -304,8 +328,8 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   const auto compileHeaders = [&](const polyast::Function &consumerRoot, std::vector<ProgramTypeSize> typeSizes) {
     return polyfront::package::compileProgram(ProgramLinkRequest({*headers.value}, polyfront::packageProgram({consumerRoot}, {}), {"gpu"},
                                                                  std::move(typeSizes), std::nullopt, false),
-                                              {}, compiletime::Target::Object_LLVM_HOST, "native",
-                                              {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8, {archive.value->path});
+                                              {}, compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 8,
+                                              {archive.value->path});
   };
   const auto hydrated = compileHeaders(root, {ProgramTypeSize(f32, 4)});
   for (const auto &error : hydrated.errors)
@@ -317,17 +341,16 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   CHECK(hydratedUnfit.value->unfit == unfit.value->unfit);
   const auto missingArchive = polyfront::package::compileProgram(
       ProgramLinkRequest({*headers.value}, polyfront::packageProgram({root}, {}), {"gpu"}, {ProgramTypeSize(f32, 4)}, std::nullopt, false),
-      {}, compiletime::Target::Object_LLVM_HOST, "native", {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8,
-      {archive.value->path + ".absent"});
+      {}, compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 8, {archive.value->path + ".absent"});
   CHECK_FALSE(missingArchive);
 
   const auto unlaid = compileWide({});
   REQUIRE_FALSE(unlaid);
   CHECK((unlaid.errors ^ aspartame::exists([](const auto &error) { return error.find("has no layout for `F64`") != std::string::npos; })));
-  const auto mismatched = polyfront::package::compileProgram(
-      ProgramLinkRequest({pkg}, polyfront::packageProgram({root.withDecl(rootDecl.withArgs({}))}, {}), {"gpu"}, {ProgramTypeSize(f32, 4)},
-                         std::nullopt, false),
-      {}, compiletime::Target::Object_LLVM_HOST, "native", {{compiletime::Target::Source_C_Metal1_0, "host"}}, 8);
+  const auto mismatched =
+      polyfront::package::compileProgram(ProgramLinkRequest({pkg}, polyfront::packageProgram({root.withDecl(rootDecl.withArgs({}))}, {}),
+                                                            {"gpu"}, {ProgramTypeSize(f32, 4)}, std::nullopt, false),
+                                         {}, compiletime::TargetSpec::host(), "native", {{namedTarget("metal1_0"), "host"}}, 8);
   REQUIRE_FALSE(mismatched);
   CHECK((mismatched.errors
          ^ aspartame::exists([](const auto &error) { return error.find("no matching public declaration") != std::string::npos; })));
@@ -336,7 +359,7 @@ TEST_CASE("package service links and compiles a typed consumer program") {
   CHECK(polyast::offloadEntrySymbol(polyast::Sym({"-_3f"})) != polyast::offloadEntrySymbol(polyast::Sym({"_2d?"})));
 }
 
-TEST_CASE("package-service wire envelopes reject a stale fingerprint") {
+TEST_CASE("package-service wire formats reject a stale fingerprint") {
   using namespace polyast;
   const auto request = PackageLinkRequest(Interface(Sym({"foo"}), {}, {}), {}, {}, false);
   auto bytes = packagelinkrequest_to_msgpack(request);

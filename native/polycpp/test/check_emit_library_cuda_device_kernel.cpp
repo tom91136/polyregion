@@ -3,7 +3,7 @@
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -fstdpar-emit-library={output}.polyast -x cuda --cuda-gpu-arch=sm_35 -nocudainc -nocudalib -fsyntax-only {input}
 #pragma region do: {package_fixture} --assert-offload-i32-constant {output}.polyast 7
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
+#include "annotation_macros.h"
 
 struct dim3 {
   unsigned x, y, z;

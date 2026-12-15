@@ -21,16 +21,34 @@ struct PrismGroup {
 } // namespace
 
 Vector<Term::Any> lowerArguments(const clang::CallExpr &call, Remapper &self, Remapper::RemapContext &r) {
-  Vector<Term::Any> result;
-  result.reserve(call.getNumArgs());
-  for (const auto *arg : call.arguments())
-    result.emplace_back(r.newVar(self.handleExpr(arg, r)));
-  return result;
+  return call.arguments() | map([&](const auto *arg) { return r.newVar(self.handleExpr(arg, r)); }) | to_vector();
 }
 
 Expr::Any unitAfterArguments(const clang::CallExpr &call, Remapper &self, Remapper::RemapContext &r) {
   (void)lowerArguments(call, self, r);
   return Expr::Alias(Term::Unit0Const());
+}
+
+Opt<MatchedCall> errorStatePrism(const clang::CallExpr &call, const clang::FunctionDecl &decl, const std::string_view peek,
+                                 const std::string_view get) {
+  const auto name = decl.getQualifiedNameAsString();
+  if (call.getNumArgs() != 0 || (name != peek && name != get)) return {};
+  const auto *expression = &call;
+  return MatchedCall{.lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) -> Expr::Any {
+                       (void)lowerArguments(*expression, self, r);
+                       return Remapper::integralConstOfType(self.handleType(expression->getType(), r), 0);
+                     }},
+                     .preservesExceptionMetadata = false};
+}
+
+Opt<MatchedCall> ignoredCallPrism(const clang::CallExpr &call, const clang::FunctionDecl &decl, const std::string_view errorName,
+                                  const bool sink) {
+  const bool error = decl.getQualifiedNameAsString() == errorName && call.getNumArgs() >= 1;
+  if (!error && !sink) return {};
+  const auto *expression = &call;
+  return MatchedCall{
+      .lower = Lowering{[expression](Remapper &self, Remapper::RemapContext &r) { return unitAfterArguments(*expression, self, r); }},
+      .preservesExceptionMetadata = false};
 }
 
 Term::Any packageContext() {
@@ -126,16 +144,18 @@ static Opt<MatchedCall> match(const clang::CallExpr &call, const clang::Function
                                          {.name = "hip", .prisms = hipPrisms()},
                                          {.name = "sycl", .prisms = syclPrisms()}};
   const static Vector<PrismGroup> fallbacks{{.name = "host-fallback", .prisms = coreFallbackPrisms()}};
-  Vector<Pair<std::string_view, MatchedCall>> matches;
-  const auto collectMatches = [&](const auto &candidates) {
-    for (const auto &group : candidates)
-      for (const auto prism : group.prisms)
-        if (auto matched = prism(call, decl)) matches.emplace_back(group.name, std::move(*matched));
+  const auto matchAll = [&](const auto &candidates) {
+    return candidates ^ flat_map([&](const auto &group) {
+             return group.prisms ^ collect([&](const auto prism) -> Opt<std::pair<std::string_view, MatchedCall>> {
+                      return prism(call, decl)
+                             ^ map([&](const auto &matched) { return std::pair<std::string_view, MatchedCall>{group.name, matched}; });
+                    });
+           });
   };
-  collectMatches(groups);
+  auto matches = matchAll(groups);
   // Attribute-based host sinks are intentionally lower priority than semantic
-  // dialect matches (real vendor helpers may themselves be [[noreturn]]).
-  if (matches.empty()) collectMatches(fallbacks);
+  // dialect matches (real vendor functions may themselves be [[noreturn]]).
+  if (matches.empty()) matches = matchAll(fallbacks);
   if (matches.size() > 1) {
     const auto names = matches | map([](const auto &entry) { return std::string(entry.first); }) | mk_string(", ");
     raise("Multiple special-call prisms (" + names + ") matched " + pretty_string(&call, context));

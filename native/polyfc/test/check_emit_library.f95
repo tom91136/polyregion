@@ -7,9 +7,9 @@
 
 module emit_library_m
 contains
-    integer function helper(x)
+    integer function callee(x)
         integer, intent(in) :: x
-        helper = x * 2
+        callee = x * 2
     end function
 
     integer function unrelated(x)
@@ -19,11 +19,11 @@ contains
 
     integer function exportedA(x) bind(c, name = "exportedA")
         integer, intent(in) :: x
-        exportedA = helper(x) + 1
+        exportedA = callee(x) + 1
     end function
 
     integer function exportedB(x) bind(c, name = "exportedB")
         integer, intent(in) :: x
-        exportedB = helper(x) + 2
+        exportedB = callee(x) + 2
     end function
 end module emit_library_m

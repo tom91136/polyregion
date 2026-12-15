@@ -1,4 +1,4 @@
-#pragma region case: thrust-error-helper
+#pragma region case: thrust-error
 #pragma region offload-only
 #pragma region do: polycpp {polycpp_defaults} {polycpp_stdpar} -o {output} {input}
 #pragma region do: {output}

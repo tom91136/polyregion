@@ -70,11 +70,11 @@ inline std::optional<std::string> archiveSymbolError(const std::string_view kind
 }
 
 inline std::vector<std::string> archiveInterfaceErrors(const polyast::Interface &interface) {
-  std::vector<std::string> errors;
-  if (auto error = archiveSymbolError("package identity", interface.name)) errors.emplace_back(std::move(*error));
-  for (const auto &declaration : interface.declarations)
-    if (auto error = archiveSymbolError("public declaration `" + polyast::fqcn(declaration.name) + "`", declaration.name))
-      errors.emplace_back(std::move(*error));
+  auto errors = interface.declarations | collect([&](const auto &declaration) {
+                  return archiveSymbolError("public declaration `" + polyast::fqcn(declaration.name) + "`", declaration.name);
+                })
+                | to_vector();
+  if (auto error = archiveSymbolError("package identity", interface.name)) errors ^= prepend(std::move(*error));
   return errors;
 }
 
@@ -87,15 +87,14 @@ inline constexpr char ArchiveMagic[] = {'P', 'O', 'L', 'Y', 'P', 'K', 'G', '4'};
 inline constexpr uint32_t ArchiveVersion = 4;
 inline constexpr uint64_t MaxPayloadBytes = uint64_t{1} << 30;
 
-inline void appendU32(std::vector<uint8_t> &out, uint32_t value) {
-  for (unsigned shift = 0; shift < 32; shift += 8)
+template <typename T> void appendLe(std::vector<uint8_t> &out, T value) {
+  for (unsigned shift = 0; shift < sizeof(T) * 8; shift += 8)
     out.emplace_back(static_cast<uint8_t>(value >> shift));
 }
 
-inline void appendU64(std::vector<uint8_t> &out, uint64_t value) {
-  for (unsigned shift = 0; shift < 64; shift += 8)
-    out.emplace_back(static_cast<uint8_t>(value >> shift));
-}
+inline void appendU32(std::vector<uint8_t> &out, uint32_t value) { appendLe(out, value); }
+
+inline void appendU64(std::vector<uint8_t> &out, uint64_t value) { appendLe(out, value); }
 
 inline void appendString(std::vector<uint8_t> &out, const std::string &value) {
   appendU32(out, static_cast<uint32_t>(value.size()));
@@ -111,6 +110,15 @@ class Reader {
   llvm::ArrayRef<uint8_t> bytes;
   size_t cursor = 0;
 
+  template <typename T> bool readLe(T &out) {
+    llvm::ArrayRef<uint8_t> value;
+    if (!take(sizeof(T), value)) return false;
+    out = 0;
+    for (unsigned shift = 0; shift < sizeof(T) * 8; shift += 8)
+      out = static_cast<T>(out | static_cast<T>(value[shift / 8]) << shift);
+    return true;
+  }
+
 public:
   explicit Reader(llvm::ArrayRef<uint8_t> bytes) : bytes(bytes) {}
 
@@ -124,23 +132,9 @@ public:
     return true;
   }
 
-  bool u32(uint32_t &out) {
-    llvm::ArrayRef<uint8_t> value;
-    if (!take(4, value)) return false;
-    out = 0;
-    for (unsigned shift = 0; shift < 32; shift += 8)
-      out |= static_cast<uint32_t>(value[shift / 8]) << shift;
-    return true;
-  }
+  bool u32(uint32_t &out) { return readLe(out); }
 
-  bool u64(uint64_t &out) {
-    llvm::ArrayRef<uint8_t> value;
-    if (!take(8, value)) return false;
-    out = 0;
-    for (unsigned shift = 0; shift < 64; shift += 8)
-      out |= static_cast<uint64_t>(value[shift / 8]) << shift;
-    return true;
-  }
+  bool u64(uint64_t &out) { return readLe(out); }
 
   bool string(std::string &out) {
     uint32_t size = 0;
@@ -237,9 +231,9 @@ inline Checked<Archive> decodeArchive(const std::string &path, std::shared_ptr<c
     expectedOffset = end;
   }
   if (expectedOffset != bytes.size()) return {{}, {"package archive has trailing bytes after its payloads"}};
-  std::unordered_map<std::string, std::vector<size_t>> entriesByDeclaration;
-  for (size_t index = 0; index < entries.size(); ++index)
-    entriesByDeclaration[entries[index].declaration].emplace_back(index);
+  auto entriesByDeclaration =
+      entries | zip_with_index<size_t>()
+      | group_map([](const auto &entry, const auto &) { return entry.declaration; }, [](const auto &, const auto index) { return index; });
   return {{Archive{std::move(interface), path, std::move(entries), std::move(storage), std::move(entriesByDeclaration)}}, {}};
 }
 
@@ -284,6 +278,9 @@ inline Checked<polyast::Program> decodeValidatedImplementation(const ArchiveEntr
       return {{}, {std::move(*error)}};
     if (auto error = archiveSymbolError("implemented declaration `" + polyast::fqcn(*function.implements) + "`", *function.implements))
       return {{}, {std::move(*error)}};
+    if (const auto malformed =
+            function.requiredCapabilities ^ find([](const auto &capability) { return capability.find('@') != std::string::npos; }))
+      return {{}, {"package implementation `" + polyast::fqcn(function.decl.name) + "` has malformed capability `" + *malformed + "`"}};
     if (polyast::fqcn(function.decl.name) == entry.implementation && polyast::fqcn(*function.implements) == entry.declaration) {
       if (root) return {{}, {"package implementation `" + entry.implementation + "` contains multiple declared implementation roots"}};
       root = &function;
@@ -397,17 +394,27 @@ inline Checked<Archive> loadPackage(const std::string &packageName, const std::v
   return archive;
 }
 
-template <typename T, typename Key> std::vector<T> distinctByKey(std::vector<T> items, Key key) {
+template <typename T> struct Distinct {
+  polyast::Sym (*key)(const T &);
   std::unordered_map<polyast::Sym, std::vector<size_t>> buckets;
-  std::vector<T> out;
-  out.reserve(items.size());
-  for (auto &item : items) {
+  std::vector<T> items;
+
+  explicit Distinct(polyast::Sym (*key)(const T &)) : key(key) {}
+
+  void add(T item) {
     auto &bucket = buckets[key(item)];
-    if (std::any_of(bucket.begin(), bucket.end(), [&](const size_t at) { return out[at] == item; })) continue;
-    bucket.emplace_back(out.size());
-    out.emplace_back(std::move(item));
+    if (bucket ^ exists([&](const size_t at) { return items[at] == item; })) return;
+    bucket.emplace_back(items.size());
+    items.emplace_back(std::move(item));
   }
-  return out;
+};
+
+template <typename T, typename Key> std::vector<T> distinctByKey(std::vector<T> items, Key key) {
+  Distinct<T> out(key);
+  out.items.reserve(items.size());
+  for (auto &item : items)
+    out.add(std::move(item));
+  return std::move(out.items);
 }
 
 inline std::vector<polyast::Function> distinctFunctions(std::vector<polyast::Function> functions) {
@@ -435,13 +442,13 @@ inline Checked<polyast::Package> hydratePackage(const Archive &archive, const po
   if (!archive.storage) return {{}, {"package `" + archive.path + "` has no backing storage"}};
   const auto data = archive.storage->getBuffer();
   const auto bytes = llvm::ArrayRef(reinterpret_cast<const uint8_t *>(data.data()), data.size());
-  std::vector<polyast::Function> functions;
-  std::vector<polyast::StructDef> definitions;
+  Distinct<polyast::Function> functions([](const polyast::Function &function) -> polyast::Sym { return function.decl.name; });
+  Distinct<polyast::StructDef> definitions([](const polyast::StructDef &definition) -> polyast::Sym { return definition.name; });
   std::unordered_set<std::string> hydrated;
   for (const auto &header : headers.program.functions) {
     const auto implementation = polyast::fqcn(header.decl.name);
     if (!header.implements || !(implementations ^ contains(implementation))) {
-      functions.emplace_back(header);
+      functions.add(header);
       continue;
     }
     if (!hydrated.emplace(implementation).second) continue;
@@ -454,12 +461,13 @@ inline Checked<polyast::Package> hydratePackage(const Archive &archive, const po
     auto decoded = detail::decodeValidatedImplementation(*entry, bytes);
     if (!decoded) return {{}, std::move(decoded.errors)};
     auto program = std::move(*decoded.value);
-    functions.insert(functions.end(), std::make_move_iterator(program.functions.begin()), std::make_move_iterator(program.functions.end()));
-    definitions.insert(definitions.end(), std::make_move_iterator(program.defs.begin()), std::make_move_iterator(program.defs.end()));
+    for (auto &function : program.functions)
+      functions.add(std::move(function));
+    for (auto &definition : program.defs)
+      definitions.add(std::move(definition));
   }
-  return {{polyast::Package(headers.interface,
-                            polyast::Program({}, distinctFunctions(std::move(functions)), distinctDefinitions(std::move(definitions)),
-                                             polyast::PassPhase::Initial(), {}))},
+  return {{polyast::Package(headers.interface, polyast::Program({}, std::move(functions.items), std::move(definitions.items),
+                                                                polyast::PassPhase::Initial(), {}))},
           {}};
 }
 
@@ -472,28 +480,28 @@ inline std::string unsatisfiedReason(const std::vector<std::string> &capabilitie
 }
 
 struct CapabilityGroup {
-  std::vector<std::pair<compiletime::Target, std::string>> targets;
+  std::vector<std::pair<compiletime::TargetSpec, std::string>> targets;
   std::vector<std::string> capabilities;
   bool logicalAddressing;
 };
 
-inline std::vector<std::string> capabilitiesFor(const std::vector<std::string> &capabilities, const compiletime::Target target) {
+inline std::vector<std::string> capabilitiesFor(const std::vector<std::string> &capabilities, const compiletime::TargetSpec &target) {
   return capabilities ^ collect([&](const auto &capability) -> std::optional<std::string> {
            const auto qualified = capability ^ split_once('@');
            if (!qualified) return capability;
            const auto spec = compiletime::TargetSpec::findByName(qualified->second);
-           return spec && spec->codegen == target ? std::optional(qualified->first) : std::nullopt;
+           return spec && spec->codegen == target.codegen ? std::optional(qualified->first) : std::nullopt;
          })
          ^ distinct();
 }
 
 inline std::vector<CapabilityGroup> capabilityGroups(const std::vector<std::string> &capabilities,
-                                                     const std::vector<std::pair<compiletime::Target, std::string>> &targets) {
+                                                     const std::vector<std::pair<compiletime::TargetSpec, std::string>> &targets) {
   std::vector<CapabilityGroup> groups;
   for (const auto &[target, arch] : targets) {
     auto resolved = capabilitiesFor(capabilities, target);
     const auto key = resolved ^ sort();
-    const auto logical = compiletime::logicalAddressing(target);
+    const auto logical = compiletime::logicalAddressing(target.codegen);
     const auto group = std::find_if(groups.begin(), groups.end(), [&](const auto &existing) {
       return (existing.capabilities ^ sort()) == key && existing.logicalAddressing == logical;
     });
@@ -538,11 +546,11 @@ inline std::vector<polyast::Package> mergeSelections(const std::vector<const pol
 
 inline Checked<polyast::CompileBundle> sliceBundle(const polyast::CompileBundle &bundle, const std::string &root,
                                                    std::vector<int8_t> hostObject) {
-  const auto found = std::find_if(bundle.roots.begin(), bundle.roots.end(), [&](const auto &candidate) { return candidate.name == root; });
-  if (found == bundle.roots.end()) return {{}, {"package compiler returned no result for `" + root + "`"}};
-  std::vector<polyast::CompileModule> modules;
-  for (const auto &module : bundle.remoteModules)
-    if (std::find(found->modules.begin(), found->modules.end(), module.moduleName) != found->modules.end()) modules.emplace_back(module);
+  const auto found = bundle.roots ^ find([&](const auto &candidate) { return candidate.name == root; });
+  if (!found) return {{}, {"package compiler returned no result for `" + root + "`"}};
+  auto modules = bundle.remoteModules                                                                       //
+                 | filter([&](const auto &module) { return found->modules ^ contains(module.moduleName); }) //
+                 | to_vector();
   return {{polyast::CompileBundle(std::move(hostObject), std::move(modules), found->implementations, found->unfit, {})}, {}};
 }
 

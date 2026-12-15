@@ -42,20 +42,21 @@ inline Checked<polyast::Program> mergeProgramFragments(const polyast::Program &h
       device.functions
       | filter([](const auto &function) { return !function.visibility.template is<polyast::FunctionVisibility::Exported>(); })
       | to_vector();
-  std::unordered_map<polyast::Sym, std::string> hostEntryKeys;
-  std::unordered_map<polyast::Sym, std::string> deviceEntryKeys;
-  for (const auto &function : functions)
-    if (function.convention.template is<polyast::CallConvention::OffloadEntry>())
-      hostEntryKeys.emplace(function.decl.name, functionKey(function));
-  for (const auto &function : deviceFunctions)
-    if (function.convention.template is<polyast::CallConvention::OffloadEntry>())
-      deviceEntryKeys.emplace(function.decl.name, functionKey(function));
-  for (const auto &[name, key] : hostEntryKeys) {
-    const auto deviceKey = deviceEntryKeys ^ get_maybe(name);
-    if (!deviceKey) out.errors.emplace_back("device compilation fragment is missing offload entry `" + fqcn(name) + "`");
-    else if (*deviceKey != key)
-      out.errors.emplace_back("host and device compilation fragments disagree on offload entry ABI `" + fqcn(name) + "`");
-  }
+  const auto hostEntryKeys =
+      functions | filter([](const auto &function) { return function.convention.template is<polyast::CallConvention::OffloadEntry>(); })
+      | map([&](const auto &function) { return std::pair{function.decl.name, functionKey(function)}; }) | to<std::unordered_map>();
+  const auto deviceEntryKeys =
+      deviceFunctions
+      | filter([](const auto &function) { return function.convention.template is<polyast::CallConvention::OffloadEntry>(); })
+      | map([&](const auto &function) { return std::pair{function.decl.name, functionKey(function)}; }) | to<std::unordered_map>();
+  out.errors ^= concat(hostEntryKeys | collect([&](const auto &name, const auto &key) -> std::optional<std::string> {
+                         const auto deviceKey = deviceEntryKeys ^ get_maybe(name);
+                         if (!deviceKey) return "device compilation fragment is missing offload entry `" + fqcn(name) + "`";
+                         if (*deviceKey != key)
+                           return "host and device compilation fragments disagree on offload entry ABI `" + fqcn(name) + "`";
+                         return {};
+                       })
+                       | to_vector());
   if (!out.errors.empty()) return out;
   const auto deviceName = [](const polyast::Sym &name) {
     std::vector<std::string> fqn{"#device"};
@@ -128,12 +129,24 @@ inline Checked<polyast::Program> mergeProgramFragments(const polyast::Program &h
     }
   }
   if (!out.errors.empty()) return out;
-  const auto renamed = deviceFunctions | collect([&](const auto &function) -> std::optional<std::pair<polyast::Sym, polyast::Sym>> {
-                         const auto existing = functionIndices ^ get_maybe(functionKey(function));
-                         if (!existing || functions[*existing].convention.template is<polyast::CallConvention::OffloadEntry>()) return {};
-                         return std::pair{function.decl.name, deviceName(function.decl.name)};
-                       })
-                       | to<std::unordered_map>();
+  const auto hostNames = functions | map([](const auto &function) { return function.decl.name; }) | to<std::unordered_set>();
+  std::unordered_set<polyast::Sym> usedNames = hostNames;
+  deviceFunctions ^ for_each([&](const auto &function) { usedNames.emplace(function.decl.name); });
+  std::unordered_map<polyast::Sym, polyast::Sym> renamed;
+  for (const auto &function : deviceFunctions) {
+    const auto &name = function.decl.name;
+    if (!hostNames.contains(name) || renamed.contains(name)) continue;
+    const auto existing = functionIndices ^ get_maybe(functionKey(function));
+    if (existing && functions[*existing].convention.template is<polyast::CallConvention::OffloadEntry>()) continue;
+    auto candidate = deviceName(name);
+    for (size_t index = 1; usedNames.contains(candidate); ++index) {
+      auto components = name.fqn;
+      components.emplace_back(std::to_string(index));
+      candidate = deviceName(polyast::Sym(std::move(components)));
+    }
+    renamed.emplace(name, candidate);
+    usedNames.emplace(candidate);
+  }
 
   for (const auto &function : deviceFunctions) {
     const auto originalKey = functionKey(function);

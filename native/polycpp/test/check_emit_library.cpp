@@ -64,10 +64,6 @@
 
 #include "test_utils.h"
 
-#define POLYREGION_EXPORT_AS(name) [[clang::annotate("polyregion_export:" name)]]
-#define POLYREGION_IMPLEMENTS(name) [[clang::annotate("polyregion_implements:" name)]]
-#define POLYREGION_REQUIRES(name) [[clang::annotate("polyregion_requires:" name)]]
-
 struct Effect {
   int *sink;
   ~Effect() { sink[0] = sink[0] + 1; }
@@ -86,14 +82,14 @@ struct Diamond : Left, Right {
   int d;
 };
 
-static int helper(const int x) { return x * 2; }
+static int callee(const int x) { return x * 2; }
 
 static int unrelated(const int x) { return x + 1; }
 
 #if CHECK_KIND == 0
 POLYREGION_EXPORT_AS("foo.implementation.exportedA")
 POLYREGION_IMPLEMENTS("foo.exportedA") POLYREGION_REQUIRES("gpu") int exportedA(const int x) { return x <= 0 ? 0 : exportedA(x - 1) + 1; }
-POLYREGION_EXPORT_AS("exportedB") int exportedB(const int x) { return helper(x) + 2; }
+POLYREGION_EXPORT_AS("exportedB") int exportedB(const int x) { return callee(x) + 2; }
 #elif CHECK_KIND == 1
 POLYREGION_EXPORT_AS("relaxed") int relaxed(Diamond *d) { return d == nullptr ? 0 : 1; }
 #elif CHECK_KIND == 2

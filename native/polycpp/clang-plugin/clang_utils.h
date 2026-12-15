@@ -36,6 +36,7 @@ Location getLocation(const clang::SourceLocation &l, clang::ASTContext &c);
 Location getLocation(const clang::Expr &e, clang::ASTContext &c);
 
 bool hasAnnotation(const clang::Decl *decl, llvm::StringRef annotation);
+bool isTrapBuiltin(unsigned id);
 
 clang::DeclRefExpr *mkDeclRef(const clang::ASTContext &C, clang::VarDecl *lhs);
 clang::QualType mkConstArrTy(const clang::ASTContext &C, clang::QualType componentTpe, size_t size);

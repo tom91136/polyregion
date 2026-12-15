@@ -22,10 +22,7 @@
 
   #include <utility>
 
-  #define POLYREGION_EXPORT_TEMPLATE(name) [[clang::annotate("polyregion_export_template:" name)]]
-  #define POLYREGION_IMPLEMENTS(name) [[clang::annotate("polyregion_implements:" name)]]
-  #define POLYREGION_TYPE_VARIABLE(name) [[clang::annotate("polyregion_type_variable:" name)]]
-  #define POLYREGION_CALLABLE_VARIABLE(name) [[clang::annotate("polyregion_callable_variable:" name)]]
+  #include "annotation_macros.h"
 
 struct POLYREGION_TYPE_VARIABLE("E4:size=4") alignas(4) E4 {
   char storage[4];

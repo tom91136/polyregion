@@ -28,6 +28,7 @@
 #include "polyregion/mirror_names.h"
 #include "polyregion/types.h"
 
+#include "../polyc/compiler.h"
 #include "ast.h"
 #include "clang_utils.h"
 #include "remapper.h"
@@ -125,10 +126,22 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
 
   auto exportedStructNames = std::unordered_set<std::string>{fqcn(parentDef->name)};
 
+  auto readOnlyMembers = remapper.readOnlyMembers;
+  const auto analysed = compiler::runPipeline(program, "WriteSetAnalysis");
+  for (const auto &def : analysed.defs)
+    for (const auto &member : def.readOnlyMembers)
+      readOnlyMembers[fqcn(def.name)].insert(member);
+
   const auto layouts = r.layouts                                                                                    //
                        | values()                                                                                   //
                        | map([&](const auto &x) { return std::pair{exportedStructNames ^ contains(x->name), *x}; }) //
                        | to_vector();
+
+  const auto unionTags =
+      r.structs                                                                                                                        //
+      | values()                                                                                                                       //
+      | collect([](const auto &def) { return def->unionTag ^ map([&](const auto &tag) { return std::pair{fqcn(def->name), tag}; }); }) //
+      | to<std::unordered_map>();
 
   if (opts.verbose) {
     emit(diag, loc, clang::DiagnosticsEngine::Level::Remark, POLYREGION_DIAG_POLYSTL "Remapped program [%0, sizeof capture=%1]\n%2",
@@ -136,30 +149,17 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
   }
 
   const bool borrowsHost =
-      kind == runtime::PlatformKind::Managed && !(opts.targets ^ exists([](const auto &target, const auto &) {
-                                                    return runtime::targetPlatformKind(target) == runtime::PlatformKind::Managed;
-                                                  }));
-  const auto accepts = [&](const compiletime::Target &target) {
-    const auto targetKind = runtime::targetPlatformKind(target);
+      kind == runtime::PlatformKind::Managed
+      && !(opts.targets ^ exists([](const auto &target, const auto &) { return target.platformKind() == runtime::PlatformKind::Managed; }));
+  const auto accepts = [&](const compiletime::TargetSpec &target) {
+    const auto targetKind = target.platformKind();
     return kind == targetKind || (borrowsHost && targetKind == runtime::PlatformKind::HostThreaded);
   };
 
   if (opts.jit) {
-    const auto jitObjects = opts.targets                                                                //
-                            | filter([&](const auto &target, const auto &) { return accepts(target); }) //
-                            | collect([&](const auto &target, const auto &arch) -> std::optional<polyfront::KernelObject> {
-                                auto format = runtime::moduleFormatOf(target);
-                                if (!format) return std::nullopt;
-                                const auto pp = polyfront::passes::arenaPassesFor(target, arch, opts.stackDepth);
-                                polyfront::KernelObject ko;
-                                ko.format = *format;
-                                ko.kind = runtime::targetPlatformKind(target);
-                                ko.features = polyfront::passes::jitFeaturesFor(target, arch);
-                                ko.target = target;
-                                ko.arch = arch;
-                                ko.pipelineSpec = pp.size() >= 2 ? pp[1] : std::string{};
-                                return ko;
-                              }) //
+    const auto jitObjects = opts.targets                                                                                               //
+                            | filter([&](const auto &target, const auto &) { return accepts(target); })                                //
+                            | map([&](const auto &target, const auto &arch) { return polyfront::kernelObjectOf(opts, target, arch); }) //
                             | to_vector();
     const auto packed = polyast::hashed_program_to_msgpack(program);
     if (opts.verbose)
@@ -171,24 +171,26 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
     return polyfront::recorded(polyfront::KernelBundle{.moduleName = moduleId,
                                                        .objects = jitObjects,
                                                        .layouts = layouts,
-                                                       .readOnlyMembers = remapper.readOnlyMembers,
+                                                       .readOnlyMembers = readOnlyMembers,
                                                        .metadata = program_to_json(program).dump(),
                                                        .hostMirrorBitcode = {},
                                                        .mirrorId = {},
                                                        .asserts = jitAsserts,
-                                                       .program = std::string(packed.begin(), packed.end())});
+                                                       .program = std::string(packed.begin(), packed.end()),
+                                                       .unionTags = unionTags});
   }
 
   const auto compiled =
       opts.targets                                                                //
       | filter([&](const auto &target, const auto &) { return accepts(target); }) //
       | collect([&](const auto &target, const auto &features) {
-          return compileProgram(opts, program, target, features, polyfront::passes::arenaPassesFor(target, features, opts.stackDepth)) //
+          return compileProgram(opts, program, target, features,
+                                {"--passes", polyfront::passes::arenaPassesFor(target.codegen, features, opts.stackDepth)}) //
                  ^ fold_total([&](const CompileResult &r) -> std::optional<CompileResult> { return r; },
                               [&](const std::string &err) -> std::optional<CompileResult> {
                                 emit(diag, borrowsHost ? clang::DiagnosticsEngine::Level::Remark : clang::DiagnosticsEngine::Level::Warning,
                                      POLYREGION_DIAG_POLYSTL "Frontend failed to compile program [%0, target=%1, features=%2]\n%3",
-                                     moduleId, std::string(magic_enum::enum_name(target)), features, err);
+                                     moduleId, std::string(magic_enum::enum_name(target.codegen)), features, err);
                                 return std::nullopt;
                               }) //
                  ^ map([&](const auto &x) { return std::tuple{target, features, x}; });
@@ -203,50 +205,38 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
       | collect([&](const auto &target, const auto &features, const auto &result) -> std::optional<polyfront::KernelObject> {
           emit(diag, loc, clang::DiagnosticsEngine::Level::Remark,
                POLYREGION_DIAG_POLYSTL "Compilation events for [%0, target=%1, features=%2]\n%3", moduleId,
-               std::string(magic_enum::enum_name(target)), features, repr(result));
+               std::string(magic_enum::enum_name(target.codegen)), features, repr(result));
 
           if (auto bin = result.binary; !bin) {
             emit(diag, loc, borrowsHost ? clang::DiagnosticsEngine::Level::Remark : clang::DiagnosticsEngine::Level::Warning,
                  POLYREGION_DIAG_POLYSTL "Backend failed to compile program [%0, target=%1, features=%2]\nReason: %3", moduleId,
-                 std::string(magic_enum::enum_name(target)), features, result.messages);
+                 std::string(magic_enum::enum_name(target.codegen)), features, result.messages);
             return std::nullopt;
           } else {
 
             if (!result.messages.empty()) {
               emit(diag, loc, clang::DiagnosticsEngine::Level::Warning,
                    POLYREGION_DIAG_POLYSTL "Backend emitted binary (%0KB) with warnings [%1, target=%2, features=%3]\n%4",
-                   std::to_string(static_cast<float>(bin->size()) / 1000.F), moduleId, std::string(magic_enum::enum_name(target)), features,
-                   result.messages);
+                   std::to_string(static_cast<float>(bin->size()) / 1000.F), moduleId, std::string(magic_enum::enum_name(target.codegen)),
+                   features, result.messages);
 
             } else {
               emit(diag, loc, clang::DiagnosticsEngine::Level::Remark,
                    POLYREGION_DIAG_POLYSTL "Backend emitted binary (%0KB) [%1, target=%2, features=%3]",
-                   std::to_string(static_cast<float>(bin->size()) / 1000.F), moduleId, std::string(magic_enum::enum_name(target)), features,
-                   result.messages);
+                   std::to_string(static_cast<float>(bin->size()) / 1000.F), moduleId, std::string(magic_enum::enum_name(target.codegen)),
+                   features, result.messages);
             }
 
-            if (auto format = runtime::moduleFormatOf(target)) {
-              return polyfront::KernelObject{
-                  *format,                              //
-                  runtime::targetPlatformKind(target),  //
-                  result.features,                      //
-                  std::string(bin->begin(), bin->end()) //
-              };
-            } else {
-              emit(diag, loc, clang::DiagnosticsEngine::Level::Remark,
-                   POLYREGION_DIAG_POLYSTL "Backend emitted binary for unknown target [%1, target=%2, features=%3]", moduleId,
-                   std::string(magic_enum::enum_name(target)), features, result.messages);
-              return std::nullopt;
-            }
+            return polyfront::KernelObject{
+                target.moduleFormat,                  //
+                target.platformKind(),                //
+                result.features,                      //
+                std::string(bin->begin(), bin->end()) //
+            };
           }
         }) //
       | to_vector();
-  // If targets were requested for this kind but every one of them failed to compile, escalate
-  // to a hard error: a kernel bundle with zero objects compiles cleanly but then fails at run
-  // time with "no compatible image", which is much harder to diagnose than a compile-time
-  // failure that surfaces the original backend error.
-  const auto requestedForKind =
-      opts.targets ^ count([&](const auto &target, const auto &) { return kind == runtime::targetPlatformKind(target); });
+  const auto requestedForKind = opts.targets ^ count([&](const auto &target, const auto &) { return kind == target.platformKind(); });
   if (requestedForKind > 0 && objects.empty()) {
     emit(diag, loc, clang::DiagnosticsEngine::Level::Error,
          POLYREGION_DIAG_POLYSTL "No kernels compiled successfully for [%0, kind=%1] (requested %2 target(s)); "
@@ -260,11 +250,12 @@ polyfront::KernelBundle polystl::compileRegion(const polyfront::Options &opts,
   return polyfront::recorded(polyfront::KernelBundle{.moduleName = moduleId,
                                                      .objects = objects,
                                                      .layouts = layouts,
-                                                     .readOnlyMembers = remapper.readOnlyMembers,
+                                                     .readOnlyMembers = readOnlyMembers,
                                                      .metadata = program_to_json(program).dump(),
                                                      .hostMirrorBitcode = mir.bitcode,
                                                      .mirrorId = mir.mirrorId,
-                                                     .asserts = asserts});
+                                                     .asserts = asserts,
+                                                     .unionTags = unionTags});
 }
 
 void polystl::compilePackageProgram(const polyfront::Options &opts,                                //
@@ -305,8 +296,7 @@ void polystl::compilePackageProgram(const polyfront::Options &opts,             
     const auto definition = r.structs ^ get_maybe(fqcn(structType.name));
     if (!definition || structType.args.size() >= (*definition)->tpeVars.size()) return structType;
     auto args = structType.args;
-    for (size_t i = args.size(); i < (*definition)->tpeVars.size(); ++i)
-      args.emplace_back((*definition)->tpeVars[i]);
+    args ^= concat((*definition)->tpeVars | drop(args.size()) | to_vector());
     return structType.withArgs(args);
   };
   const auto convergenceLimit = std::max<size_t>(64, (r.structs.size() + r.functions.size() + 1) * 8);
@@ -371,21 +361,20 @@ void polystl::compilePackageProgram(const polyfront::Options &opts,             
         const auto actualStructure = value.template get<Type::Struct>();
         if (!actualStructure || actualStructure->name != structure->name || actualStructure->args.size() != structure->args.size())
           return false;
-        for (size_t i = 0; i < structure->args.size(); ++i)
-          if (!infer(structure->args[i], actualStructure->args[i])) return false;
-        return true;
+        return structure->args | zip(actualStructure->args)
+               | forall([&](const auto &pattern, const auto &value) { return infer(pattern, value); });
       }
       return pattern == value || (remote && allowScalarConversion && scalarType(pattern) && scalarType(value));
     };
-    for (size_t i = 0; i < expected.size(); ++i)
-      if (!infer(expected[i], actual[i])) return {};
+    if (!(expected | zip(actual) | forall([&](const auto &pattern, const auto &value) { return infer(pattern, value); }))) return {};
     return inferred;
   };
   const auto suppliedTypesAgree = [](const FunctionDecl &decl, const Vector<Type::Any> &supplied,
                                      const Map<std::string, Type::Any> &inferred) {
-    for (size_t i = 0; i < supplied.size(); ++i)
-      if (const auto value = inferred ^ get_maybe(decl.tpeVars[i].name); value && *value != supplied[i]) return false;
-    return true;
+    return supplied | zip(decl.tpeVars) | forall([&](const auto &value, const auto &variable) {
+             const auto found = inferred ^ get_maybe(variable.name);
+             return !found || *found == value;
+           });
   };
   const auto completeTypeArgs = [&](const FunctionDecl &decl, const Vector<Type::Any> &supplied,
                                     const Map<std::string, Type::Any> &inferred) {
@@ -399,10 +388,7 @@ void polystl::compilePackageProgram(const polyfront::Options &opts,             
     return args;
   };
   const auto remoteParameters = [](const FunctionDecl &decl) {
-    return decl.moduleCaptures | concat(decl.termCaptures) | concat(decl.args) | filter([](const auto &argument) {
-             return !argument.named.tpe.template is<Type::Unit0>() && !argument.named.tpe.template is<Type::Nothing>();
-           })
-           | map([](const auto &argument) { return argument.named.tpe; }) | to_vector();
+    return runtimeParams(decl) | map([](const auto &argument) { return argument.named.tpe; }) | to_vector();
   };
 
   size_t functionIterations = 0;
@@ -581,8 +567,9 @@ void polystl::compilePackageProgram(const polyfront::Options &opts,             
          fqcn(unboundStructVariable->first), canonicalName(unboundStructVariable->second.widen()));
     return;
   }
-  const auto program =
+  auto program =
       polyfront::packageProgram(functions, r.structs | values() | map([](const auto &x) { return std::move(*x); }) | to_vector());
+  program = compiler::runPipeline(program, "WriteSetAnalysis");
 
   auto phasePath = outPath;
   if (C.getLangOpts().CUDA || C.getLangOpts().HIP) phasePath += C.getLangOpts().CUDAIsDevice ? ".device" : ".host";

@@ -292,22 +292,24 @@ class Binder {
 
 public:
   Binder(OpBuilder &B, PolyDCOMirror &dco, FReductionMirror &reductionMirror, const std::string &name,
-         const Remapper::DoConcurrentRegion &region)                                                                   //
-      : dco(dco),                                                                                                      //
-        reductionMirror(reductionMirror),                                                                              //
-        preludeTy(LLVM::LLVMArrayType::get(B.getContext(), B.getI8Type(), region.preludeLayout.sizeInBytes)),          //
-        captureFields(region.captures                                                                                  //
-                      ^ flat_map([&](const auto &c) {                                                                  //
-                          const auto layouts = region.layouts                                                          //
-                                               | map([](const auto &, const auto &l) { return std::pair{l.name, l}; }) //
-                                               | to<std::unordered_map>();
-                          const auto maybeLayout = c.named.tpe.template get<polyast::Type::Ptr>()                                         //
-                                                   ^ flat_map([](const auto &t) { return t.comp.template get<polyast::Type::Struct>(); }) //
-                                                   ^ flat_map([&](const auto &s) { return layouts ^ get_maybe(fqcn(s.name)); });          //
-                          std::vector<CaptureField> fields;                                                                               //
-                          bindRef(B, c.value, maybeLayout, fields);                                                                       //
-                          return fields;                                                                                                  //
-                        })),                                                                                                              //
+         const Remapper::DoConcurrentRegion &region)                                                          //
+      : dco(dco),                                                                                             //
+        reductionMirror(reductionMirror),                                                                     //
+        preludeTy(LLVM::LLVMArrayType::get(B.getContext(), B.getI8Type(), region.preludeLayout.sizeInBytes)), //
+        captureFields([&] {                                                                                   //
+          const auto layouts = region.layouts                                                                 //
+                               | map([](const auto &, const auto &l) { return std::pair{l.name, l}; })        //
+                               | to<std::unordered_map>();
+          return region.captures                                                                                                     //
+                 ^ flat_map([&](const auto &c) {                                                                                     //
+                     const auto maybeLayout = c.named.tpe.template get<polyast::Type::Ptr>()                                         //
+                                              ^ flat_map([](const auto &t) { return t.comp.template get<polyast::Type::Struct>(); }) //
+                                              ^ flat_map([&](const auto &s) { return layouts ^ get_maybe(fqcn(s.name)); });          //
+                     std::vector<CaptureField> fields;                                                                               //
+                     bindRef(B, c.value, maybeLayout, fields);                                                                       //
+                     return fields;                                                                                                  //
+                   });
+        }()), //
         captureMirror(B.getContext(), "Capture_" + name,
                       captureFields | map([](const auto &f) { return f.fieldPtr.getType(); }) | prepend(preludeTy) | to_vector()),
         reductionFields(region.reductions ^ map([&](const auto &rd) { return ReductionField{rd, bindScalarRefOrBox(B, rd.value)}; })) {}
@@ -458,7 +460,12 @@ public:
                                                                                                    runtime::LayoutAttrs::SelfOpaque | //
                                                                                                    runtime::LayoutAttrs::Primitive)),
                                                                             intConst(B0, i64Ty(B0), 0), //
-                                                                            nullConst(B0)}};
+                                                                            nullConst(B0),              //
+                                                                            intConst(B0, i64Ty(B0), 0), //
+                                                                            intConst(B0, i64Ty(B0), 0), //
+                                                                            intConst(B0, i64Ty(B0), 0), //
+                                                                            intConst(B0, i64Ty(B0), 0), //
+                                                                            intConst(B0, i64Ty(B0), 0)}};
                                                            })};
                                         }); //
                                })           //
@@ -468,14 +475,14 @@ public:
 
   void ifKindEq(OpBuilder &B, const polyfront::Options &opts, const runtime::PlatformKind kind,
                 const std::function<void(OpBuilder &, runtime::PlatformKind)> &f) {
-    if (!(opts.targets ^ exists([&](const auto &t, const auto &) { return runtime::targetPlatformKind(t) == kind; }))) return;
+    if (!(opts.targets ^ exists([&](const auto &t, const auto &) { return t.platformKind() == kind; }))) return;
     auto B0 = fir::IfOp::create(B, uLoc(B), dco.isPlatformKind(B, kind), false).getThenBodyBuilder();
     f(B0, kind);
   }
 
   void hostFallback(OpBuilder &B) { dco.hostFallback(B); }
 
-  struct CoreSite {
+  struct PendingLink {
     std::string moduleId;
     std::string diagLoc;
     std::string entryName;
@@ -484,10 +491,8 @@ public:
     std::shared_future<std::shared_ptr<interface_resolution::PackageLink>> link;
   };
 
-  // starts linking the loop against `polyregion.core.for_each`, or `polyregion.core.transform_reduce` for a core reduction, over a
-  // closure of its body; empty when the loop cannot take either
-  std::optional<CoreSite> prepareCore(llvm::ThreadPoolInterface &pool, const std::string &diagLoc, const polyfront::Options &opts,
-                                      const std::string &moduleId, fir::DoLoopOp &doLoop, const polyfront::package::Archive &core) {
+  std::optional<PendingLink> prepareCore(llvm::ThreadPoolInterface &pool, const std::string &diagLoc, const polyfront::Options &opts,
+                                         const std::string &moduleId, fir::DoLoopOp &doLoop, const polyfront::package::Archive &core) {
     if (doLoop.getNumResults() != 0 || !doLoop.getReduceOperands().empty()) return {};
     DataLayout L(M);
     auto symbol = moduleId;
@@ -502,7 +507,7 @@ public:
     std::vector<polyast::ProgramTypeSize> typeSizes{{polyast::Type::IntS64().widen(), 8},
                                                     {captureType, static_cast<int32_t>(region.captureLayout.sizeInBytes)}};
     if (reduction) typeSizes.emplace_back(reduction->resultType, static_cast<int32_t>(reduction->resultLayout.sizeInBytes));
-    auto root = reduction ? program::importRoot(entryName, polyast::Sym({"polyregion", "core", "transform_reduce"}),
+    auto root = reduction ? program::importRoot(entryName, polyast::Sym({"polyregion", "core", "transform_reduce_unordered"}),
                                                 {polyast::Type::IntS64().widen(), reduction->resultType, captureType,
                                                  polyast::Type::FnRef(reduction->combine).widen()},
                                                 reduction->resultType)
@@ -510,11 +515,11 @@ public:
                                                 {polyast::Type::IntS64().widen(), captureType}, polyast::Type::Unit0().widen());
     auto link =
         interface_resolution::startPackageLink(pool, opts, core, root, region.program.functions, region.program.defs, std::move(typeSizes));
-    return CoreSite{moduleId, diagLoc, std::move(entryName), std::move(root), std::move(region), std::move(link)};
+    return PendingLink{moduleId, diagLoc, std::move(entryName), std::move(root), std::move(region), std::move(link)};
   }
 
   // lowers the loop to the linked core package call; the returned i1 is false at runtime when the package call could not run
-  Value invokeCore(OpBuilder &B, clang::DiagnosticsEngine &diag, CoreSite &site, fir::DoLoopOp &doLoop,
+  Value invokeCore(OpBuilder &B, clang::DiagnosticsEngine &diag, PendingLink &site, fir::DoLoopOp &doLoop,
                    std::vector<std::string> &bitcodeFiles) {
     const DataLayout L(M);
     const auto &moduleId = site.moduleId;
@@ -616,12 +621,18 @@ public:
                auto attrs = runtime::LayoutAttrs::None;
                if (isSelfOpaque(l)) attrs |= runtime::LayoutAttrs::SelfOpaque;
                if (isOpaque(l, table)) attrs |= runtime::LayoutAttrs::Opaque;
+               const auto tag = unionTagWords(bundle.unionTags ^ get_maybe(l.name));
                return std::array{strConst(B0, M, l.name),                //
                                  intConst(B0, i64Ty(B0), l.sizeInBytes), //
                                  intConst(B0, i64Ty(B0), l.alignment),   //
                                  intConst(B0, i64Ty(B0), to_underlying(attrs)),
                                  intConst(B0, i64Ty(B0), l.members.size()), //
-                                 nullConst(B0)};
+                                 nullConst(B0),                             //
+                                 intConst(B0, i64Ty(B0), tag[0]),           //
+                                 intConst(B0, i64Ty(B0), tag[1]),           //
+                                 intConst(B0, i64Ty(B0), tag[2]),           //
+                                 intConst(B0, i64Ty(B0), tag[3]),           //
+                                 intConst(B0, i64Ty(B0), tag[4])};
              });
     });
 
@@ -776,7 +787,6 @@ public:
     auto noDispatchIf = fir::IfOp::create(B, uLoc(B), noDispatch, true);
     {
       auto ifNoDispatchB = noDispatchIf.getThenBodyBuilder();
-      // Backend declined or no kernel loaded; fall through to the host doLoop.
       LLVM::StoreOp::create(ifNoDispatchB, uLoc(B), boolConst(ifNoDispatchB, true), executeOriginal);
     }
     {
@@ -789,20 +799,30 @@ public:
 
 constexpr auto DoConcurrentAsWritten = "dco-as-written";
 
+Value tripCount(OpBuilder &B, Location loc, Value lb, Value ub, Value step) {
+  const auto span = arith::AddIOp::create(B, loc, arith::SubIOp::create(B, loc, ub, lb), step).getResult();
+  return arith::MaxSIOp::create(B, loc, arith::DivSIOp::create(B, loc, span, step), idxConst(B, 0)).getResult();
+}
+
+Value loopPosition(OpBuilder &B, Location loc, Value iv, Value lb, Value step) {
+  const auto offset = arith::SubIOp::create(B, loc, iv, lb).getResult();
+  return arith::AddIOp::create(B, loc, arith::DivSIOp::create(B, loc, offset, step), idxConst(B, 1)).getResult();
+}
+
 void demoteCoreReduce(fir::DoLoopOp doLoop) {
   auto m = doLoop->getParentOfType<ModuleOp>();
   const auto loc = doLoop.getLoc();
-  std::vector<fir::ReduceOperationEnum> operations;
-  for (const auto attribute : doLoop->getAttrOfType<ArrayAttr>(CoreReduceAttr))
-    operations.emplace_back(static_cast<fir::ReduceOperationEnum>(mlir::cast<IntegerAttr>(attribute).getInt()));
+  const auto operations =
+      doLoop->getAttrOfType<ArrayAttr>(CoreReduceAttr)
+      | map([](const auto attribute) { return static_cast<fir::ReduceOperationEnum>(mlir::cast<IntegerAttr>(attribute).getInt()); })
+      | to_vector();
   std::vector<fir::StoreOp> results(operations.size());
   doLoop.walk([&](fir::StoreOp store) {
     if (const auto index = store->getAttrOfType<IntegerAttr>(CoreReduceResultAttr)) results[index.getInt()] = store;
   });
   OpBuilder B(doLoop);
   const auto lb = doLoop.getLowerBound(), step = doLoop.getStep();
-  const auto span = arith::AddIOp::create(B, loc, arith::SubIOp::create(B, loc, doLoop.getUpperBound(), lb), step).getResult();
-  const auto numIters = arith::MaxSIOp::create(B, loc, arith::DivSIOp::create(B, loc, span, step), idxConst(B, 0)).getResult();
+  const auto numIters = tripCount(B, loc, lb, doLoop.getUpperBound(), step);
   const auto shape = fir::ShapeOp::create(B, loc, ValueRange{numIters}).getResult();
   OpBuilder after(doLoop->getBlock(), std::next(doLoop->getIterator()));
   auto releaseFn = m.lookupSymbol<LLVM::LLVMFuncOp>(polydco::abi::Release);
@@ -818,8 +838,7 @@ void demoteCoreReduce(fir::DoLoopOp doLoop) {
                                               fir::ConvertOp::create(B, loc, fir::ReferenceType::get(arrTy), heap).getResult(), shape)
                              .getResult();
     OpBuilder body(store);
-    const auto offset = arith::SubIOp::create(body, loc, doLoop.getInductionVar(), lb).getResult();
-    const auto position = arith::AddIOp::create(body, loc, arith::DivSIOp::create(body, loc, offset, step), idxConst(body, 1)).getResult();
+    const auto position = loopPosition(body, loc, doLoop.getInductionVar(), lb, step);
     const auto element =
         fir::ArrayCoorOp::create(body, loc, fir::ReferenceType::get(scalarTy), scratch, shape, Value{}, ValueRange{position}, ValueRange{})
             .getResult();
@@ -842,12 +861,22 @@ void demoteCoreReduce(fir::DoLoopOp doLoop) {
   doLoop->removeAttr(CoreReduceAttr);
 }
 
-Value storageRoot(Value v) {
+Value chaseValue(Value v, bool throughDeclares) {
   while (true) {
-    if (auto declare = v.getDefiningOp<fir::DeclareOp>()) v = declare.getMemref();
-    else if (auto declare = v.getDefiningOp<hlfir::DeclareOp>()) v = declare.getMemref();
-    else if (auto convert = v.getDefiningOp<fir::ConvertOp>()) v = convert.getValue();
-    else return v;
+    if (auto convert = v.getDefiningOp<fir::ConvertOp>()) {
+      v = convert.getValue();
+      continue;
+    }
+    if (!throughDeclares) return v;
+    if (auto declare = v.getDefiningOp<fir::DeclareOp>()) {
+      v = declare.getMemref();
+      continue;
+    }
+    if (auto declare = v.getDefiningOp<hlfir::DeclareOp>()) {
+      v = declare.getMemref();
+      continue;
+    }
+    return v;
   }
 }
 
@@ -897,8 +926,7 @@ void privatise(fir::DoLoopOp loop, fir::AllocaOp storage, Storage kind) {
     for (auto *user : aliases[i].getUsers()) {
       if (llvm::isa<fir::DeclareOp, hlfir::DeclareOp>(user)) {
         if (hasAliasingAttrs(user)) return;
-        for (const auto result : user->getResults())
-          aliases.insert(result);
+        aliases ^= concat(user->getResults() | to_vector());
       } else if (auto convert = llvm::dyn_cast<fir::ConvertOp>(user)) aliases.insert(convert.getResult());
       else {
         const auto access = accessOf(user, aliases[i]);
@@ -949,8 +977,7 @@ void privatise(fir::DoLoopOp loop, fir::AllocaOp storage, Storage kind) {
       if (auto load = llvm::dyn_cast<fir::LoadOp>(user)) loads.push_back(load);
       else if (llvm::isa<fir::DeclareOp, hlfir::DeclareOp, fir::ConvertOp>(user)) {
         forwarding.push_back(user);
-        for (const auto result : user->getResults())
-          pending.push_back(result);
+        pending ^= concat(user->getResults() | to_vector());
       } else if (auto store = llvm::dyn_cast<fir::StoreOp>(user); store && !definition && store.getMemref() == value) definition = store;
       else return;
     }
@@ -975,7 +1002,7 @@ void privatise(fir::DoLoopOp loop, fir::AllocaOp storage, Storage kind) {
 
 void privatiseLoopStorage(fir::DoLoopOp loop) {
   const auto outsideAlloca = [&](Value memref) {
-    auto alloca = storageRoot(memref).getDefiningOp<fir::AllocaOp>();
+    auto alloca = chaseValue(memref, true).getDefiningOp<fir::AllocaOp>();
     return alloca && !loop->isAncestor(alloca) ? alloca : fir::AllocaOp{};
   };
   llvm::SmallVector<fir::AllocaOp> indices;
@@ -984,8 +1011,7 @@ void privatiseLoopStorage(fir::DoLoopOp loop) {
     auto alloca = outsideAlloca(store.getMemref());
     if (alloca && llvm::isa<IntegerType>(alloca.getInType()) && !(indices ^ contains(alloca))) indices.push_back(alloca);
   });
-  for (const auto storage : indices)
-    privatise(loop, storage, Storage::Index);
+  indices ^ for_each([&](const auto storage) { privatise(loop, storage, Storage::Index); });
 
   llvm::SmallVector<fir::AllocaOp> scalars;
   const auto collect = [&](Value memref) {
@@ -996,8 +1022,7 @@ void privatiseLoopStorage(fir::DoLoopOp loop) {
     if (auto store = llvm::dyn_cast<fir::StoreOp>(op)) collect(store.getMemref());
     else if (auto assign = llvm::dyn_cast<hlfir::AssignOp>(op)) collect(assign.getLhs());
   });
-  for (const auto storage : scalars)
-    privatise(loop, storage, Storage::Scalar);
+  scalars ^ for_each([&](const auto storage) { privatise(loop, storage, Storage::Scalar); });
 }
 
 } // namespace
@@ -1010,7 +1035,7 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
   const auto coreReduceSupported = [&] {
     if (!coreTransformReduce) {
       const auto core = interface_resolution::corePackage(diag, opts);
-      coreTransformReduce = core && interface_resolution::implements(*core, "polyregion.core.transform_reduce", opts);
+      coreTransformReduce = core && interface_resolution::implements(*core, conventions::CoreTransformReduceUnordered, opts);
     }
     return *coreTransformReduce;
   };
@@ -1039,9 +1064,7 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
       }
       return false;
     };
-    llvm::DenseSet<mlir::func::FuncOp> recursive;
-    for (auto &[f, _] : callGraph)
-      if (reachesSelf(f)) recursive.insert(f);
+    const auto recursive = callGraph ^ filter([&](const auto &f, const auto &) { return reachesSelf(f); }) ^ keys();
 
     llvm::SmallVector<std::pair<mlir::CallOpInterface, mlir::func::FuncOp>> work;
     m.walk([&](fir::DoConcurrentOp doc) {
@@ -1122,12 +1145,10 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
     // assign rewrite (polypass can't lower `_FortranAAssign`).
     llvm::SmallVector<bool> rvIsAllocatable;
     llvm::SmallVector<mlir::Value> resultSlots;
-    mlir::Value numIters, idxZero, idxOne, shapeVal;
+    mlir::Value numIters, idxOne, shapeVal;
     if (hasReduce) {
       idxOne = idxConst(B, 1);
-      idxZero = idxConst(B, 0);
-      const auto span = mlir::arith::AddIOp::create(B, loc, mlir::arith::SubIOp::create(B, loc, ubV, lbV), stepV).getResult();
-      numIters = mlir::arith::MaxSIOp::create(B, loc, mlir::arith::DivSIOp::create(B, loc, span, stepV), idxZero).getResult();
+      numIters = tripCount(B, loc, lbV, ubV, stepV);
       shapeVal = fir::ShapeOp::create(B, loc, mlir::ValueRange{numIters}).getResult();
       for (const auto rv : reduceVarsSnapshot) {
         const auto refTy = mlir::cast<fir::ReferenceType>(rv.getType());
@@ -1177,10 +1198,6 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
     auto &loopBlock = loopOp.getRegion().front();
     loopBlock.getArgument(0).replaceAllUsesWith(unordered.getInductionVar());
     auto srcReduceArgs = loopBlock.getArguments().drop_front(loopOp.getNumInductionVars() + loopOp.getNumLocalOperands());
-    // Per-allocatable-rv: the synthesised box-storage op and the matching scratch slot. The
-    // post-splice rewrite collapses `box_addr(load(declare(fakeBoxStorage)))` chains in the body
-    // to the slot directly, so the shared fakeBoxStorage stops mattering and each thread reads
-    // and writes its own slot without a race through the shared box descriptor.
     llvm::DenseMap<mlir::Operation *, mlir::Value> fakeBoxStorageToSlot;
     llvm::SmallVector<mlir::Operation *> fakeBoxSetupOps;
     llvm::SmallVector<mlir::Value> localAccumSlots;
@@ -1228,9 +1245,7 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
           fir::StoreOp::create(dr, loc, v, resultSlots[idx])->setAttr(CoreReduceResultAttr, dr.getI64IntegerAttr(idx));
           continue;
         }
-        const auto offset = mlir::arith::SubIOp::create(dr, loc, unordered.getInductionVar(), lbV).getResult();
-        const auto position =
-            mlir::arith::AddIOp::create(dr, loc, mlir::arith::DivSIOp::create(dr, loc, offset, stepV), idxConst(dr, 1)).getResult();
+        const auto position = loopPosition(dr, loc, unordered.getInductionVar(), lbV, stepV);
         const auto scratchSlot = fir::ArrayCoorOp::create(dr, loc, fir::ReferenceType::get(scalarTy), scratchBoxes[idx], shapeVal,
                                                           /*slice=*/mlir::Value{}, mlir::ValueRange{position},
                                                           /*typeparams=*/mlir::ValueRange{})
@@ -1245,20 +1260,14 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
     // analyses can conflate with the outer-scope symbol of the same name - leading to dotSum's
     // host-side reset (`dotsum = 0` between outer-loop iterations) being lost in microstream.
     if (hasReduce) {
-      auto chaseDef = [](mlir::Value v) -> mlir::Value {
-        while (auto cv = v.getDefiningOp<fir::ConvertOp>())
-          v = cv.getValue();
-        return v;
-      };
       llvm::SmallVector<mlir::Operation *> declsToErase;
       unordered.walk([&](mlir::Operation *op) {
         if (op->getName().getStringRef() != "fir.declare" && op->getName().getStringRef() != "hlfir.declare") return;
         if (op->getNumOperands() < 1) return;
-        const auto memref = chaseDef(op->getOperand(0));
+        const auto memref = chaseValue(op->getOperand(0), false);
         auto coor = memref.getDefiningOp<fir::ArrayCoorOp>();
         if (!coor) return;
         if (!(scratchBoxes ^ exists([&](const auto &sb) { return coor.getMemref() == sb; }))) return;
-        // Replace declare uses with the underlying memref so the symbol name no longer aliases.
         for (auto r : op->getResults())
           r.replaceAllUsesWith(op->getOperand(0));
         declsToErase.push_back(op);
@@ -1268,34 +1277,17 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
     // XXX rewrite allocatable-reduce body: box_addr(load(fakeBoxStorage)) -> per-thread slot,
     // hlfir.assign through fakeBoxStorage -> direct fir.store (polypass can't lower the runtime call).
     if (!fakeBoxStorageToSlot.empty()) {
-      auto chaseRef = [](mlir::Value v) -> mlir::Value {
-        while (true) {
-          if (auto cv = v.getDefiningOp<fir::ConvertOp>()) {
-            v = cv.getValue();
-            continue;
-          }
-          if (auto dc = v.getDefiningOp<fir::DeclareOp>()) {
-            v = dc.getMemref();
-            continue;
-          }
-          if (auto dc = v.getDefiningOp<hlfir::DeclareOp>()) {
-            v = dc.getMemref();
-            continue;
-          }
-          return v;
-        }
-      };
       llvm::SmallVector<fir::BoxAddrOp> baToReplace;
       unordered.walk([&](fir::BoxAddrOp ba) {
         auto loadOp = ba.getVal().getDefiningOp<fir::LoadOp>();
         if (!loadOp) return;
-        const auto memref = chaseRef(loadOp.getMemref());
+        const auto memref = chaseValue(loadOp.getMemref(), true);
         if (!fakeBoxStorageToSlot.contains(memref.getDefiningOp())) return;
         baToReplace.push_back(ba);
       });
       for (auto ba : baToReplace) {
         auto loadOp = ba.getVal().getDefiningOp<fir::LoadOp>();
-        const auto memref = chaseRef(loadOp.getMemref());
+        const auto memref = chaseValue(loadOp.getMemref(), true);
         const auto slot = fakeBoxStorageToSlot[memref.getDefiningOp()];
         for (auto &use : llvm::make_early_inc_range(ba.getResult().getUses())) {
           auto *user = use.getOwner();
@@ -1309,7 +1301,6 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
             fir::StoreOp::create(rb, st.getLoc(), st.getValue(), slot);
             st.erase();
           } else {
-            // Fallback for unexpected users: keep the typed convert.
             OpBuilder rb(user);
             const auto slotAsHeap = fir::ConvertOp::create(rb, ba.getLoc(), ba.getResult().getType(), slot).getResult();
             use.set(slotAsHeap);
@@ -1320,7 +1311,7 @@ void polyfc::rewriteHLFIR(clang::DiagnosticsEngine &diag, ModuleOp &m) {
       }
       llvm::SmallVector<hlfir::AssignOp> assignToErase;
       unordered.walk([&](hlfir::AssignOp assign) {
-        const auto lhsRoot = chaseRef(assign.getLhs());
+        const auto lhsRoot = chaseValue(assign.getLhs(), true);
         const auto it = fakeBoxStorageToSlot.find(lhsRoot.getDefiningOp());
         if (it == fakeBoxStorageToSlot.end()) return;
         OpBuilder rb(assign);
@@ -1455,12 +1446,12 @@ void polyfc::rewriteFIR(clang::DiagnosticsEngine &diag, ModuleOp &m, std::vector
   };
 
   llvm::StdThreadPool pool(llvm::hardware_concurrency(env::jobs(env::PolycJobs, 1)));
-  std::unordered_map<Operation *, Rewriter::CoreSite> coreSites;
+  std::unordered_map<Operation *, Rewriter::PendingLink> pendingLinks;
   if (core)
     m.walk([&](fir::DoLoopOp doLoop) {
       if (!isSite(doLoop)) return;
       const auto [moduleId, diagLoc] = namesOf(doLoop);
-      if (auto site = rewriter.prepareCore(pool, diagLoc, opts, moduleId, doLoop, *core)) coreSites.emplace(doLoop, std::move(*site));
+      if (auto site = rewriter.prepareCore(pool, diagLoc, opts, moduleId, doLoop, *core)) pendingLinks.emplace(doLoop, std::move(*site));
     });
 
   m.walk([&](Operation *op) {
@@ -1470,22 +1461,12 @@ void polyfc::rewriteFIR(clang::DiagnosticsEngine &diag, ModuleOp &m, std::vector
       const auto &moduleId = names.first;
       const auto &diagLoc = names.second;
 
-      // The overall outlining logic is as follows:
-      //   bool executeOriginal = true;
-      //   if (isPlatformKind($Kind)) {
-      //     Capture capture = <create $Kind captures>
-      //     if (dispatch(layout, capture, $Kind)) executeOriginal = false;
-      //   } else if(isPlatformKind($Kind)) {
-      //     (repeat)
-      //   }
-      //   if (executeOriginal) { hostFallback(); (call original DoConcurrent) }
-      //
-      // Default-true so unmatched platforms (no backend init succeeded, no compatible GPU)
-      // still run the host doLoop instead of silently no-op'ing, unless host fallback is disabled.
+      // executeOriginal defaults to true so platforms without a backend still run the host doLoop
 
       B.setInsertionPoint(doLoop);
-      const auto coreSite = coreSites.find(op);
-      if (const auto bound = coreSite != coreSites.end() ? rewriter.invokeCore(B, diag, coreSite->second, doLoop, bitcodeFiles) : Value{}) {
+      const auto pending = pendingLinks.find(op);
+      if (const auto bound =
+              pending != pendingLinks.end() ? rewriter.invokeCore(B, diag, pending->second, doLoop, bitcodeFiles) : Value{}) {
         auto unbound = fir::IfOp::create(B, uLoc(B), arith::XOrIOp::create(B, uLoc(B), bound, boolConst(B, true)), false);
         auto &then = unbound.getThenRegion().front();
         doLoop->moveBefore(&then, then.begin());

@@ -6,7 +6,6 @@
 namespace polyregion::polyfront {
 
 #define POLYREGION_DIAG_POLYSTL "[PolySTL] "
-#define POLYREGION_DIAG_POLYCPP "[PolyCpp] "
 #define POLYREGION_DIAG_POLYFC "[PolyFC] "
 #define POLYREGION_DIAG_POLYDCO "[PolyDCO] "
 

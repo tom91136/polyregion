@@ -1,6 +1,8 @@
 #pragma once
 
 #include <string>
+#include <tuple>
+#include <type_traits>
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -48,7 +50,7 @@ struct DynamicAggregateMirror {
   Value local(OpBuilder &B, const std::vector<std::vector<Value>> &fieldGroups) const;
 };
 
-template <size_t N> struct AggregateMirror {
+template <size_t N, typename Derived> struct AggregateMirror {
 
   using Init = std::array<Value, N>;
   using Group = std::vector<Init>;
@@ -97,12 +99,31 @@ template <size_t N> struct AggregateMirror {
   explicit AggregateMirror(ModuleOp &M) : M(M) {}
 
   virtual const char *typeName() const = 0;
-  virtual std::array<Type, N> types() const = 0;
+  std::array<Type, N> types() const {
+    std::array<Type, N> out{};
+    std::apply([&](const auto &...field) { ((out[std::decay_t<decltype(field)>::index()] = field.widen()), ...); },
+               static_cast<const Derived &>(*this).fields());
+    return out;
+  }
   virtual ~AggregateMirror() = default;
 
   template <typename T> void validateMirrorSize() const {
     if (sizeof(T) != mlir::DataLayout(M).getTypeSize(structTy())) {
       raise("Mirror type size mismatch");
+    }
+  }
+
+  void validateMirrorOffsets(const std::array<size_t, N> &expected) const {
+    const mlir::DataLayout layout(M);
+    const auto fieldTypes = types();
+    size_t offset = 0;
+    for (size_t i = 0; i < N; ++i) {
+      const size_t align = layout.getTypeABIAlignment(fieldTypes[i]);
+      offset = (offset + align - 1) / align * align;
+      if (offset != expected[i])
+        raise("Mirror field " + std::to_string(i) + " of " + typeName() + " at offset " + std::to_string(offset) + ", expected "
+              + std::to_string(expected[i]));
+      offset += layout.getTypeSize(fieldTypes[i]);
     }
   }
 
