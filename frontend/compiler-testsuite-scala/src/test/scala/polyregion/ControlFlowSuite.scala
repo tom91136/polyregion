@@ -1,16 +1,9 @@
 package polyregion
 
-import polyregion.scalalang.compiletime.*
-
 import scala.annotation.nowarn
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class ControlFlowSuite extends BaseSuite {
-
-  private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.ControlFlowSuite) {
-    test(name)(assertOffloadValue(offload1(r)))
-  }
 
   {
     case class Foo(x: Int)

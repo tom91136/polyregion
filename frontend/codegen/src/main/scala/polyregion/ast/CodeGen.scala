@@ -112,8 +112,8 @@ object CodeGen {
         (classOf[polyregion.jvm.runtime.Device], _ => false, _ => true, _ => false),
         (classOf[polyregion.jvm.runtime.Platform], _ => false, _ => true, _ => false),
         (classOf[polyregion.jvm.compiler.Event], _ => false, _ => true, _ => false),
-        (classOf[polyregion.jvm.compiler.Layout], _ => false, _ => true, _ => false),
-        (classOf[polyregion.jvm.compiler.Layout.Member], _ => false, _ => true, _ => false),
+        (classOf[polyregion.jvm.compiler.StructLayout], _ => false, _ => true, _ => false),
+        (classOf[polyregion.jvm.compiler.StructLayout.Member], _ => false, _ => true, _ => false),
         (classOf[polyregion.jvm.compiler.Options], _ => true, _ => true, _ => false),
         (classOf[polyregion.jvm.compiler.Compilation], _ => false, _ => true, _ => false),
         (classOf[java.lang.String], _ => false, _ => false, _ => false),
@@ -125,6 +125,7 @@ object CodeGen {
       classOf[polyregion.jvm.compiler.Compiler],
       classOf[polyregion.jvm.runtime.Platforms],
       classOf[polyregion.jvm.runtime.Platform],
+      classOf[polyregion.jvm.runtime.Context],
       classOf[polyregion.jvm.Natives]
     ).map { c =>
       val (name, header) = CppJniBindGen.generateRegisterNative(c)

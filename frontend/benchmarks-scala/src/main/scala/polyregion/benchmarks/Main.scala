@@ -5,9 +5,9 @@ import org.openjdk.jmh.runner.options.{OptionsBuilder, TimeValue}
 
 object Main {
 
-  final val Iterations = 3
-  final val Forks      = 1
-  final val Time       = TimeValue.seconds(5)
+  private final val Iterations = 3
+  private final val Forks      = 1
+  private final val Time       = TimeValue.seconds(5)
 
   def main(args: Array[String]): Unit = {
     val opts = OptionsBuilder()

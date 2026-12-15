@@ -1,36 +1,33 @@
 package polyregion.javalang
 
-import cats.Eval
-import cats.data.EitherT
 import cats.syntax.all.*
 import com.sun.source.tree.*
 import com.sun.source.util.*
 import com.sun.tools.javac.code.Symbol.MethodSymbol
-import net.bytebuddy.description.modifier.*
-import net.bytebuddy.implementation.{FieldAccessor, InvocationHandlerAdapter, MethodCall}
-import net.bytebuddy.matcher.ElementMatchers
+import com.sun.tools.javac.tree.JCTree
 import polyregion.__UnsafeObject
 import polyregion.ast.*
+import polyregion.javalang.LambdaOutliner.collectTree
 import polyregion.javalang.Processor.addOpens
+import polyregion.launch.{ClassEmitter, CompileOptions}
+import polyregion.stream.StepPrograms
 
 import java.lang.reflect.*
-import java.util
-import java.nio.file.Paths
 import javax.annotation.processing.*
 import javax.lang.model.SourceVersion
 import javax.lang.model.element.*
-import javax.tools.Diagnostic.Kind
-import javax.tools.{Diagnostic, JavaFileManager, JavaFileObject, StandardLocation}
+import javax.tools.{Diagnostic, StandardLocation}
 import scala.annotation.tailrec
-import scala.collection.immutable.ArraySeq
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
-import scala.reflect.ClassTag
-import scala.util.{Failure, Success, Try, Using}
+import sun.misc.Unsafe
 
 object Processor {
 
-  private val javacPackages = Seq(
+  final val DeferErrorsOption     = "polyregion.deferErrors"
+  final val ProcessorDigestOption = "polyregion.processorDigest"
+
+  private val JavacPackages = Seq(
     "com.sun.tools.javac.code",
     "com.sun.tools.javac.comp",
     "com.sun.tools.javac.file",
@@ -44,18 +41,15 @@ object Processor {
     "com.sun.tools.javac.api"
   )
 
-  private def getUnsafe = try {
-    val theUnsafe = classOf[sun.misc.Unsafe].getDeclaredField("theUnsafe")
+  private def getUnsafe: Result[Unsafe] = Either.catchNonFatal {
+    val theUnsafe = classOf[Unsafe].getDeclaredField("theUnsafe")
     theUnsafe.setAccessible(true)
-    theUnsafe.get(null).asInstanceOf[sun.misc.Unsafe]
-  } catch {
-    case e: Exception =>
-      null
+    classOf[Unsafe].cast(theUnsafe.get(classOf[Unsafe]))
   }
 
-  @tailrec def traverseUp[A <: AccessibleObject](cls: Class[?])(f: Class[?] => A): Option[A] = cls match {
-    case null => None
-    case x =>
+  @tailrec def traverseUp[A <: AccessibleObject](cls: Class[?])(f: Class[?] => A): Option[A] = Option(cls) match {
+    case None => None
+    case Some(x) =>
       try {
         val ao = Option(f(x))
         ao.foreach(_.setAccessible(true))
@@ -68,115 +62,346 @@ object Processor {
   def getMethod(c: Class[?], mName: String, parameterTypes: Class[?]*): Method =
     traverseUp(c)(c => c.getDeclaredMethod(mName, parameterTypes*)).get
 
-  private def getOwnModule = try {
+  private def getOwnModule: Result[Object] = Either.catchNonFatal {
     val m = getMethod(classOf[Class[?]], "getModule")
     m.invoke(classOf[Processor])
-  } catch {
-    case e: Exception =>
-      null
   }
 
-  /* call public api: ModuleLayer.boot().findModule("jdk.compiler").get();
-			  but use reflection because we don't want this code to crash on jdk1.7 and below.
-			  In that case, none of this stuff was needed in the first place, so we just exit via
-			  the catch block and do nothing.
-   */
-  private def getJdkCompilerModule = try {
+  // reflective so a JDK without modules exits through the catch rather than failing to link
+  private def getJdkCompilerModule: Result[Object] = Either.catchNonFatal {
     val cModuleLayer = Class.forName("java.lang.ModuleLayer")
     val mBoot        = cModuleLayer.getDeclaredMethod("boot")
-    val bootLayer    = mBoot.invoke(null)
+    val bootLayer    = mBoot.invoke(cModuleLayer)
     val cOptional    = Class.forName("java.util.Optional")
     val mFindModule  = cModuleLayer.getDeclaredMethod("findModule", classOf[String])
     val oCompilerO   = mFindModule.invoke(bootLayer, "jdk.compiler")
     cOptional.getDeclaredMethod("get").invoke(oCompilerO)
-  } catch {
-    case e: Exception =>
-      null
   }
 
-  private def getFirstFieldOffset(unsafe: sun.misc.Unsafe) = try
+  private def getFirstFieldOffset(unsafe: Unsafe) = try
     unsafe.objectFieldOffset(classOf[__UnsafeObject].getDeclaredField("first"))
-  catch {
-    case e @ (_: NoSuchFieldException | _: SecurityException) =>
-      // can't happen.
-      throw RuntimeException(e)
-  }
+  catch { case e @ (_: NoSuchFieldException | _: SecurityException) => throw RuntimeException(e) }
 
   def findCls(name: String): Option[Class[?]] =
     try Option(Class.forName(name))
-    catch { case e: ClassNotFoundException => None }
+    catch { case _: ClassNotFoundException => None }
 
   def addOpens(packages: Seq[String]): Result[Unit] = findCls("java.lang.Module") match {
     case None => ().success
     case Some(mod) =>
-      val unsafe            = getUnsafe
-      val jdkCompilerModule = getJdkCompilerModule
-      val ownModule         = getOwnModule
-      Either.catchNonFatal {
-        val m                = mod.getDeclaredMethod("implAddOpens", classOf[String], mod)
-        val firstFieldOffset = getFirstFieldOffset(unsafe)
-        unsafe.putBooleanVolatile(m, firstFieldOffset, true)
-        packages.foreach(m.invoke(jdkCompilerModule, _, ownModule))
-      }
+      for {
+        unsafe            <- getUnsafe
+        jdkCompilerModule <- getJdkCompilerModule
+        ownModule         <- getOwnModule
+        _ <- Either.catchNonFatal {
+          val m                = mod.getDeclaredMethod("implAddOpens", classOf[String], mod)
+          val firstFieldOffset = getFirstFieldOffset(unsafe)
+          unsafe.putBooleanVolatile(m, firstFieldOffset, true)
+          packages.foreach(m.invoke(jdkCompilerModule, _, ownModule))
+        }
+      } yield ()
   }
-
-//  def resolveMethodSignature(
-//      processingEnvironment: ProcessingEnvironment,
-//      cu: CompilationUnitTree,
-//      m: MethodTree
-//  ): String = {
-//    def tpeToSig(t: Tree): String =
-//      t match {
-//        case i: IdentifierTree    => i.getName.toString
-//        case x: PrimitiveTypeTree => x.getPrimitiveTypeKind.toString
-//      }
-//
-////    try{
-//    println(">!" + Trees.instance(processingEnvironment).getPath(cu, m))
-//
-////      println(Trees.instance(processingEnvironment).getElement( Trees.instance(processingEnvironment).getPath(cu, m)).asInstanceOf[ExecutableElement].getReturnType   )
-////    } catch {case e => }
-//
-//    m.getParameters.asScala.map(_.getType).map(tpeToSig(_)).mkString("(", ",", ")") + tpeToSig(m.getReturnType)
-//  }
-
-//  def createClassLookup(xs: List[CompilationUnitTree]): Map[String, (CompilationUnitTree, ClassTree)] = xs
-//    .map { cu =>
-//      val pkg = Option(cu.getPackageName).fold(Nil)(collectTree(_) {
-//        case v: MemberSelectTree => v.getIdentifier.toString :: Nil
-//        case v: IdentifierTree   => v.getName.toString :: Nil
-//        case _                   => Nil
-//      })
-//
-//      def resolveClassTrees(scope: List[String], xs: List[Tree]): List[(String, ClassTree)] = xs match {
-//        case Nil => Nil
-//        case (x: ClassTree) :: xs =>
-//          val current = scope :+ x.getSimpleName.toString
-//          (current.mkString(".") -> x)
-//            :: resolveClassTrees(current, x.getMembers.asScala.toList)
-//            ::: resolveClassTrees(scope, xs)
-//        case (_ :: xs) => resolveClassTrees(scope, xs)
-//      }
-//
-//      println(s"[[]] ${cu.getPackage} => ${cu.getTypeDecls.asScala.toList
-//        .collect { case x: ClassTree => x.getSimpleName.toString }}")
-//
-//      resolveClassTrees(pkg, cu.getTypeDecls.asScala.toList).map((fqcn, c) => fqcn -> (cu, c)).toMap
-//    }
-//    .foldLeft(Map.empty)(_ ++ _)
-
 }
 
-class Processor extends AbstractProcessor {
+class Processor(scan: Tree => LaunchSites.Collected) extends AbstractProcessor {
+  def this() = this(LaunchSites.collect(_))
+
   import polyregion.ast.Env.debug
 
-  private val symbolTable = mutable.Map[String, TypeElement]()
-  private val methodTable = mutable.Map[String, MethodTree]()
+  private val symbolTable = mutable.Map.empty[String, TypeElement]
+  private val methodTable = mutable.Map.empty[String, MethodTree]
+
+  private def deferErrors: Boolean =
+    processingEnv.getOptions.getOrDefault(Processor.DeferErrorsOption, "false") == "true"
+
+  // lowering can throw rather than return a Left, and javac raises AssertionError on some post-Lower nodes
+  private def guard[A](f: => Result[A]): Result[A] =
+    try f
+    catch { case t: Throwable => Left(t) }
+
+  private def writeClass(env: ProcessingEnvironment, pkg: String, name: String, bytes: scala.Array[Byte]): Unit = {
+    val os = env.getFiler.createResource(StandardLocation.CLASS_OUTPUT, pkg, s"$name.class").openOutputStream()
+    try os.write(bytes)
+    finally os.close()
+  }
+
+  override def getSupportedOptions: java.util.Set[String] =
+    java.util.Set.of[String](
+      Processor.DeferErrorsOption,
+      Processor.ProcessorDigestOption,
+      CompileOptions.TargetsKey,
+      CompileOptions.OptKey,
+      CompileOptions.RootsKey,
+      CompileOptions.CapabilitiesKey
+    )
+
+  private def compileOptions: Either[String, CompileOptions] = {
+    val javacOptions = processingEnv.getOptions.asScala
+    CompileOptions.fromEnvironment(key => javacOptions.get(key).orElse(sys.env.get(key)))
+  }
 
   override def getSupportedAnnotationTypes: java.util.Set[String] =
     java.util.Collections.singleton[String]("*")
 
-  override def getSupportedSourceVersion: SourceVersion = SourceVersion.RELEASE_8
+  override def getSupportedSourceVersion: SourceVersion = SourceVersion.latestSupported
+
+  private def declaredMethods(tree: Tree): List[(MethodSymbol, MethodTree)] = collectTree(tree) {
+    case m: JCTree.JCMethodDecl => Option(m.sym).map(_ -> m).toList
+    case _                      => Nil
+  }
+
+  private def declaredClasses(tree: Tree): List[(TypeElement, ClassTree)] = collectTree(tree) {
+    case c: JCTree.JCClassDecl => Option(c.sym).map(_ -> c).toList
+    case _                     => Nil
+  }
+
+  private class RegionListener(trees: Trees) extends TaskListener {
+
+    private val markerClosures = Set("polyregion.javalang.OffloadRunnable", "polyregion.javalang.OffloadFunction")
+
+    private val visited = mutable.Set.empty[TypeElement]
+
+    private val pool = mutable.Set.empty[MethodTree]
+
+    private val generated = mutable.Set.empty[String]
+
+    // a member or local class is lifted out of the unit by GENERATE, so its members are caught while still nested
+    private val nestedTrees = mutable.Map.empty[MethodSymbol, MethodTree]
+
+    // lowering rewrites a class declaration in place, so the lifted class keeps the tree seen after analysis
+    private val classTrees = mutable.Map.empty[TypeElement, ClassTree]
+
+    private def report(label: String, failure: Throwable): Unit = {
+      val reason = s"[PolyRegion] Cannot $label: ${failure.getMessage}"
+      debug(failure)
+      if (!deferErrors) processingEnv.getMessager.printMessage(Diagnostic.Kind.ERROR, reason)
+      else processingEnv.getMessager.printMessage(Diagnostic.Kind.WARNING, reason)
+    }
+
+    private def emit(
+        fqcn: String,
+        label: String,
+        compiled: Result[ClassEmitter.Emitted],
+        parent: Class[? <: CompiledLaunch],
+        sourceFile: String
+    ): Unit = {
+      val at  = fqcn.lastIndexOf('.')
+      val pkg = fqcn.take(at)
+      val nm  = fqcn.drop(at + 1)
+      compiled match {
+        case Left(failure) =>
+          report(label, failure)
+          if (deferErrors)
+            ClassEmitter.unsupported(
+              fqcn,
+              s"[PolyRegion] Cannot $label: ${failure.getMessage}",
+              parent,
+              sourceFile
+            ) match {
+              case Right(stub) =>
+                writeClass(processingEnv, pkg, nm, stub.bytes)
+                generated += fqcn
+              case Left(stubError) =>
+                processingEnv.getMessager
+                  .printMessage(Diagnostic.Kind.ERROR, s"[PolyRegion] Cannot $label (and the stub failed: $stubError)")
+            }
+        case Right(exe) =>
+          exe.codecs.foreach { codec =>
+            val i = codec.fqcn.lastIndexOf('.')
+            writeClass(processingEnv, codec.fqcn.take(math.max(i, 0)), codec.fqcn.drop(i + 1), codec.bytes)
+          }
+          writeClass(processingEnv, pkg, nm, exe.bytes)
+          generated += fqcn
+      }
+    }
+
+    override def started(e: TaskEvent): Unit = {
+      debug(s"[STARTED]  =>  $e $visited")
+      (e.getKind, Option(e.getTypeElement).flatMap(elem => classTrees.get(elem).map(elem -> _))) match {
+
+        // compile at the start of GENERATE, the tree is gone by the time it finishes
+        case (TaskEvent.Kind.GENERATE, Some((elem, scope))) if visited.add(elem) =>
+          val reflector = LambdaOutliner.Reflector(symbolTable.toMap, methodTable.toMap, processingEnv.getTypeUtils)
+
+          // bodies javac synthesises after processing (a lambda's impl method) are invisible to `methodTable`
+          val localTrees = guard {
+            Either.catchNonFatal(declaredMethods(scope).toMap)
+          }.getOrElse(Map.empty[MethodSymbol, MethodTree]) ++ nestedTrees
+
+          // javac throws on some post-Lower nodes (`LetExpr is not part of a public API`), which would abort every region in the file
+          val xs = guard {
+            LambdaOutliner.extractDeserializeLambdaMethods(markerClosures, scope).flatMap { xs =>
+              xs.traverse((invokeFn, meta) =>
+                LambdaOutliner.findMethod(reflector, scope, invokeFn, meta).map(m => meta.implCls -> m)
+              )
+            }
+          } match {
+            case Right(value) => value
+            case Left(x) =>
+              if (!deferErrors) throw x
+              processingEnv.getMessager.printMessage(
+                Diagnostic.Kind.WARNING,
+                s"[PolyRegion] Cannot outline regions in ${e.getSourceFile.getName}: $x"
+              )
+              Nil
+          }
+
+          debug(
+            s">>>> Closures for ${e.getTypeElement}\n" + xs
+              .map { case (cls, m) => s"  ->  ${m.getName.toString.padTo(30, ' ')} @ $cls${m.toString}" }
+              .mkString("\n")
+          )
+
+          val sourceFile = e.getSourceFile.toUri.getPath.split('/').lastOption.getOrElse("")
+          val sources =
+            TreeRemapper.Sources(processingEnv, trees, symbolTable.toMap, methodTable.toMap, localTrees, sourceFile)
+
+          xs.filterNot(x => pool.contains(x._2)).foreach { case (cls: String, x: MethodTree) =>
+            pool += x
+
+            val name = s"${cls.replace('.', '$')}$$${x.getName}"
+            val fqcn = s"${CompiledLaunch.PACKAGE}.$name"
+            if (generated.contains(fqcn)) debug(s"Skip already generated $fqcn")
+            else {
+              debug(s"Write $fqcn")
+              emit(
+                fqcn,
+                s"offload $cls.${x.getName}",
+                guard(
+                  compileOptions.leftMap(CompilerException(_)).flatMap(LaunchSites.compileRegion(sources, _, x, fqcn))
+                ),
+                classOf[CompiledRegion],
+                sources.sourceFile
+              )
+            }
+          }
+
+          val regionImpls = xs.flatMap { case (_, m: JCTree.JCMethodDecl) => Option(m.sym).toList; case _ => Nil }.toSet
+          val scanned     = guard(Either.catchNonFatal(scan(scope)))
+          val nestedImpls = scanned.toOption.fold(Set.empty[MethodSymbol]) { collected =>
+            (collected.sites.flatMap(LaunchSites.callables(_)) ++ collected.linearised.flatMap(
+              LaunchSites.callables(_)
+            )).toSet
+          }
+          scanned match {
+            case Left(failure) => report(s"find launch sites in ${e.getTypeElement}", failure)
+            case Right(collected) =>
+              def hostSide(within: Option[MethodSymbol]): Boolean =
+                !within.exists(w => regionImpls(w) || nestedImpls(w))
+
+              collected.references.filter(r => hostSide(r.within)).foreach { reference =>
+                report(
+                  s"launch ${reference.stub.owner}.${reference.stub.name}",
+                  CompilerException(
+                    s"`${reference.stub.owner}.${reference.stub.name}` launches `${reference.identity}` " +
+                      "and cannot be referenced as a method, call it"
+                  )
+                )
+              }
+
+              collected.sites.filter(s => hostSide(s.within)).foreach { site =>
+                val label = s"launch ${site.stub.owner}.${site.stub.name}"
+                guard(LaunchSites.nameOf(site)) match {
+                  case Left(failure)                           => report(label, failure)
+                  case Right(fqcn) if generated.contains(fqcn) => debug(s"Skip already generated $fqcn")
+                  case Right(fqcn) =>
+                    debug(s"Write $fqcn")
+                    emit(
+                      fqcn,
+                      label,
+                      guard(
+                        compileOptions
+                          .leftMap(CompilerException(_))
+                          .flatMap(LaunchSites.compile(sources, _, site, fqcn))
+                      ),
+                      classOf[CompiledLaunch],
+                      sources.sourceFile
+                    )
+                }
+              }
+
+              collected.linearised.filter(s => hostSide(s.within)).foreach { site =>
+                val label = s"launch ${site.stub.owner}.${site.stub.name}"
+                guard(
+                  compileOptions
+                    .leftMap(CompilerException(_))
+                    .flatMap(LaunchSites.compileLinearised(sources, _, site))
+                ) match {
+                  case Left(failure)                              => report(label, failure)
+                  case Right(exe) if generated.contains(exe.fqcn) => debug(s"Skip already generated ${exe.fqcn}")
+                  case Right(exe) =>
+                    debug(s"Write ${exe.fqcn}")
+                    emit(exe.fqcn, label, Right(exe), classOf[CompiledLaunch], sources.sourceFile)
+                }
+              }
+          }
+
+          lowerStreams(scope, sources, regionImpls ++ nestedImpls)
+
+        case _ =>
+      }
+
+    }
+
+    private def note(message: String): Unit =
+      processingEnv.getMessager.printMessage(Diagnostic.Kind.NOTE, s"[PolyRegion] $message")
+
+    private val compiledChains = mutable.Map.empty[String, Result[StreamSites.Compiled]]
+
+    private def lowerStreams(scope: Tree, sources: TreeRemapper.Sources, excluded: Set[MethodSymbol]): Unit =
+      guard(Either.catchNonFatal(StreamSites.collect(scope))) match {
+        case Left(failure) => debug(failure)
+        case Right(sites) =>
+          sites.foreach { site =>
+            val par = site.decoded.via == StreamChain.Via.Par
+            def refuse(label: String, failure: Throwable): Unit =
+              if (par) report(label, failure) else note(s"$label, using the JDK: ${failure.getMessage}")
+            val label = s"lower ${site.decoded.root}"
+            site.decoded.parsed match {
+              case _ if site.within.exists(excluded) =>
+                if (par)
+                  report(
+                    label,
+                    CompilerException("a .par chain cannot appear inside an offload region or a launch callable")
+                  )
+              case Left(failure)                             => if (par) report(label, failure) else debug(failure)
+              case Right(parsed) if !par && !parsed.parallel => ()
+              case Right(parsed) =>
+                val resolved = compileOptions
+                  .leftMap(CompilerException(_))
+                  .filterOrElse(_.roots.nonEmpty, CompilerException("polyregion.library.path is not set"))
+                val compiled = resolved.flatMap { options =>
+                  compiledChains.getOrElseUpdate(
+                    StepPrograms.provisionalKey(parsed.chain),
+                    guard(StreamSites.compile(sources, options, parsed))
+                  )
+                }
+                compiled match {
+                  case Left(failure) => if (par || resolved.isRight) refuse(label, failure) else debug(failure)
+                  case Right(done) =>
+                    done.classes.foreach { exe =>
+                      if (!generated.contains(exe.fqcn))
+                        emit(exe.fqcn, label, Right(exe), classOf[CompiledLaunch], sources.sourceFile)
+                    }
+                    guard(StreamSites.rewrite(sources, site, parsed, done)).left.foreach(refuse(label, _))
+                }
+            }
+          }
+      }
+
+    override def finished(e: TaskEvent): Unit = {
+      debug(s"[  ENDED]  =>  $e")
+      (e.getKind, Option(e.getCompilationUnit)) match {
+        case (TaskEvent.Kind.ANALYZE, Some(cu)) =>
+          guard(Either.catchNonFatal {
+            declaredMethods(cu).foreach(nestedTrees += _)
+            declaredClasses(cu).foreach(classTrees += _)
+          })
+          ()
+        case _ =>
+      }
+    }
+  }
 
   override def init(processingEnv: ProcessingEnvironment): Unit = {
     super.init(processingEnv)
@@ -184,122 +409,18 @@ class Processor extends AbstractProcessor {
 
     debug(getClass.getClassLoader)
 
-    val markerClosures =
-      Set("polyregion.javalang.OffloadRunnable", "polyregion.javalang.OffloadFunction")
-
     (for {
-      _ <- addOpens(Processor.javacPackages).adaptError(e => RuntimeException("Unable to add opens at runtime", e))
+      _ <- addOpens(Processor.JavacPackages).adaptError(e => RuntimeException("Unable to add opens at runtime", e))
       tasks <- Either
         .catchNonFatal(JavacTask.instance(processingEnv))
         .adaptError(e => RuntimeException("Unable to obtain an instance of JavacTask", e))
-      _ <- Either
+      trees <- Either
         .catchNonFatal(Trees.instance(processingEnv))
         .adaptError(e => RuntimeException("Unable to obtain an instance of Trees", e))
-    } yield {
-
-      val visited = mutable.Set[JavaFileObject]()
-
-//      val enterVisited = mutable.Map[JavaFileObject, CompilationUnitTree]()
-//      val allClasses   = mutable.Map[String, (CompilationUnitTree, ClassTree)]()
-
-      val pool = mutable.Set[MethodTree]()
-
-      val generated = mutable.Set[String]()
-
-      tasks.addTaskListener(new TaskListener {
-        override def started(e: TaskEvent): Unit = {
-          debug(s"[STARTED]  =>  ${e} ${visited}")
-          (e.getKind, e.getCompilationUnit, e.getSourceFile) match {
-
-            case (TaskEvent.Kind.GENERATE, cu, file) if cu != null && !visited.contains(file) =>
-              // we do any compilation BEFORE (at the start) GENERATE kicks in as the tree is gone (probably gc'd) after GENERATE
-              visited += file
-
-              val reflector = LambdaOutliner.Reflector(symbolTable.toMap, methodTable.toMap)
-
-              val r = LambdaOutliner.extractDeserializeLambdaMethods(
-                reflector,
-                markerClosures,
-                cu
-              )
-
-              val s = r.flatMap { xs =>
-                xs.traverse((invokeFn, meta) =>
-                  LambdaOutliner.findMethod(reflector, cu, invokeFn, meta).map(m => meta.implCls -> m)
-                )
-              }
-
-              val xs = s match {
-                case Left(x)      => throw x
-                case Right(value) => value
-              }
-
-              debug(
-                s">>>> Closures for ${e.getTypeElement}\n" + xs
-                  .map { case (cls, m) => s"  ->  ${m.getName.toString.padTo(30, ' ')} @ $cls${m.toString}" }
-                  .mkString("\n")
-              )
-
-              xs.filterNot(x => pool.contains(x._2)).foreach { case (cls: String, x: MethodTree) =>
-                pool += x
-
-                val pkg  = s"polyregion.$$gen$$"
-                val name = s"${cls.replace('.', '$')}$$${x.getName}"
-                val fqcn = s"$pkg.$name"
-                debug(s"Write ${fqcn}")
-                if (!generated.contains(fqcn)) {
-                  val gen =
-                    processingEnv.getFiler.createResource(StandardLocation.CLASS_OUTPUT, pkg, s"$name.class", null)
-                  Using.resource(gen.openOutputStream()) { os =>
-                    val bytes = new net.bytebuddy.ByteBuddy()
-                      .subclass(classOf[ /* polyregion.java.BinaryOffloadExecutable */ Nothing])
-                      .name(fqcn)
-                      .modifiers(Visibility.PUBLIC, TypeManifestation.FINAL)
-                      .defineField(
-                        "$BINARY$",
-                        classOf[scala.Array[Byte]],
-                        Visibility.PUBLIC,
-                        Ownership.STATIC,
-                        FieldManifestation.FINAL
-                      )
-                      .method(ElementMatchers.named("binary"))
-                      .intercept(FieldAccessor.ofField("$BINARY$"))
-                      .make()
-                      .getBytes
-
-                    os.write(bytes)
-                    os.flush()
-                  }
-                  generated += fqcn
-                } else {
-                  debug(s"OVERWRITE ${fqcn}")
-                }
-
-              }
-
-            case _ =>
-          }
-
-        }
-
-        override def finished(e: TaskEvent): Unit = {
-          debug(s"[  ENDED]  =>  ${e}")
-          e.getKind match {
-            case TaskEvent.Kind.ENTER =>
-//              enterVisited += (e.getSourceFile -> e.getCompilationUnit)
-            case TaskEvent.Kind.ANNOTATION_PROCESSING =>
-//              allClasses ++= createClassLookup(enterVisited.values.toList)
-            case _ => // don't care
-          }
-        }
-
-      })
-    }) match {
+    } yield tasks.addTaskListener(RegionListener(trees))) match {
       case Right(()) =>
-
       case Left(e) =>
         e.printStackTrace()
-
         processingEnv.getMessager.printMessage(Diagnostic.Kind.ERROR, e.getMessage)
     }
 
@@ -310,9 +431,9 @@ class Processor extends AbstractProcessor {
     @tailrec def collectDeclaredElements(xs: List[Element], acc: List[TypeElement] = Nil): List[TypeElement] =
       xs match {
         case Nil => acc
-        case (x: TypeElement) :: xs =>
-          collectDeclaredElements(x.getEnclosedElements.asScala.toList ::: xs, x :: acc)
-        case _ :: xs => collectDeclaredElements(xs, acc)
+        case (x: TypeElement) :: rest =>
+          collectDeclaredElements(x.getEnclosedElements.asScala.toList ::: rest, x :: acc)
+        case _ :: rest => collectDeclaredElements(rest, acc)
       }
 
     val classes = collectDeclaredElements(roundEnv.getRootElements.asScala.toList)
@@ -320,15 +441,11 @@ class Processor extends AbstractProcessor {
     symbolTable ++= classes.map(e => e.getQualifiedName.toString -> e)
 
     methodTable ++= classes.flatMap { c =>
-      // we only care about normal method and ctors, any other type of executable cannot be referred directly
-      c.getEnclosedElements.asScala
-        .collect {
-          case e: ExecutableElement if e.getKind == ElementKind.METHOD =>
-            s"${c.getQualifiedName}.${e.getSimpleName}" -> Trees.instance(processingEnv).getTree(e)
-          case e: ExecutableElement if e.getKind == ElementKind.CONSTRUCTOR =>
-            s"${c.getQualifiedName}.<init>" -> Trees.instance(processingEnv).getTree(e)
-        }
-    }.toMap
+      // no other executable can be named at a call site
+      c.getEnclosedElements.asScala.collect { case e: MethodSymbol =>
+        TreeSymbols.methodKey(e, processingEnv.getTypeUtils) -> Trees.instance(processingEnv).getTree(e)
+      }
+    }
 
     false
   }

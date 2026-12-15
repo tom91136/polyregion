@@ -2,7 +2,6 @@ package polyregion.jvm;
 
 import java.io.IOException;
 import java.net.URL;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -13,6 +12,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 @SuppressWarnings("unused")
@@ -179,8 +179,7 @@ public final class Loader {
         if (!e.getMessage().endsWith("already loaded in another classloader")) throw e;
 
         Path link =
-            resourceDir.resolve(
-                absolute.getFileName() + "." + System.currentTimeMillis() + ".hardlink." + attempt);
+            resourceDir.resolve(absolute.getFileName() + "." + UUID.randomUUID() + ".hardlink");
         try {
           try {
             // This could fail if link and absolute is on different FS/drives.
@@ -189,9 +188,6 @@ public final class Loader {
             // If it does fail, we just create a copy instead.
             Files.copy(absolute, link, StandardCopyOption.REPLACE_EXISTING);
           }
-        } catch (FileAlreadyExistsException ignored) {
-          attempt++;
-          continue;
         } catch (IOException ioe) {
           throw new RuntimeException(
               "Cannot load native library even with hardlink workaround " + path, ioe);

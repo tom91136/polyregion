@@ -31,4 +31,9 @@ public enum Target implements ByteEnum {
   public byte value() {
     return value;
   }
+
+  public static Target of(byte value) {
+    for (Target v : VALUES) if (v.value == value) return v;
+    throw new IllegalArgumentException("Unknown Target value " + value);
+  }
 }

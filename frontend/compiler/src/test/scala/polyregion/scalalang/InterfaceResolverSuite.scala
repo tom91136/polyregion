@@ -4,18 +4,20 @@ import polyregion.ast.Interpreter
 import polyregion.ast.Interpreter.V
 import polyregion.ast.PolyAST as p
 import polyregion.ast.Traversal.*
-import polyregion.ast.{*, given}
+import polyregion.ast.*
 
 import scala.annotation.compileTimeOnly
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object FooApi {
   @compileTimeOnly("polyregion_interface:foo:bar.increment")
   def increment(x: Int): Int = throw IllegalStateException("compiler did not replace bar.increment")
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object LookalikeApi {
   @compileTimeOnly("generated for another purpose")
-  def increment(x: Int): Int = x
+  def increment(x: Int): Int = x + 1
 }
 
 class InterfaceResolverSuite extends munit.FunSuite {
@@ -24,20 +26,15 @@ class InterfaceResolverSuite extends munit.FunSuite {
       pkg: p.Package,
       declaration: String,
       target: p.Expr.Invoke,
-      callerDecls: List[p.FunctionDecl] = Nil
+      callers: List[p.Function] = Nil
   ) =
     InterfaceResolver.importPackages(
       List(pkg),
       List(InterfaceResolver.Import(pkg.interface.name.fqcn, declaration, target)),
-      callerDecls,
-      InterfaceResolver.configuredCapabilities,
+      callers,
+      Set.empty,
       Map.empty
     )
-
-  override def afterEach(context: AfterEach): Unit = {
-    System.clearProperty("polyregion.library.capabilities")
-    System.clearProperty("polyregion.library.path")
-  }
 
   test("read a generated interface identity") {
     assertEquals(InterfaceTestMacros.interfaceIdentityOf[FooApi.type], Some("foo" -> "bar.increment"))
@@ -47,15 +44,9 @@ class InterfaceResolverSuite extends munit.FunSuite {
     assertEquals(InterfaceTestMacros.interfaceIdentityOf[LookalikeApi.type], None)
   }
 
-  test("read configured library capabilities") {
-    System.setProperty("polyregion.library.capabilities", " host,fast,,host ")
-    assertEquals(InterfaceResolver.configuredCapabilities, Set("host", "fast"))
-  }
-
   test("reject a package identity that escapes its configured root") {
-    System.setProperty("polyregion.library.path", System.getProperty("java.io.tmpdir"))
     assertEquals(
-      InterfaceResolver.loadPackage("../outside").left.toOption,
+      InterfaceResolver.loadPackage("../outside", System.getProperty("java.io.tmpdir"), Set.empty).left.toOption,
       Some(List("invalid package identity `../outside`"))
     )
   }
@@ -117,9 +108,7 @@ class InterfaceResolverSuite extends munit.FunSuite {
     val program = p.Program(
       Some(resolved.copy(convention = p.CallConvention.OffloadEntry)),
       functions.filterNot(_ == resolved),
-      defs.toList,
-      p.Pass.Phase.Initial,
-      Nil
+      defs.toList
     )
 
     val vm = Interpreter.Vm(program)
@@ -183,7 +172,20 @@ class InterfaceResolverSuite extends munit.FunSuite {
       i32
     )
 
-    val (functions, _) = importOne(pkg, "bar.apply", target, List(callableDecl))
+    val (functions, _) = importOne(
+      pkg,
+      "bar.apply",
+      target,
+      List(
+        p.Function(
+          callableDecl,
+          Nil,
+          p.Function.Visibility.Internal,
+          p.Function.FpMode.Relaxed,
+          p.CallConvention.RegularCall
+        )
+      )
+    )
       .fold(errors => fail(errors.mkString("\n")), identity)
     val resolved = functions.find(_.name == target.calleeName).getOrElse(fail("missing resolved function"))
 
@@ -331,5 +333,83 @@ class InterfaceResolverSuite extends munit.FunSuite {
       resolved.toOption.toList.flatMap(_._1).find(_.name == target.calleeName).map(_.args.map(_.named.tpe)),
       Some(List(i32))
     )
+  }
+
+  private def gatedImport(target: String): Either[List[String], List[Int]] = {
+    val i32        = p.Type.IntS32
+    val publicName = p.Sym("bar.pick")
+    val publicDecl = p.FunctionDecl(
+      publicName,
+      Nil,
+      None,
+      List(p.Arg(p.Named("x", i32))),
+      Nil,
+      Nil,
+      i32,
+      p.Function.Affinity.Host
+    )
+    def implementation(name: String, capability: String, result: Int) = p.Function(
+      publicDecl.copy(name = p.Sym(name)),
+      List(p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(result)))),
+      p.Function.Visibility.Exported,
+      p.Function.FpMode.Relaxed,
+      p.CallConvention.RegularCall,
+      Some(publicName),
+      List(capability)
+    )
+    val pkg = p.Package(
+      p.Interface(p.Sym("foo"), List(publicDecl)),
+      p.Program(
+        None,
+        List(
+          implementation("bar.implementation.pick_thrust", "foo.thrust", 2),
+          implementation("bar.implementation.pick_dpl", "foo.dpl", 1)
+        ),
+        Nil
+      )
+    )
+    val target0: p.Expr.Invoke = p.Expr.Invoke(
+      p.Type.FnRef(p.Sym("foo.resolved.pick")),
+      Nil,
+      None,
+      List(p.Term.IntS32Const(0)),
+      i32
+    )
+    InterfaceResolver
+      .importPackages(
+        List(pkg),
+        List(InterfaceResolver.Import("foo", "bar.pick", target0)),
+        Nil,
+        InterfaceResolver.capabilitiesFor(Set("foo.thrust@cuda", "foo.dpl@host"), target),
+        Map.empty
+      )
+      .map(_._1.flatMap(_.body.collect { case p.Stmt.Return(p.Expr.Alias(p.Term.IntS32Const(value))) => value }))
+  }
+
+  test("select the implementation whose capability names the target") {
+    assertEquals(gatedImport("host").fold(errors => fail(errors.mkString("\n")), identity), List(1))
+    assertEquals(gatedImport("cuda").fold(errors => fail(errors.mkString("\n")), identity), List(2))
+  }
+
+  test("a capability qualified by a target alias serves the target it names") {
+    val configured = Set("foo.dpl@native", "foo.thrust@cuda", "plain")
+    assertEquals(InterfaceResolver.capabilitiesFor(configured, "host"), Set("foo.dpl", "plain"))
+    assertEquals(InterfaceResolver.capabilitiesFor(configured, "cuda"), Set("foo.thrust", "plain"))
+  }
+
+  test("a capability qualified by an unknown target is rejected by name") {
+    val error = intercept[Exception](InterfaceResolver.capabilitiesFor(Set("foo.thrust@cudaa"), "cuda"))
+    assert(error.getMessage.contains("foo.thrust@cudaa"), error.getMessage)
+    assert(error.getMessage.contains("cudaa"), error.getMessage)
+  }
+
+  test("a capability with an empty qualifier side is rejected by name") {
+    val error = intercept[Exception](InterfaceResolver.capabilitiesFor(Set("foo.thrust@"), "cuda"))
+    assert(error.getMessage.contains("foo.thrust@"), error.getMessage)
+  }
+
+  test("reject a target no configured capability serves") {
+    val errors = gatedImport("opencl").left.getOrElse(fail("expected an error"))
+    assert(errors.exists(_.contains("bar.pick")), errors.toString)
   }
 }

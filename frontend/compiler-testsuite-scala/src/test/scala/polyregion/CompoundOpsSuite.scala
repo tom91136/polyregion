@@ -1,16 +1,10 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class CompoundOpsSuite extends BaseSuite {
-
-  private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.CompoundOpsSuite) {
-    test(name)(assertOffloadValue(offload1(r)))
-  }
 
   {
     val xs = Buffer.tabulate[Double](100)(_.toDouble)

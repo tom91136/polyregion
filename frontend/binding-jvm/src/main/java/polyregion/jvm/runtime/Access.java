@@ -21,4 +21,9 @@ public enum Access implements ByteEnum {
   public byte value() {
     return value;
   }
+
+  public static Access of(byte value) {
+    for (Access v : VALUES) if (v.value == value) return v;
+    throw new IllegalArgumentException("Unknown Access value " + value);
+  }
 }

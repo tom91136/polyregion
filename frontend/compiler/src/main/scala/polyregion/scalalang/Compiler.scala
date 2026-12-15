@@ -3,10 +3,12 @@ package polyregion.scalalang
 import cats.syntax.all.*
 import polyregion.ast.Traversal.*
 import polyregion.ast.pass.*
-import polyregion.ast.{PolyAST as p, *, given}
-import polyregion.prism.PrismTables
+import polyregion.ast.{PolyAST as p, *}
+import polyregion.intrinsic.IntrinsicTable
+import polyregion.bytecode.BytecodeResolver
+import polyregion.launch.CompileOptions
 
-import java.nio.file.Paths
+import scala.annotation.tailrec
 import scala.quoted.Expr
 import scala.util.Try
 
@@ -15,34 +17,7 @@ object Compiler {
   import Remapper.*
   import Retyper.*
 
-  private[scalalang] def interfaceIdentity(using q: Quoted)(symbol: q.Symbol): Option[(String, String)] = {
-    import q.underlying.reflect.*
-    symbol.annotations.collectFirst(Function.unlift { annotation =>
-      val annotationType = annotation.tpe
-      if (annotationType.typeSymbol.fullName != "scala.annotation.compileTimeOnly") None
-      else {
-        def arguments(term: Term): List[Term] = term match {
-          case Apply(_, args)           => args
-          case Inlined(_, _, expansion) => arguments(expansion)
-          case Typed(inner, _)          => arguments(inner)
-          case _                        => Nil
-        }
-        arguments(annotation).collectFirst { case Literal(StringConstant(value)) => value }.flatMap { value =>
-          value.stripPrefix("polyregion_interface:") match {
-            case unchanged if unchanged == value => None
-            case identity =>
-              identity.split(":", 2).toList match {
-                case packageName :: declaration :: Nil if packageName.nonEmpty && declaration.nonEmpty =>
-                  Some(packageName -> declaration)
-                case _ => None
-              }
-          }
-        }
-      }
-    })
-  }
-
-  private[scalalang] def failIfVerificationErrors(
+  private def failIfVerificationErrors(
       label: String,
       verification: List[(p.Function, List[String])]
   ): Result[Unit] =
@@ -54,61 +29,120 @@ object Compiler {
           .mkString("\n")}".fail
     else ().success
 
-  // This derives the signature based on the *owning* symbol only!
-  // This means, for cases where the method's direct root can be different, the actual owner(i.e. the context of the definition site) is used.
   private def logVerifier(log: Log, verification: List[(p.Function, List[String])]): Unit =
     log.info(
       "Verifier",
       verification.map((f, xs) => s"${f.signatureKey}\nError = ${xs.map("\t->" + _).mkString("\n")}")*
     )
 
-  def deriveSignature(using q: Quoted)(f: q.DefDef): Result[p.Signature] = for {
-    (_ -> fnRtnTpe, _) <- typer0(f.returnTpt.tpe) // Ignore the class witness as we're deriving the signature.
-    params = f.paramss.flatMap(_.params)
-    symbol = f.symbol
-    (fnArgsTpeWithTerms, _) <- typer0N(params.collect { case d: q.ValDef => d.tpt.tpe })
-    owningClass             <- clsSymTyper0(symbol.owner)
-    fnArgsTpes = fnArgsTpeWithTerms.map(_._2)
-    fnTypeVars: List[p.Type.Var] =
-      params.collect { case q.TypeDef(name, _) => p.Type.Var(name) }
-    (receiver, receiverTpeVars) <- owningClass match {
-      case t @ p.Type.Struct(_, args) =>
-        (Some(t), args.collect { case p.Type.Var(name, size) => p.Type.Var(name, size) }: List[p.Type.Var]).success
-      case x => s"Illegal receiver: $x".fail
-    }
-    // TODO run outliner here
-  } yield p.Signature(
-    p.Sym(symbol.fullName),
-    receiverTpeVars ::: fnTypeVars,
-    receiver,
-    fnArgsTpes,
-    Nil /* TODO outline module captures */,
-    Nil /* TODO outline term captures */,
-    fnRtnTpe
-  )
+  def deriveSignature(using q: Quoted)(f: q.DefDef): Result[p.Signature] =
+    signatureOf(f, q.RemapContext(root = f.symbol)).map(_.signature)
 
-  private def matchingSignatures(sigs: Iterable[p.Signature], target: p.Expr.Invoke) = {
+  // an inherited member is called through another class, so only the last part of its name has to match
+  private def matchingSignatures(sigs: Iterable[p.Signature], target: p.Expr.Invoke): List[p.Signature] = {
     val tpeArgCount = target.tpeArgs.size
     val argCount    = target.args.size
     val argTpes     = target.args.map(_.tpe)
-    sigs
+    val matching = sigs
       .collect {
         case sig
-            if sig.name.last == target.calleeName.last && // match name first, most methods are eliminated here
-              sig.tpeVars.size == tpeArgCount &&          // then we check type arity
-              sig.args.size == argCount                   // then finally term arity
-            =>
-          val appliedTypes = // we then apply any type variables to form an applied signature
+            if sig.name.last == target.calleeName.last &&
+              sig.tpeVars.size == tpeArgCount &&
+              sig.args.size == argCount =>
+          val appliedTypes =
             sig.tpeVars.zip(target.tpeArgs).map((variable, tpe) => (variable: p.Type) -> tpe).toMap
           sig.modifyAll[p.Type](_.mapLeaf(t => appliedTypes.getOrElse(t, t))) -> sig
       }
       .collect {
-        case (applied, sig) // finally we look for the matching signature
+        case (applied, sig)
             if applied.rtn == target.rtn &&
               applied.args == argTpes &&
               applied.receiver == target.receiver.map(_.tpe) =>
-          sig // and remember NOT to return the applied one
+          sig
       }
+      .toList
+    val sameName = matching.filter(_.name == target.calleeName)
+    if (sameName.nonEmpty) sameName else matching
+  }
+
+  // two mirrored collections inherit the same method, and only the receiver tells them apart
+  private def sameReceiverClass(sig: p.Signature, target: p.Expr.Invoke): Boolean =
+    (sig.receiver, target.receiver.map(_.tpe)) match {
+      case (Some(p.Type.Struct(a, _)), Some(p.Type.Struct(b, _))) => a == b
+      case _                                                      => true
+    }
+
+  private type MirrorLut = Map[p.Signature, (p.Function, Set[p.StructDef])]
+
+  private def selectedBy(target: p.Expr.Invoke)(name: p.Sym, sigs: List[p.Signature]): List[p.Signature] = {
+    val exact = matchingSignatures(sigs, target)
+    // a closure argument or a wider result keeps the applied signature from matching exactly
+    def sameShape = {
+      val (tpeArity, arity) = (target.tpeArgs.size, target.args.size)
+      sigs.filter(s =>
+        s.name == name && s.tpeVars.size == tpeArity && s.args.size == arity && sameReceiverClass(s, target)
+      )
+    }
+    if (exact.nonEmpty) exact else sameShape
+  }
+
+  private def mirrorSignatures(name: p.Sym, target: p.Expr.Invoke)(fnLut: MirrorLut): List[p.Signature] =
+    selectedBy(target)(name, fnLut.keys.toList).distinctBy(fnLut(_)._1.name)
+
+  private def mirrorsOf(name: p.Sym, target: p.Expr.Invoke)(fnLut: MirrorLut): List[(p.Function, Set[p.StructDef])] =
+    mirrorSignatures(name, target)(fnLut).map(fnLut(_))
+
+  private def mirrorsCalledBy(root: p.Function)(fnLut: MirrorLut): List[(p.Function, Set[p.StructDef])] = {
+    def called(fn: p.Function): List[p.Signature] = fn
+      .collectWhere[p.Expr] { case invoke @ p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) =>
+        mirrorSignatures(name, invoke)(fnLut)
+      }
+      .flatten
+    Closure.order(called(root))(signature => called(fnLut(signature)._1)).map(fnLut(_))
+  }
+
+  // Intrinsify replaces calls to these with an allocation, so the ClassTag bodies behind them are never needed
+  private val ArrayAllocators = Set("scala.Array$.ofDim", "scala.runtime.Arrays$.newGenericArray")
+
+  // a Java static method has no TASTy, so the bytecode tier lowers it from its class file
+  private def bytecodeFallback(using
+      q: Quoted
+  )(
+      sym: q.Symbol,
+      defDef: q.DefDef,
+      target: p.Expr.Invoke
+  ): Option[Result[List[p.Function]]] = {
+    val flags = sym.flags
+    Option.when(flags.is(q.Flags.JavaDefined) && flags.is(q.Flags.JavaStatic)) {
+      for {
+        signature <- deriveSignature(defDef)
+        _ <- (signature.rtn :: signature.args).filterNot(BytecodeResolver.lowerable(_)) match {
+          case Nil => ().success
+          case unfit =>
+            (s"Cannot lower the Java static `${sym.fullName}` from its class file: " +
+              s"${unfit.map(_.repr).mkString(", ")} cannot travel to a device, only primitives and their arrays can").fail
+        }
+        bytes = BytecodeResolver.loaderClasses(getClass.getClassLoader, ClassLoader.getSystemClassLoader)
+        owner   <- BytecodeResolver.locate(sym.owner.fullName.stripSuffix("$"), bytes)
+        ref     <- BytecodeResolver.descriptorFor(owner, sym.name, signature.args, signature.rtn, bytes)
+        lowered <- BytecodeResolver.resolveRoot(ref, bytes)
+        (root, closure) = lowered
+        _ <-
+          if (closure.virtualCalls.isEmpty) ().success
+          else
+            (s"Cannot lower the Java static `${sym.fullName}` from its class file: it calls through a receiver " +
+              s"(${closure.virtualCalls.map(_.repr).mkString(", ")}), and Scala programs cannot close the set of " +
+              "classes that receiver can be").fail
+        _ <-
+          if (closure.structs.isEmpty) ().success
+          else
+            (s"Cannot lower the Java static `${sym.fullName}` from its class file: it builds objects of " +
+              s"${closure.structs.map(_.name.repr).mkString(", ")}, and Scala programs carry no class file layouts").fail
+      } yield
+        if (root.name != target.calleeName)
+          BytecodeResolver.callableAs(root, target.calleeName, None) :: closure.functions
+        else closure.functions
+    }
   }
 
   def compileAllDependencies(using
@@ -118,219 +152,203 @@ object Compiler {
       deps: q.FnWitnesses,
       missingDefDefs: Map[q.Symbol, q.DefDef],
       existing: List[p.Function],
-      renameMap: Map[q.Symbol, p.Sym] = Map.empty
+      renameMap: Map[q.Symbol, p.Sym] = Map.empty,
+      callers: List[p.Function] = Nil,
+      options: CompileOptions = CompileOptions.Default,
+      target: String,
+      enclosing: Map[q.Symbol, p.Expr]
   )(
       fnLut: Map[p.Signature, (p.Function, Set[p.StructDef])],
       structDefs: Map[p.Sym, p.StructDef]
-  ): Result[(List[p.Function], Set[p.StructDef], Set[q.Symbol])] = {
-    val interfaceImports = List.newBuilder[InterfaceResolver.Import]
+  ): Result[(List[p.Function], Set[p.StructDef], Set[q.Symbol], Boolean)] = {
+    case class Reached(
+        pending: q.FnWitnesses,
+        functions: List[p.Function] = Nil,
+        classes: Set[p.StructDef] = Set.empty,
+        modules: Set[q.Symbol] = Set.empty,
+        imports: List[InterfaceResolver.Import] = Nil
+    )
+    val existingFns = existing.map(f => f.signature -> f).toMap
     for {
       log <- sink.subLog(s"Compile ${deps.size} dependent function(s)").success
       _ = deps.foreach { (fn, ivks) =>
         log.info(q.DefDef(fn, rhsFn = _ => None).show, ivks.map(_.repr).toList.sorted*)
       }
 
-      (_ /*input*/, fns, clsDeps, moduleSymDeps) <- (
-        deps,                   // seed
-        List.empty[p.Function], // acc
-        Set.empty[p.StructDef], // acc
-        Set.empty[q.Symbol]     // acc
-      ).iterateWhileM { (remaining, fnAcc, clsDepAcc, moduleSymDepAcc) =>
-        remaining.toList
-          .foldLeftM((fnAcc, Map.empty: q.FnWitnesses, clsDepAcc, moduleSymDepAcc)) {
-            case ((xs, depss, clsDepss, moduleSymDepss), (sym, ivks)) =>
-              for {
-                // XXX Generic specialisation on invoke is done in a pass later so we can ignore it for now
-                _ <-
-                  if (ivks.map(_.callee).size != 1)
-                    s"Cannot collapse multiple invocations (${ivks.map(_.repr)}), term compiler may have miscompiled".fail
-                  else ().success
-                target: p.Expr.Invoke = ivks.head
+      reached <- Reached(pending = deps).iterateWhileM { previous =>
+        previous.pending.toList
+          .flatMap((sym, ivks) => ivks.groupBy(_.receiver.map(_.tpe)).values.map(group => sym -> Set(group.head)))
+          .foldLeftM(previous.copy(pending = Map.empty)) { case (acc, (sym, ivks)) =>
+            for {
+              // XXX a later pass specialises generic calls
+              _ <-
+                if (ivks.map(_.callee).size != 1)
+                  s"Cannot collapse multiple invocations (${ivks.map(_.repr)}), term compiler may have miscompiled".fail
+                else ().success
+              target: p.Expr.Invoke = ivks.head
 
-                // First, see if it's already in the pile the existing compiled/resolved functions (happens to local definitions)
-                existingFns = existing.map(f => f.signature -> f).toMap
-                r <- matchingSignatures(existingFns.keys, target).toList match {
-                  case _ :: Nil => // We have a perfect match from existing functions, no further actions needed
-                    (xs, depss, clsDepss, moduleSymDepss).success
-                  case Nil => // Not there, we now look at actual dependencies
-                    val defDef = sym.tree.asInstanceOf[q.DefDef]
-                    // scala.Array's apply/update/length etc. have stub `throw new Error` bodies in the
-                    // stdlib (the JVM lowers their call sites specially). The term compiler can't
-                    // handle `throw`, but Intrinsify handles xs.apply/update/length on Ptr<T>
-                    // receivers directly at IR level. So just skip compiling these - they'll never
-                    // be called as functions.
-                    val isScalaArrayMethod = sym.maybeOwner.fullName == "scala.Array"
-                    if (isScalaArrayMethod)
-                      (xs, depss, clsDepss, moduleSymDepss).success
-                    else {
-                      // For overrides synthesized by depsWithOverrides, the target ivk's receiver is the
-                      // base type (e.g. Buffer for an xs.apply call), not the override's owner (ListBuffer).
-                      // If a mirror exists for the override's owner, the target's name/receiver won't match
-                      // any fnLut key. As a fallback (only used when the primary signature match finds
-                      // nothing), also match by the sym's own name when sym differs from the target's name.
-                      val symFullName    = p.Sym(sym.fullName)
-                      val primaryMatches = matchingSignatures(fnLut.keys, target).map(s => fnLut(s)).toList
-                      val tpeArgCount    = target.tpeArgs.size
-                      val argCount       = target.args.size
-                      val symNameMatch =
-                        if (primaryMatches.nonEmpty || symFullName == target.calleeName) Nil
-                        else
-                          fnLut.keys
-                            .filter(s =>
-                              s.name == symFullName &&
-                                s.tpeVars.size == tpeArgCount &&
-                                s.args.size == argCount
-                            )
-                            .map(fnLut(_))
-                            .toList
-                      (primaryMatches ::: symNameMatch).distinctBy(_._1.name) match {
-                        case Nil => // We found no replacement, log it and keep going.
-                          val actualDefDef = missingDefDefs.getOrElse(sym, defDef)
-                          val actualSym    = actualDefDef.symbol
+              r <- matchingSignatures(existingFns.keys, target) match {
+                case _ :: Nil =>
+                  acc.success
+                case Nil =>
+                  val defDef = sym.tree match {
+                    case d: q.DefDef => d
+                    case _           => throw IllegalStateException(s"${sym.fullName} is not a method definition")
+                  }
+                  // their bodies are throwing stubs, and Intrinsify replaces the calls
+                  val owner              = sym.maybeOwner.fullName
+                  val isScalaArrayMethod = owner == "scala.Array" || ArrayAllocators.contains(sym.fullName)
+                  val isIntrinsicStub    = owner.stripSuffix("$") == "polyregion.scalalang.intrinsics"
+                  if (isScalaArrayMethod || isIntrinsicStub)
+                    acc.success
+                  else {
+                    mirrorsOf(p.Sym(sym.fullName), target)(fnLut) match {
+                      case Nil =>
+                        val actualDefDef = missingDefDefs.getOrElse(sym, defDef)
+                        val actualSym    = actualDefDef.symbol
 
-                          interfaceIdentity(actualSym) match {
-                            case Some((packageName, declaration)) =>
-                              interfaceImports += InterfaceResolver.Import(packageName, declaration, target)
-                              (xs, depss, clsDepss, moduleSymDepss).success
-                            case None if actualDefDef.rhs.isEmpty =>
-                              log.info(
-                                s"No implementation: ${target.repr} (${actualSym.flags.show}); ${actualSym.hashCode()}",
-                                fnLut.keys.map(r => s"Candidate: ${r.repr}").toList*
-                              )
-
-                              // if (actualDefDef.symbol.flags.is(q.Flags.Abstract)) {
-
-                              // } else {
-                              (
-                                xs,
-                                depss,
-                                clsDepss,
-                                moduleSymDepss
-                              ).success
-                            // }
-
-                            case None =>
-                              // see if function is already there
-
-                              for {
-                                log <- log
-                                  .subLog(s"Compile (no replacement): ${target.repr} (${actualSym.fullName})")
-                                  .success
-                                (fn0Raw, deps) <- compileFn(log, actualDefDef, Map.empty)
-                                // Apply rename for symbols that collide on fullName (e.g. multiple
-                                // `_$$anon` classes from given declarations) so each compiled override
-                                // gets a unique IR name.
-                                fn0 = renameMap.get(actualSym) match {
-                                  case Some(unique) => fn0Raw.copy(decl = fn0Raw.decl.copy(name = unique))
-                                  case None         => fn0Raw
-                                }
-                                (fn1, wit0, clsDeps, moduleDeps) <- compileAndReplaceStructDependencies(log, fn0, deps)(
-                                  structDefs
+                        InterfaceResolver.interfaceIdentity(actualSym) match {
+                          case Some((packageName, declaration)) =>
+                            val required =
+                              InterfaceResolver.Import(packageName, declaration, target.copy(receiver = None))
+                            acc.copy(imports = acc.imports :+ required).success
+                          case None if actualDefDef.rhs.isEmpty =>
+                            bytecodeFallback(actualSym, actualDefDef, target) match {
+                              case Some(lowered) =>
+                                lowered.map(fs => acc.copy(functions = fs ::: acc.functions))
+                              case None =>
+                                log.info(
+                                  s"No implementation: ${target.repr} (${actualSym.flags.show}); ${actualSym.hashCode()}",
+                                  fnLut.keys.map(r => s"Candidate: ${r.repr}").toList*
                                 )
-                              } yield (
-                                fn1 :: xs ::: deps.resolvedFunctions,
-                                // Add this function's body-discovered deps to next iteration's queue.
-                                // Avoid duplicates: skip if already in `remaining` (this-iteration queue)
-                                // or `depss` (already-queued-for-next-iter). Importantly, do NOT filter
-                                // against `deps.functions` itself - that's the SOURCE of wit0, so
-                                // filtering against it would empty wit0 entirely and starve the loop.
-                                depss ++ wit0.filterNot(x => remaining.contains(x._1) || depss.contains(x._1)),
-                                clsDeps ++ clsDepss,
-                                moduleDeps ++ moduleSymDepss
-                              )
-                          }
-                        case (fn, clsDeps) :: Nil => // We found exactly one function matching the invocation
-                          for {
-                            log <- log.subLog(s"${target.repr}").success
-                            _ = log.info("Callsites", ivks.map(_.repr).toList*)
-                            _ = log.info("Replacing with impl:", fn.repr)
-                            _ = log.info("Additional structs:", clsDeps.map(_.repr).toList*)
+                                acc.success
+                            }
 
-                            originalFnOwner = defDef.symbol.owner
+                          case None =>
 
-                            originalFnOwnerStructDef <- structDef0(originalFnOwner)
-                              .adaptError(e =>
-                                CompilerException(s"Cannot resolve struct def for owner of function ${defDef}", e)
+                            val visible = RefOutliner
+                              .enclosingRefs(actualDefDef :: Nil)
+                              .map(_.symbol)
+                              .distinct
+                              .flatMap(s => enclosing.get(s).map(s -> _))
+                            val scope = visible.toMap
+                            val assigned = q.collectTree[String](actualDefDef) {
+                              case q.Assign(lhs, _) =>
+                                val sym = lhs.symbol
+                                Option.when(scope.contains(sym))(sym.name).toList
+                              case _ => Nil
+                            }
+
+                            for {
+                              _ <-
+                                if (assigned.isEmpty) ().success
+                                else
+                                  s"`${actualSym.name}` assigns `${assigned.distinct.mkString("`, `")}` from an enclosing scope, a kernel captures it by value and the write would be lost".fail
+                              log <- log
+                                .subLog(s"Compile (no replacement): ${target.repr} (${actualSym.fullName})")
+                                .success
+                              (fn0Raw, deps) <- compileFn(log, actualDefDef, scope)
+                              fn0 = fn0Raw.copy(decl =
+                                fn0Raw.decl.copy(
+                                  name = renameMap.getOrElse(actualSym, fn0Raw.name),
+                                  termCaptures = visible.collect { case (_, p.Expr.Alias(p.Term.Select(n, Nil, _))) =>
+                                    p.Arg(n)
+                                  }
+                                )
                               )
-                            // _ <- if (clsDeps != Set(originalFnOwnerStructDef)) s"Bad clsDep (${clsDeps.map(_.repr)}.contains(${originalFnOwnerStructDef.repr}) == false)".fail else ().success
-                          } yield (
-                            fn.copy(decl = fn.decl.copy(name = target.calleeName)) :: xs,
-                            depss,
-                            clsDeps ++ clsDepss,
-                            moduleSymDepss
-                          )
-                        case xs => // We found multiple ambiguous replacements, signal error
-                          s"Ambiguous replacement for ${target.repr}, the following replacements all match the signature:\n${xs
-                              .map("\t" + _._1.repr)
-                              .mkString("\n")}".fail
-                      }
+                              (fn1, wit0, clsDeps, moduleDeps) <- compileAndReplaceStructDependencies(log, fn0, deps)(
+                                structDefs
+                              )
+                              local = deps.resolvedFunctions.map(_.name).toSet
+                            } yield acc.copy(
+                              pending = acc.pending ++ wit0.filterNot((sym, ivks) =>
+                                previous.pending.contains(sym) || acc.pending.contains(sym) ||
+                                  ivks.exists(ivk => local(ivk.calleeName))
+                              ),
+                              functions = fn1 :: acc.functions ::: deps.resolvedFunctions,
+                              classes = clsDeps ++ acc.classes,
+                              modules = moduleDeps ++ acc.modules
+                            )
+                        }
+                      case (fn, clsDeps) :: Nil =>
+                        for {
+                          log <- log.subLog(s"${target.repr}").success
+                          _ = log.info("Callsites", ivks.map(_.repr).toList*)
+                          _ = log.info("Replacing with impl:", fn.repr)
+                          _ = log.info("Additional structs:", clsDeps.map(_.repr).toList*)
+
+                          originalFnOwner = defDef.symbol.owner
+
+                          originalFnOwnerStructDef <- structDef0(originalFnOwner)
+                            .adaptError(e =>
+                              CompilerException(s"Cannot resolve struct def for owner of function $defDef", e)
+                            )
+                          (called, calledDeps) = mirrorsCalledBy(fn)(fnLut).unzip
+                        } yield acc.copy(
+                          functions = fn.copy(decl = fn.decl.copy(name = target.calleeName)) ::
+                            called.diff(acc.functions) ::: acc.functions,
+                          classes = clsDeps ++ calledDeps.flatten ++ acc.classes
+                        )
+                      case ambiguous =>
+                        s"Ambiguous replacement for ${target.repr}, the following replacements all match the signature:\n${ambiguous
+                            .map("\t" + _._1.repr)
+                            .mkString("\n")}".fail
                     }
-                  case xs =>
-                    s"Ambiguous overload for ${target.repr}, the following existing resolved function all match the signature:\n${xs
-                        .map("\t" + _._1.repr)
-                        .mkString("\n")}".fail
-                }
+                  }
+                case overloads =>
+                  s"Ambiguous overload for ${target.repr}, the following existing resolved function all match the signature:\n${overloads
+                      .map("\t" + _._1.repr)
+                      .mkString("\n")}".fail
+              }
 
-              } yield r
+            } yield r
           }
-          .map((xs, deps, clsDeps, moduleSymDeps) =>
-            (
-              deps,
-              xs,
-              clsDeps,
-              moduleSymDeps
-            )
-          )
-
-      }(_._1.nonEmpty)
+      }(_.pending.nonEmpty)
       imports <- InterfaceResolver
-        .importAll(interfaceImports.result(), (existing ::: fns).map(_.decl))
+        .importAll(
+          reached.imports,
+          callers ::: existing ::: reached.functions,
+          options.roots,
+          options.capabilities.toSet,
+          Map.empty,
+          List(target)
+        )
+        .map(_(target))
         .leftMap(errors => CompilerException(errors.mkString("\n")))
-    } yield (imports._1 ::: fns, imports._2 ++ clsDeps, moduleSymDeps)
+    } yield (
+      imports._1 ::: reached.functions,
+      imports._2 ++ reached.classes,
+      reached.modules,
+      reached.imports.nonEmpty
+    )
   }
 
-  @SuppressWarnings(Array("bonsai:repeated-subexpression"))
+  private def showTree(using q: Quoted)(t: q.Tree): String =
+    Try(t.show(using q.Printer.TreeAnsiCode)).getOrElse(t.toString)
+
   def compileFn(using
       q: Quoted
   ) //
   (
       sink: Log,
       f: q.DefDef,
-      scope: Map[q.Symbol, p.Expr] = Map.empty,
-      intrinsify: Boolean = true
+      scope: Map[q.Symbol, p.Expr] = Map.empty
   ): Result[(p.Function, q.Dependencies)] =
     for {
       log <- sink.subLog(s"Compile DefDef: ${f.name}").success
-      _      = log.info(s"Body", f.show(using q.Printer.TreeAnsiCode))
+      _      = log.info("Body", showTree(f))
       symbol = f.symbol
-      rhs <- f.rhs.failIfEmpty(s"Function does not contain an implementation: (in ${symbol.maybeOwner}) ${f.show}")
+      rhs <- f.rhs.failIfEmpty(s"Function does not contain an implementation: (in ${symbol.maybeOwner}) ${showTree(f)}")
 
-      // First we run the typer on the return type to see if we can just return a term based on the type.
-      (fnRtnTerm -> fnRtnTpe, fnRtnWit) <- Retyper.typer0(f.returnTpt.tpe)
+      signed <- signatureOf(f, q.RemapContext(root = symbol))
+      (fnRtnTerm -> fnRtnTpe) = signed.rtn
+      (fnArgs, paramCtx)      = (signed.args, signed.context)
+      allTypeVars             = signed.signature.tpeVars
 
-      // We also run the typer on all the def's arguments, all of which should come in the form of a ValDef.
-      // TODO handle default value of args (ValDef.rhs)
-      (fnArgs, fnArgsWit) <- Remapper.typedTermParams(f)
-
-      fnTypeVars: List[p.Type.Var] =
-        f.paramss.flatMap(_.params).collect { case q.TypeDef(name, _) => p.Type.Var(name) }
-
-      // And then work out whether this def is part of a class/object instance or free-standing (e.g. local methods),
-      // class defs will have a `this` receiver arg with the appropriate type.
-
-      owningSymbol <- Retyper
-        .owningClassSymbol(symbol)
-        .failIfEmpty(s"${symbol} does not have an owning class symbol")
-      owningClass <- Retyper.clsSymTyper0(owningSymbol)
-      _ = log.info(s"Method owner: $owningClass")
-      (receiver, receiverTpeVars) <- Remapper.receiverOf(owningClass)
-
-      allTypeVars = (receiverTpeVars ::: fnTypeVars).distinct
-
+      _ = log.info(s"Method owner: ${signed.owner}")
       _ = log.info("DefDef arguments", fnArgs.map((a, n) => s"$a(symbol=${a.symbol}) ~> $n")*)
       _ = log.info("DefDef tpe vars (recv+fn)", allTypeVars.map(_.repr)*)
 
-      // Finally, we compile the def body like a closure or just return the term if we have one.
       (rhsStmts, rhsDeps, rhsThisCls) <- fnRtnTerm match {
         case Some(t) =>
           ((p.Stmt.Return(t) :: Nil, q.Dependencies(), None)).success
@@ -339,28 +357,25 @@ object Compiler {
             sink = log,
             term = rhs,
             root = symbol,
-            scope = scope, // We pass an empty scope table as we are compiling an independent fn.
-            tpeArgs = allTypeVars,
-            intrinsify = intrinsify
+            scope = scope,
+            tpeArgs = Nil,
+            names = paramCtx.names
           ).map((stmts, _, deps, thisCls) => (stmts, deps, thisCls))
       }
 
-      // The rhs terms *may* contain a `this` reference, we check that it matches the receiver we computed previously
-      // if such a reference exists at all.
       _ <-
-        if (rhsThisCls.exists { case (_, tpe) => tpe != owningClass })
-          s"In `${f.show}` ,`this` type mismatch (${rhsThisCls.map(_._2.repr)}(rhs) != ${owningClass.repr}(owner))".fail
+        if (rhsThisCls.exists { case (_, tpe) => tpe != signed.owner })
+          s"In `${f.show}` ,`this` type mismatch (${rhsThisCls.map(_._2.repr)}(rhs) != ${signed.owner.repr}(owner))".fail
         else ().success
 
-      // Make sure we record any class witnessed from the params and return type together with rhs.
-      deps = rhsDeps.copy(classes = rhsDeps.classes |+| fnRtnWit |+| fnArgsWit)
+      deps = rhsDeps.copy(classes = rhsDeps.classes |+| signed.witness)
 
       compiledFn = p.Function(
         decl = p.FunctionDecl(
-          name = p.Sym(symbol.fullName),
+          name = q.fnName(symbol),
           tpeVars = allTypeVars,
-          receiver = receiver.map(p.Arg(_)),
-          args = fnArgs.map(_._2).map(p.Arg(_)),
+          receiver = signed.receiver.map(p.Arg(_)),
+          args = fnArgs.map { case (_, named) => p.Arg(named) },
           moduleCaptures = deriveModuleStructCaptures(deps).map(p.Arg(_)),
           termCaptures = Nil,
           rtn = fnRtnTpe,
@@ -382,37 +397,40 @@ object Compiler {
       root: q.Symbol,
       scope: Map[q.Symbol, p.Expr],
       tpeArgs: List[p.Type],
-      intrinsify: Boolean = true
+      names: Map[q.Symbol, Int]
   ): Result[(List[p.Stmt], p.Type, q.Dependencies, Option[(q.ClassDef, p.Type.Struct)])] = for {
     log <- sink.subLog {
-      val label = scala.util
-        .Try(term.pos)
+      val label = Try(term.pos)
         .map(pos => s"${pos.sourceFile.name}:${pos.startLine}~${pos.endLine}")
         .getOrElse("<no pos>")
       s"Compile term: $label"
     }.success
-    _ = log.info("Body (AST)", pprint.tokenize(term, indent = 1, showFieldNames = true).mkString)
-    _ = log.info("Body (Ascii)", term.show(using q.Printer.TreeAnsiCode))
+    _ = log.info(
+      "Body (AST)",
+      Try(pprint.tokenize(term, indent = 1, showFieldNames = true).mkString).getOrElse(term.toString)
+    )
+    _ = log.info("Body (Ascii)", showTree(term))
 
-    (termValue, c)      <- q.RemapContext(root = root, refs = scope).mapTerm(term, None, tpeArgs)
+    (termValue, c)      <- q.RemapContext(root = root, refs = scope, names = names).mapTerm(term, None, tpeArgs)
     (_ -> termTpe, wit) <- Retyper.typer0(term.tpe)
     _ <-
-      if (termTpe != termValue.tpe) {
+      if (
+        termTpe != termValue.tpe && !((termTpe, termValue.tpe) match {
+          case (p.Type.Exec(_, _, _), p.Type.FnRef(_)) => true
+          case _                                       => false
+        })
+      ) {
         s"Term type ($termTpe) is not the same as term value type (${termValue.tpe}), term was $termValue".fail
       } else ().success
-    statements          = c.stmts :+ p.Stmt.Return(termValue)
-    (optStmts, optDeps) = (statements, c.deps)
-    // if (intrinsify) runLocalOptPass(statements, c.deps)
-    // else (statements, c.deps)
-  } yield (optStmts, termTpe, optDeps, c.thisCls)
+  } yield (c.stmts :+ p.Stmt.Return(termValue), termTpe, c.deps, c.thisCls)
 
   def findMatchingClassInHierarchy(using
       q: Quoted
-  )(symbol: q.Symbol, clsLut: Map[p.Sym, p.StructDef]): Option[p.StructDef] = {
-    val hierarchy: List[p.Sym] = structName0(symbol) ::
-      q.TypeIdent(symbol).tpe.baseClasses.map(structName0(_))
-    hierarchy.collectFirst(Function.unlift(clsLut.get(_)))
-  }
+  )(symbol: q.Symbol, clsLut: Map[p.Sym, p.StructDef]): Option[p.StructDef] =
+    hierarchyOf(symbol).collectFirst(Function.unlift(clsLut.get(_)))
+
+  def hierarchyOf(using q: Quoted)(symbol: q.Symbol): List[p.Sym] =
+    structName0(symbol) :: q.TypeIdent(symbol).tpe.baseClasses.map(structName0(_))
 
   def compileAndReplaceStructDependencies(using
       q: Quoted
@@ -422,7 +440,7 @@ object Compiler {
       deps: q.Dependencies
   )(clsLut: Map[p.Sym, p.StructDef]): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol])] =
     for {
-      log <- sink.subLog(s"Compile dependent structs & apply replacements").success
+      log <- sink.subLog("Compile dependent structs & apply replacements").success
       (replacedClasses, classes) <- deps.classes.toList.partitionEitherM { case (clsSym, tpeAps) =>
         findMatchingClassInHierarchy(clsSym, clsLut) match {
           case Some(x) => Left(tpeAps -> x).success
@@ -490,46 +508,273 @@ object Compiler {
 
     } yield (mappedFn, mappedFnDeps, structDefs, deps.modules.keySet)
 
+  private def liftClosureReceivers(program: p.Program): p.Program = {
+    def usesReceiver(fn: p.Function, recv: p.Arg): Boolean =
+      fn.collectFirst_[p.Term] { case p.Term.Select(root, _, _) if root == recv.named => true }.isDefined
+    val closures = (program.entry.toList ::: program.functions).filter { fn =>
+      fn.name.fqn.lastOption.exists(_.contains("$anonfun")) && fn.receiver.nonEmpty
+    }
+    val (lifted, dropped) = closures.partition(fn => fn.receiver.exists(usesReceiver(fn, _)))
+    val liftedNames       = lifted.map(_.name).toSet
+    val droppedNames      = dropped.map(_.name).toSet
+    def fix(fn: p.Function): p.Function = {
+      val base =
+        if (droppedNames(fn.name)) fn.copy(decl = fn.decl.copy(receiver = None))
+        else if (liftedNames(fn.name))
+          fn.copy(decl = fn.decl.copy(receiver = None, termCaptures = fn.receiver.toList ::: fn.termCaptures))
+        else fn
+      base.modifyAll[p.Expr] {
+        case ivk @ p.Expr.Invoke(p.Type.FnRef(name), _, Some(_), _, _) if droppedNames(name) =>
+          ivk.copy(receiver = None)
+        case ivk @ p.Expr.Invoke(p.Type.FnRef(name), _, Some(recv), args, _) if liftedNames(name) =>
+          ivk.copy(receiver = None, args = recv :: args)
+        case expr => expr
+      }
+    }
+    program.copy(entry = program.entry.map(fix(_)), functions = program.functions.map(fix(_)))
+  }
+
+  // the steps after this one find functions by name
+  private def separateOverloads(program: p.Program): Result[p.Program] = {
+    val overloads = program.functions.map(_.signature).distinct.groupBy(_.name).filter(_._2.sizeIs > 1)
+    val names = overloads.values
+      .flatMap(_.zipWithIndex.map((sig, i) => sig -> p.Sym(sig.name.fqn.init :+ s"${sig.name.last}#$i")))
+      .toMap
+    def callee(ivk: p.Expr.Invoke): Option[List[p.Signature]] =
+      for {
+        name <- ivk.calleeSym
+        sigs <- overloads.get(name)
+      } yield selectedBy(ivk)(name, sigs)
+    val unclear = (program.entry.toList ::: program.functions)
+      .flatMap(_.collectWhere[p.Expr] {
+        case ivk: p.Expr.Invoke if callee(ivk).exists(_.sizeIs != 1) =>
+          val candidates = overloads(ivk.calleeName).map(_.repr).mkString("; ")
+          s"Cannot tell which overload ${ivk.repr} calls, it has $candidates"
+      })
+      .distinct
+    def separate(fn: p.Function): p.Function =
+      fn.copy(decl = fn.decl.copy(name = names.getOrElse(fn.signature, fn.name))).modifyAll[p.Expr] {
+        case ivk: p.Expr.Invoke =>
+          callee(ivk).flatMap(_.headOption).fold(ivk)(sig => ivk.copy(callee = p.Type.FnRef(names(sig))))
+        case expr => expr
+      }
+    if (unclear.nonEmpty) unclear.mkString("\n").fail
+    else program.copy(entry = program.entry.map(separate(_)), functions = program.functions.map(separate(_))).success
+  }
+
+  def wireCaptures(program: p.Program, includeModules: Boolean = true): Result[p.Program] = program.entry match {
+    case None => "compiler optimisation removed the program entry".fail
+    case Some(entry) =>
+      val fnByName: Map[p.Sym, p.Function] = (entry :: program.functions).map(fn => fn.name -> fn).toMap
+      lazy val callGraph: Map[p.Sym, List[p.Sym]] =
+        fnByName.view
+          .mapValues(_.collectWhere[p.Expr] { case p.Expr.Invoke(p.Type.FnRef(name), _, _, _, _) => name })
+          .toMap
+      def computeTransitiveModuleCaps(): Map[p.Sym, List[p.Arg]] = {
+        @tailrec def fixpoint(current: Map[p.Sym, List[p.Arg]]): Map[p.Sym, List[p.Arg]] = {
+          val next = current.map { case (sym, caps) =>
+            val inherited = callGraph(sym).flatMap(callee => current.getOrElse(callee, Nil))
+            sym -> (caps ::: inherited).distinctBy(_.named.tpe)
+          }
+          if (next == current) current else fixpoint(next)
+        }
+        fixpoint(fnByName.view.mapValues(_.moduleCaptures).toMap)
+      }
+      def declaredNames(fn: p.Function): Set[p.Named] =
+        (fn.receiver.toList ::: fn.args).map(_.named).toSet ++ fn
+          .collectWhere[p.Stmt] {
+            case p.Stmt.Var(named, _, _)                => named :: Nil
+            case p.Stmt.ForRange(induction = induction) => induction :: Nil
+            case p.Stmt.Try(_, handlers, _)             => handlers.flatMap(_.binder)
+          }
+          .flatten
+      def computeTransitiveTermCaps(): Map[p.Sym, List[p.Arg]] = {
+        val declared = fnByName.view.mapValues(declaredNames(_)).toMap
+        @tailrec def fixpoint(current: Map[p.Sym, List[p.Arg]]): Map[p.Sym, List[p.Arg]] = {
+          val next = current.map { case (sym, caps) =>
+            if (sym == entry.name) sym -> caps
+            else {
+              val inherited = callGraph(sym).flatMap(callee => current.getOrElse(callee, Nil))
+              val extra     = inherited.filterNot(cap => declared(sym)(cap.named)).distinctBy(_.named)
+              sym -> (caps ::: extra.filterNot(cap => caps.exists(_.named == cap.named)))
+            }
+          }
+          if (next == current) current else fixpoint(next)
+        }
+        fixpoint(fnByName.view.mapValues(_.termCaptures).toMap)
+      }
+      val transitive   = if (includeModules) computeTransitiveModuleCaps() else Map.empty[p.Sym, List[p.Arg]]
+      val termCaps     = computeTransitiveTermCaps()
+      val entryAllCaps = transitive.getOrElse(entry.name, entry.moduleCaptures)
+      val newEntry     = entry.copy(decl = entry.decl.copy(moduleCaptures = entryAllCaps))
+      val entryCapByTpe: Map[p.Type, p.Named] =
+        (newEntry.moduleCaptures ++ newEntry.termCaptures).map(arg => arg.named.tpe -> arg.named).toMap
+
+      // a body forwards its own captures to its callees, so each function declares the transitive set
+      def updateFnCaps(fn: p.Function): p.Function = {
+        val moduleCaps = if (includeModules) transitive.getOrElse(fn.name, fn.moduleCaptures) else fn.moduleCaptures
+        val termCaps0  = termCaps.getOrElse(fn.name, fn.termCaptures)
+        if (moduleCaps == fn.moduleCaptures && termCaps0 == fn.termCaptures) fn
+        else fn.copy(decl = fn.decl.copy(moduleCaptures = moduleCaps, termCaptures = termCaps0))
+      }
+
+      val updatedFns                              = newEntry :: program.functions.map(updateFnCaps(_))
+      val updatedFnByName: Map[p.Sym, p.Function] = updatedFns.map(fn => fn.name -> fn).toMap
+
+      def patchFn(fn: p.Function): p.Function = {
+        val ownCapByTpe: Map[p.Type, p.Named] =
+          (fn.moduleCaptures ++ fn.termCaptures).map(arg => arg.named.tpe -> arg.named).toMap
+        val inScope = declaredNames(fn) ++ (fn.moduleCaptures ++ fn.termCaptures).map(_.named)
+        def patchIvk(ivk: p.Expr.Invoke): p.Expr.Invoke = (ivk.callee match {
+          case p.Type.FnRef(name) => updatedFnByName.get(name)
+          case _                  => None
+        }) match {
+          case None    => ivk
+          case Some(c) =>
+            // captures are a leading prefix, and an earlier pass may have added ones the callee no longer has
+            val existing = math.max(0, ivk.args.size - c.args.size)
+            val modules  = if (includeModules) c.moduleCaptures else Nil
+            if (modules.size + c.termCaptures.size == existing) ivk
+            else {
+              val prefix = ivk.args.take(existing)
+              val actual = ivk.args.drop(existing)
+              def lookup(arg: p.Arg): p.Term = {
+                val tpe = arg.named.tpe
+                selectTerm(
+                  Nil,
+                  if (inScope(arg.named)) arg.named
+                  else ownCapByTpe.get(tpe).orElse(entryCapByTpe.get(tpe)).getOrElse(arg.named)
+                )
+              }
+              val terms =
+                if (prefix.size >= c.termCaptures.size) prefix.takeRight(c.termCaptures.size)
+                else c.termCaptures.map(lookup(_))
+              ivk.copy(args = modules.map(lookup(_)) ::: terms ::: actual)
+            }
+        }
+        fn.modifyAll[p.Expr] {
+          case ivk: p.Expr.Invoke => patchIvk(ivk)
+          case x                  => x
+        }
+      }
+      program
+        .copy(
+          entry = Some(patchFn(newEntry)),
+          functions = updatedFns.tail.map(patchFn(_))
+        )
+        .success
+  }
+
+  // the launch reads the field, so a private one has to belong to the launching object or its companion
+  private def isFixedField(using q: Quoted)(owner: q.Term, name: String): Boolean = {
+    val declaring = owner.tpe.typeSymbol
+    val field     = declaring.fieldMember(name)
+    val flags     = field.flags
+    val reachable = !flags.is(q.Flags.Private) ||
+      Retyper.ownersList(q.Symbol.spliceOwner).exists(s => s == declaring || s == declaring.companionClass)
+    !field.isNoSymbol && reachable && !flags.is(q.Flags.Mutable) && !flags.is(q.Flags.Lazy)
+  }
+
+  private def lambdaEntry(
+      region: p.Function,
+      functions: List[p.Function]
+  ): Result[(p.Function, List[p.Function])] =
+    region.collectWhere[p.Type] { case p.Type.FnRef(name) => name }.distinct match {
+      case name :: Nil =>
+        functions.filter(_.name == name) match {
+          case lambda :: Nil =>
+            (
+              lambda.copy(
+                decl = lambda.decl.copy(affinity = p.Function.Affinity.Offload),
+                visibility = p.Function.Visibility.Exported,
+                convention = p.CallConvention.OffloadEntry
+              ),
+              functions.filterNot(_.name == name)
+            ).success
+          case other => s"callable `${name.repr}` has ${other.size} definitions".fail
+        }
+      case other => s"expected the expression to be a single lambda, it references ${other.map(_.repr)}".fail
+    }
+
   def compileExpr(using
       q: Quoted
-  )(sink: Log, expr: Expr[Any], prisms: PrismTables): Result[
-    (                                       //
-        List[(p.Named, q.Term)],            //
-        Map[p.Sym, polyregion.prism.Prism], //
-        Map[p.Sym, p.Sym],                  //
-        p.Program                           //
+  )(
+      sink: Log,
+      expr: Expr[Any],
+      mirrors: MirrorTables,
+      options: CompileOptions,
+      callable: Boolean = false
+  ): Result[
+    (                             //
+        List[(p.Named, q.Term)],  //
+        Map[p.Sym, p.Sym],        //
+        List[(String, p.Program)] //
+    )
+  ] = {
+    val targets = options.targetNames
+    compileExprFor(sink, expr, mirrors, options, callable, targets.head).flatMap {
+      case (captures, monoMap, program, imported) =>
+        val others =
+          if (!imported) targets.tail.map(_ -> program.success)
+          else
+            targets.tail.map(target =>
+              target -> compileExprFor(sink, expr, mirrors, options, callable, target).map(_._3)
+            )
+        others
+          .traverse((target, result) => result.map(target -> _))
+          .map(rest => (captures, monoMap, (targets.head -> program) :: rest))
+    }
+  }
+
+  private def compileExprFor(using
+      q: Quoted
+  )(
+      sink: Log,
+      expr: Expr[Any],
+      mirrors: MirrorTables,
+      options: CompileOptions,
+      callable: Boolean,
+      target: String
+  ): Result[
+    (                            //
+        List[(p.Named, q.Term)], //
+        Map[p.Sym, p.Sym],       //
+        p.Program,               //
+        Boolean                  //
     )
   ] = for {
     log <- sink.subLog("Expr compiler").success
-    term = expr.asTerm
-    pos  = term.pos
-    // Generate a name for the expr first.
+    term     = expr.asTerm
+    pos      = term.pos
     exprName = s"${pos.sourceFile.name}:${pos.startLine}-${pos.endLine}"
     _        = log.info(s"Expr name: `$exprName`")
 
-    // And then outline the term.
-    (captures, wit) <- RefOutliner.outline(log, term)
-    (capturedNames, captureScope) = captures.foldMap[(List[(p.Named, q.Ref)], List[(q.Symbol, p.Expr)])] {
-      case (root, ref, value -> tpe) =>
-        (value, tpe) match {
-          case (Some(x), _) => (Nil, (ref.symbol -> x) :: Nil)
-          case (None, t) =>
-            val name = ref match {
-              case s @ q.Select(_, _) => s"_capture_${s.show}_${s.pos.startLine}_"
-              case i @ q.Ident(_)     => s"_capture_${i.name}_${i.pos.startLine}_"
-            }
-            val named = p.Named(name, t)
-            ((named -> ref) :: Nil, (ref.symbol -> p.Expr.Alias(p.Term.Select(named, Nil, t))) :: Nil)
-        }
+    (captures, wit) <- RefOutliner.outline(log, term, RefOutliner.enclosingRefs(RefOutliner.localCallees(term)))
+    (capturedNameSeq, captureScopeSeq) = captures.foldLeft(
+      (Vector.empty[(p.Named, q.Ref)], Vector.empty[(q.Symbol, p.Expr)])
+    ) { case ((names, scope), (_, ref, value -> tpe)) =>
+      value match {
+        case Some(x) => (names, scope :+ (ref.symbol -> x))
+        case None =>
+          val base = ref match {
+            case s @ q.Select(_, _) => s"_capture_${s.show}_${s.pos.startLine}_"
+            case i @ q.Ident(_)     => s"_capture_${i.name}_${i.pos.startLine}_"
+          }
+          val taken = names.count((n, _) => n.symbol.startsWith(base))
+          val named = p.Named(if (taken == 0) base else s"$base$taken", tpe)
+          (names :+ (named -> ref), scope :+ (ref.symbol -> p.Expr.Alias(p.Term.Select(named, Nil, tpe))))
+      }
     }
+    capturedNames = capturedNameSeq.toList
+    captureScope  = captureScopeSeq.toList
 
-    // Then compile the term.
     (exprStmts, exprTpe, exprDeps, exprThisCls) <- compileTerm(
       log,
       term = term,
       root = q.Symbol.spliceOwner,
       scope = captureScope.toMap,
-      tpeArgs = Nil // TODO work out how to get the owner's tpe vars
+      tpeArgs = Nil, // TODO the owner's type variables
+      names = Map.empty
     )
 
     exprFn = p.Function(
@@ -562,10 +807,8 @@ object Compiler {
       }
       .toMap
 
-    // For defdef symbols defined inside the macro, symbol.tree will be EmptyTree, so we associate it up front.
-
     _ = log.info("Expr Fn", exprFn.repr)
-    _ = log.info("symbolToMacroDefinedDefDefs", symbolToMacroDefinedDefDefs.map((k, v) => s"${k} => ${v.show}").toList*)
+    _ = log.info("symbolToMacroDefinedDefDefs", symbolToMacroDefinedDefDefs.map((k, v) => s"$k => ${v.show}").toList*)
     _ = log.info(
       "External captures",
       capturedNames.map { (n, r) =>
@@ -590,12 +833,7 @@ object Compiler {
       exprDeps.resolvedFunctions.map(_.repr)*
     )
 
-    // We mark all potentially required *concrete* virtual methods in the universe.
-    // Also walk each captured class's tree for nested ClassDefs (e.g. anonymous classes from
-    // `given Monoid[Int] = new Monoid { ... }`); they're the concrete dispatch targets for
-    // abstract trait method calls and don't show up directly in exprDeps.classes since they're
-    // only the runtime types of given fields, not statically-named call receivers.
-    allClassSymbols = {
+    declaredClasses = {
       val direct = exprDeps.classes.keys.toList
       val nested = direct.flatMap(c =>
         Try(q.collectTree[q.Symbol](c.tree) {
@@ -607,9 +845,33 @@ object Compiler {
       )
       (direct ++ nested).distinct
     }
+    virtualCalls = {
+      val known = (declaredClasses ++ Dispatch.compilationUnit).distinct
+      exprDeps.functions.toList.flatMap { (method, ivks) =>
+        val receivers  = ivks.flatMap(_.receiver.flatMap(r => Retyper.referent(r.tpe)))
+        val candidates = Dispatch.classesOf(method, known)
+        Option.when(!receivers.exists(mirrors.structDefs.contains(_)) && Dispatch.isVirtual(method, candidates))(
+          (method, candidates, receivers)
+        )
+      }
+    }
+    genericCandidates = virtualCalls
+      .flatMap((method, candidates, _) =>
+        candidates.collect {
+          case (cls, _) if Dispatch.isGeneric(cls) => s"${cls.fullName} (candidate of ${method.fullName})"
+        }
+      )
+      .distinct
+    _ <-
+      if (genericCandidates.isEmpty) ().success
+      else
+        s"Cannot devirtualise generic candidate classes, a tag identifies a class but not its type arguments: ${genericCandidates.mkString(", ")}".fail
+    candidateClasses = virtualCalls.flatMap(_._2.map(_._1))
+    implClasses      = virtualCalls.flatMap(_._2.view.map(_._2.maybeOwner).filter(_.isClassDef))
+    allClassSymbols  = (declaredClasses ++ candidateClasses ++ implClasses).distinct
     depsWithOverrides = exprDeps.functions.flatMap { (sym, ivks) =>
       val symOwner = sym.maybeOwner
-      val overridesFromHierarchy = allClassSymbols
+      val overridesFromHierarchy = allClassSymbols.view
         .filter(c =>
           !symOwner.isNoSymbol && c.isClassDef &&
             Try(c.typeRef.baseClasses.contains(symOwner)).getOrElse(false)
@@ -627,34 +889,32 @@ object Compiler {
         .map(_.tree)
         .collect { case x: q.DefDef => x.symbol }
         .filter(_ != sym)
+        .toList
       (sym -> ivks) :: overridesFromHierarchy.map(_ -> ivks)
     }
 
-    // Anonymous-class symbols (e.g. multiple `given Monoid[X] = new Monoid {...}` in the same
-    // owner) all collapse to the same `fullName` (e.g. `polyregion.GivenSuite._$$anon`). The IR
-    // function name is built from that fullName, so distinct concrete impls collide. Synthesise
-    // a unique IR name per (anon class symbol, abstract method) using the symbol's identity.
+    // anonymous classes share one fullName, so IR names are made unique by symbol identity
     syntheticOverrideNames: Map[q.Symbol, p.Sym] = {
       val anonClassSymbols = allClassSymbols.filter(c => c.fullName.contains("$$anon"))
       anonClassSymbols.flatMap { c =>
         val classSyntheticName = s"${c.fullName}_${System.identityHashCode(c).toHexString}"
         Try(c.tree).toOption.collect { case cd: q.ClassDef => cd }.toList.flatMap { cd =>
           cd.body.collect { case dd: q.DefDef =>
-            dd.symbol -> p.Sym(s"${classSyntheticName}.${dd.name}")
+            dd.symbol -> p.Sym(s"$classSyntheticName.${dd.name}")
           }
         }
       }.toMap
     }
 
-    // We also mark all parents of those virtual methods, these are abstract
     abstractDefs = exprDeps.functions
       .flatMap { (sym, ivks) =>
-        allClassSymbols
+        allClassSymbols.view
           .map(sym.overridingSymbol(_))
           .filter(s => s.isDefDef)
           .map(_.tree)
           .collect { case x: q.DefDef => x }
           .filter(_.symbol.flags.is(q.Flags.Deferred))
+          .toList
       }
       .toList
       .distinctBy(_.symbol)
@@ -665,70 +925,76 @@ object Compiler {
           name = sig.name,
           tpeVars = sig.tpeVars,
           receiver = sig.receiver.map(p.Named("this", _)).map(p.Arg(_)),
-          args = sig.args.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
-          moduleCaptures = sig.moduleCaptures.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
-          termCaptures = sig.termCaptures.zipWithIndex.map((t, i) => p.Named(s"arg$i", t)).map(p.Arg(_)),
+          args = sig.args.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
+          moduleCaptures = sig.moduleCaptures.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
+          termCaptures = sig.termCaptures.zipWithIndex.map((t, i) => p.Arg(p.Named(s"arg$i", t))),
           rtn = sig.rtn,
           affinity = p.Function.Affinity.Offload
         ),
-        // Trait/abstract method body: synthesise a single Return of poison so the function is
-        // well-formed. Actual implementation is dispatched dynamically; this body only matters
-        // for the verifier (requires at least one statement and a Return).
         body = p.Stmt.Return(p.Expr.Alias(p.Term.Poison(sig.rtn))) :: Nil,
         visibility = p.Function.Visibility.Exported,
         fpMode = p.Function.FpMode.Relaxed,
         convention = p.CallConvention.RegularCall
       )
-      log.info(s"Abstract (trait function)", sig.repr)
+      log.info("Abstract (trait function)", sig.repr)
       fn
     })
 
+    dispatchCalls = virtualCalls.map { (method, targets, receivers) =>
+      Dispatch.VirtualCall(
+        p.Sym(method.fullName),
+        receivers,
+        targets.map { (cls, impl) =>
+          val name  = structName0(cls)
+          val owner = structName0(impl.maybeOwner)
+          Devirtualise.DispatchTarget(
+            name,
+            syntheticOverrideNames.getOrElse(impl, p.Sym(impl.fullName)),
+            implReceiver = Option.when(owner != name)(owner)
+          )
+        }
+      )
+    }
+    dispatchTags  = Dispatch.tagsOf(dispatchCalls)
+    dispatchTable = Dispatch.table(dispatchCalls, dispatchTags)
+
     exprDeps <- exprDeps
-      .copy(functions = depsWithOverrides)
+      .copy(
+        functions = depsWithOverrides,
+        classes = exprDeps.classes ++ (candidateClasses ++ implClasses)
+          .filterNot(exprDeps.classes.contains(_))
+          .distinct
+          .map(c => c -> Set[p.Type.Struct](p.Type.Struct(structName0(c), Nil)))
+      )
       .success
 
-    // The methods in a prism will have the receiver set to the mirrored class.
-    // So before we compile any dependent methods, we must first replace all struct types.
-    // And since we are visiting all structures, we also compile the non-replaced ones as well.
+    // a mirror method's receiver is the mirrored class, so struct types are replaced before its callees compile
     (rootFn, rootDependentFns, rootDependentStructs, rootDependentModuleSymbols) <- compileAndReplaceStructDependencies(
       log,
       exprFn,
       exprDeps
-    )(prisms.structDefs)
+    )(mirrors.structDefs)
 
-    // We got a compiled fn now, now compile all dependencies. Pass the synthetic-name rename
-    // map so anonymous-class overrides get distinct IR names per (class symbol, method).
-    (allRootDependentFns, allRootDependentStructs, allRootDependentModuleSymbols) <-
+    (allRootDependentFns, allRootDependentStructs, allRootDependentModuleSymbols, imported) <-
       compileAllDependencies(
         log,
         rootDependentFns,
         symbolToMacroDefinedDefDefs,
         exprDeps.resolvedFunctions,
-        syntheticOverrideNames
-      )(prisms.functions, prisms.structDefs)
+        syntheticOverrideNames,
+        rootFn :: Nil,
+        options,
+        target,
+        captureScope.toMap
+      )(mirrors.functions, mirrors.structDefs)
 
     _ = log.info("A ", rootDependentFns.map(x => x.toString).toList*)
 
-    //    log <- log.info(s"Expr+Deps Dependent methods", deps.functions.values.map(_.toString).toList*)
-//    log <- log.info(s"Expr+Deps Dependent structs", deps.classes.values.map(_.toString).toList*)
-//    log <- log.info(s"Replacement dependent structs", clsDeps.map(_.repr).toList*)
-
     _ = log.info("This instance", exprThisCls.map((cls, tpe) => s"${cls.symbol} ~> ${tpe.repr}").toList*)
 
-    // sort the captures so that the order is stable for codegen
-    // captures = deps.vars.toList.sortBy(_._1.symbol)
-    // captures = capturedNames.toList.distinctBy(_._2).sortBy((name, ref) => ref.symbol.pos.map(_.start) -> name.symbol)
-    // log                 <- log.info(s"Expr+Deps Dependent vars   ", captures.map(_.toString)*)
-
-//    (sdefs, sdefLog) <- deriveAllStructs(deps)(StdLib.StructDefs)
-//    log              <- log ~+ sdefLog
-
     captureNameToModuleRefTable = (rootDependentModuleSymbols ++ allRootDependentModuleSymbols).map { symbol =>
-      // It appears that `q.Ref.apply` prepends a `q.This(Some("this"))` at the root of the
-      // select if the object is local to the scope regardless of the actual ownership type
-      // (i.e. nested modules are not path-dependent, where as modules nested in classes are not),
-      // not really sure why it does that but we need to remove it otherwise it's essentially a
-      // syntax error at splice site.
+      // `q.Ref.apply` roots an object local to the scope at `this` even where it is not path dependent, and that root
+      // does not typecheck at the splice site
       def removeThisFromRef(t: q.Symbol): q.Ref = {
         val companion = t.companionModule
         q.Ref(companion) match {
@@ -740,139 +1006,32 @@ object Compiler {
       symbol.fullName.replace('.', '_') -> removeThisFromRef(symbol)
     }.toMap ++ exprThisCls.map((clsDef, _) => "this" -> q.This(clsDef.symbol)).toMap
 
-    // Build a dispatch table for abstract trait methods. For each (abstract method, concrete
-    // class extending its declarer with applied type args), map (abstract method name, parent
-    // applied as IR struct) -> (concrete method name, concrete class struct). At IR rewrite
-    // time this lets us redirect `monoid.mempty()` (where monoid: Monoid[Int]) to
-    // `anon$1.mempty(monoid.cast[anon$1])`, treating the unique anonymous-class override as
-    // the static dispatch target.
-    dispatchTable: Map[(p.Sym, p.Type.Struct), (p.Sym, p.Type.Struct)] = {
-      val entries = abstractDefs.flatMap { abstractDefDef =>
-        val abstractSym      = abstractDefDef.symbol
-        val abstractOwnerSym = abstractSym.maybeOwner
-        if (abstractOwnerSym.isNoSymbol) Nil
-        else
-          allClassSymbols.flatMap { classSym =>
-            val classTypeRef = Try(classSym.typeRef)
-            val baseClasses  = classTypeRef.map(_.baseClasses).getOrElse(Nil)
-            val isSubclass = !classSym.isNoSymbol && classSym.isClassDef && classSym != abstractOwnerSym &&
-              baseClasses.contains(abstractOwnerSym)
-            if (!isSubclass) Nil
-            else {
-              val classType = classTypeRef.get
-              val overrideSymOpt = Try(classSym.tree).toOption.collect { case cd: q.ClassDef => cd } match {
-                case Some(cd) =>
-                  cd.body.collectFirst {
-                    case dd: q.DefDef if dd.name == abstractDefDef.name => dd.symbol
-                  }
-                case None => None
-              }
-              overrideSymOpt match {
-                case Some(overrideSym) if !overrideSym.isNoSymbol && overrideSym != abstractSym =>
-                  val parentRepr = classType.baseType(abstractOwnerSym)
-                  val parentTry = Retyper.typer0(parentRepr).toOption.flatMap {
-                    case ((_, s: p.Type.Struct), _) => Some(s)
-                    case _                          => None
-                  }
-                  val classTry = Retyper.typer0(classType).toOption.flatMap {
-                    case ((_, s: p.Type.Struct), _) => Some(s)
-                    case _                          => None
-                  }
-                  (parentTry, classTry) match {
-                    case (Some(parentStruct), Some(classStruct)) =>
-                      // If the override symbol got a synthetic rename (because its class fullName
-                      // collides with sibling anon classes), use the synthetic name as the dispatch
-                      // target so it matches the renamed compiled function.
-                      val concreteName =
-                        syntheticOverrideNames.getOrElse(overrideSym, p.Sym(overrideSym.fullName))
-                      val key: (p.Sym, p.Type.Struct) =
-                        (p.Sym(abstractSym.fullName), parentStruct)
-                      val value: (p.Sym, p.Type.Struct) = (concreteName, classStruct)
-                      List(key -> value)
-                    case _ => Nil
-                  }
-                case _ => Nil
-              }
-            }
-          }
-      }
-      entries.toMap
-    }
-    _ = log.info(
-      s"Dispatch table",
-      dispatchTable.toList.map { case ((abs, recv), (concrete, cls)) =>
-        s"${abs.repr} on ${recv.repr} -> ${concrete.repr} on ${cls.repr}"
-      }*
+    (entryFn, programFns) <-
+      if (!callable) (rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: exprDeps.resolvedFunctions).success
+      else lambdaEntry(rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: exprDeps.resolvedFunctions)
+
+    unopt <- separateOverloads(
+      liftClosureReceivers(
+        Devirtualise(dispatchTable)(
+          p.Program(
+            Some(entryFn),
+            IntrinsicTable.dedupe(programFns),
+            Dispatch.decorate(
+              (rootDependentStructs ++ allRootDependentStructs).toList.distinct,
+              dispatchCalls,
+              dispatchTags
+            ),
+            metadata = Dispatch.tagMetadata(dispatchTags)
+          ),
+          log
+        )
+      )
     )
-
-    // Apply dispatch: walk every Invoke and redirect abstract calls to their concrete
-    // implementations, inserting an upcast on the receiver so the concrete fn's signature
-    // accepts it. The verifier accepts struct downcasts when the source has the target as
-    // a parent (anon$1 has Monoid as a parent).
-    rewriteDispatch = (fn: p.Function) => {
-      // Walk the body and rewrite Stmt.Var/Stmt.Return that wrap a dispatch-eligible Invoke. We
-      // bind the upcast receiver to a fresh Stmt.Var (Cast is compound, so it cannot live in a
-      // Term position) and rebind the Invoke to use the cast result.
-      var counter                         = 0
-      def freshName(tpe: p.Type): p.Named = { counter += 1; p.Named(s"_dispatch_recv_${counter}", tpe) }
-      def patchInvoke(ivk: p.Expr.Invoke, prelude: scala.collection.mutable.ListBuffer[p.Stmt]): p.Expr.Invoke =
-        ivk.receiver.map(_.tpe) match {
-          case Some(s: p.Type.Struct) =>
-            dispatchTable.get((ivk.calleeName, s)) match {
-              case Some((concreteName, classStruct)) =>
-                ivk.receiver match {
-                  case Some(r) =>
-                    val tmp = freshName(classStruct)
-                    prelude += p.Stmt.Var(tmp, Some(p.Expr.Cast(r, classStruct)))
-                    val tmpSel: p.Term.Select = p.Term.Select(tmp, Nil, classStruct)
-                    ivk.copy(callee = p.Type.FnRef(concreteName), receiver = Some(tmpSel))
-                  case None => ivk.copy(callee = p.Type.FnRef(concreteName))
-                }
-              case None => ivk
-            }
-          case _ => ivk
-        }
-      def walk(stmts: List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
-        case p.Stmt.Var(n, Some(ivk: p.Expr.Invoke), m) =>
-          val prelude = scala.collection.mutable.ListBuffer.empty[p.Stmt]
-          val newIvk  = patchInvoke(ivk, prelude)
-          prelude.toList :+ p.Stmt.Var(n, Some(newIvk), m)
-        case p.Stmt.Return(ivk: p.Expr.Invoke) =>
-          val prelude = scala.collection.mutable.ListBuffer.empty[p.Stmt]
-          val newIvk  = patchInvoke(ivk, prelude)
-          prelude.toList :+ p.Stmt.Return(newIvk)
-        case p.Stmt.Cond(c, t, f)              => p.Stmt.Cond(c, walk(t), walk(f)) :: Nil
-        case p.Stmt.While(c, b)                => p.Stmt.While(c, walk(b)) :: Nil
-        case p.Stmt.ForRange(i, lb, ub, st, b) => p.Stmt.ForRange(i, lb, ub, st, walk(b)) :: Nil
-        case other                             => other :: Nil
-      }
-      fn.copy(body = walk(fn.body))
-    }
-
-    rootFn0              = rewriteDispatch(rootFn)
-    allRootDependentFns0 = allRootDependentFns.map(rewriteDispatch)
-    resolvedFunctions0   = exprDeps.resolvedFunctions.map(rewriteDispatch)
-
-    // The dispatch rewrite introduces Casts to anonymous-class structs that weren't part of
-    // the original struct deps (the anon classes are only the runtime types of given fields,
-    // not directly captured types). Synthesise their StructDefs (empty bodies, parents from
-    // the class hierarchy) so the LLVM backend can resolve the type at the Cast site.
-    dispatchAnonStructDefs <- dispatchTable.values
-      .map(_._2)
-      .toList
-      .distinct
-      .traverse { classStruct =>
-        // We can't go from a Type.Struct back to a q.Symbol cleanly, so synthesise the StructDef
-        // directly from the Type.Struct. Anon classes used in dispatch are opaque (no fields),
-        // matching how Monoid is handled.
-        p.StructDef(classStruct.name, Nil, Nil, Nil).success
-      }
-
-    unopt = p.Program(
-      Some(rootFn0),
-      abstractFnsWithAssertBody ::: allRootDependentFns0 ::: resolvedFunctions0,
-      ((rootDependentStructs ++ allRootDependentStructs).toList ++ dispatchAnonStructDefs).distinct
-    )
+    candidatesWithoutDef = dispatchTags.keys.filterNot(unopt.defs.map(_.name).toSet).toList
+    _ <-
+      if (candidatesWithoutDef.isEmpty) ().success
+      else
+        s"Devirtualisation candidates without a struct definition: ${candidatesWithoutDef.map(_.repr).mkString(", ")}".fail
     _ = log.info(
       s"Program compiled (unpot), structures = ${unopt.defs.size}, functions = ${unopt.functions.size}"
     )
@@ -880,129 +1039,61 @@ object Compiler {
     unoptLog <- log.subLog("Unopt").success
     _ = unoptLog.info(s"Structures = ${unopt.defs.size}", unopt.defs.map(_.repr)*)
     _ = unoptLog.info(s"Functions  = ${unopt.functions.size}", unopt.functions.map(_.repr)*)
-    _ = unoptLog.info(s"Entry", unopt.entry.fold("<none>")(_.repr))
+    _ = unoptLog.info("Entry", unopt.entry.fold("<none>")(_.repr))
 
-    // verify before optimisation
     unoptVerification <- Verify(unopt, unoptLog, verifyFunction = false).success
     _ = logVerifier(unoptLog, unoptVerification)
     _ <- failIfVerificationErrors("Unopt", unoptVerification)
 
-    // run the global optimiser
-
     optPassLog = log.subLog("Opt Passes")
 
+    unoptWired <- wireCaptures(unopt, includeModules = false)
+    specialised = scala.Function.chain(
+      List[ProgramPass](printPass(Intrinsify), printPass(Specialisation)).map(p => p(_, optPassLog))
+    )(unoptWired)
+    objects = ObjectFields(specialised)((field, tpe) =>
+      (callable || tpe.isNumeric) &&
+        captureNameToModuleRefTable.get(field.owner.symbol).exists(isFixedField(_, field.name))
+    )
+    measured         <- ArrayLengths(objects.program)
+    specialisedTerms <- wireCaptures(measured.program, includeModules = false)
+    specialisedWired <- wireCaptures(DeadArgElimination(specialisedTerms, optPassLog))
+    inlined          <- wireCaptures(printPass(CallableInline)(specialisedWired, optPassLog), includeModules = false)
+    (monomorphicToPolymorphicSym, mono) <- MonoStruct(inlined, log).success
+    writable = monomorphicToPolymorphicSym.collect { case (m, poly) if q.isWritable(poly) => m }.toSet
+    referenced <- CellReferences(mono, writable).fold(_.fail, _.success)
     opt = scala.Function.chain(
-      List[ProgramPass](
-        printPass(Intrinsify),
-        printPass(Specialisation),
-        PartialEval(),
-        DeadArgElimination
-      ).map(p => p(_, optPassLog))
-    )(unopt)
-    (monomorphicToPolymorphicSym, opt) <- MonoStruct(opt, log).success
+      List[ProgramPass](ArithmeticGuard, PartialEval(), DeadArgElimination).map(p => p(_, optPassLog))
+    )(referenced)
 
-    // Wire up Invoke captures and propagate captures transitively up to the entry. compileFn
-    // doesn't know what captures a function will need until its body is compiled (in a separate
-    // RemapContext from the entry/caller). After opt passes finalise per-function capture lists,
-    // walk the program: ensure every Invoke passes the captures its callee needs, and that the
-    // entry's own captures cover the transitive closure of all module captures any reachable
-    // function needs.
-    entry <- opt.entry.failIfEmpty("compiler optimisation removed the program entry")
-    opt <- {
-      val fnByName: Map[p.Sym, p.Function] = (entry :: opt.functions).map(fn => fn.name -> fn).toMap
-      // Transitive module-capture types each function needs, including those from its callees.
-      // The call graph is invariant across iterations: only the per-fn capture sets grow;
-      // we collect callees once up front rather than re-walking every body each iteration.
-      def computeTransitiveModuleCaps(): Map[p.Sym, List[p.Arg]] = {
-        val callGraph: Map[p.Sym, List[p.Sym]] =
-          fnByName.view.mapValues(_.collectWhere[p.Expr] { case ivk: p.Expr.Invoke => ivk.calleeName }).toMap
-        var current: Map[p.Sym, List[p.Arg]] = fnByName.view.mapValues(_.moduleCaptures).toMap
-        var changed                          = true
-        while (changed) {
-          changed = false
-          val next = current.map { case (sym, caps) =>
-            val seen = scala.collection.mutable.Set.from(caps.map(_.named.tpe))
-            val merged = callGraph(sym)
-              .foldLeft(caps.reverse) { (acc, callee) =>
-                current.getOrElse(callee, Nil).foldLeft(acc) { (acc1, cap) =>
-                  if (seen.add(cap.named.tpe)) cap :: acc1 else acc1
-                }
-              }
-              .reverse
-            sym -> merged
-          }
-          if (next != current) { changed = true; current = next }
-        }
-        current
-      }
-      val transitive   = computeTransitiveModuleCaps()
-      val entryAllCaps = transitive.getOrElse(entry.name, entry.moduleCaptures)
-      val newEntry     = entry.copy(decl = entry.decl.copy(moduleCaptures = entryAllCaps))
-      val entryCapByTpe: Map[p.Type, p.Named] =
-        (newEntry.moduleCaptures ++ newEntry.termCaptures).map(arg => arg.named.tpe -> arg.named).toMap
+    opt <- wireCaptures(opt)
 
-      // Update each function's own moduleCaptures to its transitive set, so when its body
-      // forwards a capture into a callee Invoke, the capture name is in scope.
-      def updateFnCaps(fn: p.Function): p.Function = {
-        val transitiveCaps = transitive.getOrElse(fn.name, fn.moduleCaptures)
-        if (transitiveCaps == fn.moduleCaptures) fn
-        else fn.copy(decl = fn.decl.copy(moduleCaptures = transitiveCaps))
-      }
-
-      // Rebuild the LUT from post-updateFnCaps functions so callee.moduleCaptures reflects
-      // the transitive set the backend will actually register.
-      val updatedFns                              = newEntry :: opt.functions.map(updateFnCaps)
-      val updatedFnByName: Map[p.Sym, p.Function] = updatedFns.map(fn => fn.name -> fn).toMap
-
-      def patchFn(fn: p.Function): p.Function = {
-        val ownCapByTpe: Map[p.Type, p.Named] =
-          (fn.moduleCaptures ++ fn.termCaptures).map(arg => arg.named.tpe -> arg.named).toMap
-        def patchIvk(ivk: p.Expr.Invoke): p.Expr.Invoke = updatedFnByName.get(ivk.calleeName) match {
-          case None => ivk
-          case Some(c) =>
-            val expected = c.args.size + c.moduleCaptures.size + c.termCaptures.size
-            if (ivk.args.size >= expected) ivk
-            else {
-              val needed = c.moduleCaptures ++ c.termCaptures
-              if (needed.isEmpty) ivk
-              else
-                ivk.copy(args = needed.map { arg =>
-                  val tpe   = arg.named.tpe
-                  val named = ownCapByTpe.get(tpe).orElse(entryCapByTpe.get(tpe)).getOrElse(arg.named)
-                  selectTerm(Nil, named)
-                } ::: ivk.args)
-            }
-        }
-        fn.modifyAll[p.Expr] {
-          case ivk: p.Expr.Invoke => patchIvk(ivk)
-          case x                  => x
-        }
-      }
-      opt
-        .copy(
-          entry = Some(patchFn(newEntry)),
-          functions = updatedFns.tail.map(patchFn)
-        )
-        .success
-    }
-
-    // verify again after optimisation
     optLog = log.subLog("Opt")
     optVerification <- Verify(opt, optLog, verifyFunction = true).success
 
     _ = optLog.info(s"Structures = ${opt.defs.size}", opt.defs.map(_.repr)*)
     _ = optLog.info(s"Functions  = ${opt.functions.size}", opt.functions.map(_.repr)*)
-    _ = optLog.info(s"Entry", opt.entry.fold("<none>")(_.repr))
+    _ = optLog.info("Entry", opt.entry.fold("<none>")(_.repr))
 
     _ = logVerifier(optLog, optVerification)
     _ <- failIfVerificationErrors("Opt", optVerification)
 
-    capturedNameTable = capturedNames.map((name, ref) => name.symbol -> (name.tpe, ref)).toMap
+    capturedFields = objects.captured.map((named, field) =>
+      named -> q.Select.unique(captureNameToModuleRefTable(field.owner.symbol), field.name)
+    )
+    capturedValues = (capturedNames ::: capturedFields).toMap
+    capturedLengths = measured.captured.map((length, array) =>
+      length -> q.Select.unique(capturedValues(array), "length")
+    )
+    capturedNameTable = (capturedNames ::: capturedFields ::: capturedLengths)
+      .map((name, ref) => name.symbol -> (name.tpe, ref))
+      .toMap
     finalEntry <- opt.entry.failIfEmpty("compiler optimisation removed the program entry")
     captured <- (finalEntry.moduleCaptures ++ finalEntry.termCaptures).traverse { n =>
-      // Struct type of symbols may have been modified through specialisation so we just validate whether it's still a struct for now
       capturedNameTable.get(n.named.symbol) match {
         case None => (n -> captureNameToModuleRefTable(n.named.symbol)).success
+        case Some((_, ref)) if q.isHostSequence(ref.tpe) =>
+          s"`${n.named.symbol}` is a ${ref.tpe.widen.show} built on the host, and a region can only use one it builds itself; capture an array instead".fail
         case Some((tpe, ref)) if tpe.kind == n.named.tpe.kind => (n -> ref).success
         case Some((tpe, ref)) =>
           s"Unexpected type conversion, capture was ${tpe.repr} for $ref but function expected ${n.repr}".fail
@@ -1010,31 +1101,19 @@ object Compiler {
     }
 
     _ = log.info(
-      s"Final captures",
+      "Final captures",
       captured.map((name, ref) => s"${name.repr} <== ${ref.symbol}: ${ref.tpe.widenTermRefByName.show}")*
     )
     _ = log.info(
-      s"Final name references (monomorphic -> polymorphic)",
+      "Final name references (monomorphic -> polymorphic)",
       monomorphicToPolymorphicSym.map((m, p) => s"$m => $p").toList*
     )
 
-    mirrorsBySource = prisms.mirrors.groupBy(_._1.source)
-
-    // List[(StructDef, Option[Prism])]
   } yield (
     captured.map((arg, term) => arg.named -> term),
-    // For each def, we find the original name before monomorphic specialisation and then resolve the term mirrors.
-    // Some defs (LLVM-side opaque placeholders, abstract typeclasses) have no entry in the
-    // monomorphic-to-polymorphic table - those have no prism, so just skip them.
-    opt.defs.flatMap { monomorphicDef =>
-      monomorphicToPolymorphicSym.get(monomorphicDef.name) match {
-        case Some(polymorphicSym) =>
-          mirrorsBySource.getOrElse(polymorphicSym, Nil).map(monomorphicDef.name -> _)
-        case None => Nil
-      }
-    }.toMap,
     monomorphicToPolymorphicSym,
-    opt
+    opt,
+    imported
   )
 
 }

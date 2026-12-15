@@ -1,19 +1,9 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
-import scala.collection.mutable.ArrayBuffer
-import scala.collection.{BuildFrom, Factory, mutable}
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
-@SuppressWarnings(Array("bonsai:redundant-conversion"))
+@SuppressWarnings(Array("bonsai:redundant-conversion", "scalafix:RemoveUnused"))
 class CastSuite extends BaseSuite {
-
-  private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.CastSuite) {
-    test(name)(assertOffloadValue(offload1(r)))
-  }
 
   import Fixtures.*
 
@@ -81,7 +71,7 @@ class CastSuite extends BaseSuite {
     testExpr(s"${x.getClass}-to-byte-$x=${x.toByte}") { val y = x; val z = y.toByte; x.toByte }
   }
 
-  testExpr(s"literal-to-prim") {
+  testExpr("literal-to-prim") {
 
     // Scala's L/F/D literals
     // TODO support scala.language.experimental.genericNumberLiterals when it takes off
@@ -135,7 +125,7 @@ class CastSuite extends BaseSuite {
   {
     val out = 42
 
-    testExpr(s"boom") {
+    testExpr("boom") {
       math.atan(out)
     }
   }

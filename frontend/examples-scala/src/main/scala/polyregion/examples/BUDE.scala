@@ -3,9 +3,8 @@ package polyregion.examples
 import better.files.File
 
 import java.nio.{ByteBuffer, ByteOrder}
-import scala.collection.mutable.ArrayBuffer
+import scala.collection.mutable
 import scala.reflect.ClassTag
-import scala.compiletime.constValue
 
 object BUDE {
 
@@ -18,18 +17,19 @@ object BUDE {
   final inline val CNSTNT  = 45f
 
   // Energy evaluation parameters
-  final inline val HBTYPE_F = 70
-  final inline val HBTYPE_E = 69
+  final inline val HbTypeF  = 70
+  final inline val HbTypeE  = 69
   final inline val HARDNESS = 38f
   final inline val NPNPDIST = 5.5f
   final inline val NPPDIST  = 1f
 
-  case class Atom(x: Float, y: Float, z: Float, tpe: Int)
-  case class FFParams(hbtype: Int, radius: Float, hphb: Float, elsc: Float)
-  case class Vec3f(x: Float, y: Float, z: Float)
-  case class Vec4f(x: Float, y: Float, z: Float, w: Float)
+  private case class Atom(x: Float, y: Float, z: Float, tpe: Int)
+  private case class FFParams(hbtype: Int, radius: Float, hphb: Float, elsc: Float)
+  private case class Vec3f(x: Float, y: Float, z: Float)
+  private case class Vec4f(x: Float, y: Float, z: Float, w: Float)
 
   case class RangeClosedInternal(from: Int, to: Int, step: Int) {
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     inline def foreach(inline f: Int => Unit): Unit = {
       var i = from
       while (i < to) { f(i); i += step }
@@ -37,11 +37,11 @@ object BUDE {
   }
 
   extension (x: Int) {
-    infix inline def until2(inline y: Int): RangeClosedInternal = RangeClosedInternal(x, y, 1)
-    infix inline def to(inline y: Int): RangeClosedInternal     = RangeClosedInternal(x, y + 1, 1)
+    infix inline def to(inline y: Int): RangeClosedInternal = RangeClosedInternal(x, y + 1, 1)
   }
 
-  def fasten_main(
+  @SuppressWarnings(Array("bonsai:invariant-in-loop", "bonsai:complexity", "scalafix:DisableSyntax.var"))
+  private def fasten_main(
       proteins: Array[Atom],
       ligands: Array[Atom],
       forcefield: Array[FFParams],
@@ -54,7 +54,7 @@ object BUDE {
     val transform = Array.ofDim[Vec4f](PPWI, 3)
     val etot      = Array.ofDim[Float](PPWI)
 
-    for (l <- 0.until2(PPWI)) {
+    for (l <- RangeClosedInternal(0, PPWI, 1)) {
       val ix = group * PPWI + l
       val sx = math.sin(transforms(0)(ix)).toFloat
       val cx = math.cos(transforms(0)(ix)).toFloat
@@ -86,9 +86,9 @@ object BUDE {
       radij   = p_params.radius + l_params.radius
       r_radij = ONE / radij
 
-      elcdst  = if (p_params.hbtype == HBTYPE_F && l_params.hbtype == HBTYPE_F) FOUR else TWO
-      elcdst1 = if (p_params.hbtype == HBTYPE_F && l_params.hbtype == HBTYPE_F) QUARTER else HALF
-      type_E  = p_params.hbtype == HBTYPE_E || l_params.hbtype == HBTYPE_E
+      elcdst  = if (p_params.hbtype == HbTypeF && l_params.hbtype == HbTypeF) FOUR else TWO
+      elcdst1 = if (p_params.hbtype == HbTypeF && l_params.hbtype == HbTypeF) QUARTER else HALF
+      type_E  = p_params.hbtype == HbTypeE || l_params.hbtype == HbTypeE
 
       phphb_ltz = p_params.hphb < ZERO
       phphb_gtz = p_params.hphb > ZERO
@@ -105,7 +105,7 @@ object BUDE {
       chrg_init  = l_params.elsc * p_params.elsc
       dslv_init  = p_hphb + l_hphb
 
-      l <- 0.until2(PPWI)
+      l <- RangeClosedInternal(0, PPWI, 1)
     } {
       // Calculate distance between atoms
       val x: Float      = lpos(l).x - p_atom.x
@@ -135,14 +135,14 @@ object BUDE {
       etot(l) += dslv_e
     }
 
-    for (l <- 0.until2(PPWI)) energies(group * PPWI + l) = etot(l) * HALF
+    for (l <- RangeClosedInternal(0, PPWI, 1)) energies(group * PPWI + l) = etot(l) * HALF
 
   }
 
-  def readNStruct[A: ClassTag](file: File, structSizeInBytes: Int)(f: ByteBuffer => A): Array[A] = {
+  private def readNStruct[A: ClassTag](file: File, structSizeInBytes: Int)(f: ByteBuffer => A): Array[A] = {
     val bytes = file.size
     require(bytes % structSizeInBytes == 0)
-    val drain = ArrayBuffer[A]()
+    val drain = mutable.ArrayBuffer.empty[A]
     file.fileInputStream { s =>
       while (s.available() > 0)
         drain += f(ByteBuffer.wrap(s.readNBytes(structSizeInBytes)).order(ByteOrder.LITTLE_ENDIAN))

@@ -1,4 +1,4 @@
-import static polyregion.javalang.Runtime.offload;
+import static polyregion.javalang.Offloads.offload;
 
 public class NoPackageTest {
 

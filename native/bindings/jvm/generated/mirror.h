@@ -1,56 +1,63 @@
+#pragma once
 #include <memory>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 #include <jni.h>
 namespace polyregion::generated {
-struct ByteBuffer {
+template <typename T> struct JniClass {
   struct Instance {
-    const ByteBuffer &meta;
+    const T &meta;
     jobject instance;
-    Instance(const ByteBuffer &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+    Instance(const T &meta, jobject instance) : meta(meta), instance(instance) {}
+    template <typename U, typename F> std::optional<U> map(F &&f) {
+      return instance ? std::make_optional(f(static_cast<typename T::Instance &>(*this))) : std::nullopt;
+    }
   };
+  static T &of(JNIEnv *env);
+  static void drop(JNIEnv *env);
+  auto wrap(JNIEnv *env, jobject instance) {
+    using Wrapped = typename T::Instance;
+    return Wrapped{static_cast<T &>(*this), instance};
+  }
+
+private:
+  static thread_local std::vector<std::unique_ptr<T>> cached;
+};
+struct ByteBuffer : JniClass<ByteBuffer> {
+  static constexpr auto Name = "java/nio/ByteBuffer";
+
   jclass clazz;
   jmethodID allocateDirect_ILjava_nio_ByteBuffer_Method;
   jmethodID allocate_ILjava_nio_ByteBuffer_Method;
 
 private:
-  explicit ByteBuffer(JNIEnv *env);
-  static thread_local std::unique_ptr<ByteBuffer> cached;
+  friend struct JniClass<ByteBuffer>;
+  ByteBuffer(JNIEnv *env, jclass found);
 
 public:
-  static ByteBuffer &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   jobject allocateDirect(JNIEnv *env, jint arg0) const;
   jobject allocate(JNIEnv *env, jint arg0) const;
 };
-struct Property {
-  struct Instance {
-    const Property &meta;
-    jobject instance;
-    Instance(const Property &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Property : JniClass<Property> {
+  static constexpr auto Name = "polyregion/jvm/runtime/Property";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Property(JNIEnv *env);
-  static thread_local std::unique_ptr<Property> cached;
+  friend struct JniClass<Property>;
+  Property(JNIEnv *env, jclass found);
 
 public:
-  static Property &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jstring key, jstring value) const;
 };
-struct Dim3 {
-  struct Instance {
-    const Dim3 &meta;
-    jobject instance;
-    Instance(const Dim3 &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+struct Dim3 : JniClass<Dim3> {
+  static constexpr auto Name = "polyregion/jvm/runtime/Dim3";
+  struct Instance : JniClass<Dim3>::Instance {
+    using JniClass<Dim3>::Instance::Instance;
     jlong x(JNIEnv *env) const;
     jlong y(JNIEnv *env) const;
     jlong z(JNIEnv *env) const;
@@ -62,21 +69,16 @@ struct Dim3 {
   jmethodID ctor0Method;
 
 private:
-  explicit Dim3(JNIEnv *env);
-  static thread_local std::unique_ptr<Dim3> cached;
+  friend struct JniClass<Dim3>;
+  Dim3(JNIEnv *env, jclass found);
 
 public:
-  static Dim3 &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jlong x, jlong y, jlong z) const;
 };
-struct Policy {
-  struct Instance {
-    const Policy &meta;
-    jobject instance;
-    Instance(const Policy &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+struct Policy : JniClass<Policy> {
+  static constexpr auto Name = "polyregion/jvm/runtime/Policy";
+  struct Instance : JniClass<Policy>::Instance {
+    using JniClass<Policy>::Instance::Instance;
     Dim3::Instance global(JNIEnv *env, const Dim3 &clazz) const;
     Dim3::Instance local(JNIEnv *env, const Dim3 &clazz) const;
     jint localMemoryBytes(JNIEnv *env) const;
@@ -90,143 +92,83 @@ struct Policy {
   jmethodID ctor2Method;
 
 private:
-  explicit Policy(JNIEnv *env);
-  static thread_local std::unique_ptr<Policy> cached;
+  friend struct JniClass<Policy>;
+  Policy(JNIEnv *env, jclass found);
 
 public:
-  static Policy &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jobject global) const;
   Instance operator()(JNIEnv *env, jobject global, jobject local) const;
   Instance operator()(JNIEnv *env, jobject global, jobject local, jint localMemoryBytes) const;
 };
-struct Queue {
-  struct Instance {
-    const Queue &meta;
-    jobject instance;
-    Instance(const Queue &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Device : JniClass<Device> {
+  static constexpr auto Name = "polyregion/jvm/runtime/Device";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Queue(JNIEnv *env);
-  static thread_local std::unique_ptr<Queue> cached;
+  friend struct JniClass<Device>;
+  Device(JNIEnv *env, jclass found);
 
 public:
-  static Queue &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
-  Instance operator()(JNIEnv *env, jlong nativePeer, jobject device) const;
-};
-struct Device {
-  struct Instance {
-    const Device &meta;
-    jobject instance;
-    Instance(const Device &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
-  jclass clazz;
-  jmethodID ctor0Method;
-
-private:
-  explicit Device(JNIEnv *env);
-  static thread_local std::unique_ptr<Device> cached;
-
-public:
-  static Device &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jlong nativePeer, jlong id, jstring name, jboolean sharedAddressSpace) const;
 };
-struct Platform {
-  struct Instance {
-    const Platform &meta;
-    jobject instance;
-    Instance(const Platform &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Platform : JniClass<Platform> {
+  static constexpr auto Name = "polyregion/jvm/runtime/Platform";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Platform(JNIEnv *env);
-  static thread_local std::unique_ptr<Platform> cached;
+  friend struct JniClass<Platform>;
+  Platform(JNIEnv *env, jclass found);
 
 public:
-  static Platform &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jlong nativePeer, jstring name) const;
 };
-struct Event {
-  struct Instance {
-    const Event &meta;
-    jobject instance;
-    Instance(const Event &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Event : JniClass<Event> {
+  static constexpr auto Name = "polyregion/jvm/compiler/Event";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Event(JNIEnv *env);
-  static thread_local std::unique_ptr<Event> cached;
+  friend struct JniClass<Event>;
+  Event(JNIEnv *env, jclass found);
 
 public:
-  static Event &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jlong epochMillis, jlong elapsedNanos, jstring name, jstring data, jobjectArray items) const;
 };
-struct Layout {
-  struct Instance {
-    const Layout &meta;
-    jobject instance;
-    Instance(const Layout &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct StructLayout : JniClass<StructLayout> {
+  static constexpr auto Name = "polyregion/jvm/compiler/StructLayout";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Layout(JNIEnv *env);
-  static thread_local std::unique_ptr<Layout> cached;
+  friend struct JniClass<StructLayout>;
+  StructLayout(JNIEnv *env, jclass found);
 
 public:
-  static Layout &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jstring name, jlong sizeInBytes, jlong alignment, jobjectArray members) const;
 };
-struct Member {
-  struct Instance {
-    const Member &meta;
-    jobject instance;
-    Instance(const Member &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Member : JniClass<Member> {
+  static constexpr auto Name = "polyregion/jvm/compiler/StructLayout$Member";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Member(JNIEnv *env);
-  static thread_local std::unique_ptr<Member> cached;
+  friend struct JniClass<Member>;
+  Member(JNIEnv *env, jclass found);
 
 public:
-  static Member &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jstring name, jlong offsetInBytes, jlong sizeInBytes) const;
 };
-struct Options {
-  struct Instance {
-    const Options &meta;
-    jobject instance;
-    Instance(const Options &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+struct Options : JniClass<Options> {
+  static constexpr auto Name = "polyregion/jvm/compiler/Options";
+  struct Instance : JniClass<Options>::Instance {
+    using JniClass<Options>::Instance::Instance;
     jstring arch(JNIEnv *env) const;
     jbyte target(JNIEnv *env) const;
   };
@@ -236,92 +178,65 @@ struct Options {
   jmethodID ctor0Method;
 
 private:
-  explicit Options(JNIEnv *env);
-  static thread_local std::unique_ptr<Options> cached;
+  friend struct JniClass<Options>;
+  Options(JNIEnv *env, jclass found);
 
 public:
-  static Options &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
   Instance operator()(JNIEnv *env, jbyte target, jstring arch) const;
 };
-struct Compilation {
-  struct Instance {
-    const Compilation &meta;
-    jobject instance;
-    Instance(const Compilation &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct Compilation : JniClass<Compilation> {
+  static constexpr auto Name = "polyregion/jvm/compiler/Compilation";
+
   jclass clazz;
   jmethodID ctor0Method;
 
 private:
-  explicit Compilation(JNIEnv *env);
-  static thread_local std::unique_ptr<Compilation> cached;
+  friend struct JniClass<Compilation>;
+  Compilation(JNIEnv *env, jclass found);
 
 public:
-  static Compilation &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
-  Instance operator()(JNIEnv *env, jbyteArray program, jobjectArray features, jobjectArray events, jobjectArray layouts,
-                      jstring messages) const;
+  Instance operator()(JNIEnv *env, jbyteArray program, jobjectArray features, jobjectArray entryArgs, jobjectArray events,
+                      jobjectArray layouts, jstring messages, jobjectArray scratch) const;
 };
-struct String {
-  struct Instance {
-    const String &meta;
-    jobject instance;
-    Instance(const String &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-  };
+struct String : JniClass<String> {
+  static constexpr auto Name = "java/lang/String";
+
   jclass clazz;
 
 private:
-  explicit String(JNIEnv *env);
-  static thread_local std::unique_ptr<String> cached;
+  friend struct JniClass<String>;
+  String(JNIEnv *env, jclass found);
 
 public:
-  static String &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
 };
-struct Runnable {
-  struct Instance {
-    const Runnable &meta;
-    jobject instance;
-    Instance(const Runnable &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+struct Runnable : JniClass<Runnable> {
+  static constexpr auto Name = "java/lang/Runnable";
+  struct Instance : JniClass<Runnable>::Instance {
+    using JniClass<Runnable>::Instance::Instance;
     void run(JNIEnv *env) const;
   };
   jclass clazz;
   jmethodID run_VMethod;
 
 private:
-  explicit Runnable(JNIEnv *env);
-  static thread_local std::unique_ptr<Runnable> cached;
+  friend struct JniClass<Runnable>;
+  Runnable(JNIEnv *env, jclass found);
 
 public:
-  static Runnable &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
 };
-struct File {
-  struct Instance {
-    const File &meta;
-    jobject instance;
-    Instance(const File &meta, jobject instance);
-    template <typename T, typename F> std::optional<T> map(F &&f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
+struct File : JniClass<File> {
+  static constexpr auto Name = "java/io/File";
+  struct Instance : JniClass<File>::Instance {
+    using JniClass<File>::Instance::Instance;
     jboolean delete_(JNIEnv *env) const;
   };
   jclass clazz;
   jmethodID delete_ZMethod;
 
 private:
-  explicit File(JNIEnv *env);
-  static thread_local std::unique_ptr<File> cached;
+  friend struct JniClass<File>;
+  File(JNIEnv *env, jclass found);
 
 public:
-  static File &of(JNIEnv *env);
-  static void drop(JNIEnv *env);
-  Instance wrap(JNIEnv *env, jobject instance);
 };
 } // namespace polyregion::generated

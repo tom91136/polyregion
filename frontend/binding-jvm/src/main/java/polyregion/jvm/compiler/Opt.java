@@ -23,4 +23,9 @@ public enum Opt implements ByteEnum {
   public byte value() {
     return value;
   }
+
+  public static Opt of(byte value) {
+    for (Opt v : VALUES) if (v.value == value) return v;
+    throw new IllegalArgumentException("Unknown Opt value " + value);
+  }
 }

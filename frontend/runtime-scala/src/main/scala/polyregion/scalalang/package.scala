@@ -1,29 +1,48 @@
+// scalafix:off FilenameConventions.top-level-filename
 package polyregion.scalalang
 
-import fansi.ErrorMode.Throw
-import polyregion.jvm.compiler.Options
-import polyregion.jvm.{Loader, runtime as rt}
+import polyregion.jvm.runtime as rt
+import polyregion.scalalang.compiletime
+import polyregion.scalalang.intrinsics
 
-import java.util.concurrent.TimeUnit
-import scala.reflect.ClassTag
+import java.nio.ByteBuffer
+import scala.collection.mutable
 
-type Suspend[F[_]] = [A] => (Callback[A] => Unit) => F[A]
-
-inline val DefaultQueueCapacity = 10000L
-
-class Platform[F[_], T <: Target](r: rt.Platform, f: Suspend[F]) {
+class Platform(r: rt.Platform) {
+  private lazy val index                   = Contexts.platformIndex(r.name)
   lazy val name: String                    = r.name
   lazy val properties: Map[String, String] = r.properties.map(p => p.key -> p.value).toMap
-  inline def devices: Vector[Device[F, T]] = r.devices.map(d => Device[F, T](d, f)).toVector
+  inline def devices: Vector[Device] =
+    r.devices.zipWithIndex.map((d, i) => Device(d, Contexts.of(index, i))).toVector
+}
+
+private def residentOf(x: AnyRef): AnyRef = x match {
+  case b: Buffer[?] => b.backing
+  case other        => other
+}
+
+private def buffersOf(xs: Seq[AnyRef]): Array[ByteBuffer] = xs.map(residentOf(_)).toArray.map {
+  case b: ByteBuffer => b
+  case other         => throw IllegalArgumentException(s"Expected a Buffer or a direct ByteBuffer, got $other")
+}
+
+// uploads on entry and writes back on exit, also when the body throws; host writes to a resident inside the scope are
+// not tracked: a discrete device never sees them and the write-back overwrites them, on a shared address space they
+// alias the device copy
+extension (ctx: rt.Context) {
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  def resident[A](xs: AnyRef*)(body: => A): A = ctx.residentValue(xs.map(residentOf(_)).toArray, _ => body)
 }
 
 @SuppressWarnings(Array("bonsai:duplicate-code"))
-trait JitOps[F[_], O](d: rt.Device.Queue, suspend: Suspend[F]) {
+class Ops(ctx: rt.Context) {
 
-  inline def task[C <: O, A](inline f: => A): F[A] = suspend { cb =>
-    val result = scala.collection.mutable.ListBuffer[A](null.asInstanceOf[A])
-    polyregion.scalalang.compiletime.offloadJit0[C](
-      d,
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
+  inline def task[A](inline f: => A)(inline cb: Callback[A]): Unit = {
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
+    val result = mutable.ListBuffer[A](null.asInstanceOf[A])
+    compiletime.offload0(
+      ctx,
       {
         case Left(e) => cb(Left(e))
         case Right(()) =>
@@ -34,188 +53,130 @@ trait JitOps[F[_], O](d: rt.Device.Queue, suspend: Suspend[F]) {
     ) { result(0) = f; () }
   }
 
-  inline def foreach[C <: O](inline x: Range)
-  /*                     */ (inline f: Int => Unit): F[Unit] = suspend { cb =>
+  inline def foreach(inline x: Range)(inline f: Int => Unit)(cb: Callback[Unit]): Unit = {
     val startX = x.start
     val stepX  = x.step
-    polyregion.scalalang.compiletime.offloadJit1[C](d, x, cb) {
-      f(Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0)))
+    compiletime.offload1(ctx, x, cb) {
+      f(Support.linearise(startX, stepX)(intrinsics.gpuGlobalIdx(0)))
       ()
     }
   }
 
-  inline def foreach[C <: O](inline x: Range, inline y: Range)
-  /*                     */ (inline f: (Int, Int) => Unit): F[Unit] = suspend { cb =>
+  inline def foreach(inline x: Range, inline y: Range)(inline f: (Int, Int) => Unit)(cb: Callback[Unit]): Unit = {
     val startX = x.start
     val stepX  = x.step
     val startY = y.start
     val stepY  = y.step
-    polyregion.scalalang.compiletime.offloadJit2[C](d, x, y, cb) {
+    compiletime.offload2(ctx, x, y, cb) {
       f(
-        Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0)),
-        Support.linearise(startY, stepY)(polyregion.scalalang.intrinsics.gpuGlobalIdx(1))
+        Support.linearise(startX, stepX)(intrinsics.gpuGlobalIdx(0)),
+        Support.linearise(startY, stepY)(intrinsics.gpuGlobalIdx(1))
       )
       ()
     }
   }
 
-  inline def foreach[C <: O](inline x: Range, inline y: Range, inline z: Range)
-  /*                     */ (inline f: (Int, Int, Int) => Unit): F[Unit] = suspend { cb =>
+  inline def foreach(inline x: Range, inline y: Range, inline z: Range)(
+      inline f: (Int, Int, Int) => Unit
+  )(cb: Callback[Unit]): Unit = {
     val startX = x.start
     val stepX  = x.step
     val startY = y.start
     val stepY  = y.step
     val startZ = z.start
     val stepZ  = z.step
-    polyregion.scalalang.compiletime.offloadJit3[C](d, x, y, z, cb) {
+    compiletime.offload3(ctx, x, y, z, cb) {
       f(
-        Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0)),
-        Support.linearise(startY, stepY)(polyregion.scalalang.intrinsics.gpuGlobalIdx(1)),
-        Support.linearise(startZ, stepZ)(polyregion.scalalang.intrinsics.gpuGlobalIdx(2))
+        Support.linearise(startX, stepX)(intrinsics.gpuGlobalIdx(0)),
+        Support.linearise(startY, stepY)(intrinsics.gpuGlobalIdx(1)),
+        Support.linearise(startZ, stepZ)(intrinsics.gpuGlobalIdx(2))
       )
       ()
     }
   }
-
-  inline def reduce[C <: O, A](inline x: Range)
-  /*                       */ (inline f: Int => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
-  inline def reduce[C <: O, A](inline x: Range, inline y: Range)
-  /*                       */ (inline f: (Int, Int) => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
-  inline def reduce[C <: O, A](inline x: Range, inline y: Range, inline z: Range)
-  /*                       */ (inline f: (Int, Int, Int) => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
 }
 
-trait AotOps[F[_], B](q: rt.Device.Queue, suspend: Suspend[F]) {
+class Device(val underlying: rt.Device, val context: rt.Context) {
+  def on(context: rt.Context): Device      = Device(underlying, context)
+  lazy val name: String                    = underlying.name
+  lazy val properties: Map[String, String] = underlying.properties.map(p => p.key -> p.value).toMap
+  lazy val ops: Ops                        = Ops(context)
+}
 
-  inline def task[O <: B, A](inline f: => A): F[A] = suspend { cb =>
-//     val result = Buffer.ofDim[A](1)
-    val result = scala.collection.mutable.ListBuffer[A](null.asInstanceOf[A])
-    // val result = Array.ofDim[A](1)
-    polyregion.scalalang.compiletime.offload0[O](
-      q,
-      {
-        case Left(e) => cb(Left(e))
-        case Right(()) =>
-          val value = result(0)
-          try cb(Right(value))
-          catch { case e: Throwable => cb(Left(e)) }
-      }
-    ) { result(0) = f; () }
+// the callback runs on the launching thread before the launch returns
+private trait Lift[R[_]] {
+  def apply[A](start: Callback[A] => Unit): R[A]
+
+  // a lift that waits must not run on a completion thread
+  def waits: Boolean = true
+}
+
+@SuppressWarnings(Array("bonsai:duplicate-code", "scalafix:NoPackagePrivate.package-private"))
+class LiftedOps[R[_]] private[scalalang] (ops: Ops, lift: Lift[R]) {
+
+  inline def task[A](inline f: => A): R[A] = lift[A](cb => ops.task[A](f)(cb))
+
+  inline def foreach(inline x: Range)(inline f: Int => Unit): R[Unit] = lift[Unit](cb => ops.foreach(x)(f)(cb))
+
+  inline def foreach(inline x: Range, inline y: Range)(inline f: (Int, Int) => Unit): R[Unit] =
+    lift[Unit](cb => ops.foreach(x, y)(f)(cb))
+
+  inline def foreach(inline x: Range, inline y: Range, inline z: Range)(inline f: (Int, Int, Int) => Unit): R[Unit] =
+    lift[Unit](cb => ops.foreach(x, y, z)(f)(cb))
+}
+
+@SuppressWarnings(Array("scalafix:NoPackagePrivate.package-private"))
+class LiftedDevice[R[_]] private[scalalang] (device: Device, lift: Lift[R]) {
+  def underlying: rt.Device                    = device.underlying
+  def context: rt.Context                      = device.context
+  def on(context: rt.Context): LiftedDevice[R] = LiftedDevice(device.on(context), lift)
+  lazy val name: String                        = device.name
+  lazy val properties: Map[String, String]     = device.properties
+  lazy val ops: LiftedOps[R]                   = LiftedOps(device.ops, lift)
+}
+
+@SuppressWarnings(Array("scalafix:NoPackagePrivate.package-private"))
+class LiftedPlatform[R[_]] private[scalalang] (platform: Platform, lift: Lift[R]) {
+  lazy val name: String                    = platform.name
+  lazy val properties: Map[String, String] = platform.properties
+  def devices: Vector[LiftedDevice[R]]     = platform.devices.map(LiftedDevice(_, lift))
+}
+
+object callback {
+  lazy val CUDA: Platform   = Platform(Platforms.CUDA())
+  lazy val HIP: Platform    = Platform(Platforms.HIP())
+  lazy val HSA: Platform    = Platform(Platforms.HSA())
+  lazy val OpenCL: Platform = Platform(Platforms.OpenCL())
+  lazy val Host: Device = {
+    val platform = Platforms.Relocatable()
+    Device(platform.devices()(0), Contexts.of(Contexts.platformIndex(platform.name), 0))
+  }
+}
+
+@SuppressWarnings(Array("scalafix:NoPackagePrivate.package-private"))
+class Lifted[R[_]] private[scalalang] (lift: Lift[R]) {
+  private def transfer(start: rt.Completion => Unit): R[Unit] = lift[Unit] { cb =>
+    try {
+      if (lift.waits) rt.Residency.requireNotCompletionThread()
+      start(failure => cb(Option(failure).toLeft(())))
+    } catch { case e: Throwable => cb(Left(e)) }
   }
 
-  inline def foreach[O <: B](inline x: Range)
-  /*                     */ (inline f: Int => Unit): F[Unit] = suspend { cb =>
-    val startX = x.start
-    val stepX  = x.step
-    polyregion.scalalang.compiletime.offload1[O](q, x, cb) {
-      f(Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0))) //
-      ()
-    }
-  }
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  def upload(ctx: rt.Context, xs: AnyRef*): R[Unit] =
+    transfer(ctx.residency.uploadAll(_, buffersOf(xs)*))
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  def download(ctx: rt.Context, xs: AnyRef*): R[Unit] =
+    transfer(ctx.residency.downloadAll(_, buffersOf(xs)*))
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  def release(ctx: rt.Context, xs: AnyRef*): Unit = ctx.residency.releaseAll(buffersOf(xs)*)
 
-  inline def foreach[O <: B](inline x: Range, inline y: Range)
-  /*                     */ (inline f: (Int, Int) => Unit): F[Unit] = suspend { cb =>
-    val startX = x.start
-    val stepX  = x.step
-    val startY = y.start
-    val stepY  = y.step
-    polyregion.scalalang.compiletime.offload2[O](q, x, y, cb) {
-      f(
-        Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0)),
-        Support.linearise(startY, stepY)(polyregion.scalalang.intrinsics.gpuGlobalIdx(1))
-      ) //
-      ()
-    }
-  }
-
-  inline def foreach[O <: B](inline x: Range, inline y: Range, inline z: Range)
-  /*                     */ (inline f: (Int, Int, Int) => Unit): F[Unit] = suspend { cb =>
-    val startX = x.start
-    val stepX  = x.step
-    val startY = y.start
-    val stepY  = y.step
-    val startZ = z.start
-    val stepZ  = z.step
-    polyregion.scalalang.compiletime.offload3[O](q, x, y, z, cb) {
-      f(
-        Support.linearise(startX, stepX)(polyregion.scalalang.intrinsics.gpuGlobalIdx(0)),
-        Support.linearise(startY, stepY)(polyregion.scalalang.intrinsics.gpuGlobalIdx(1)),
-        Support.linearise(startZ, stepZ)(polyregion.scalalang.intrinsics.gpuGlobalIdx(2))
-      ) //
-      ()
-    }
-  }
-
-  inline def reduce[O <: B, A](inline x: Range)
-  /*                       */ (inline f: Int => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
-  inline def reduce[O <: B, A](inline x: Range, inline y: Range)
-  /*                       */ (inline f: (Int, Int) => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
-  inline def reduce[O <: B, A](inline x: Range, inline y: Range, inline z: Range)
-  /*                       */ (inline f: (Int, Int, Int) => A)
-  /*                       */ (inline g: (A, A) => A): F[A] = ???
+  lazy val CUDA: LiftedPlatform[R]   = LiftedPlatform(callback.CUDA, lift)
+  lazy val HIP: LiftedPlatform[R]    = LiftedPlatform(callback.HIP, lift)
+  lazy val HSA: LiftedPlatform[R]    = LiftedPlatform(callback.HSA, lift)
+  lazy val OpenCL: LiftedPlatform[R] = LiftedPlatform(callback.OpenCL, lift)
+  lazy val Host: LiftedDevice[R]     = LiftedDevice(callback.Host, lift)
 }
-
-trait DeviceQueue[F[_]](d: rt.Device.Queue, f: Suspend[F]) {
-
-  inline def invalidate_(xs: AnyRef*): this.type = { d.invalidateAll(null, xs*); this }
-  inline def invalidate(xs: AnyRef*): F[Unit]    = f(cb => d.invalidateAll(() => cb(Right(())), xs*))
-
-  inline def sync: F[Unit] = f(cb => d.syncAll(() => cb(Right(()))))
-
-  inline def release_(xs: AnyRef*): this.type = { d.releaseAll(xs*); this }
-  inline def release(xs: AnyRef*): Unit       = d.releaseAll(xs*)
-
-  // inline def foreach(inline x: Int)
-  // /*             */ (using inline o: O)
-  // /*             */ (inline f: Int => Unit): F[Unit] = foreach(0 until x)(f)
-  // inline def foreach(inline x: Int, inline y: Int)
-  // /*             */ (using inline o: O)
-  // /*             */ (inline f: (Int, Int) => Unit): F[Unit] = foreach(0 until x, 0 until y)(f)
-  // inline def foreach(inline x: Int, inline y: Int, inline z: Int)
-  // /*             */ (using inline o: O)
-  // /*             */ (inline f: (Int, Int, Int) => Unit): F[Unit] = foreach(0 until x, 0 until y, 0 until z)(f)
-
-  // inline def reduce[A](inline x: Int)
-  // /*               */ (using inline o: O)
-  // /*               */ (inline g: (A, A) => A)
-  // /*               */ (inline f: Int => A): F[A] = reduce[A](0 until x)(g)(f)
-  // inline def reduce[A](inline x: Int, inline y: Int)
-  // /*               */ (using inline o: O)
-  // /*               */ (inline g: (A, A) => A)
-  // /*               */ (inline f: (Int, Int) => A): F[A] = reduce[A](0 until x, 0 until y)(g)(f)
-  // inline def reduce[A](inline x: Int, inline y: Int, inline z: Int)
-  // /*               */ (using inline o: O)
-  // /*               */ (inline g: (A, A) => A)
-  // /*               */ (inline f: (Int, Int, Int) => A): F[A] = reduce[A](0 until x, 0 until y, 0 until z)(g)(f)
-}
-
-class JitDevice[F[_], T](d: rt.Device.Queue, f: Suspend[F]) extends JitOps[F, T](d, f) {
-  class Queue(d: rt.Device.Queue) extends JitOps[F, T](d, f) with DeviceQueue[F](d, f)
-  inline def mkQueue: Queue = Queue(d.device.createQueue(DefaultQueueCapacity))
-}
-
-class AotDevice[F[_], T](d: rt.Device.Queue, f: Suspend[F]) extends AotOps[F, T](d, f) {
-  class Queue(d: rt.Device.Queue) extends AotOps[F, T](d, f) with DeviceQueue[F](d, f)
-  inline def mkQueue: Queue = Queue(d.device.createQueue(DefaultQueueCapacity))
-}
-
-class Device[F[_], T <: Target](val underlying: rt.Device, f: Suspend[F]) {
-  lazy val name: String                                 = underlying.name
-  lazy val properties: Map[String, String]              = underlying.properties.map(p => p.key -> p.value).toMap
-  lazy val jit: JitDevice[F, Config[? <: T, ?]]         = JitDevice(underlying.createQueue(DefaultQueueCapacity), f)
-  lazy val aot: AotDevice[F, Config[? <: T, ?] | Tuple] = AotDevice(underlying.createQueue(DefaultQueueCapacity), f)
-}
-
-inline def liftCUDA[F[_]](lift: Suspend[F]): Platform[F, Target.NVPTX64[?]] = Platform(Platforms.CUDA(), lift)
-inline def liftHIP[F[_]](lift: Suspend[F]): Platform[F, Target.AMDGCN[?]]   = Platform(Platforms.HIP(), lift)
-inline def liftHSA[F[_]](lift: Suspend[F]): Platform[F, Target.AMDGCN[?]]   = Platform(Platforms.HSA(), lift)
-inline def liftOpenCL[F[_]](lift: Suspend[F]): Platform[F, Target.OpenCL_C] = Platform(Platforms.OpenCL(), lift)
-inline def liftHost[F[_]](lift: Suspend[F]): Device[F, Target.CPU] = Device(Platforms.Relocatable().devices()(0), lift)
 
 object blocking {
 
@@ -224,43 +185,36 @@ object blocking {
 
   type Id[A] = A
 
-  @SuppressWarnings(Array("bonsai:unbounded-wait"))
-  private val Latched: Suspend[Id] = [A] => { (cb: Callback[A] => Unit) =>
-    val latch = CountDownLatch(1)
-    val ref   = AtomicReference[Either[Throwable, A]]()
-    cb { e =>
-      ref.set(e); latch.countDown()
+  private object Latched extends Lift[Id] {
+    @SuppressWarnings(Array("bonsai:unbounded-wait"))
+    def apply[A](start: Callback[A] => Unit): A = {
+      val latch = CountDownLatch(1)
+      val ref   = AtomicReference[Either[Throwable, A]]()
+      start { e =>
+        ref.set(e); latch.countDown()
+      }
+      latch.await()
+      ref.get.fold(throw _, identity)
     }
-    latch.await()
-    ref.get.fold(throw _, identity)
   }
 
-  lazy val CUDA: Platform[Id, Target.NVPTX64[?]] = liftCUDA(Latched)
-  lazy val HIP: Platform[Id, Target.AMDGCN[?]]   = liftHIP(Latched)
-  lazy val HSA: Platform[Id, Target.AMDGCN[?]]   = liftHSA(Latched)
-  lazy val OpenCL: Platform[Id, Target.OpenCL_C] = liftOpenCL(Latched)
-  lazy val Host: Device[Id, Target.CPU]          = liftHost(Latched)
-
+  private val lifted = Lifted[Id](Latched)
+  export lifted.{CUDA, HIP, HSA, Host, OpenCL, download, release, upload}
 }
 
 object future {
 
   import scala.concurrent.{Future, Promise}
-  private val SuspendFuture: Suspend[Future] = [A] => { (cb: Callback[A] => Unit) =>
-    val p = Promise[A]()
-    cb(e => p.tryComplete(e.toTry))
-    p.future
+
+  private object FutureLift extends Lift[Future] {
+    override def waits: Boolean = false
+    def apply[A](start: Callback[A] => Unit): Future[A] = {
+      val p = Promise[A]()
+      start(e => p.tryComplete(e.toTry))
+      p.future
+    }
   }
 
-  lazy val CUDA: Platform[Future, Target.NVPTX64[?]] = liftCUDA(SuspendFuture)
-  lazy val HIP: Platform[Future, Target.AMDGCN[?]]   = liftHIP(SuspendFuture)
-  lazy val OpenCL: Platform[Future, Target.OpenCL_C] = liftOpenCL(SuspendFuture)
-  lazy val Host: Device[Future, Target.CPU]          = liftHost(SuspendFuture)
-
-  // extension [A](xs: Seq[A]) {
-
-  //   inline def foreach[F[_], O](using d: JitDevice[F, O]#Queue, o: O)(f: A => Unit): Unit =
-  //     d.foreach(0 until xs.length)(i => f(xs(i)))
-  // }
-
+  private val lifted = Lifted[Future](FutureLift)
+  export lifted.{CUDA, HIP, HSA, Host, OpenCL, download, release, upload}
 }

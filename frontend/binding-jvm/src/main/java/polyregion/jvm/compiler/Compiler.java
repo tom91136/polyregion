@@ -16,7 +16,24 @@ public final class Compiler implements AutoCloseable {
   private static native Compilation compile0(
       byte[] function, boolean emitAssembly, Options options, byte opt);
 
-  private static native Layout[] layoutOf0(byte[] structDef, Options options);
+  private static native StructLayout[] layoutOf0(byte[] structDef, Options options);
+
+  private static native byte[] loadPackage0(String name, String roots, String capabilities);
+
+  private static native byte[][] compileInterface0(
+      String name,
+      String roots,
+      String declaration,
+      String entry,
+      byte[] request,
+      String capabilities,
+      String targets,
+      byte opt,
+      int stackDepth);
+
+  private static native String capabilitiesFor0(String capabilities, String target);
+
+  private static native byte targetByName0(String name);
 
   private final NativeLibrary library;
 
@@ -51,8 +68,34 @@ public final class Compiler implements AutoCloseable {
     return compile0(function, emitAssembly, options, opt);
   }
 
-  public Layout[] layoutOf(byte[] structDef, Options options) {
+  public StructLayout[] layoutOf(byte[] structDef, Options options) {
     return layoutOf0(structDef, options);
+  }
+
+  public byte[] loadPackage(String name, String roots, String capabilities) {
+    return loadPackage0(name, roots, capabilities);
+  }
+
+  public byte[][] compileInterface(
+      String name,
+      String roots,
+      String declaration,
+      String entry,
+      byte[] request,
+      String capabilities,
+      String targets,
+      Opt opt,
+      int stackDepth) {
+    return compileInterface0(
+        name, roots, declaration, entry, request, capabilities, targets, opt.value, stackDepth);
+  }
+
+  public String capabilitiesFor(String capabilities, String target) {
+    return capabilitiesFor0(capabilities, target);
+  }
+
+  public Target targetByName(String name) {
+    return Target.of(targetByName0(name));
   }
 
   @Override

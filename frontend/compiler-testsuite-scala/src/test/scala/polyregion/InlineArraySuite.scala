@@ -1,23 +1,15 @@
 package polyregion
 
 import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
 
-import scala.collection.mutable.ArrayBuffer
-import scala.collection.{BuildFrom, Factory, mutable}
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class InlineArraySuite extends BaseSuite {
 
   import Fixtures.*
 
-  // inline def testExpr(inline name: String)(inline r: Any) = if (Toggles.InlineArraySuite) {
-  //   test(name)(assertOffload(r))
-  // }
-
   private inline def testFill[A <: AnyVal](inline n: Int, inline expected: A)(using C: ClassTag[A]) =
-    if (Toggles.InlineArraySuite) test(s"${C.runtimeClass}-fill-x$n=$expected") {
+    test(s"${C.runtimeClass}-fill-x$n=$expected") {
       assertOffloadEffect {
         val actual = Buffer.ofDim[A](n)
         offload0 {

@@ -100,7 +100,7 @@ env:
 format:       (_format "format"       "scalafmtAll"      "scalafmtSbt")
 
 # clang-format + scalafmt, dry-run, in parallel; non-zero exit on diff.
-check-format: check-header (_format "format-check" "scalafmtCheckAll" "scalafmtSbtCheck")
+check-format: check-header check-names (_format "format-check" "scalafmtCheckAll" "scalafmtSbtCheck")
 
 _format mode sbt_task_a sbt_task_b:
     #!/usr/bin/env bash
@@ -225,6 +225,25 @@ check-header:
         ':(exclude)native/polycpp/test/check_try_catch_std_exceptions.cpp' \
         ':(exclude)native/polycpp/test/check_try_catch_unsupported.cpp' | xargs -0 grep -nE "$pat" 2>/dev/null)
     [ -z "$hits" ] || { echo "banned headers (use fmt/LLVM alternatives):"; echo "$hits"; exit 1; }
+
+# Forbid vague words in names, comments and file names; matches whole words and CamelCase or snake_case parts.
+check-names:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    words="probe plan contract census seam spine envelope handoff evidence ratchet yardstick tripwire guardrail backstop helper"
+    pat=""
+    for w in $words; do
+        cap="$(printf '%s' "${w:0:1}" | tr '[:lower:]' '[:upper:]')${w:1}"
+        pat+="|(?<![A-Za-z])${w}s?(?![a-z])|${cap}s?(?![a-z])|(?<![A-Za-z])$(printf '%s' "$w" | tr '[:lower:]' '[:upper:]')S?(?![A-Za-z])"
+    done
+    # arm alone is the architecture
+    pat="${pat#|}|(?<![A-Za-z])arms(?![a-z])|(?<![A-Za-z])arm(?=[A-Z])|(?<![A-Z])Arms?(?![a-z0-9])|\\b(the|this|that|each|no|its|selected|null) arm\\b"
+    # the patches, vendored trees and sbt launchers are not our text
+    specs=(. ':(exclude,glob)**/thirdparty/**' ':(exclude,glob)**/*.patch' ':(exclude,glob)**/sbtx' ':(exclude)justfile')
+    hits=$(git grep --untracked -InP "$pat" -- "${specs[@]}"; git ls-files --cached --others --exclude-standard -- "${specs[@]}" | grep -P "$pat")
+    # third-party text we have to spell as is
+    hits=$(grep -vE 'CMakePackageConfigHelpers|Kernel run-time information helpers' <<<"$hits")
+    [ -z "$hits" ] || { echo "vague names (say what the thing is or does; words: $words):"; echo "$hits" | cut -c1-200; exit 1; }
 
 _actionlint:
     #!/usr/bin/env bash

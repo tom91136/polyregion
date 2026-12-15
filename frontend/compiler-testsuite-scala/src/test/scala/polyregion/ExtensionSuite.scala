@@ -1,43 +1,32 @@
 package polyregion
 
-import polyregion.scalalang.*
-import polyregion.scalalang.compiletime.*
-
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 object OUT {
-  val C = 2
+  val C: Int = 2
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 implicit class RI(val i: Int) {
   //  private val x : Int = 3
   //  val y : Int = 2
   //  println("1")
 
+  @SuppressWarnings(Array("scalafix:RemoveUnused"))
   def max3(j: Int, u: RI): Int = {
     val mm = u.i
     i + j + OUT.C
   }
 }
 
+@SuppressWarnings(Array("scalafix:RemoveUnused"))
 class ExtensionSuite extends BaseSuite {
 
-  private inline def testExpr[A](inline r: A)(using C: ClassTag[A]) = if (Toggles.ExtensionSuite) {
-    test(s"${C.runtimeClass}=${codeOf(r)}=${r}")(assertOffloadValue(offload1(r)))
-  }
-
-//  extension (i : Int){
-//    infix def max2(j : Int) = j
-//  }
-
-//  import RI.*
-
+  @SuppressWarnings(Array("bonsai:duplicate-shape"))
   case class V3(a: Float, b: Float, c: Float) {
-    infix def add(that: V3) = V3(a + that.a, b + that.b, c + that.c)
+    infix def add(that: V3): V3 = V3(a + that.a, b + that.b, c + that.c)
   }
-
-//  inline given NativeStruct[V3] = nativeStructOf
 
   {
     val a = 1

@@ -3,14 +3,15 @@ package polyregion
 import polyregion.scalalang.*
 import polyregion.scalalang.compiletime.*
 
-import scala.collection.mutable.ArrayBuffer
+import polyregion.StructSuiteElements.*
+
+import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.compiletime.*
+import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
 
 class StructSuite extends BaseSuite {
-
-  // case class T3[A <: AnyVal](val a: A, b: A, c: A)
-  // given [A <:AnyVal ]: NativeStruct[T3[A]]    = nativeStructOf
 
   case class Char3(a: Char, b: Char, c: Char)
   case class Byte3(a: Byte, b: Byte, c: Byte)
@@ -43,92 +44,12 @@ class StructSuite extends BaseSuite {
       h: Boolean3
   )
 
-//  inline def dummyNativeStruct[A] = new NativeStruct[A] {
-//    def name: String                                                       = ""
-//    def sizeInBytes: Int                                                   = 1
-//    def encode(buffer: java.nio.ByteBuffer, index: Int, a: A): Unit = ()
-//    def decode(buffer: java.nio.ByteBuffer, index: Int): A          = ???
-//  }
-
-  // inline given NativeStruct[Char3]    = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Byte3]    = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Short3]   = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Int3]     = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Long3]    = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Float3]   = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // inline given NativeStruct[Double3]  = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-  // // inline given NativeStruct[Boolean3] = if (Toggles.StructSuite) dummyNativeStruct else dummyNativeStruct
-
-  // inline def testExpr[A <: AnyRef: NativeStruct](inline name: String)(inline r: => A) = if (Toggles.StructSuite) {
-  //   test(name)(assertOffload(r))
-  // }
-
-  private inline def testExpr[A](inline name: String)(inline r: => A) = if (Toggles.StructSuite) {
-    test(name)(assertOffloadValue(offload1(r)))
-  }
-
-  // val xs = Buffer.range(0, 10)
-
-  // assertOffload {
-  //   val outside = 4
-  //   xs.foreach2(i => i + 1 + outside)
-  //   // val f =  { (i : Int) => i+1}
-  //   // val x = 2
-  //   // f(x)
-  //   ()
-
-  // }
-
-  //       [_:Range]
-  //         | [filter]                                                          ''.map((a, b) => a+b)
-  // (0 to 10).withFilter(i => i > 5).map(x => (x, x+1)).flatMap(x => Array(x,x,x)).foreach((a, b) => a+b)
-  // var _i = 0
-  // while(_i < 10){
-  //
-  //   if( !( _i > 5 ) ) continue;  # (i => i > 5)(_i)         =:= if(!f(_i))
-  //
-  //   val _v' = (_i, _i+1)         # (x => (x, x+1))(_i)      =:= val _v' = f(_i)
-  //
-  //   val _jx = Array(_v',_v',_v') # (x => Array(x,x,x))(_v') =:= val _jx = f(_v')
-  //   var _j = 0
-  //   while(_j < 10) {
-  //     val v2 = jx(_j)
-  //     v2.*1 + v2.*2              # ((a,b) => a+b)(_v')      =:= f(_v')
-  //   }
-  //
-  //
-
-  //   _i+=1
-  // }
-
-  // assertOffload{
-  //   var x = 1
-  //   val arr = List[Int](1,2,3)
-
-  //   // withFilter(f) === if(f(x)) continue;
-  //   // flatMap(f)    === val x = _; while(true){ f(x) }
-  //   // foreach(f)    === f(x)
-  //   // map(f)        === val x' = f(x)
-
-  //   arr.withFilter(c => c > 5).flatMap{c => arr.map{d => c+d}}
-  //   for{
-  //     a <- arr
-  //     if a > 5
-  //       n = a
-  //       o = n
-  //     b <- arr
-  //   } yield  a+b
-  //   1
-
-  // }
-
   {
-    // Top-level `Array[Float3]` captures aren't accepted by bindWrite ("Top level arrays at
-    // parameter boundary is illegal"); `Buffer.tabulate[Float3]` hits a `???` in
-    // `StructBuffer.apply` (NativeStruct deriving is unimplemented on the host side). Use a
-    // `scala.collection.mutable.ListBuffer` — it's wired through the StdLib prism as a
+    // Top-level `Array[Float3]` captures aren't accepted at the parameter boundary and
+    // `Buffer` holds primitives only. Use a
+    // `scala.collection.mutable.ListBuffer` - it is reshaped into a MutableSeq as a
     // MutableSeq and marshals as a sized struct capture.
-    val xs = scala.collection.mutable.ListBuffer.tabulate[Float3](10)(x =>
+    val xs = mutable.ListBuffer.tabulate[Float3](10)(x =>
       Float3(
         x * math.Pi.toFloat * 1, //
         x * math.Pi.toFloat * 2, //
@@ -211,23 +132,312 @@ class StructSuite extends BaseSuite {
     }
   }
 
-  // FIXME `a.field += 1` test assumes JDK and Offload runs see the same starting `a.field`.
-  // With class-field write-back enabled, the first run mutates the host's `a.field`, so the
-  // second run starts from the post-mutation state — they return different values. The test
-  // would only be valid if `a` were re-initialised between runs. Skipped until we have a
-  // per-target capture-snapshot.
-  // {
-  //   class A {
-  //     var field = 1
-  //   }
-  //   val a = A()
-  //   testExpr("a") {
-  //     a.field += 1
-  //     a.field
-  //   }
-  //   println(a.field)
-  // }
+  private def elements(): mutable.ListBuffer[RC] = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
 
-  // Vec3/Vec33 helpers aren't defined; skip the speculative nested-return drafts.
+  private def snapshot(bag: mutable.ListBuffer[RC], originals: List[RC]): (List[Int], List[Int], List[Int]) = {
+    val positions = java.util.IdentityHashMap[RC, Int]()
+    originals.zipWithIndex.foreach((e, i) => positions.putIfAbsent(e, i))
+    (bag.map(_.x).toList, bag.toList.map(e => positions.getOrDefault(e, -1)), originals.map(_.x))
+  }
 
+  private inline def testElements(inline name: String)(inline body: mutable.ListBuffer[RC] => Int) =
+    test(name) {
+      val actualBag         = elements()
+      val actualOriginals   = actualBag.toList
+      val actual            = offload1(using AssertTarget.Offload)(body(actualBag))
+      val expectedBag       = elements()
+      val expectedOriginals = expectedBag.toList
+      val expected          = body(expectedBag)
+      assertEquals(
+        (actual, snapshot(actualBag, actualOriginals)),
+        (expected, snapshot(expectedBag, expectedOriginals))
+      )
+    }
+
+  testElements("object-element-passed-to-def") { bag =>
+    bump(bag(0))
+    0
+  }
+
+  testElements("two-object-elements-passed-to-def") { bag =>
+    bump(bag(0))
+    bump(bag(1))
+    0
+  }
+
+  testElements("object-element-callee-returns-value")(bag => bumpGet(bag(0)))
+
+  {
+    def boxes(): mutable.ListBuffer[RB] = mutable.ListBuffer.tabulate[RB](2)(i => RB(RC(i)))
+    test("nested-object-element-passed-to-def") {
+      val actual = boxes()
+      offload0(using AssertTarget.Offload) {
+        bumpBox(actual(0))
+        val inner = actual(1).c
+        inner.x += 10
+      }
+      val expected = boxes()
+      bumpBox(expected(0))
+      val inner = expected(1).c
+      inner.x += 10
+      assertEquals(actual.map(_.c.x).toList, expected.map(_.c.x).toList)
+    }
+  }
+
+  {
+    val xs = mutable.ListBuffer.tabulate[Int](2)(_ => 0)
+    testExpr("primitive-element-swap") {
+      xs(0) = 1
+      xs(1) = 2
+      val t = xs(0)
+      val u = xs(1)
+      xs(0) = u
+      xs(1) = t
+      xs(0) * 10 + xs(1)
+    }
+  }
+
+  testElements("object-element-swap") { bag =>
+    val t = bag(0)
+    val u = bag(1)
+    bag(0) = u
+    bag(1) = t
+    bag(0).x * 10 + bag(1).x
+  }
+
+  testElements("object-element-index-drift") { bag =>
+    var i = 0
+    val t = bag(i)
+    i = 1
+    t.x = 7
+    bag(0).x * 10 + bag(1).x
+  }
+
+  testElements("one-object-in-two-slots") { bag =>
+    bag(1) = bag(0)
+    bag(1).x = 7
+    bag(0).x * 10 + bag(1).x
+  }
+
+  testElements("reassigned-slot-leaves-the-surviving-alias") { bag =>
+    val a = bag(0)
+    bag(0) = bag(1)
+    a.x += 10
+    bag(0).x += 1
+    a.x * 100 + bag(0).x * 10 + bag(1).x
+  }
+
+  test("one-object-captured-in-two-slots") {
+    def shared(): mutable.ListBuffer[RC] = {
+      val c = RC(1)
+      mutable.ListBuffer(c, c, RC(5))
+    }
+    val actual = shared()
+    val first  = actual(0)
+    val actualSum = offload1(using AssertTarget.Offload) {
+      actual(0).x += 1
+      actual(1).x * 10 + actual(2).x
+    }
+    assertEquals(actualSum, 25)
+    assert(actual(0) eq first)
+    assert(actual(1) eq first)
+    assertEquals(actual.map(_.x).toList, List(2, 2, 5))
+  }
+
+  test("immutable-elements-stay-packed") {
+    def values(): mutable.ListBuffer[RV] = mutable.ListBuffer.tabulate[RV](2)(i => RV(i + 1))
+    val actual                           = values()
+    val actualSum = offload1(using AssertTarget.Offload) {
+      val a = actual(0)
+      actual(0) = actual(1)
+      a.x * 10 + actual(0).x
+    }
+    assertEquals(actualSum, 12)
+    assertEquals(actual.map(_.x).toList, List(2, 2))
+  }
+
+  {
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("element-read-then-fresh-value") {
+      val t = bag(0).x
+      val f = fresh(3)
+      h(f)
+    }
+  }
+
+  {
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("non-mutating-object-element-receiver") {
+      bag(0).scaled(3) + bag(1).scaled(5)
+    }
+  }
+
+  testElements("object-element-mutating-receiver") { bag =>
+    bag(0).bumpSelf()
+    0
+  }
+
+  testElements("object-element-local-mutating-receiver") { bag =>
+    val t = bag(0)
+    t.bumpSelf()
+    0
+  }
+
+  testElements("object-element-if-result-argument") { bag =>
+    val x = if (bag(0).x > 0) bag(0) else bag(1)
+    bump(x)
+    0
+  }
+
+  testElements("object-element-if-result-field-write") { bag =>
+    val x = if (bag(0).x > 0) bag(0) else bag(1)
+    x.x = 7
+    0
+  }
+
+  testElements("object-element-constructor-argument") { bag =>
+    val h = Holder(bag(0))
+    h.c.x += 1
+    h.c.x
+  }
+
+  testElements("object-element-callable-argument") { bag =>
+    val f: RC => Int = c => c.x
+    f(bag(0))
+  }
+
+  testElements("curried-element-write") { bag =>
+    curryCaller(bag(0), RC(9))
+    0
+  }
+
+  testElements("curried-element-read")(bag => curryReadCaller(bag(0), RC(9)))
+
+  {
+    val bs = mutable.ListBuffer.tabulate[Bump](2)(_ => BumpSq())
+    testElements("override-element-write") { bag =>
+      bs(0).bump(bag(0))
+      0
+    }
+  }
+
+  {
+    val rs = mutable.ListBuffer.tabulate[Read](2)(_ => ReadSq())
+    testElements("override-element-read")(bag => rs(0).read(bag(0)))
+  }
+
+  testElements("returned-alias-element-write") { bag =>
+    val c = id(bag(0))
+    c.x = 4
+    0
+  }
+
+  testElements("returned-alias-element-read")(bag => id(bag(0)).x)
+
+  test("vararg-element-call-is-refused") {
+    val errors = typeCheckErrors("""
+      import polyregion.scalalang.*
+      import polyregion.scalalang.blocking.Host
+      import polyregion.StructSuiteElements.*
+      compiletime.offload0(Host.context, _ => ()) {
+        val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+        varWrite(bag(0), bag(1))
+        ()
+      }
+    """).map(_.message)
+    assert(errors.exists(_.contains("SeqLiteral")), errors.toString)
+  }
+
+  {
+    val bag = mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
+    testExpr("storing-a-fresh-object-into-a-slot-copies-its-value") {
+      bag(0) = RC(5)
+      bag(0).x
+    }
+  }
+
+  testElements("local-var-element-write") { bag =>
+    bumpVar(bag(0), RC(9))
+    0
+  }
+
+  testElements("local-var-element-read")(bag => readVar(bag(0), RC(9)))
+
+  // Vec3/Vec33 callees aren't defined; skip the speculative nested-return drafts.
+
+  case class NestedResult(inner: Float3, tag: Int)
+
+  testExpr("nested-result-holder")(NestedResult(Float3(1, 2, 3), 7))
+
+  testExpr("fresh-mutable-return")(RC(37))
+
+  testExpr("fresh-mutable-return-from-local") {
+    val c = RC(37)
+    c
+  }
+
+  testExpr("fresh-mutable-return-through-identity")(id(RC(3)))
+
+}
+
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+object StructSuiteElements {
+  case class RC(var x: Int) {
+    def bumpSelf(): Unit    = x += 1
+    def scaled(k: Int): Int = x * k
+  }
+  case class RB(var c: RC)
+  @SuppressWarnings(Array("bonsai:single-field-wrapper"))
+  case class Holder(c: RC)
+  case class RV(x: Int)
+
+  def bump(c: RC): Unit = c.x += 1
+  def bumpGet(c: RC): Int = {
+    c.x += 1
+    c.x
+  }
+  def bumpBox(b: RB): Unit = b.c.x += 1
+  def fresh(n: Int): RC    = RC(n)
+  def h(c: RC): Int        = c.x
+
+  @tailrec
+  def swapWrite(a: RC, b: RC, n: Int): Unit =
+    if (n == 0) b.x = 2 else swapWrite(b, a, n - 1)
+  @tailrec
+  def swapRead(a: RC, b: RC, n: Int): Int =
+    if (n == 0) b.x else swapRead(b, a, n - 1)
+  def curryWrite(p: RC)(q: RC): Unit         = q.x = 1
+  def curryCaller(e: RC, other: RC): Unit    = curryWrite(other)(e)
+  def curryRead(p: RC)(q: RC): Int           = q.x
+  def curryReadCaller(e: RC, other: RC): Int = curryRead(other)(e)
+
+  trait Bump {
+    def bump(k: RC): Unit
+  }
+  case class BumpSq() extends Bump {
+    def bump(k: RC): Unit = k.x += 1
+  }
+  trait Read {
+    def read(k: RC): Int
+  }
+  case class ReadSq() extends Read {
+    def read(k: RC): Int = k.x
+  }
+
+  @SuppressWarnings(Array("bonsai:identity-member"))
+  def id(c: RC): RC = c
+  def varWrite(es: RC*): Unit = {
+    es(0).x = 1
+    es(1).x = 2
+  }
+  def bumpVar(e: RC, other: RC): Unit = {
+    var c: RC = other
+    c = e
+    c.x = 1
+  }
+  def readVar(e: RC, other: RC): Int = {
+    var c: RC = other
+    c = e
+    c.x
+  }
 }

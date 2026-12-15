@@ -1,15 +1,12 @@
 package polyregion.examples
 
-import java.nio.{Buffer, ByteBuffer, ByteOrder}
-import polyregion.jvm.Natives
-import polyregion.scalalang.DefaultQueueCapacity
 import scala.language.implicitConversions
 
 object CheckApi {
 
   implicit def int2Byte(i: Int): Byte = i.toByte
 
-  val relImage = Array[Byte](
+  private val RelImage = Array[Byte](
     0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x3e,
     0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x68, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00,
@@ -62,7 +59,7 @@ object CheckApi {
     0x00, 0x00, 0x00, 0x00, 0x00
   )
 
-  val cudaImage =
+  private val cudaImage =
     """
 	  |.version 7.4
       |.target sm_61
@@ -93,7 +90,8 @@ object CheckApi {
       |
       |}
       |""".stripMargin.getBytes
-  val clImage = "kernel void lambda(  global int* xs, int a ){ xs[get_global_id(0)] = get_global_id(0) + a; } ".getBytes
+  private val clImage =
+    "kernel void lambda(  global int* xs, int a ){ xs[get_global_id(0)] = get_global_id(0) + a; } ".getBytes
 
   def main(args: Array[String]): Unit = {
 
@@ -111,64 +109,20 @@ object CheckApi {
       val image = r.name match {
         case "OpenCL"                  => clImage
         case "CUDA"                    => cudaImage
-        case "CPU (RelocatableObject)" => relImage
+        case "CPU (RelocatableObject)" => RelImage
       }
 
       xs.foreach { d0 =>
 
         println(s"D0 = $d0")
         val m = d0.malloc(10, Access.RW)
-        println(s"alloc = ${m}")
+        println(s"alloc = $m")
         d0.free(m)
 
         d0.loadModule("a", image)
 
 //        val xs = d0.malloc(java.lang.Integer.BYTES * 4, Access.RW)
 
-        val data = ByteBuffer.allocateDirect(java.lang.Integer.BYTES * 4).order(ByteOrder.nativeOrder())
-        (data.putInt(7).putInt(7).putInt(7).putInt(7): Buffer).position(0)
-
-        val ptr = polyregion.jvm.runtime.Platforms.create().pointerOfDirectBuffer(data)
-
-        val q0 = d0.createQueue(DefaultQueueCapacity);
-
-        for (_ <- 0 to 1)
-//          q0.enqueueHostToDeviceAsync(
-//            data,
-//            xs,
-//            data.capacity(),
-//            () => println("H ==> D id=" + Thread.currentThread().getId)
-//          )
-          q0.enqueueInvokeAsync(
-            "a",
-            "lambda",
-            java.util.Arrays.asList(
-              Arg.ptr(ptr),
-              Arg.of(42)
-            ),
-            Arg.of(),
-            Policy(Dim3(1, 1, 1)),
-            () => {
-              println("  K done! id=" + Thread.currentThread().getId)
-              val x = Array.ofDim[Int](4)
-              data.asIntBuffer().get(x)
-              println(">>> " + x.toList)
-
-            }
-          )
-//          q0.enqueueDeviceToHostAsync(
-//            xs,
-//            data,
-//            data.capacity(),
-//            () => {
-//              println("H <== D id=" + Thread.currentThread().getId)
-//              val x = Array.ofDim[Int](4)
-//              data.asIntBuffer().get(x)
-//              println(">>> " + x.toList)
-//            }
-//          )
-
-//        q0.close();
 //        d0.close();
 //          r.close()
 
@@ -178,8 +132,6 @@ object CheckApi {
 
     Thread.sleep(1000)
 
-//    val q = d0.createQueue()
-//    d0.createQueue()
 //    println(q)
 //    d0.loadModule("", Array())
     println("Exit")

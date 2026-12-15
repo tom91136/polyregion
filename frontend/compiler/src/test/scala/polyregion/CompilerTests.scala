@@ -1,15 +1,17 @@
 package polyregion
 
 import polyregion.ast.*
-import polyregion.prism.StdLib
-import polyregion.scalalang.{Compiler, Quoted}
+import polyregion.launch.CompileOptions
+import polyregion.scalalang.{Compiler, Quoted, StdLibMirrors}
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
 import scala.quoted.*
 
 object CompilerTests {
 
+  @SuppressWarnings(Array("scalafix:GivenPlacement.orphan-given"))
   given ToExpr[Throwable] with {
+    @SuppressWarnings(Array("bonsai:as-instance-of"))
     def apply(e: Throwable)(using q: Quotes): Expr[Throwable] = {
       val os = ByteArrayOutputStream()
       ObjectOutputStream(os).writeObject(e)
@@ -36,14 +38,15 @@ object CompilerTests {
     }
   }
 
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   inline def compilerAssert(inline f: Any): Unit = ${ compilerAssert('f) }
   private def compilerAssert(using q: Quotes)(expr: Expr[Any]): Expr[Unit] = {
     println("In!")
     val l = RenderedLog("")
 
     def failed(e: Throwable): Expr[Unit] = {
-      println(s"Log=${l.lines.size}")
-      println(l.render(0).mkString("\n"))
+      println(s"Log=${l.size}")
+      println(l.render().mkString("\n"))
       '{
         val exception: Throwable = ${ Expr(e) }
         exception.setStackTrace(
@@ -56,17 +59,22 @@ object CompilerTests {
     val compiled =
       try
         for {
-          (captures, prismRefs, monoMap, prog0) <- Compiler.compileExpr(using Quoted(q))(l, expr, StdLib.Tables)
+          (_, _, _) <- Compiler.compileExpr(using Quoted(q))(
+            l,
+            expr,
+            StdLibMirrors.Tables,
+            CompileOptions.Default
+          )
         } yield '{ () }
       catch {
         case e: Throwable => Left(e)
       }
 
     compiled.fold(
-      failed,
+      failed(_),
       v => {
-        println(s"Log=${l.lines.size}")
-        println(l.render(0).mkString("\n"))
+        println(s"Log=${l.size}")
+        println(l.render().mkString("\n"))
         v
       }
     )

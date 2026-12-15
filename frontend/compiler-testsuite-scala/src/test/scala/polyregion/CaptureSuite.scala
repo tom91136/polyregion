@@ -1,13 +1,8 @@
 package polyregion
 
-import scala.compiletime.*
 import scala.reflect.ClassTag
 
 class CaptureSuite extends BaseSuite {
-
-  private inline def testCapture[A](inline name: String)(inline r: => A) = if (Toggles.CaptureSuite) {
-    test(name)(assertOffloadValue(offload1(r)))
-  }
 
   {
 
@@ -25,23 +20,22 @@ class CaptureSuite extends BaseSuite {
       testCapture("constant-in-scope-x1") {
         MyConstantA
       }
-      val a = MyConstantA
+      MyConstantA
       class Bar {
         val e = 3
       }
       class Foo {
         val b = 1
         val c = 2
-        val d = new Bar
+        val d = Bar()
 
       }
-      val x = new Foo
-      // Note: Node case class with `next: Option[Node]` recursion still disabled — Option fields
+      val x = Foo()
+      // Note: Node case class with `next: Option[Node]` recursion still disabled; Option fields
       // are kernel-opaque and the host-side Pickler can't reconstruct an Option ctor through depth-2.
       // case class Node(elem: Int, next: Option[Node])
       case class CaseClassA(b: Int, c: Int)
-      val as = Array(CaseClassA(1, 2), CaseClassA(3, 4))
-      // val node     = Node(1, Some(Node(2, None)))
+      val as       = Array(CaseClassA(1, 2), CaseClassA(3, 4))
       val (t1, t2) = (1, 2)
       val b        = as(0).b
       val c        = as(1).c
@@ -56,10 +50,11 @@ class CaptureSuite extends BaseSuite {
   }
 
   {
-    case class Foo(x: Int, y: Int)
     object Foo {
       final val FooConst = new Foo(41, 42)
     }
+
+    case class Foo(x: Int, y: Int)
 
     object NotFooCompanion {
       final val FooConst = Foo(42, 43)

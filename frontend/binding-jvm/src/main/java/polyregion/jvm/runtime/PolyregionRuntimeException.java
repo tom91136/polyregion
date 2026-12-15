@@ -9,4 +9,8 @@ public class PolyregionRuntimeException extends RuntimeException {
   public PolyregionRuntimeException(String message) {
     super(Objects.requireNonNull(message));
   }
+
+  public PolyregionRuntimeException(String message, Throwable cause) {
+    super(Objects.requireNonNull(message), cause);
+  }
 }

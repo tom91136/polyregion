@@ -1,6 +1,4 @@
 #pragma once
-#include <stdexcept>
-
 #include <jni.h>
 namespace polyregion::generated::registry::Platforms {
 
@@ -18,20 +16,19 @@ namespace polyregion::generated::registry::Platforms {
 [[maybe_unused]] jlong pointerOfDirectBuffer0(JNIEnv *env, jclass, jobject buffer);
 [[maybe_unused]] jlongArray pointerOfDirectBuffers0(JNIEnv *env, jclass, jobjectArray buffers);
 
-thread_local jclass clazz = nullptr;
-
 static void unregisterMethods(JNIEnv *env) {
-  if (!clazz) return;
-  if (env->UnregisterNatives(clazz) != 0) {
-    throw std::logic_error("UnregisterNatives returned non-zero for polyregion/jvm/runtime/Platforms");
+  jclass found = env->FindClass("polyregion/jvm/runtime/Platforms");
+  if (!found) {
+    env->ExceptionClear();
+    return;
   }
-  env->DeleteGlobalRef(clazz);
-  clazz = nullptr;
+  if (env->UnregisterNatives(found) != 0) env->ExceptionClear();
+  env->DeleteLocalRef(found);
 }
 
-static void registerMethods(JNIEnv *env) {
-  if (clazz) return;
-  clazz = reinterpret_cast<jclass>(env->NewGlobalRef(env->FindClass("polyregion/jvm/runtime/Platforms")));
+[[nodiscard]] static bool registerMethods(JNIEnv *env) {
+  jclass found = env->FindClass("polyregion/jvm/runtime/Platforms");
+  if (!found) return false;
   const static JNINativeMethod methods[13] = {{.name = const_cast<char *>("CUDA0"),
                                                .signature = const_cast<char *>("()Lpolyregion/jvm/runtime/Platform;"),
                                                .fnPtr = reinterpret_cast<void *>(&CUDA0)},
@@ -71,9 +68,9 @@ static void registerMethods(JNIEnv *env) {
                                               {.name = const_cast<char *>("pointerOfDirectBuffers0"),
                                                .signature = const_cast<char *>("([Ljava/nio/Buffer;)[J"),
                                                .fnPtr = reinterpret_cast<void *>(&pointerOfDirectBuffers0)}};
-  if (env->RegisterNatives(clazz, methods, 13) != 0) {
-    throw std::logic_error("RegisterNatives returned non-zero for polyregion/jvm/runtime/Platforms");
-  }
+  const jint result = env->RegisterNatives(found, methods, 13);
+  env->DeleteLocalRef(found);
+  return result == 0;
 }
 
 } // namespace polyregion::generated::registry::Platforms

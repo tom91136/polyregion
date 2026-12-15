@@ -774,6 +774,11 @@ lazy val `compiler-testsuite-java` = project
     commonSettings,
     javaSuiteSettings,
     name := "compiler-testsuite-java",
+    Test / unmanagedSources ++= {
+      if (polyregionLibraryPath.value.isEmpty) Nil
+      else
+        Seq((ThisBuild / baseDirectory).value / ".." / "spectra" / "generated" / "java" / "polyregion" / "Spectra.java")
+    },
     Test / unmanagedSources / excludeFilter := {
       val base = (Test / unmanagedSources / excludeFilter).value
       if (polyregionLibraryPath.value.isEmpty) base || "SpectraLaunchTest.java" else base
