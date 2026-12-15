@@ -64,8 +64,13 @@ object intrinsics {
 
   def assertFailed(message: String): Unit = intrinsic
 
-  def zero[A]: A = intrinsic
+  def zero[A]: A  = intrinsic
+  def one[A]: A   = intrinsic
+  def unset[A]: A = intrinsic
 
   def add[A](x: A, y: A): A = intrinsic
+  def mul[A](x: A, y: A): A = intrinsic
+
+  def lt[A](x: A, y: A): Boolean = intrinsic
 
 }

@@ -18,6 +18,22 @@ class Quoted(val underlying: Quotes) {
   def markWritable(sym: p.Sym): Unit              = writableStructs += sym
   def isWritable(sym: p.Sym): Boolean             = writableStructs(sym)
 
+  private val localFunctions: mutable.Set[p.Sym] = mutable.Set.empty
+  def markLocal(sym: p.Sym): Unit                = localFunctions += sym
+  def isLocal(sym: p.Sym): Boolean               = localFunctions(sym)
+
+  // a class defined in the macro argument has only a signature stub behind `Symbol.tree`
+  private val macroClasses: mutable.Map[Symbol, ClassDef] = mutable.Map.empty
+  def markMacroClass(cd: ClassDef): Unit                  = macroClasses(cd.symbol) = cd
+  def classTree(sym: Symbol): Option[Tree] =
+    macroClasses.get(sym).orElse(scala.util.Try(sym.tree).toOption)
+
+  // the source class that a macro argument class was inlined from is never instantiated by the kernel
+  def isInlinedAway(sym: Symbol): Boolean = {
+    def span(s: Symbol) = scala.util.Try(s.pos.map(x => (x.sourceFile.path, x.start, x.end))).toOption.flatten
+    !macroClasses.contains(sym) && span(sym).exists(at => macroClasses.keys.exists(span(_).contains(at)))
+  }
+
   def isHostSequence(tpe: TypeRepr): Boolean = tpe <:< TypeRepr.of[scala.collection.immutable.IndexedSeq[?]]
 
   // two methods can each have a local def of the same name, which `fullName` does not tell apart
@@ -191,7 +207,8 @@ class Quoted(val underlying: Quotes) {
 
     def bindThis(x: ClassDef, tpe: p.Type.Struct): Result[RemapContext] = thisCls match {
       case None => updateDeps(_.witness(x, tpe)).copy(thisCls = Some(x -> tpe)).success
-      case Some((oldSym, oldTpe)) if oldSym == x && oldTpe == tpe => this.success
+      // duplicated trees carry a fresh class symbol for the same class, so the struct type decides identity
+      case Some((_, oldTpe)) if oldTpe == tpe => this.success
       case Some((oldSym, oldTpe)) => s"Cannot witness different this type: $oldSym != $x ($oldTpe != $tpe)".fail
     }
 

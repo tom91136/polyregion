@@ -44,6 +44,9 @@ object RefOutliner {
 
   def localCallees(using q: Quoted)(tree: q.Tree): List[q.DefDef] = defsOf(freeLocals(tree))
 
+  def freeVals(using q: Quoted)(tree: q.Tree): List[q.Symbol] =
+    freeLocals(tree).map(_.symbol).filter(_.isValDef).distinct
+
   def enclosingRefs(using q: Quoted)(defs: List[q.DefDef]): List[q.Ident] = {
     @tailrec def visit(pending: List[q.DefDef], seen: Set[q.Symbol], acc: Vector[q.Ident]): List[q.Ident] =
       pending match {
@@ -67,7 +70,10 @@ object RefOutliner {
       case b: q.ValDef => b :: Nil
       case _           => Nil
     }
-    localDefTable = localDefs.map(_.symbol).toSet
+    localDefTable = localDefs.map(_.symbol).toSet ++ q.collectTree(term) {
+      case b: q.Bind => b.symbol :: Nil
+      case _         => Nil
+    }
 
     _ = log.info("Local ValDefs", localDefs.map(_.toString)*)
 
@@ -84,6 +90,8 @@ object RefOutliner {
         sym.isValDef ||
           (sym.isDefDef && flags.is(q.Flags.FieldAccessor))
       )
+      // a val aliasing an object, such as `scala.package.List`, names the object itself
+      if !Try(s.tpe.widenTermRefByName.typeSymbol).toOption.exists(Retyper.isModuleClass)
       if !isMutableMember(s)
 
       (root, path) <- idents(s)

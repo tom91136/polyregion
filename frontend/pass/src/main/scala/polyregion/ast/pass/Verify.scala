@@ -13,6 +13,7 @@ import polyregion.ast.Traversal.*
 //   PostMono fn still holds a Type.Var  ->  "PostMono: ... contains Type.Var"
 //   p declared Global, points at a local ->  "p declared Global but inferred Private"
 //   r = (T*) intExpr                    ->  "Cannot cast unrelated type ..."
+//   (#B) a with a: #A, before Mono      ->  ok, checked again once #A and #B are known
 //   use of an undeclared / retyped name ->  "uses the unseen/already-defined variable ..."
 object Verify {
 
@@ -222,6 +223,7 @@ object Verify {
         (from.tpe, as) match {
           case (a, b) if a == b                                        => c0
           case (p.Type.Struct(_, _), p.Type.Struct(_, _))              => c0
+          case (p.Type.Var(_, _), p.Type.Var(_, _))                    => c0
           case (p.Type.Ptr(_, _), p.Type.Ptr(_, _))                    => c0
           case (p.Type.Ptr(_, _), b) if b.kind == p.Type.Kind.Integral => c0
           case (a, b) if isNumeric(a) && isNumeric(b)                  => c0

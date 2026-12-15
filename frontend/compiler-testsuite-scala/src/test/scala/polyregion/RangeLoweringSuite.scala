@@ -56,12 +56,12 @@ class RangeLoweringSuite extends RangeSuiteBase {
     assert(errors.contains("a region can only use one it builds itself"), errors)
   }
 
-  test("a vector built on the host is refused") {
+  test("a vector built on the host is copied in") {
     val errors = compileErrors("""
       val xs = Vector(1, 2, 3)
       compiletime.offload0(blocking.Host.context, _ => ())({ xs(1); () })
     """)
-    assert(errors.contains("a region can only use one it builds itself"), errors)
+    assertEquals(errors, "")
   }
 
   test("a Double range is not lowered to an Int range") {

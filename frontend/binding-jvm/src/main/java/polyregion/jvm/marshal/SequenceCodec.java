@@ -21,19 +21,23 @@ public final class SequenceCodec extends Codec {
     }
   }
 
+  // text and immutable collections have no update, so they are only ever written to the device; a
+  // linked list is walked once through its iterator, never indexed
   private static final class Accessors {
     final Method length;
-    final Method apply;
-    final Method update;
+    final Method charAt;
     final Method iterator;
+    final Method update;
     final Class<?> valueType;
 
     Accessors(Class<?> type) {
+      boolean text = CharSequence.class.isAssignableFrom(type);
       length = accessible(find(type, "length"));
-      apply = accessible(find(type, "apply", int.class));
-      update = accessible(find(type, "update", int.class, null));
-      valueType = update.getParameterTypes()[1];
-      iterator = accessible(find(type, "iterator"));
+      charAt = text ? accessible(find(type, "charAt", int.class)) : null;
+      iterator = text ? null : accessible(find(type, "iterator"));
+      Method found = text ? null : lookup(type, "update", int.class, null);
+      update = found == null ? null : accessible(found);
+      valueType = found == null ? null : found.getParameterTypes()[1];
     }
   }
 
@@ -103,6 +107,13 @@ public final class SequenceCodec extends Codec {
   }
 
   private static Method find(Class<?> type, String name, Class<?>... params) {
+    Method m = lookup(type, name, params);
+    if (m == null)
+      throw new MarshalException("Class " + type.getName() + " has no " + name + " method");
+    return m;
+  }
+
+  private static Method lookup(Class<?> type, String name, Class<?>... params) {
     for (Class<?> c = type; c != null; c = c.getSuperclass())
       for (Method m : c.getDeclaredMethods()) {
         if (m.isBridge() || m.isSynthetic() || !m.getName().equals(name)) continue;
@@ -113,7 +124,7 @@ public final class SequenceCodec extends Codec {
           if (params[i] != null && !declared[i].equals(params[i])) exact = false;
         if (exact) return m;
       }
-    throw new MarshalException("Class " + type.getName() + " has no " + name + " method");
+    return null;
   }
 
   private static Object call(Method m, Object root, Object... args) {
@@ -125,9 +136,13 @@ public final class SequenceCodec extends Codec {
   }
 
   private Object[] elements(Object root, Accessors a, int n) {
+    Object[] rows = new Object[n];
+    if (a.charAt != null) {
+      for (int i = 0; i < n; i++) rows[i] = call(a.charAt, root, i);
+      return rows;
+    }
     Object iterator = call(a.iterator, root);
     Iterators it = iterators.computeIfAbsent(iterator.getClass(), Iterators::new);
-    Object[] rows = new Object[n];
     for (int i = 0; i < n; i++) {
       if (!(boolean) call(it.hasNext, iterator))
         throw new MarshalException(
@@ -164,7 +179,7 @@ public final class SequenceCodec extends Codec {
       dst.putLong(at + dataField.offset, known);
       return;
     }
-    Object[] rows = !unitElements && elementPrim == null ? elements(root, a, n) : null;
+    Object[] rows = unitElements ? null : elements(root, a, n);
     if (cellElements()) {
       long pointer =
           m.cells(
@@ -180,7 +195,7 @@ public final class SequenceCodec extends Codec {
     ByteBuffer elements = Marshal.allocate(n * elementSize);
     if (!unitElements)
       for (int i = 0; i < n; i++) {
-        Object value = elementPrim != null ? call(a.apply, root, i) : rows[i];
+        Object value = rows[i];
         if (value == null) continue;
         if (elementPrim != null) elementPrim.put(elements, i * elementSize, value);
         else
@@ -191,7 +206,7 @@ public final class SequenceCodec extends Codec {
               i * elementSize,
               layout.name + ".data[" + i + "]");
       }
-    if (!unitElements && elementPrim == null) m.snapshot(root, elements);
+    if (!unitElements && elementPrim == null && a.update != null) m.snapshot(root, elements);
     long pointer = m.stage(elements);
     m.bindData(root, pointer);
     dst.putLong(at + dataField.offset, pointer);
@@ -206,6 +221,7 @@ public final class SequenceCodec extends Codec {
     long pointer = src.getLong(at + dataField.offset);
     if (unitElements || pointer == 0L || n == 0 || m.residentPointer(root) != 0L) return;
     Accessors a = accessors.computeIfAbsent(root.getClass(), Accessors::new);
+    if (a.update == null) return;
     if (elementPrim != null) {
       ByteBuffer elements = m.host(pointer, (long) n * elementSize);
       for (int i = 0; i < n; i++) {

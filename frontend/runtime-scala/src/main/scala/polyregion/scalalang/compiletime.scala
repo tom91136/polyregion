@@ -4,7 +4,7 @@ import cats.syntax.all.*
 import polyregion.ast.pass.{CellReferences, Devirtualise, TermCaptureRoot}
 import polyregion.ast.{PolyAST as p, *}
 import polyregion.bytecode.CodecEmitter
-import polyregion.jvm.marshal.{Marshal, TypeLayout}
+import polyregion.jvm.marshal.{Marshal, OptionCodec, TypeLayout}
 import polyregion.jvm.{compiler as ct, runtime as rt}
 import polyregion.launch.{CompileOptions, TypeLayouts}
 import polyregion.scalalang as srt
@@ -50,6 +50,26 @@ object compiletime {
       q: Quotes
   )(ctx: Expr[rt.Context], f: Expr[Any], cb: Expr[Callback[Unit]]) =
     checked(generate(using Quoted(q))(ctx, f, '{ rt.Dim3(1, 1, 1) }, cb))
+
+  private def deferred(using q: Quotes)(e: => Result[Expr[Unit]]): Expr[Unit] =
+    Try(e).toEither.flatten.fold(
+      failure => {
+        val chain = LazyList
+          .unfold(failure)(x => Option(x).map(x => (s"${x.getClass.getSimpleName}: ${x.getMessage}", x.getCause)))
+          .mkString("\ncaused by ")
+        val message = Expr(if (chain.length > 8192) s"${chain.take(8192)}... (truncated)" else chain)
+        '{ throw RuntimeException($message) }
+      },
+      identity
+    )
+
+  private[polyregion] inline def offloadDeferred0[A](inline ctx: rt.Context, inline cb: Callback[Unit])(
+      inline f: A
+  ): Unit = ${ generateDeferred0('ctx, 'f, 'cb) }
+  private def generateDeferred0(using
+      q: Quotes
+  )(ctx: Expr[rt.Context], f: Expr[Any], cb: Expr[Callback[Unit]]) =
+    deferred(generate(using Quoted(q))(ctx, f, '{ rt.Dim3(1, 1, 1) }, cb))
 
   inline def offload1[A](
       inline ctx: rt.Context,
@@ -337,7 +357,7 @@ object compiletime {
     val byClass = layouts.map(l => l.className -> l).toMap
     graph.values.toList.flatMap { info =>
       byClass.get(info.host.name).flatMap { layout =>
-        if (layout.sequenceFields().isPresent) None
+        if (layout.sequenceFields().isPresent || OptionCodec.handles(layout)) None
         else {
           val fields     = hostFields(using q)(info, layout)
           val accessible = publicHost(info.repr.typeSymbol)

@@ -8,7 +8,6 @@ import polyregion.StructSuiteElements.*
 import scala.annotation.tailrec
 import scala.collection.mutable
 import scala.compiletime.*
-import scala.compiletime.testing.typeCheckErrors
 import scala.reflect.ClassTag
 
 class StructSuite extends BaseSuite {
@@ -47,8 +46,8 @@ class StructSuite extends BaseSuite {
   {
     // Top-level `Array[Float3]` captures aren't accepted at the parameter boundary and
     // `Buffer` holds primitives only. Use a
-    // `scala.collection.mutable.ListBuffer` - it is reshaped into a MutableSeq as a
-    // MutableSeq and marshals as a sized struct capture.
+    // `scala.collection.mutable.ListBuffer` - it is reshaped into an IndexedSeq mirror and
+    // marshals as a sized struct capture.
     val xs = mutable.ListBuffer.tabulate[Float3](10)(x =>
       Float3(
         x * math.Pi.toFloat * 1, //
@@ -334,18 +333,14 @@ class StructSuite extends BaseSuite {
 
   testElements("returned-alias-element-read")(bag => id(bag(0)).x)
 
-  test("vararg-element-call-is-refused") {
-    val errors = typeCheckErrors("""
-      import polyregion.scalalang.*
-      import polyregion.scalalang.blocking.Host
-      import polyregion.StructSuiteElements.*
-      compiletime.offload0(Host.context, _ => ()) {
-        val bag = scala.collection.mutable.ListBuffer.tabulate[RC](2)(i => RC(i + 1))
-        varWrite(bag(0), bag(1))
-        ()
-      }
-    """).map(_.message)
-    assert(errors.exists(_.contains("SeqLiteral")), errors.toString)
+  testElements("vararg-element-call") { bag =>
+    varWrite(bag(0), bag(1))
+    varRead(bag(1), bag(0))
+  }
+
+  testElements("vararg-same-element-call") { bag =>
+    varWrite(bag(0), bag(0))
+    bag(0).x + bag(1).x
   }
 
   {
@@ -430,6 +425,7 @@ object StructSuiteElements {
     es(0).x = 1
     es(1).x = 2
   }
+  def varRead(es: RC*): Int = es(0).x * 10 + es(1).x
   def bumpVar(e: RC, other: RC): Unit = {
     var c: RC = other
     c = e

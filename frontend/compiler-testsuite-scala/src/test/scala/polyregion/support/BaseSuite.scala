@@ -66,24 +66,27 @@ object BaseSuite {
     rt.Context.current().callHost(Array.empty, module, function, Array(rt.Type.PTR.value, rt.Type.INT.value), data)
   }
 
-  inline def offloadResult[A](inline ctx: rt.Context)(inline f: => A): Either[Throwable, A] = {
+  inline def store[A](holder: mutable.ListBuffer[A])(inline f: => A): Unit = {
+    inline erasedValue[A] match {
+      case _: Unit => f
+      case _       => holder(0) = f
+    }
+    ()
+  }
+
+  inline def offloadResult[A](inline ctx: rt.Context, inline deferred: Boolean = false)(
+      inline f: => A
+  ): Either[Throwable, A] = {
     @SuppressWarnings(Array("bonsai:as-instance-of", "scalafix:DisableSyntax.null"))
     val holder  = mutable.ListBuffer[A](null.asInstanceOf[A])
     var outcome = Option.empty[Either[Throwable, Unit]]
     val latch   = CountDownLatch(1)
-    scalalang.compiletime.offload0(
-      ctx,
-      result => {
-        outcome = Some(result)
-        latch.countDown()
-      }
-    ) {
-      inline erasedValue[A] match {
-        case _: Unit => f
-        case _       => holder(0) = f
-      }
-      ()
+    val record: scalalang.Callback[Unit] = result => {
+      outcome = Some(result)
+      latch.countDown()
     }
+    inline if (deferred) scalalang.compiletime.offloadDeferred0(ctx, record)(store(holder)(f))
+    else scalalang.compiletime.offload0(ctx, record)(store(holder)(f))
     assert(latch.await(60, TimeUnit.SECONDS))
     outcome.get.map(_ => holder(0))
   }
@@ -105,6 +108,10 @@ trait BaseSuite extends munit.FunSuite {
   @SuppressWarnings(Array("bonsai:inline-parameter-reuse"))
   inline def testExpr[A <: AnyVal](inline r: A)(using C: ClassTag[A]): Unit =
     test(s"${C.runtimeClass}=${codeOf(r)}=$r")(assertOffloadValue(offload1(r)))
+
+  @SuppressWarnings(Array("bonsai:inline-parameter-reuse"))
+  inline def testDeferred[A](inline name: String)(inline r: => A): Unit =
+    test(name)(assertOffloadValue(offloadDeferred1(r)))
 
   @SuppressWarnings(Array("bonsai:inline-parameter-reuse"))
   inline def testCapture[A](inline name: String)(inline r: => A): Unit = testExpr(name)(r)
@@ -132,12 +139,27 @@ trait BaseSuite extends munit.FunSuite {
         import polyregion.scalalang.blocking.Host
         BaseSuite.offloadResult(Host.context)(f).fold(throw _, identity)
     }
+
+    inline def offloadDeferred1[A](inline f: => A): A = this match {
+      case AssertTarget.JDK => f
+      case AssertTarget.Offload =>
+        import polyregion.scalalang.blocking.Host
+        BaseSuite.offloadResult(Host.context, deferred = true)(f).fold(throw _, identity)
+    }
   }
 
   @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
   inline def offload0(using inline target: AssertTarget)(inline f: => Any): Unit = target.offload0(f)
 
   inline def offload1[A](using inline target: AssertTarget)(inline f: => A): A = target.offload1(f)
+
+  inline def offloadDeferred1[A](using inline target: AssertTarget)(inline f: => A): A = target.offloadDeferred1(f)
+
+  @SuppressWarnings(Array("scalafix:PublicSignatures.any-type"))
+  inline def offloadFailure(inline f: => Any): Option[Throwable] = {
+    import polyregion.scalalang.blocking.Host
+    BaseSuite.offloadResult(Host.context, deferred = true) { f; () }.left.toOption
+  }
 
   @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   inline def offloadThenReference[A](inline f: AssertTarget ?=> A): (Option[A], A) = {

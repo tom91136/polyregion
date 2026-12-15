@@ -21,6 +21,7 @@ public final class Codecs {
   private final Map<String, Codec> codecs = new ConcurrentHashMap<>();
   private final Map<String, CodecFactory> factories = new ConcurrentHashMap<>();
   private final Map<String, List<SequenceCodec>> sequences = new ConcurrentHashMap<>();
+  private final Map<String, OptionCodec> options = new HashMap<>();
   private final Map<String, Integer> tags = new HashMap<>();
 
   public Codecs(Map<String, TypeLayout> layouts, Codec... generated) {
@@ -33,7 +34,7 @@ public final class Codecs {
       if (l.sequenceFields().isPresent()) {
         SequenceCodec t = new SequenceCodec(l, this);
         sequences.computeIfAbsent(l.className, k -> new ArrayList<>()).add(t);
-      }
+      } else if (OptionCodec.handles(l)) options.put(l.name, new OptionCodec(l, this));
   }
 
   public static Codecs decode(String layouts, Codec... generated) {
@@ -179,6 +180,8 @@ public final class Codecs {
   public Codec of(Object root, String layoutName) {
     Codec t = sequence(layoutName);
     if (t != null) return t;
+    OptionCodec o = options.get(layoutName);
+    if (o != null) return o;
     if (hasLayout(root.getClass().getName())) return of(root.getClass());
     TypeLayout declared = layout(layoutName);
     if (declared.className.isEmpty()) return new OpaqueCodec(declared);

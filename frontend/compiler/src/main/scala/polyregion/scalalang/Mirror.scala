@@ -52,9 +52,12 @@ object Mirror {
           }
         } yield mt -> st
       }
-      mirrorToSourceTable = typeLUT.toMap
+      // a mirror class shared by several sources stands for the first one outside its own mirrors
+      mirrorToSourceTable = typeLUT.distinctBy(_._1).toMap
+      // members a mirror inherits from another mirror class act on this mirror's source
       derived <- witnesses.zip(typeLUT).traverse { case ((s, m), (mSym, sSym)) =>
-        derivePackedMirrorsImpl(s, m)(mirrorToSourceTable + (mSym -> sSym))
+        val inherited = m.baseClasses.map(Retyper.structName0(_)).filter(mirrorToSourceTable.contains)
+        derivePackedMirrorsImpl(s, m)(mirrorToSourceTable ++ inherited.map(_ -> sSym) + (mSym -> sSym))
       }
       sourceNames = derived.flatMap(_._2).toMap
     } yield derived.map { (mirror, ownSourceNames) =>
@@ -226,7 +229,7 @@ object Mirror {
       _                              = debug("Dependent Modules = " + deps.modules.keys.map(_.fullName).toList)
 
       // FIXME this function exists only to run the struct replacement
-      (_, _, dependentStructs, _) <-
+      (_, _, dependentStructs, _, _) <-
         Compiler.compileAndReplaceStructDependencies(
           sink,
           p.Function(

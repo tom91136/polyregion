@@ -1,5 +1,6 @@
 package polyregion.ast.pass
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
 import polyregion.ast.{PolyAST as p, *}
@@ -27,7 +28,8 @@ import polyregion.ast.Traversal.*
 //   null pointer argument   -> takes the address space of the param
 //   overloads               -> an exact signature first, then a callable passed to an erased `Nothing*` param;
 //                              several is an error, and so is none, except in CallableInline
-//   recursive call cycle    -> an error naming the cycle; RecursionLower has to run first
+//   recursive call cycle    -> an error naming the cycle; RecursionLower has to run first. CallableInline leaves a
+//                              recursive taker as a call, as its callables are already bound
 // inlined stmts stay in the original Invoke's enclosing scope - hoisting to the body root would let
 // references to loop-/branch-local vars escape their scope
 abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass {
@@ -51,6 +53,31 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
   }
 
   private def requiresInline(f: p.Function): Boolean = takesCallable(f) || writesCapture(f)
+
+  private def recursive(functions: List[p.Function]): Set[p.Function] = {
+    val byArity = functions.groupBy(f => (f.name, callParamTypes(f).size))
+    val callees = functions.map { f =>
+      f -> f
+        .collectWhere[p.Expr] { case ivk: p.Expr.Invoke =>
+          Overloads.matching(ivk, byArity.getOrElse((ivk.calleeName, ivk.args.size), Nil))
+        }
+        .flatten
+        .distinct
+    }.toMap
+    @tailrec def reaches(target: p.Function, pending: List[p.Function], seen: Set[p.Function]): Boolean =
+      pending match {
+        case Nil                   => false
+        case g :: _ if g == target => true
+        case g :: rest if seen(g)  => reaches(target, rest, seen)
+        case g :: rest             => reaches(target, callees.getOrElse(g, Nil) ::: rest, seen + g)
+      }
+    functions.filter(f => reaches(f, callees.getOrElse(f, Nil), Set.empty)).toSet
+  }
+
+  private def inlinableIn(functions: List[p.Function]): List[p.Function] = {
+    val cyclic = recursive(functions)
+    functions.filter(f => requiresInline(f) && !cyclic(f))
+  }
 
   private def substTerms(tree: p.Function, table: Map[p.Named, p.Term]): p.Function =
     tree.modifyAll[p.Term] {
@@ -378,7 +405,7 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
     // is independent of process compile order (the names embed into emitted kernel images)
     val ctr       = NameSupply.at(highestInlineId(program) + 1)
     val distinct  = program.functions.distinct
-    val inlinable = if (selective) distinct.filter(requiresInline(_)) else distinct
+    val inlinable = if (selective) inlinableIn(distinct) else distinct
     val overloads = inlinable.groupBy(f => (f.name, callParamTypes(f).size))
     val source    = program.entry.getOrElse(throw IllegalArgumentException("FnInline requires a program entry"))
 
@@ -403,9 +430,9 @@ abstract class FnInliner(selective: Boolean, prefix: String) extends ProgramPass
 
     val entry = inlineToFixedPoint(source)
     if (selective) {
-      val functions = distinct.filterNot(requiresInline(_)).map(inlineToFixedPoint(_))
+      val functions = distinct.filterNot(inlinable.contains).map(inlineToFixedPoint(_))
       val inlined   = program.copy(entry = Some(entry), functions = functions)
-      if (functions.exists(requiresInline(_))) apply(inlined, log) else inlined
+      if (inlinableIn(functions).nonEmpty) apply(inlined, log) else inlined
     } else program.copy(entry = Some(entry), functions = Nil)
   }
 

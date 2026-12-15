@@ -260,9 +260,10 @@ public final class Marshal implements AutoCloseable {
     }
   }
 
-  // a sequence image only points at shared element storage, so several fields can hold one
+  // a sequence image only points at shared element storage and an Option is immutable, so several
+  // fields can hold one
   public void claimInline(Object child, Codec codec, String where) {
-    if (codec instanceof SequenceCodec) return;
+    if (codec instanceof SequenceCodec || codec instanceof OptionCodec) return;
     if (pointers.containsKey(child) || inlined.put(child, Boolean.TRUE) != null)
       throw new MarshalException(
           "Object "
@@ -278,24 +279,29 @@ public final class Marshal implements AutoCloseable {
           "Object " + root.getClass().getName() + " is staged on its own and also nested by value");
   }
 
+  // a subclass is staged padded to the declared class, which the device reads in full
   public long instance(Object root, String layoutName) {
     if (layoutName.isEmpty()) return instance(root);
-    return stageInstance(root, codecs().of(root, layoutName));
+    Codec codec = codecs().of(root, layoutName);
+    TypeLayout declared = codecs().find(layoutName);
+    return stageInstance(
+        root, codec, Math.max(codec.layout().size, declared == null ? 0 : declared.size));
   }
 
   public long instance(Object root) {
     requireOpen();
     Long known = pointers.get(root);
     if (known != null) return known;
-    return stageInstance(root, codecs().of(root));
+    Codec codec = codecs().of(root);
+    return stageInstance(root, codec, codec.layout().size);
   }
 
-  private long stageInstance(Object root, Codec codec) {
+  private long stageInstance(Object root, Codec codec, int size) {
     requireOpen();
     Long known = pointers.get(root);
     if (known != null) return known;
     if (!(codec instanceof SequenceCodec)) requireNotInlined(root);
-    final ByteBuffer buffer = allocate(codec.layout().size);
+    final ByteBuffer buffer = allocate(size);
     enter(root, "the capture of " + root.getClass().getName());
     try {
       codec.write(this, root, buffer, 0);

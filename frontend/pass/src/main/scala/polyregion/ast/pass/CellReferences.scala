@@ -13,14 +13,17 @@ import scala.collection.mutable
 //   x = xs.data[i]; x.n = 1           ->  x = &*xs.data[i]; (*x).n = 1      // the write reaches the collection
 //   pick(xs){ ret xs.data[0] }        ->  pick returns P*                   // the reference crosses calls
 //   ys.data[j] = x  (x read from xs)  ->  ys.data[j] = (P*)x                // both slots share one object
+//   a = alloc P[n]; a[0] = x          ->  a = alloc P*[n]; a[0] = (P*)x     // a varargs buffer shares x
 // edge cases:
 //   elements with no writable field            ->  collection keeps its by-value layout
 //   subclass of an element with a writable one ->  the element type counts as writable too
 //   entry params                               ->  keep their layout, the host has already laid them out
-//   new object stored into a slot              ->  overwrites the object the slot points at
+//   new object stored into a slot              ->  overwrites the object the slot points at, or gets a cell of its
+//                                                  own when the slots were allocated in the kernel
+//   array allocated in the kernel              ->  becomes slots once it holds a shared object or flows into slots
 //   value that may be new or shared            ->  refused as a store, a return or a binding in a loop: a new object
 //                                                  has no storage that the collection can share
-//   shared object into a new array or a host-laid by-value field  ->  refused: it would become a copy
+//   shared object into any other new array or a host-laid by-value field  ->  refused: it would become a copy
 object CellReferences {
 
   private val StoreRefusal =
@@ -37,6 +40,7 @@ object CellReferences {
     case Of(node: Node, copy: Boolean)
     case Read(array: Node)
     case Member(root: Node, field: Node)
+    case Allocated
     case Value
   }
 
@@ -169,6 +173,7 @@ object CellReferences {
     }
 
     private def source(fn: Int, e: p.Expr, to: Node): List[Source] = e match {
+      case p.Expr.Alloc(comp, _, _, _) if isElement(comp) => List(Source.Allocated)
       case p.Expr.Alias(t @ p.Term.Select(root, steps @ (_ :+ p.PathStep.Field(_)), _)) if isElement(t.tpe) =>
         List(nodeOf(fn, t).fold(Source.Value)(Source.Member(Node.Local(fn, root.symbol), _)))
       case p.Expr.Alias(t)                       => List(nodeOf(fn, t).fold(Source.Value)(copyOf(_, to)))
@@ -237,20 +242,40 @@ object CellReferences {
       loop(start)
     }
 
+    // locals that only ever hold arrays allocated in the kernel, whose layout is free to become slots
+    private lazy val allocations: Set[Node] = {
+      val incoming = flows.groupMap(_.to)(_.from)
+      @scala.annotation.tailrec
+      def loop(known: Set[Node]): Set[Node] = {
+        val next: Set[Node] = incoming.collect {
+          case (n: Node.Local, sources) if !pinned(n) && sources.forall {
+                case Source.Allocated   => true
+                case Source.Of(from, _) => known(from)
+                case _                  => false
+              } =>
+            n
+        }.toSet
+        if (next == known) known else loop(next)
+      }
+      loop(Set.empty)
+    }
+
     private lazy val marked: Set[Node] = closure(seeds) { known =>
       flows.flatMap {
         case Flow(_, Source.Of(from, copy), to, _, _) =>
-          (if (known(from)) List(to) else Nil) ::: (if (copy && known(to)) List(from) else Nil)
+          (if (known(from)) List(to) else Nil) :::
+            (if ((copy || allocations(from)) && known(to)) List(from) else Nil)
         case Flow(_, Source.Read(array), to, _, _)         => if (known(array)) List(to) else Nil
         case Flow(_, Source.Member(root, field), to, _, _) => if (known(root) || known(field)) List(to) else Nil
         case _                                             => Nil
-      }
+      } ::: stores.collect { case Store(array, Some(value)) if allocations(array) && known(value) => array }
     }
 
     private def converts(f: Flow): Boolean = marked(f.to) && (f.from match {
       case Source.Of(from, _)     => !marked(from)
       case Source.Read(array)     => !marked(array)
       case Source.Member(_, from) => !marked(from)
+      case Source.Allocated       => false
       case Source.Value           => true
     })
 
@@ -423,6 +448,8 @@ object CellReferences {
             case _ if want                                  => reference(t)
             case _                                          => value(t)
           })
+        case p.Expr.Alloc(comp, size, space, region) if want && isElement(comp) =>
+          p.Expr.Alloc(p.Type.Ptr(comp, p.Type.Space.Global), value(size), space, region)
         case p.Expr.Cast(t, as: p.Type.Struct) if want =>
           p.Expr.Cast(reference(t), p.Type.Ptr(as, p.Type.Space.Private))
         case p.Expr.Index(p.Term.Select(root, steps, tpe), i, comp) if isElement(comp) =>
@@ -460,7 +487,11 @@ object CellReferences {
             val slot   = p.Type.Ptr(comp, p.Type.Space.Global)
             val shared = nodeOf(fn, v).exists(n => marked(n) && !outsideCell(n))
             if (shared) p.Stmt.Update(array, value(i), bind(slot, p.Expr.Cast(reference(v), slot)))
-            else {
+            else if (nodeOf(fn, lhs).exists(allocations)) {
+              val cell = bind(slot, p.Expr.Alloc(comp, p.Term.IntS32Const(1), p.Type.Space.Global, p.Region.Opaque))
+              pre += p.Stmt.Update(cell, p.Term.IntS32Const(0), value(v))
+              p.Stmt.Update(array, value(i), cell)
+            } else {
               val cell = bind(slot, p.Expr.Alias(CellPointer(array, value(i), comp)))
               p.Stmt.Mut(p.Term.Select(cell.root, List(p.PathStep.Deref), comp), p.Expr.Alias(value(v)))
             }

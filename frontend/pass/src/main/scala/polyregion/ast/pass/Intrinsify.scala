@@ -14,7 +14,10 @@ import polyregion.ast.Traversal.*
 //   intrinsics.raiseNamed(e, m) ->  Spec.Assert(JvmException, "e: m")
 //   intrinsics.assertFailed(m)  ->  Spec.Assert(Assert, m)
 //   intrinsics.zero[T]          ->  Cast(i32(0), T)
+//   intrinsics.one[T]           ->  Cast(i32(1), T)
+//   intrinsics.unset[T]         ->  Var(unset_n: T) with no initialiser; Alias(unset_n)
 //   intrinsics.add[T](x, y)     ->  Intr.Add(x, y, T)
+//   intrinsics.lt[T](x, y)      ->  Intr.LogicLt(x, y)
 //   intrinsics.sin(x)           ->  Math.Sin(x)
 //   intrinsics.pow(x, y)        ->  Math.Pow(x, y)
 //   intrinsics.min(x, y)        ->  Intr.Min(x, y)
@@ -90,7 +93,8 @@ object Intrinsify extends ProgramPass {
       op: String,
       args: List[p.Term],
       tpeArgs: List[p.Type],
-      rtn: p.Type
+      rtn: p.Type,
+      idx: Long
   ): (p.Expr, List[p.Stmt]) = {
 
     def intr(x: p.Intr) = p.Expr.IntrOp(x) -> List.empty[p.Stmt]
@@ -110,8 +114,14 @@ object Intrinsify extends ProgramPass {
       case "assertFailed" -> (message :: Nil) =>
         spec(p.Spec.Assert(p.Term.IntU32Const(p.Enums.AssertCode.Assert.value), message))
 
-      case "zero" -> Nil            => p.Expr.Cast(p.Term.IntS32Const(0), rtn) -> List.empty[p.Stmt]
+      case "zero" -> Nil => p.Expr.Cast(p.Term.IntS32Const(0), rtn) -> List.empty[p.Stmt]
+      case "one" -> Nil  => p.Expr.Cast(p.Term.IntS32Const(1), rtn) -> List.empty[p.Stmt]
+      case "unset" -> Nil =>
+        val named = p.Named(s"unset_$idx", rtn)
+        p.Expr.Alias(p.Term.Select(named, Nil, rtn)) -> (p.Stmt.Var(named, None) :: Nil)
       case "add" -> (x :: y :: Nil) => intr(p.Intr.Add(x, y, rtn))
+      case "mul" -> (x :: y :: Nil) => intr(p.Intr.Mul(x, y, rtn))
+      case "lt" -> (x :: y :: Nil)  => intr(p.Intr.LogicLt(x, y))
 
       case "gpuGlobalIdx" -> (x :: Nil)  => spec(p.Spec.GpuGlobalIdx(x))
       case "gpuGlobalSize" -> (x :: Nil) => spec(p.Spec.GpuGlobalSize(x))
@@ -228,7 +238,7 @@ object Intrinsify extends ProgramPass {
       case inv @ p.Expr.Invoke(p.Type.FnRef(sym), tpeArgs, Some(recv), args, rtn) =>
         val rewritten: Option[(p.Expr, List[p.Stmt])] = (sym.fqn, recv, args) match {
           case (IntrinsicsFqn :+ op, p.Term.Select(p.Named(_, p.Type.Struct(IntrinsicsSym, _), _), _, _), _) =>
-            val (expr, stmts) = intrinsifyNamed(op, args, tpeArgs, rtn)
+            val (expr, stmts) = intrinsifyNamed(op, args, tpeArgs, rtn, idx)
             Some(expr -> stmts)
 
           case (IntrinsicsFqn :+ "TypedBuffer" :+ op, xs @ p.Term.Select(_, _, _), operands) =>

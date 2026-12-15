@@ -15,7 +15,37 @@ object Retyper {
 
   def owningClassSymbol(using q: Quoted)(sym: q.Symbol): Option[q.Symbol] = ownersList(sym).find(_.isClassDef)
 
-  def structName0(using q: Quoted)(clsSym: q.Symbol): p.Sym = p.Sym(clsSym.fullName)
+  // sibling anonymous classes share one fullName, so a source offset keeps their structs apart
+  def structName0(using q: Quoted)(clsSym: q.Symbol): p.Sym =
+    if (clsSym.isAnonymousClass) {
+      val at = Try(clsSym.pos.map(_.start).filter(_ > 0)).toOption.flatten.getOrElse(System.identityHashCode(clsSym))
+      p.Sym(s"${clsSym.fullName}_${at.toHexString}")
+    } else p.Sym(clsSym.fullName)
+
+  // a struct holding its own root by value would be infinitely large, so such a field holds a pointer
+  def isRecursiveField(using q: Quoted)(clsSym: q.Symbol, fieldTpe: q.TypeRepr): Boolean =
+    Try(fieldTpe.dealias.typeSymbol).toOption.exists { fieldSym =>
+      fieldSym != q.defn.ObjectClass && fieldSym != q.defn.AnyClass &&
+      (fieldSym == clsSym || Try(clsSym.typeRef.baseClasses.contains(fieldSym)).getOrElse(false)) &&
+      Dispatch.compilationUnit.contains(fieldSym)
+    }
+
+  // a local class keeps the locals it reads as fields, as Scala compiles it
+  def capturedLocals(using q: Quoted)(clsSym: q.Symbol): List[q.Symbol] =
+    if (clsSym.maybeOwner.isClassDef || clsSym.maybeOwner.isPackageDef) Nil
+    else q.classTree(clsSym).toList.flatMap(RefOutliner.freeVals(_)).sortBy(_.name)
+
+  def capturedField(using q: Quoted)(local: q.Symbol): String = s"#${local.name}"
+
+  def capturedFieldType(using q: Quoted)(clsSym: q.Symbol, local: q.Symbol): Result[p.Type] =
+    typer0(local.termRef).map { case (_ -> t, _) =>
+      if (isRecursiveField(clsSym, local.termRef.widen)) p.Type.Ptr(t, p.Type.Space.Private) else t
+    }
+
+  // a parameterless enum case is a value of an anonymous class shared with its siblings, so the case stands for a class
+  def isEnumCase(using q: Quoted)(sym: q.Symbol): Boolean =
+    sym.isTerm && !sym.isDefDef && sym.flags.is(q.Flags.Enum) && sym.flags.is(q.Flags.Case) &&
+      !sym.flags.is(q.Flags.Module)
 
   def referent(tpe: p.Type): Option[p.Sym] = tpe match {
     case p.Type.Struct(name, _)                => Some(name)
@@ -42,10 +72,21 @@ object Retyper {
       case tpe                                                  => tpe.isFunctionType
     }
 
+  def isByNameParam(using q: Quoted)(sym: q.Symbol): Boolean =
+    sym.isValDef && sym.flags.is(q.Flags.Param) && Try(sym.tree).toOption.exists {
+      case vd: q.ValDef =>
+        vd.tpt.tpe match {
+          case q.ByNameType(_) => true
+          case _               => false
+        }
+      case _ => false
+    }
+
   def callableVar(using q: Quoted)(sym: q.Symbol): Option[p.Type.Var] =
-    Option.when(sym.isValDef && sym.flags.is(q.Flags.Param) && Try(isFunctionRepr(sym.termRef)).getOrElse(false))(
-      p.Type.Var(s"${sym.name}$CallableSuffix")
-    )
+    Option.when(
+      sym.isValDef && sym.flags.is(q.Flags.Param) &&
+        (isByNameParam(sym) || Try(isFunctionRepr(sym.termRef)).getOrElse(false))
+    )(p.Type.Var(s"${sym.name}$CallableSuffix"))
 
   private def deriveParents(using q: Quoted)(clsSym: q.Symbol): List[p.Type.Struct] = {
     val declared = clsTypeCtorNames(clsSym).toSet
@@ -63,19 +104,29 @@ object Retyper {
     clsSym.typeRef.baseClasses
       .drop(1)
       .filterNot(roots.contains(_))
-      .map(parentSym =>
-        p.Type.Struct(
-          structName0(parentSym),
-          clsTypeCtorNames(parentSym).map(name => if (declared(name)) p.Type.Var(name) else p.Type.Nothing)
-        )
-      )
+      .map { parentSym =>
+        // the arguments as seen from the class, since typeMembers finds no parameters on some stdlib classes
+        val args = q.This(clsSym).tpe.baseType(parentSym).typeArgs.map { arg =>
+          val sym = arg.typeSymbol
+          if (sym.isTypeParam && declared(sym.name)) p.Type.Var(sym.name) else p.Type.Nothing
+        }
+        p.Type.Struct(structName0(parentSym), args)
+      }
   }
 
   def structDef0(using q: Quoted)(clsSym: q.Symbol): Result[p.StructDef] =
     // abstract and package symbols have no usable tree, so they become opaque empty structs
-    if (clsSym.isPackageDef || clsSym.flags.is(q.Flags.Abstract))
-      p.StructDef(p.Sym(clsSym.fullName), Nil, Nil, Nil).success
-    else {
+    if (clsSym.isPackageDef) p.StructDef(structName0(clsSym), Nil, Nil, Nil).success
+    else if (clsSym.flags.is(q.Flags.Abstract)) {
+      // a user root keeps its type parameters, since a dispatch holds it at its type arguments
+      val tpeVars: List[p.Type.Var] =
+        if (Dispatch.isLibrary(clsSym)) Nil else clsTypeCtorNames(clsSym).map(p.Type.Var(_))
+      p.StructDef(structName0(clsSym), tpeVars, Nil, Nil).success
+    } else if (isEnumCase(clsSym)) {
+      val enumCls                      = clsSym.termRef.widen.typeSymbol
+      val parents: List[p.Type.Struct] = p.Type.Struct(structName0(enumCls), Nil) :: deriveParents(enumCls)
+      p.StructDef(structName0(clsSym), Nil, Nil, parents).success
+    } else {
       // XXX `tree` on a field symbol can throw a match error on a DefDef, so the class tree supplies the definitions
       val definitions = q
         .collectTree(clsSym.tree) {
@@ -84,7 +135,7 @@ object Retyper {
         }
         .toMap
 
-      if (clsSym.declaredFields.exists(_.flags.is(q.Flags.Mutable))) q.markWritable(p.Sym(clsSym.fullName))
+      if (clsSym.declaredFields.exists(_.flags.is(q.Flags.Mutable))) q.markWritable(structName0(clsSym))
 
       // XXX the start and end of some trees from fieldMembers throw an assertion error
       clsSym.fieldMembers.view
@@ -104,28 +155,57 @@ object Retyper {
                 val tpe = d.tpt.tpe
                 // objects are singletons, which the Remapper lifts
                 if (isModuleClass(tpe.typeSymbol)) None.success
-                else typer0(tpe).map { case (_ -> t, _) => Some(p.Named(field.name, t)) }
+                else
+                  typer0(tpe).map { case (_ -> t, _) =>
+                    val held = if (isRecursiveField(clsSym, tpe)) p.Type.Ptr(t, p.Type.Space.Global) else t
+                    Some(p.Named(field.name, held))
+                  }
               case _ => ???
             }
           } yield sm
 
         }
-        .map(p.StructDef(p.Sym(clsSym.fullName), clsTypeCtorNames(clsSym).map(p.Type.Var(_)), _, deriveParents(clsSym)))
+        .flatMap(fields =>
+          capturedLocals(clsSym)
+            .traverse(local => capturedFieldType(clsSym, local).map(p.Named(capturedField(local), _)))
+            .map(fields ++ _)
+        )
+        .map(p.StructDef(structName0(clsSym), clsTypeCtorNames(clsSym).map(p.Type.Var(_)), _, deriveParents(clsSym)))
     }
 
   // Ctor rules
   //  isTypeParam  &&  isAbstractType => class C[A]
   // !isTypeParam  &&  isAbstractType => class C{ type A }
   // !isTypeParam  && !isAbstractType => class C{ type A = Concrete }
-  def clsTypeCtorNames(using q: Quoted)(clsSym: q.Symbol): List[String] =
+  def clsTypeCtorNames(using q: Quoted)(clsSym: q.Symbol): List[String] = {
     // typeMembers throws "Unknown type member found" on some stdlib classes; treat as no members
-    Try(clsSym.typeMembers).toEither.toOption.toList.flatten
+    val own = Try(clsSym.typeMembers).toEither.toOption.toList.flatten
       .filter(t => t.isAbstractType && t.isTypeParam)
       .map(_.tree)
       .map {
         case q.TypeDef(name, _) => name
         case _                  => ???
       }
+    val enclosing = enclosingTypeParams(clsSym)
+    (own.intersect(enclosing) ++ enclosing.diff(enclosing.distinct)) match {
+      case Nil => own ++ enclosing
+      case shadowed =>
+        throw IllegalArgumentException(
+          s"${clsSym.fullName} sees type parameter(s) ${shadowed.distinct.mkString(", ")} declared more than once " +
+            "by the class and the methods around it, rename them so each one is distinct"
+        )
+    }
+  }
+
+  // a local class sees the type parameters of the methods around it, so its struct takes them as well
+  def enclosingTypeParams(using q: Quoted)(clsSym: q.Symbol): List[String] =
+    if (clsSym.isPackageDef) Nil
+    else
+      ownersList(clsSym)
+        .takeWhile(o => !o.isClassDef && !o.isPackageDef)
+        .filter(_.isDefDef)
+        .flatMap(m => Try(m.paramSymss).getOrElse(Nil).flatten.filter(_.isType).map(_.name))
+        .toList
 
   @tailrec
   private def resolveClsFromSymbol(using
@@ -133,7 +213,7 @@ object Retyper {
   )(clsSym: q.Symbol): Result[(p.Sym, List[String], q.Symbol, q.ClassKind)] =
     if (clsSym.isClassDef) {
       (
-        p.Sym(clsSym.fullName),
+        structName0(clsSym),
         clsTypeCtorNames(clsSym),
         clsSym,
         if (clsSym.flags.is(q.Flags.Module)) q.ClassKind.Object else q.ClassKind.Class
@@ -196,6 +276,8 @@ object Retyper {
       case q.ParamRef(q.TypeLambda(args, _, _), argIdx) => (None -> p.Type.Var(args(argIdx)), Map.empty).success
       case q.TypeLambda(_, _, body)                     => typer0(body)
       case q.TypeBounds(_, _)                           => (None -> p.Type.Nothing, Map.empty).success
+      case q.ByNameType(underlying) =>
+        typer0(underlying).map { case ((_, t), wit) => (None -> p.Type.Exec(Nil, Nil, t), wit) }
       case q.PolyType(vars, _, method @ q.MethodType(_, _, _)) =>
         typer0(method).flatMap {
           case (term -> (p.Type.Exec(Nil, args, rtn)), wit) =>
@@ -261,6 +343,8 @@ object Retyper {
             }))
           case other => s"Unsupported type lambda application ${Try(other.show).getOrElse(other.toString)}".fail
         }
+      case q.AppliedType(tpeCtor, elem :: Nil) if tpeCtor.typeSymbol == q.defn.RepeatedParamClass =>
+        typer0(q.Symbol.requiredClass("scala.collection.immutable.Seq").typeRef.appliedTo(elem))
       case tpe @ q.AppliedType(tpeCtor, args) =>
         for {
 
@@ -283,7 +367,7 @@ object Retyper {
               symbol.tree match {
                 case _: q.ClassDef =>
                   val appliedTpe: p.Type.Struct =
-                    p.Type.Struct(clsName, clsCtorArgs.map(_._2))
+                    p.Type.Struct(clsName, clsCtorArgs.map(_._2) ::: tpeVars.drop(clsCtorArgs.size).map(p.Type.Var(_)))
                   (None -> appliedTpe, wit |+| Map(symbol -> Set(appliedTpe))).success
                 case _ => s"$symbol is not a ClassDef".fail
               }
@@ -299,13 +383,8 @@ object Retyper {
           case q.FloatConstant(v)   => (Some(p.Expr.Alias(p.Term.Float32Const(v))) -> p.Type.Float32, Map.empty).success
           case q.DoubleConstant(v)  => (Some(p.Expr.Alias(p.Term.Float64Const(v))) -> p.Type.Float64, Map.empty).success
           case q.CharConstant(v)    => (Some(p.Expr.Alias(p.Term.IntU16Const(v))) -> p.Type.IntU16, Map.empty).success
-          case q.StringConstant(v) =>
-            (
-              Some(p.Expr.Alias(p.Term.StringConst(v))) ->
-                p.Type.Ptr(p.Type.IntS8, p.Type.Space.Constant),
-              Map.empty
-            ).success
-          case q.UnitConstant => (Some(p.Expr.Alias(p.Term.Unit0Const)) -> p.Type.Unit0, Map.empty).success
+          case q.StringConstant(_)  => typer0(q.defn.StringClass.typeRef)
+          case q.UnitConstant       => (Some(p.Expr.Alias(p.Term.Unit0Const)) -> p.Type.Unit0, Map.empty).success
           case q.NullConstant =>
             (
               Some(p.Expr.Alias(p.Term.NullPtrConst(p.Type.Nothing, p.Type.Space.Global, p.Region.Opaque))) ->

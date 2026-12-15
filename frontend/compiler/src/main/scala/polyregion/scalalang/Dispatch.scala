@@ -21,25 +21,47 @@ object Dispatch {
         .getOrElse(Nil)
         .flatMap(s => List(s, s.moduleClass).filter(s => !s.isNoSymbol && s.isClassDef && inSource(s)))
     }
-    siblings.distinct.flatMap { s =>
-      Try(q.collectTree(s.tree) {
-        case cd: q.ClassDef => cd.symbol :: Nil
-        case _              => Nil
-      }).getOrElse(Nil)
-    }.distinct
+    siblings.distinct
+      .flatMap { s =>
+        Try(q.collectTree(s.tree) {
+          case cd: q.ClassDef => cd.symbol :: Nil
+          case _              => Nil
+        }).getOrElse(Nil)
+      }
+      .distinct
+      .filterNot(q.isInlinedAway)
   }
+
+  // library code reaches its own abstract members through mirrors, so only user classes dispatch
+  def isLibrary(using q: Quoted)(cls: q.Symbol): Boolean =
+    cls.fullName.startsWith("scala.") || cls.fullName.startsWith("java.")
 
   def isGeneric(using q: Quoted)(cls: q.Symbol): Boolean =
     (cls #:: Retyper.ownersList(cls)).filter(_.isClassDef).exists(Retyper.clsTypeCtorNames(_).nonEmpty)
 
-  private def isConcrete(using q: Quoted)(c: q.Symbol): Boolean =
-    c.isClassDef && !c.flags.is(q.Flags.Abstract) && !c.flags.is(q.Flags.Trait) && !c.flags.is(q.Flags.Module)
+  // a sealed child is a class, an object, or a parameterless enum case, which stands for itself
+  def candidateOf(using q: Quoted)(c: q.Symbol): Option[q.Symbol] =
+    if (c.isClassDef || Retyper.isEnumCase(c)) Some(c)
+    else Option.when(c.isTerm && c.flags.is(q.Flags.Module))(c.moduleClass).filterNot(_.isNoSymbol)
 
-  private def subtype(using q: Quoted)(c: q.Symbol, owner: q.Symbol): Boolean =
-    Try(c.typeRef.baseClasses.contains(owner)).getOrElse(false)
+  def baseClassesOf(using q: Quoted)(c: q.Symbol): List[q.Symbol] =
+    Try(if (Retyper.isEnumCase(c)) c.termRef.widen.baseClasses else c.typeRef.baseClasses).getOrElse(Nil)
+
+  def namesOf(using q: Quoted)(c: q.Symbol): List[p.Sym] =
+    (Retyper.structName0(c) :: baseClassesOf(c).map(Retyper.structName0(_))).distinct
+
+  // the anonymous class behind the parameterless cases of an enum is replaced by the cases themselves
+  private def isEnumValueClass(using q: Quoted)(c: q.Symbol): Boolean =
+    baseClassesOf(c).exists(_.fullName == "scala.runtime.EnumValue")
+
+  private def isConcrete(using q: Quoted)(c: q.Symbol): Boolean =
+    Retyper.isEnumCase(c) ||
+      (c.isClassDef && !c.flags.is(q.Flags.Abstract) && !c.flags.is(q.Flags.Trait) && !isEnumValueClass(c))
+
+  private def subtype(using q: Quoted)(c: q.Symbol, owner: q.Symbol): Boolean = baseClassesOf(c).contains(owner)
 
   private def implementation(using q: Quoted)(method: q.Symbol, cls: q.Symbol): Option[q.Symbol] =
-    cls.typeRef.baseClasses.view.flatMap { base =>
+    baseClassesOf(cls).view.flatMap { base =>
       Some(method.overridingSymbol(base))
         .filter(s => !s.isNoSymbol && s.isDefDef && s.maybeOwner == base && !s.flags.is(q.Flags.Deferred))
         .orElse(
@@ -47,15 +69,17 @@ object Dispatch {
         )
     }.headOption
 
-  def classesOf(using q: Quoted)(method: q.Symbol, known: List[q.Symbol]): List[(q.Symbol, q.Symbol)] = {
-    val owner    = method.maybeOwner
-    val universe = (sealedDescendants(owner) ::: known).distinct
-    universe.view
-      .filter(c => isConcrete(c) && subtype(c, owner))
+  private def universe(using q: Quoted)(root: q.Symbol, known: List[q.Symbol]): List[q.Symbol] =
+    (sealedDescendants(root) ::: known).flatMap(candidateOf(_)).distinct.filter(c => isConcrete(c) && subtype(c, root))
+
+  def concreteBelow(using q: Quoted)(root: q.Symbol, known: List[q.Symbol]): List[q.Symbol] =
+    universe(root, known).sortBy(_.fullName)
+
+  def classesOf(using q: Quoted)(method: q.Symbol, known: List[q.Symbol]): List[(q.Symbol, q.Symbol)] =
+    universe(method.maybeOwner, known).view
       .flatMap(c => implementation(method, c).map(c -> _))
       .toList
       .sortBy(_._1.fullName)
-  }
 
   def isVirtual(using q: Quoted)(method: q.Symbol, candidates: List[(q.Symbol, q.Symbol)]): Boolean = {
     val ownerFlags = method.maybeOwner.flags
@@ -75,8 +99,8 @@ object Dispatch {
 
   def candidateReprs(using q: Quoted)(root: q.TypeRepr, tags: Map[p.Sym, Int]): List[(p.Sym, q.TypeRepr)] = {
     val owner = root.widenTermRefByName.typeSymbol
-    (sealedDescendants(owner) ::: compilationUnit).distinct
-      .filter(c => isConcrete(c) && subtype(c, owner))
+    universe(owner, compilationUnit)
+      .filter(_.isClassDef)
       .map { c =>
         val tpe = c.typeRef
         (Retyper.structName0(c), tpe, Try(tpe.baseClasses.size).getOrElse(0))

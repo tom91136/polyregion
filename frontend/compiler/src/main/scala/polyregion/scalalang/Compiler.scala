@@ -156,17 +156,19 @@ object Compiler {
       callers: List[p.Function] = Nil,
       options: CompileOptions = CompileOptions.Default,
       target: String,
-      enclosing: Map[q.Symbol, p.Expr]
+      enclosing: Map[q.Symbol, p.Expr],
+      overridesOf: (q.Symbol, Set[p.Expr.Invoke]) => List[q.Symbol]
   )(
       fnLut: Map[p.Signature, (p.Function, Set[p.StructDef])],
       structDefs: Map[p.Sym, p.StructDef]
-  ): Result[(List[p.Function], Set[p.StructDef], Set[q.Symbol], Boolean)] = {
+  ): Result[(List[p.Function], Set[p.StructDef], Set[q.Symbol], Boolean, q.FnWitnesses)] = {
     case class Reached(
         pending: q.FnWitnesses,
         functions: List[p.Function] = Nil,
         classes: Set[p.StructDef] = Set.empty,
         modules: Set[q.Symbol] = Set.empty,
-        imports: List[InterfaceResolver.Import] = Nil
+        imports: List[InterfaceResolver.Import] = Nil,
+        seen: q.FnWitnesses = Map.empty
     )
     val existingFns = existing.map(f => f.signature -> f).toMap
     for {
@@ -176,9 +178,17 @@ object Compiler {
       }
 
       reached <- Reached(pending = deps).iterateWhileM { previous =>
-        previous.pending.toList
+        // a call that dispatches in a dependent function needs the overriding bodies as much as one in the root does
+        val overriding = previous.pending.toList.flatMap { (sym, ivks) =>
+          overridesOf(sym, ivks)
+            .filterNot(o => previous.seen.contains(o) || previous.pending.contains(o))
+            .map(_ -> ivks)
+        }
+        (previous.pending.toList ::: overriding)
           .flatMap((sym, ivks) => ivks.groupBy(_.receiver.map(_.tpe)).values.map(group => sym -> Set(group.head)))
-          .foldLeftM(previous.copy(pending = Map.empty)) { case (acc, (sym, ivks)) =>
+          .foldLeftM(
+            previous.copy(pending = Map.empty, seen = previous.seen |+| previous.pending |+| overriding.toMap)
+          ) { case (acc, (sym, ivks)) =>
             for {
               // XXX a later pass specialises generic calls
               _ <-
@@ -256,16 +266,20 @@ object Compiler {
                                   }
                                 )
                               )
-                              (fn1, wit0, clsDeps, moduleDeps) <- compileAndReplaceStructDependencies(log, fn0, deps)(
+                              (fn1, wit0, clsDeps, moduleDeps, resolved) <- compileAndReplaceStructDependencies(
+                                log,
+                                fn0,
+                                deps
+                              )(
                                 structDefs
                               )
-                              local = deps.resolvedFunctions.map(_.name).toSet
+                              local = resolved.map(_.name).toSet
                             } yield acc.copy(
                               pending = acc.pending ++ wit0.filterNot((sym, ivks) =>
                                 previous.pending.contains(sym) || acc.pending.contains(sym) ||
                                   ivks.exists(ivk => local(ivk.calleeName))
                               ),
-                              functions = fn1 :: acc.functions ::: deps.resolvedFunctions,
+                              functions = fn1 :: acc.functions ::: resolved,
                               classes = clsDeps ++ acc.classes,
                               modules = moduleDeps ++ acc.modules
                             )
@@ -319,8 +333,70 @@ object Compiler {
       imports._1 ::: reached.functions,
       imports._2 ++ reached.classes,
       reached.modules,
-      reached.imports.nonEmpty
+      reached.imports.nonEmpty,
+      reached.seen
     )
+  }
+
+  // a tag identifies a class but not its type arguments, so a generic candidate dispatches only where each type
+  // parameter of its struct is a type argument of the receiver's struct
+  private def instancesOf(using
+      q: Quoted
+  )(
+      method: q.Symbol,
+      cls: q.Symbol,
+      implOwner: q.Symbol,
+      receivers: Set[p.Sym],
+      classes: List[q.Symbol]
+  ): Option[Map[p.Sym, Devirtualise.Instance]] = {
+    val clsVars                  = clsTypeCtorNames(cls)
+    val own                      = method.paramSymss.flatten.count(s => s.isType || callableVar(s).isDefined)
+    def seenFrom(base: q.Symbol) = Try(q.This(cls).tpe.baseType(base).typeArgs).toOption
+    def paramOf(arg: q.TypeRepr) = arg.dealias match {
+      case ref @ q.TypeRef(_, name) if ref.typeSymbol.isTypeParam && clsVars.contains(name) => Some(name)
+      case _                                                                                => None
+    }
+    def bound(fixed: Map[String, p.Type])(t: p.Type): Option[p.Type] = t match {
+      case p.Type.Var(n, _)                => fixed.get(n)
+      case p.Type.Struct(name, args)       => args.traverse(bound(fixed)).map(p.Type.Struct(name, _))
+      case p.Type.Ptr(comp, space)         => bound(fixed)(comp).map(p.Type.Ptr(_, space))
+      case p.Type.Arr(comp, length, space) => bound(fixed)(comp).map(p.Type.Arr(_, length, space))
+      case other                           => Some(other)
+    }
+    def instance(recv: p.Sym): Option[Devirtualise.Instance] = for {
+      recvSym <- (method.maybeOwner :: classes).find(structName0(_) == recv)
+      recvVars = clsTypeCtorNames(recvSym)
+      seen <- if (clsVars.isEmpty) Some(Nil) else seenFrom(recvSym).filter(_.size == recvVars.size)
+      fixed = seen.zip(recvVars).reverse.flatMap((arg, v) => paramOf(arg).map(_ -> (p.Type.Var(v): p.Type))).toMap
+      clsArgs <- clsVars.traverse(fixed.get)
+      implArgs <-
+        if (implOwner == cls) Some(clsArgs)
+        else seenFrom(implOwner).flatMap(args => typer0N(args).toOption).flatMap(_._1.traverse(t => bound(fixed)(t._2)))
+    } yield Devirtualise.Instance(recvVars, clsArgs, implArgs, own)
+    Option
+      .unless(Retyper.ownersList(cls).filter(_.isClassDef).exists(clsTypeCtorNames(_).nonEmpty))(())
+      .flatMap(_ => receivers.toList.traverse(recv => instance(recv).map(recv -> _)))
+      .map(_.toMap)
+  }
+
+  private def genericInstancesOf(using
+      q: Quoted
+  )(
+      calls: List[(q.Symbol, List[(q.Symbol, q.Symbol)], Set[p.Sym])],
+      classes: List[q.Symbol]
+  ): Result[Map[(q.Symbol, q.Symbol), Map[p.Sym, Devirtualise.Instance]]] = {
+    val generic = calls.flatMap { (method, candidates, receivers) =>
+      candidates.collect {
+        case (cls, impl) if Dispatch.isGeneric(cls) || Dispatch.isGeneric(impl.maybeOwner) =>
+          (method, cls) -> instancesOf(method, cls, impl.maybeOwner, receivers, classes)
+      }
+    }
+    val refused = generic.collect { case ((method, cls), None) =>
+      s"${cls.fullName} (candidate of ${method.fullName})"
+    }.distinct
+    if (refused.isEmpty) generic.collect { case (key, Some(instances)) => key -> instances }.toMap.success
+    else
+      s"Cannot devirtualise generic candidate classes, a tag identifies a class but not its type arguments: ${refused.mkString(", ")}".fail
   }
 
   private def showTree(using q: Quoted)(t: q.Tree): String =
@@ -360,7 +436,7 @@ object Compiler {
             scope = scope,
             tpeArgs = Nil,
             names = paramCtx.names
-          ).map((stmts, _, deps, thisCls) => (stmts, deps, thisCls))
+          ).map((stmts, _, deps, thisCls) => (catchNonLocalReturns(symbol, rhs, fnRtnTpe, stmts), deps, thisCls))
       }
 
       _ <-
@@ -411,8 +487,9 @@ object Compiler {
     )
     _ = log.info("Body (Ascii)", showTree(term))
 
-    (termValue, c)      <- q.RemapContext(root = root, refs = scope, names = names).mapTerm(term, None, tpeArgs)
+    (mapped, c0)        <- q.RemapContext(root = root, refs = scope, names = names).mapTerm(term, None, tpeArgs)
     (_ -> termTpe, wit) <- Retyper.typer0(term.tpe)
+    (termValue, c)      <- c0.conform(mapped, termTpe)
     _ <-
       if (
         termTpe != termValue.tpe && !((termTpe, termValue.tpe) match {
@@ -430,7 +507,24 @@ object Compiler {
     hierarchyOf(symbol).collectFirst(Function.unlift(clsLut.get(_)))
 
   def hierarchyOf(using q: Quoted)(symbol: q.Symbol): List[p.Sym] =
-    structName0(symbol) :: q.TypeIdent(symbol).tpe.baseClasses.map(structName0(_))
+    if (Retyper.isEnumCase(symbol)) Dispatch.namesOf(symbol)
+    else structName0(symbol) :: q.TypeIdent(symbol).tpe.baseClasses.map(structName0(_))
+
+  // a mirror is written for its source's known subclasses, and a class extending an open source keeps its own body
+  private def mirrorCovers(using q: Quoted)(symbol: q.Symbol, mirror: p.StructDef): Boolean =
+    q.TypeIdent(symbol)
+      .tpe
+      .baseClasses
+      .find(structName0(_) == mirror.name)
+      .forall(source => source == symbol || source.flags.is(q.Flags.Sealed) || source.flags.is(q.Flags.Final))
+
+  // the host marshaller copies such a capture into the mirror's `length_` and `data` and never reads it back
+  private def copiedFromHost(using q: Quoted)(tpe: q.TypeRepr, clsLut: Map[p.Sym, p.StructDef]): Boolean = {
+    val symbol = tpe.widen.typeSymbol
+    findMatchingClassInHierarchy(symbol, clsLut)
+      .filter(mirrorCovers(symbol, _))
+      .exists(mirror => Set("length_", "data").subsetOf(mirror.members.map(_.symbol).toSet))
+  }
 
   def compileAndReplaceStructDependencies(using
       q: Quoted
@@ -438,11 +532,13 @@ object Compiler {
       sink: Log,
       fn: p.Function,
       deps: q.Dependencies
-  )(clsLut: Map[p.Sym, p.StructDef]): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol])] =
+  )(
+      clsLut: Map[p.Sym, p.StructDef]
+  ): Result[(p.Function, q.FnWitnesses, Set[p.StructDef], Set[q.Symbol], List[p.Function])] =
     for {
       log <- sink.subLog("Compile dependent structs & apply replacements").success
       (replacedClasses, classes) <- deps.classes.toList.partitionEitherM { case (clsSym, tpeAps) =>
-        findMatchingClassInHierarchy(clsSym, clsLut) match {
+        findMatchingClassInHierarchy(clsSym, clsLut).filter(mirrorCovers(clsSym, _)) match {
           case Some(x) => Left(tpeAps -> x).success
           case None    => structDef0(clsSym).map(x => Right(tpeAps -> x))
         }
@@ -465,19 +561,15 @@ object Compiler {
           replacedModules :::
           modules).map(_._2).toSet
 
-      typeLut: Map[p.Type.Struct, p.Type.Struct] =
-        replacedClasses.flatMap { case (tpeAps, sdef) =>
-          tpeAps.map { case ap @ p.Type.Struct(_, ts) =>
-            ap -> (p.Type.Struct(sdef.name, ts): p.Type.Struct)
-          }
-        }.toMap ++ replacedModules.map { case (tpe, sdef) =>
-          tpe -> (p.Type.Struct(sdef.name, Nil): p.Type.Struct)
-        }.toMap
+      // by name, so a replaced class nested in another's type arguments is found whichever is replaced first
+      typeLut: Map[p.Sym, p.Sym] =
+        replacedClasses.flatMap((tpeAps, sdef) => tpeAps.map(_.name -> sdef.name)).toMap ++
+          replacedModules.map((tpe, sdef) => tpe.name -> sdef.name).toMap
 
       replaceTpe = (t: p.Type) =>
         t match {
-          case s @ p.Type.Struct(_, _) => typeLut.getOrElse(s, s)
-          case t                       => t
+          case p.Type.Struct(name, args) => p.Type.Struct(typeLut.getOrElse(name, name), args)
+          case t                         => t
         }
 
       replaceTpeForTerm = (t: p.Term) =>
@@ -486,7 +578,8 @@ object Compiler {
           case t                          => t
         }
 
-      mappedFn = fn.modifyAll[p.Type](replaceTpe(_))
+      mappedFn       = fn.modifyAll[p.Type](replaceTpe(_))
+      mappedResolved = deps.resolvedFunctions.map(_.modifyAll[p.Type](replaceTpe(_)))
       mappedFnDeps = deps.functions.map((defdef, ivks) =>
         defdef -> ivks.map(ivk =>
           ivk.copy(
@@ -506,15 +599,33 @@ object Compiler {
       )
       _ = log.info("Fn after replacements", mappedFn.repr)
 
-    } yield (mappedFn, mappedFnDeps, structDefs, deps.modules.keySet)
+    } yield (mappedFn, mappedFnDeps, structDefs, deps.modules.keySet, mappedResolved)
 
-  private def liftClosureReceivers(program: p.Program): p.Program = {
-    def usesReceiver(fn: p.Function, recv: p.Arg): Boolean =
-      fn.collectFirst_[p.Term] { case p.Term.Select(root, _, _) if root == recv.named => true }.isDefined
+  // a lambda's `this` is the enclosing instance, so it is captured where some local function reads it
+  private def liftClosureReceivers(program: p.Program, isLocal: p.Sym => Boolean): p.Program = {
     val closures = (program.entry.toList ::: program.functions).filter { fn =>
-      fn.name.fqn.lastOption.exists(_.contains("$anonfun")) && fn.receiver.nonEmpty
+      (isLocal(fn.name) || fn.name.fqn.lastOption.exists(_.contains("$anonfun"))) && fn.receiver.nonEmpty
     }
-    val (lifted, dropped) = closures.partition(fn => fn.receiver.exists(usesReceiver(fn, _)))
+    val closureNames = closures.map(_.name).toSet
+    def forwards(fn: p.Function): Set[p.Sym] = fn.receiver.fold(Set.empty[p.Sym]) { recv =>
+      fn.collectWhere[p.Expr] {
+        case p.Expr.Invoke(p.Type.FnRef(name), _, Some(p.Term.Select(root, Nil, _)), _, _)
+            if root == recv.named && closureNames(name) =>
+          name
+      }.toSet
+    }
+    def usesDirectly(fn: p.Function): Boolean = fn.receiver.exists { recv =>
+      fn.modifyAll[p.Expr] {
+        case ivk @ p.Expr.Invoke(p.Type.FnRef(name), _, Some(_), _, _) if closureNames(name) =>
+          ivk.copy(receiver = None)
+        case expr => expr
+      }.collectFirst_[p.Term] { case p.Term.Select(root, _, _) if root == recv.named => true }
+        .isDefined
+    }
+    val needing = doUntilNotEq(closures.filter(usesDirectly).map(_.name).toSet) { (_, needs) =>
+      needs ++ closures.filter(fn => forwards(fn).exists(needs)).map(_.name)
+    }._2
+    val (lifted, dropped) = closures.partition(fn => needing(fn.name))
     val liftedNames       = lifted.map(_.name).toSet
     val droppedNames      = dropped.map(_.name).toSet
     def fix(fn: p.Function): p.Function = {
@@ -748,6 +859,10 @@ object Compiler {
     pos      = term.pos
     exprName = s"${pos.sourceFile.name}:${pos.startLine}-${pos.endLine}"
     _        = log.info(s"Expr name: `$exprName`")
+    _ = q.collectTree(term) {
+      case cd: q.ClassDef => List(q.markMacroClass(cd))
+      case _              => Nil
+    }
 
     (captures, wit) <- RefOutliner.outline(log, term, RefOutliner.enclosingRefs(RefOutliner.localCallees(term)))
     (capturedNameSeq, captureScopeSeq) = captures.foldLeft(
@@ -845,27 +960,16 @@ object Compiler {
       )
       (direct ++ nested).distinct
     }
-    virtualCalls = {
-      val known = (declaredClasses ++ Dispatch.compilationUnit).distinct
-      exprDeps.functions.toList.flatMap { (method, ivks) =>
-        val receivers  = ivks.flatMap(_.receiver.flatMap(r => Retyper.referent(r.tpe)))
-        val candidates = Dispatch.classesOf(method, known)
-        Option.when(!receivers.exists(mirrors.structDefs.contains(_)) && Dispatch.isVirtual(method, candidates))(
-          (method, candidates, receivers)
-        )
-      }
-    }
-    genericCandidates = virtualCalls
-      .flatMap((method, candidates, _) =>
-        candidates.collect {
-          case (cls, _) if Dispatch.isGeneric(cls) => s"${cls.fullName} (candidate of ${method.fullName})"
-        }
+    known = (declaredClasses ++ Dispatch.compilationUnit).distinct
+    virtualOf = (method: q.Symbol, ivks: Set[p.Expr.Invoke]) => {
+      val receivers  = ivks.flatMap(_.receiver.flatMap(r => Retyper.referent(r.tpe)))
+      val candidates = Dispatch.classesOf(method, known)
+      Option.when(!receivers.exists(mirrors.structDefs.contains(_)) && Dispatch.isVirtual(method, candidates))(
+        (method, candidates, receivers)
       )
-      .distinct
-    _ <-
-      if (genericCandidates.isEmpty) ().success
-      else
-        s"Cannot devirtualise generic candidate classes, a tag identifies a class but not its type arguments: ${genericCandidates.mkString(", ")}".fail
+    }
+    virtualCalls = exprDeps.functions.toList.flatMap(virtualOf.tupled)
+    virtualInstances <- genericInstancesOf(virtualCalls, known)
     candidateClasses = virtualCalls.flatMap(_._2.map(_._1))
     implClasses      = virtualCalls.flatMap(_._2.view.map(_._2.maybeOwner).filter(_.isClassDef))
     allClassSymbols  = (declaredClasses ++ candidateClasses ++ implClasses).distinct
@@ -940,24 +1044,6 @@ object Compiler {
       fn
     })
 
-    dispatchCalls = virtualCalls.map { (method, targets, receivers) =>
-      Dispatch.VirtualCall(
-        p.Sym(method.fullName),
-        receivers,
-        targets.map { (cls, impl) =>
-          val name  = structName0(cls)
-          val owner = structName0(impl.maybeOwner)
-          Devirtualise.DispatchTarget(
-            name,
-            syntheticOverrideNames.getOrElse(impl, p.Sym(impl.fullName)),
-            implReceiver = Option.when(owner != name)(owner)
-          )
-        }
-      )
-    }
-    dispatchTags  = Dispatch.tagsOf(dispatchCalls)
-    dispatchTable = Dispatch.table(dispatchCalls, dispatchTags)
-
     exprDeps <- exprDeps
       .copy(
         functions = depsWithOverrides,
@@ -969,24 +1055,53 @@ object Compiler {
       .success
 
     // a mirror method's receiver is the mirrored class, so struct types are replaced before its callees compile
-    (rootFn, rootDependentFns, rootDependentStructs, rootDependentModuleSymbols) <- compileAndReplaceStructDependencies(
-      log,
-      exprFn,
-      exprDeps
-    )(mirrors.structDefs)
+    (rootFn, rootDependentFns, rootDependentStructs, rootDependentModuleSymbols, rootResolvedFns) <-
+      compileAndReplaceStructDependencies(log, exprFn, exprDeps)(mirrors.structDefs)
 
-    (allRootDependentFns, allRootDependentStructs, allRootDependentModuleSymbols, imported) <-
+    (allRootDependentFns, transitiveStructs, allRootDependentModuleSymbols, imported, reached) <-
       compileAllDependencies(
         log,
         rootDependentFns,
         symbolToMacroDefinedDefDefs,
-        exprDeps.resolvedFunctions,
+        rootResolvedFns,
         syntheticOverrideNames,
         rootFn :: Nil,
         options,
         target,
-        captureScope.toMap
+        captureScope.toMap,
+        (method, ivks) =>
+          if (Dispatch.isLibrary(method.maybeOwner)) Nil
+          else virtualOf(method, ivks).toList.flatMap(_._2.map(_._2)).filterNot(_ == method)
       )(mirrors.functions, mirrors.structDefs)
+
+    transitiveCalls = reached.toList
+      .filterNot((m, _) => Dispatch.isLibrary(m.maybeOwner) || virtualCalls.exists(_._1 == m))
+      .flatMap(virtualOf.tupled)
+    transitiveInstances <- genericInstancesOf(transitiveCalls, known)
+    instances = virtualInstances ++ transitiveInstances
+    dispatchCalls = (virtualCalls ::: transitiveCalls).map { (method, targets, receivers) =>
+      Dispatch.VirtualCall(
+        p.Sym(method.fullName),
+        receivers,
+        targets.map { (cls, impl) =>
+          val name  = structName0(cls)
+          val owner = structName0(impl.maybeOwner)
+          Devirtualise.DispatchTarget(
+            name,
+            syntheticOverrideNames.getOrElse(impl, p.Sym(impl.fullName)),
+            implReceiver = Option.when(owner != name)(owner),
+            instances = instances.getOrElse((method, cls), Map.empty)
+          )
+        }
+      )
+    }
+    definedStructs = (rootDependentStructs ++ transitiveStructs).map(_.name)
+    candidateStructs <- transitiveCalls
+      .flatMap(_._2.map(_._1))
+      .distinct
+      .filterNot(c => definedStructs.contains(structName0(c)))
+      .traverse(structDef0(_))
+    allRootDependentStructs = transitiveStructs ++ candidateStructs
 
     _ = log.info("A ", rootDependentFns.map(x => x.toString).toList*)
 
@@ -1007,24 +1122,53 @@ object Compiler {
     }.toMap ++ exprThisCls.map((clsDef, _) => "this" -> q.This(clsDef.symbol)).toMap
 
     (entryFn, programFns) <-
-      if (!callable) (rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: exprDeps.resolvedFunctions).success
-      else lambdaEntry(rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: exprDeps.resolvedFunctions)
+      if (!callable) (rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: rootResolvedFns).success
+      else lambdaEntry(rootFn, abstractFnsWithAssertBody ::: allRootDependentFns ::: rootResolvedFns)
+
+    testedRoots = (entryFn :: programFns)
+      .flatMap(_.collectWhere[p.Expr] {
+        case p.Expr.Invoke(p.Type.FnRef(callee), _, Some(recv), _, _)
+            if Devirtualise.testedBy(callee).isDefined && Retyper.referent(recv.tpe).isDefined =>
+          callee -> Retyper.referent(recv.tpe).get
+      })
+      .distinct
+    testUniverse = (allClassSymbols ++ Dispatch.compilationUnit).distinct
+    testClasses <- testedRoots.traverse { (callee, root) =>
+      testUniverse
+        .find(structName0(_) == root)
+        .map(sym => (callee, root, Dispatch.concreteBelow(sym, Dispatch.compilationUnit)))
+        .failIfEmpty(s"Cannot resolve the classes of `${root.repr}` for a runtime type test")
+    }
+    testCalls = testClasses.map { (callee, root, classes) =>
+      Dispatch.VirtualCall(callee, Set(root), classes.map(c => Devirtualise.DispatchTarget(structName0(c), callee)))
+    }
+    dispatchTags  = Dispatch.tagsOf(dispatchCalls ++ testCalls)
+    dispatchTable = Dispatch.table(dispatchCalls, dispatchTags)
+    typeTests = testClasses.groupMap(_._1)(_._3).map { (callee, classes) =>
+      val tested = Devirtualise.testedBy(callee).get
+      val all    = classes.flatten.distinct
+      callee -> Devirtualise.TypeTest(
+        all.map(c => structName0(c) -> dispatchTags(structName0(c))).toMap,
+        all.filter(Dispatch.namesOf(_).contains(tested)).map(c => dispatchTags(structName0(c)))
+      )
+    }
 
     unopt <- separateOverloads(
       liftClosureReceivers(
-        Devirtualise(dispatchTable)(
+        Devirtualise(dispatchTable, typeTests)(
           p.Program(
             Some(entryFn),
             IntrinsicTable.dedupe(programFns),
             Dispatch.decorate(
               (rootDependentStructs ++ allRootDependentStructs).toList.distinct,
-              dispatchCalls,
+              dispatchCalls ++ testCalls,
               dispatchTags
             ),
             metadata = Dispatch.tagMetadata(dispatchTags)
           ),
           log
-        )
+        ),
+        q.isLocal
       )
     )
     candidatesWithoutDef = dispatchTags.keys.filterNot(unopt.defs.map(_.name).toSet).toList
@@ -1049,7 +1193,9 @@ object Compiler {
 
     unoptWired <- wireCaptures(unopt, includeModules = false)
     specialised = scala.Function.chain(
-      List[ProgramPass](printPass(Intrinsify), printPass(Specialisation)).map(p => p(_, optPassLog))
+      // specialising a generic body can make its calls intrinsic, such as `==` on a type variable bound to `Int`
+      List[ProgramPass](printPass(Intrinsify), printPass(Specialisation), printPass(Intrinsify))
+        .map(p => p(_, optPassLog))
     )(unoptWired)
     objects = ObjectFields(specialised)((field, tpe) =>
       (callable || tpe.isNumeric) &&
@@ -1060,6 +1206,10 @@ object Compiler {
     specialisedWired <- wireCaptures(DeadArgElimination(specialisedTerms, optPassLog))
     inlined          <- wireCaptures(printPass(CallableInline)(specialisedWired, optPassLog), includeModules = false)
     (monomorphicToPolymorphicSym, mono) <- MonoStruct(inlined, log).success
+    _ <- Devirtualise.oversizedCasts(mono) match {
+      case Nil    => ().success
+      case errors => s"Cannot dispatch on a receiver held by value: ${errors.mkString("; ")}".fail
+    }
     writable = monomorphicToPolymorphicSym.collect { case (m, poly) if q.isWritable(poly) => m }.toSet
     referenced <- CellReferences(mono, writable).fold(_.fail, _.success)
     opt = scala.Function.chain(
@@ -1092,7 +1242,7 @@ object Compiler {
     captured <- (finalEntry.moduleCaptures ++ finalEntry.termCaptures).traverse { n =>
       capturedNameTable.get(n.named.symbol) match {
         case None => (n -> captureNameToModuleRefTable(n.named.symbol)).success
-        case Some((_, ref)) if q.isHostSequence(ref.tpe) =>
+        case Some((_, ref)) if q.isHostSequence(ref.tpe) && !copiedFromHost(ref.tpe, mirrors.structDefs) =>
           s"`${n.named.symbol}` is a ${ref.tpe.widen.show} built on the host, and a region can only use one it builds itself; capture an array instead".fail
         case Some((tpe, ref)) if tpe.kind == n.named.tpe.kind => (n -> ref).success
         case Some((tpe, ref)) =>

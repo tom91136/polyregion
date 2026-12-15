@@ -11,4 +11,5 @@ package polyregion.ast.pass
 //   plain overload of a callable taker  ->  stays a call, the overload is matched by its full signature
 //   taker called from a kept function   ->  inlined there too; the taker itself is dropped
 //   kept function that now needs it     ->  the pass runs again until no kept function takes a callable
+//   recursive taker                     ->  stays a call with its callable bound, RecursionLower lowers it
 object CallableInline extends FnInliner(selective = true, prefix = "_callable_")

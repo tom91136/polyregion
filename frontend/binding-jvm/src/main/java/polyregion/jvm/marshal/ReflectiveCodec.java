@@ -9,6 +9,7 @@ public final class ReflectiveCodec extends Codec {
   private final Codecs codecs;
   private final FieldAccess[] access;
   private final Prim[] prims;
+  private final boolean[] single;
 
   private final boolean writable;
 
@@ -23,6 +24,7 @@ public final class ReflectiveCodec extends Codec {
     TypeLayout.Field[] fields = layout.fields;
     access = new FieldAccess[fields.length];
     prims = new Prim[fields.length];
+    single = new boolean[fields.length];
     for (int i = 0; i < fields.length; i++) {
       TypeLayout.Field f = fields[i];
       access[i] = FieldAccess.of(type, f.name, f.descriptor);
@@ -48,14 +50,15 @@ public final class ReflectiveCodec extends Codec {
                     + " layout");
           break;
         case ARRAY:
-          if (!t.isArray())
+          single[i] = !t.isArray() && !t.isPrimitive() && !f.element.isEmpty();
+          if (!t.isArray() && !single[i])
             throw new MarshalException(
                 "Field "
                     + label
                     + " is an array in the layout but "
                     + t.getName()
                     + " on the host");
-          checkElement(label, t, f.element);
+          if (!single[i]) checkElement(label, t, f.element);
           break;
         case STRUCT:
           if (t.isPrimitive() || t.isArray())
@@ -106,7 +109,9 @@ public final class ReflectiveCodec extends Codec {
           prims[i].put(dst, where, value);
           break;
         case ARRAY:
-          dst.putLong(where, value == null ? 0L : m.array(value, label, f.element));
+          if (value == null) dst.putLong(where, 0L);
+          else if (single[i]) dst.putLong(where, m.instance(value, f.element));
+          else dst.putLong(where, m.array(value, label, f.element));
           break;
         case STRUCT:
           Codec nested = codecs.nested(layout, f, value);
