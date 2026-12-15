@@ -1,8 +1,10 @@
 #include "llvm_cpu.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -10,16 +12,26 @@
 #include "llvm/Analysis/ValueTracking.h"
 
 #include "aspartame/all.hpp"
+#include "aspartame/ext/llvm.hpp"
 
+#include "polyregion/conventions.h"
 #include "polyregion/enums.h"
 #include "polyregion/types.h"
 
 using namespace polyregion::backend::details;
 using namespace aspartame;
+using MirrorKind = polyregion::runtime::MirrorKind;
+
+namespace host_abi {
+#define POLYREGION_HOST_ABI_NAME(name, symbol) [[maybe_unused]] constexpr auto name = #symbol;
+POLYREGION_HOST_ABI(POLYREGION_HOST_ABI_NAME)
+#undef POLYREGION_HOST_ABI_NAME
+} // namespace host_abi
 
 static bool pointerFreeAggregate(llvm::Type *type) {
   if (type->isPointerTy()) return false;
-  if (const auto *structure = llvm::dyn_cast<llvm::StructType>(type)) return llvm::all_of(structure->elements(), pointerFreeAggregate);
+  if (const auto *structure = llvm::dyn_cast<llvm::StructType>(type))
+    return structure->elements() ^ forall([](auto *element) { return pointerFreeAggregate(element); });
   if (const auto *array = llvm::dyn_cast<llvm::ArrayType>(type)) return pointerFreeAggregate(array->getElementType());
   if (const auto *vector = llvm::dyn_cast<llvm::VectorType>(type)) return pointerFreeAggregate(vector->getElementType());
   return true;
@@ -77,7 +89,7 @@ class CaptureLayouts {
                        | polyregion::runtime::LayoutAttrs::Primitive;
     variable->setInitializer(
         llvm::ConstantStruct::get(layoutTy, {string(name), size(bytes), size(bytes), size(polyregion::runtime::to_underlying(attrs)),
-                                             size(0), llvm::ConstantPointerNull::get(ptrTy)}));
+                                             size(0), llvm::ConstantPointerNull::get(ptrTy), size(0), size(0), size(0), size(0), size(0)}));
     pointerFree[variable] = true;
     return variable;
   }
@@ -90,10 +102,37 @@ class CaptureLayouts {
 
 public:
   CaptureLayouts(CodeGen &cg, llvm::Type *sizeTy, llvm::PointerType *ptrTy)
-      : cg(cg), sizeTy(sizeTy), ptrTy(ptrTy), layoutTy(llvm::StructType::get(cg.C.actual, {ptrTy, sizeTy, sizeTy, sizeTy, sizeTy, ptrTy})),
+      : cg(cg), sizeTy(sizeTy), ptrTy(ptrTy),
+        layoutTy(
+            llvm::StructType::get(cg.C.actual, {ptrTy, sizeTy, sizeTy, sizeTy, sizeTy, ptrTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy})),
         memberTy(llvm::StructType::get(cg.C.actual, {ptrTy, sizeTy, sizeTy, sizeTy, sizeTy, ptrTy, sizeTy, ptrTy})),
         table(cg.structTypes | values() | map([](const auto &info) { return std::pair{Type::Struct(info.def.name, {}), info.layout}; })
               | to<Map>()) {}
+
+  bool readOnlyArg(const Term::Any &term) const {
+    const auto select = term.template get<Term::Select>();
+    if (!select) return false;
+    auto current = select->root.tpe;
+    for (const auto &step : select->steps) {
+      const auto field = step.template get<PathStep::Field>();
+      if (!field) continue;
+      while (true) {
+        if (const auto pointer = current.template get<Type::Ptr>()) current = pointer->comp;
+        else if (const auto array = current.template get<Type::Arr>()) current = array->comp;
+        else break;
+      }
+      const auto structure = current.template get<Type::Struct>();
+      if (!structure) return false;
+      const auto info = cg.structTypes ^ get_maybe(fqcn(structure->name));
+      if (!info) return false;
+      const auto &ros = info->def.readOnlyMembers;
+      if (ros ^ contains(field->name)) return true;
+      const auto member = info->layout.members ^ find([&](const auto &m) { return m.name.symbol == field->name; });
+      if (!member) return false;
+      current = member->name.tpe;
+    }
+    return false;
+  }
 
   llvm::Constant *of(const Type::Struct &tpe, const std::vector<Path> &opaque) {
     const auto name = fqcn(tpe.name);
@@ -114,27 +153,36 @@ public:
           const auto [indirections, componentSize] = countIndirectionsAndComponentSize(member.name.tpe, table);
           llvm::Constant *type = llvm::ConstantPointerNull::get(ptrTy);
           size_t indirection = 0;
-          if (!bytes && indirections > 0 && member.name.tpe.template is<Type::Ptr>()) {
+          if (!bytes && indirections > 0) {
             indirection = indirections;
             type = component(*extractComponent(member.name.tpe));
             selfOpaque = allOpaque = false;
           } else if (const auto structure = member.name.tpe.template get<Type::Struct>(); structure && !bytes) {
             type = of(*structure, below);
             allOpaque = allOpaque && pointerFree[type];
+          } else if (const auto array = member.name.tpe.template get<Type::Arr>(); array && !bytes) {
+            if (const auto inner = extractComponent(array->comp); inner && inner->template is<Type::Struct>()) {
+              type = of(*inner->template get<Type::Struct>(), below);
+              allOpaque = allOpaque && pointerFree[type];
+            }
           } else if (const auto primitiveBytes = primitiveSize(member.name.tpe); primitiveBytes && !bytes)
             type = primitive(to_string(member.name.tpe), *primitiveBytes);
+          const auto &ros = info->def.readOnlyMembers;
+          const auto readOnly = ros ^ contains(member.name.symbol);
           return llvm::ConstantStruct::get(memberTy, {string(member.name.symbol), size(member.offsetInBytes), size(member.sizeInBytes),
-                                                      size(indirection), size(componentSize.value_or(member.sizeInBytes)), type, size(0),
-                                                      llvm::ConstantPointerNull::get(ptrTy)});
+                                                      size(indirection), size(componentSize.value_or(member.sizeInBytes)), type,
+                                                      size(readOnly ? 1 : 0), llvm::ConstantPointerNull::get(ptrTy)});
         });
     auto *array = llvm::ConstantArray::get(llvm::ArrayType::get(memberTy, members.size()), members);
     auto *storage = new llvm::GlobalVariable(cg.M, array->getType(), true, llvm::GlobalValue::PrivateLinkage, array, "capture_members");
     auto attrs = polyregion::runtime::LayoutAttrs::None;
     if (selfOpaque) attrs |= polyregion::runtime::LayoutAttrs::SelfOpaque;
     if (allOpaque) attrs |= polyregion::runtime::LayoutAttrs::Opaque;
+    const auto tag = unionTagWords(info->def.unionTag);
     variable->setInitializer(
         llvm::ConstantStruct::get(layoutTy, {string(name), size(info->layout.sizeInBytes), size(info->layout.alignment),
-                                             size(polyregion::runtime::to_underlying(attrs)), size(members.size()), storage}));
+                                             size(polyregion::runtime::to_underlying(attrs)), size(members.size()), storage, size(tag[0]),
+                                             size(tag[1]), size(tag[2]), size(tag[3]), size(tag[4])}));
     pointerFree[variable] = allOpaque;
     return variable;
   }
@@ -142,12 +190,12 @@ public:
 
 }} // namespace polyregion::backend::details
 
-void CPUTargetSpecificHandler::witnessFn(CodeGen &ctx, llvm::Function &fn, const Function &source) {
+void CPUTargetCodeGen::configureFn(CodeGen &ctx, llvm::Function &fn, const Function &source) {
   if (!source.visibility.is<FunctionVisibility::Exported>()) {
     fn.setDSOLocal(true);
   }
 }
-ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
+ValPtr CPUTargetCodeGen::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
   const auto noop = [&] { return cg.mkTermVal(Term::Unit0Const()); };
   const auto k = [&](const auto &v, uint64_t n) -> ValPtr { return llvm::ConstantInt::get(cg.resolveType(v.tpe), n); };
   auto &ctx = cg.C.actual;
@@ -161,17 +209,7 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
   const auto external = [&](const std::string &name, llvm::Type *result, llvm::ArrayRef<llvm::Type *> args) {
     return cg.M.getOrInsertFunction(name, llvm::FunctionType::get(result, args, false));
   };
-  const auto checkedRuntimeCall = [&](llvm::FunctionCallee callee, llvm::ArrayRef<llvm::Value *> args) {
-    auto *success = cg.B.CreateCall(callee, args);
-    auto *function = cg.B.GetInsertBlock()->getParent();
-    auto *failure = llvm::BasicBlock::Create(ctx, "polyrt.failure", function);
-    auto *continuation = llvm::BasicBlock::Create(ctx, "polyrt.continue", function);
-    cg.B.CreateCondBr(success, continuation, failure);
-    cg.B.SetInsertPoint(failure);
-    cg.B.CreateCall(external("polyrt_abort", unit, {}));
-    cg.B.CreateUnreachable();
-    cg.B.SetInsertPoint(continuation);
-  };
+  const auto runtimeCall = [&](llvm::FunctionCallee callee, llvm::ArrayRef<llvm::Value *> args) { cg.B.CreateCall(callee, args); };
   const auto remoteResultSlot = [&](const char *name) {
     auto &entry = cg.B.GetInsertBlock()->getParent()->getEntryBlock();
     llvm::IRBuilder<> entryBuilder(&entry, entry.getFirstNonPHIOrDbgOrAlloca());
@@ -181,8 +219,8 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
     auto *dim = cg.B.CreateZExtOrTrunc(cg.mkTermVal(dimension), i32);
     return cg.B.CreateSelect(cg.B.CreateICmpEQ(dim, llvm::ConstantInt::get(i32, 0)), zero, nonzero);
   };
-  const auto hostId = [&](const std::string &name) -> ValPtr {
-    auto callee = external("__polyregion_host_" + name, i64, {});
+  const auto hostId = [&](const char *symbol) -> ValPtr {
+    auto callee = external(symbol, i64, {});
     auto *getter = llvm::cast<llvm::Function>(callee.getCallee());
     getter->setMemoryEffects(llvm::MemoryEffects::none());
     getter->setDoesNotThrow();
@@ -190,10 +228,10 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
     getter->setNoSync();
     return cg.B.CreateZExtOrTrunc(cg.B.CreateCall(callee), i32);
   };
-  const auto threadId = [&]() -> ValPtr { return hostId("thread_global_idx"); };
-  const auto globalSize = [&]() -> ValPtr { return hostId("thread_global_size"); };
+  const auto threadId = [&]() -> ValPtr { return hostId(polyregion::program_meta::host_thread_global_idx); };
+  const auto globalSize = [&]() -> ValPtr { return hostId(polyregion::program_meta::host_thread_global_size); };
   const auto groupBarrier = [&]() -> ValPtr {
-    cg.B.CreateCall(external("__polyregion_host_group_barrier", unit, {}));
+    cg.B.CreateCall(external(polyregion::program_meta::host_group_barrier, unit, {}));
     return noop();
   };
   const auto fence = [&]() -> ValPtr {
@@ -235,10 +273,14 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
       [&](const Spec::GpuFenceAll &) -> ValPtr { return fence(); },
       [&](const Spec::GpuGlobalIdx &v) -> ValPtr { return dimensionZero(v.dim, threadId(), k(v, 0)); },    //
       [&](const Spec::GpuGlobalSize &v) -> ValPtr { return dimensionZero(v.dim, globalSize(), k(v, 1)); }, //
-      [&](const Spec::GpuGroupIdx &v) -> ValPtr { return dimensionZero(v.dim, hostId("group_idx"), k(v, 0)); },
-      [&](const Spec::GpuGroupSize &v) -> ValPtr { return dimensionZero(v.dim, hostId("group_size"), k(v, 1)); },
-      [&](const Spec::GpuLocalIdx &v) -> ValPtr { return dimensionZero(v.dim, hostId("local_idx"), k(v, 0)); },
-      [&](const Spec::GpuLocalSize &v) -> ValPtr { return dimensionZero(v.dim, hostId("local_size"), k(v, 1)); },
+      [&](const Spec::GpuGroupIdx &v) -> ValPtr { return dimensionZero(v.dim, hostId(polyregion::program_meta::host_group_idx), k(v, 0)); },
+      [&](const Spec::GpuGroupSize &v) -> ValPtr {
+        return dimensionZero(v.dim, hostId(polyregion::program_meta::host_group_size), k(v, 1));
+      },
+      [&](const Spec::GpuLocalIdx &v) -> ValPtr { return dimensionZero(v.dim, hostId(polyregion::program_meta::host_local_idx), k(v, 0)); },
+      [&](const Spec::GpuLocalSize &v) -> ValPtr {
+        return dimensionZero(v.dim, hostId(polyregion::program_meta::host_local_size), k(v, 1));
+      },
       [&](const Spec::GpuLaneIdx &) -> ValPtr { return llvm::ConstantInt::get(i32, 0); },
       [&](const Spec::GpuSubgroupSize &) -> ValPtr { return llvm::ConstantInt::get(i32, 1); },
       [&](const Spec::GpuShuffleDown &v) -> ValPtr { return cg.mkTermVal(v.value); },
@@ -283,13 +325,10 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
                    if (!select || select->root != capture.root || select->steps.size() <= capture.steps.size()
                        || !std::equal(capture.steps.begin(), capture.steps.end(), select->steps.begin()))
                      return {};
-                   std::vector<std::string> path;
-                   for (auto step = select->steps.begin() + capture.steps.size(); step != select->steps.end(); ++step) {
-                     const auto field = step->template get<PathStep::Field>();
-                     if (!field) return {};
-                     path.emplace_back(field->name);
-                   }
-                   return path;
+                   return select->steps ^ drop(capture.steps.size()) ^ traverse([](const auto &step) -> Opt<std::string> {
+                            const auto field = step.template get<PathStep::Field>();
+                            return field ? Opt<std::string>{field->name} : std::nullopt;
+                          });
                  })
                  | to_vector();
         };
@@ -301,7 +340,7 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
           ValPtr value;
           bool directAggregate = false;
           auto *mirrorSize = llvm::ConstantInt::get(sizeTy, 0);
-          auto *mirrorKind = llvm::ConstantInt::get(i8, 0);
+          auto mirrorKind = MirrorKind::None;
           llvm::Constant *layout = llvm::ConstantPointerNull::get(ptr);
           if (const auto structure = arg.tpe().template get<Type::Struct>()) {
             auto *type = cg.resolveType(arg.tpe());
@@ -320,7 +359,7 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
               layout = captureLayouts.of(*structure, select ? passedFields(*select) : std::vector<std::vector<std::string>>{});
             }
             directAggregate = true;
-            mirrorKind = llvm::ConstantInt::get(i8, 1);
+            mirrorKind = MirrorKind::Capture;
           } else {
             value = cg.mkTermVal(arg);
             if (const auto pointer = arg.tpe().template get<Type::Ptr>(); pointer && pointer->comp.template is<Type::Struct>()) {
@@ -333,13 +372,13 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
                 if (allocation->getAllocatedType() == pointeeType && pointerFreeAggregate(pointeeType)) {
                   const auto allocationSize = cg.M.getDataLayout().getTypeAllocSize(pointeeType).getFixedValue();
                   mirrorSize = llvm::ConstantInt::get(sizeTy, allocationSize == 0 ? 1 : allocationSize);
-                  mirrorKind = llvm::ConstantInt::get(i8, 2);
+                  mirrorKind = MirrorKind::Aggregate;
                 }
               }
             }
-            if (const auto pointer = arg.tpe().template get<Type::Ptr>(); pointer && mirrorKind->isZero()) {
+            if (const auto pointer = arg.tpe().template get<Type::Ptr>(); pointer && mirrorKind == MirrorKind::None) {
               mirrorSize = llvm::ConstantInt::get(sizeTy, primitiveSize(pointer->comp).value_or(0));
-              mirrorKind = llvm::ConstantInt::get(i8, 3);
+              mirrorKind = MirrorKind::Pointer;
             }
           }
           auto *offset = llvm::ConstantInt::get(i64, index);
@@ -352,7 +391,12 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
           }
           cg.B.CreateStore(llvm::ConstantInt::get(i8, runtimeType(arg.tpe())), cg.B.CreateGEP(argTypesType, argTypes, {zero, offset}));
           cg.B.CreateStore(mirrorSize, cg.B.CreateGEP(mirrorSizesType, mirrorSizes, {zero, offset}));
-          cg.B.CreateStore(mirrorKind, cg.B.CreateGEP(mirrorKindsType, mirrorKinds, {zero, offset}));
+          if (captureLayouts.readOnlyArg(arg)) {
+            if (mirrorKind == MirrorKind::Aggregate) mirrorKind = MirrorKind::InAggregate;
+            else if (mirrorKind == MirrorKind::Pointer) mirrorKind = MirrorKind::ReadOnlyPointer;
+          }
+          cg.B.CreateStore(llvm::ConstantInt::get(i8, static_cast<uint8_t>(mirrorKind)),
+                           cg.B.CreateGEP(mirrorKindsType, mirrorKinds, {zero, offset}));
           cg.B.CreateStore(layout, cg.B.CreateGEP(layoutsType, layouts, {zero, offset}));
         }
         std::string kernelName = "_kernel";
@@ -361,50 +405,52 @@ ValPtr CPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr
         }
         auto *module = cg.B.CreateGlobalString(kernelName, "remote_module", 0, &cg.M);
         auto *kernel = cg.B.CreateGlobalString(kernelName, "remote_kernel", 0, &cg.M);
-        checkedRuntimeCall(
-            external("polyrt_remote_launch_marshalled", i1,
-                     {ptr, ptr, ptr, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, ptr, ptr, ptr, ptr, ptr}),
-            {cg.mkTermVal(v.context), module, kernel, asSize(v.gridX), asSize(v.gridY), asSize(v.gridZ), asSize(v.blockX), asSize(v.blockY),
-             asSize(v.blockZ), asSize(v.shmem), llvm::ConstantInt::get(sizeTy, count), cg.B.CreateGEP(argTypesType, argTypes, {zero, zero}),
-             cg.B.CreateGEP(argPointersType, argPointers, {zero, zero}), cg.B.CreateGEP(mirrorSizesType, mirrorSizes, {zero, zero}),
-             cg.B.CreateGEP(mirrorKindsType, mirrorKinds, {zero, zero}), cg.B.CreateGEP(layoutsType, layouts, {zero, zero})});
+        runtimeCall(external(host_abi::RemoteLaunchMarshalled, i1,
+                             {ptr, ptr, ptr, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, sizeTy, ptr, ptr, ptr, ptr, ptr}),
+                    {cg.mkTermVal(v.context), module, kernel, asSize(v.gridX), asSize(v.gridY), asSize(v.gridZ), asSize(v.blockX),
+                     asSize(v.blockY), asSize(v.blockZ), asSize(v.shmem), llvm::ConstantInt::get(sizeTy, count),
+                     cg.B.CreateGEP(argTypesType, argTypes, {zero, zero}), cg.B.CreateGEP(argPointersType, argPointers, {zero, zero}),
+                     cg.B.CreateGEP(mirrorSizesType, mirrorSizes, {zero, zero}), cg.B.CreateGEP(mirrorKindsType, mirrorKinds, {zero, zero}),
+                     cg.B.CreateGEP(layoutsType, layouts, {zero, zero})});
         return noop();
       },
       [&](const Spec::RemoteAlloc &v) -> ValPtr {
         auto *result = remoteResultSlot("remote_alloc_result");
-        checkedRuntimeCall(external("polyrt_remote_malloc", i1, {ptr, sizeTy, ptr}), {cg.mkTermVal(v.context), asSize(v.bytes), result});
+        runtimeCall(external(host_abi::RemoteMalloc, i1, {ptr, sizeTy, ptr}), {cg.mkTermVal(v.context), asSize(v.bytes), result});
         auto *value = cg.B.CreateLoad(sizeTy, result);
         return cg.B.CreateIntToPtr(value, cg.resolveType(v.tpe));
       },
       [&](const Spec::RemoteTempAlloc &v) -> ValPtr {
         auto *result = remoteResultSlot("remote_temp_alloc_result");
-        checkedRuntimeCall(external("polyrt_remote_temp_malloc", i1, {ptr, sizeTy, ptr}),
-                           {cg.mkTermVal(v.context), asSize(v.bytes), result});
+        runtimeCall(external(host_abi::RemoteTempMalloc, i1, {ptr, sizeTy, ptr}), {cg.mkTermVal(v.context), asSize(v.bytes), result});
         auto *value = cg.B.CreateLoad(sizeTy, result);
         return cg.B.CreateIntToPtr(value, cg.resolveType(v.tpe));
       },
       [&](const Spec::RemoteFree &v) -> ValPtr {
-        checkedRuntimeCall(external("polyrt_remote_free", i1, {ptr, sizeTy}), {cg.mkTermVal(v.context), asSize(v.ptr)});
+        runtimeCall(external(host_abi::RemoteFree, i1, {ptr, sizeTy}), {cg.mkTermVal(v.context), asSize(v.ptr)});
         return noop();
       },
       [&](const Spec::RemoteMemcpy &v) -> ValPtr {
         const auto direction =
             v.direction.match_total([](const Direction::LocalToRemote &) { return 0; }, [](const Direction::RemoteToLocal &) { return 1; },
                                     [](const Direction::RemoteToRemote &) { return 2; });
-        checkedRuntimeCall(
-            external("polyrt_remote_memcpy", i1, {ptr, sizeTy, sizeTy, sizeTy, i32}),
-            {cg.mkTermVal(v.context), asSize(v.dst), asSize(v.src), asSize(v.bytes), llvm::ConstantInt::get(i32, direction)});
+        runtimeCall(external(host_abi::RemoteMemcpy, i1, {ptr, sizeTy, sizeTy, sizeTy, i32}),
+                    {cg.mkTermVal(v.context), asSize(v.dst), asSize(v.src), asSize(v.bytes), llvm::ConstantInt::get(i32, direction)});
         return noop();
       },
       [&](const Spec::RemoteSync &v) -> ValPtr {
-        cg.B.CreateCall(external("polyrt_remote_sync", unit, {ptr}), {cg.mkTermVal(v.context)});
+        runtimeCall(external(host_abi::RemoteSync, i1, {ptr}), {cg.mkTermVal(v.context)});
+        return noop();
+      },
+      [&](const Spec::RemoteExtent &v) -> ValPtr {
+        runtimeCall(external(host_abi::RemoteExtent, i1, {ptr, sizeTy, sizeTy}), {cg.mkTermVal(v.context), asSize(v.ptr), asSize(v.bytes)});
         return noop();
       },
       [&](const Spec::GpuVolatileLoad &v) -> ValPtr { return cg.mkVolatileLoad(v); },
       [&](const Spec::GpuVolatileStore &v) -> ValPtr { return cg.mkVolatileStore(v); } //
   );
 }
-ValPtr CPUTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
+ValPtr CPUTargetCodeGen::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
   return expr.op.match_total(
       [&](const Math::Abs &v) -> ValPtr {
         return cg.unaryNumOp(
@@ -441,6 +487,6 @@ ValPtr CPUTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr
       [&](const Math::Log10 &v) -> ValPtr { return cg.intr1(llvm::Intrinsic::log10, v.tpe, v.x); },  //
       [&](const Math::Pow &v) -> ValPtr { return cg.intr2(llvm::Intrinsic::pow, v.tpe, v.x, v.y); }, //
       [&](const Math::Atan2 &v) -> ValPtr { return cg.extFn2("atan2", v.tpe, v.x, v.y); },           //
-      [&](const Math::Hypot &v) -> ValPtr { return cg.extFn2("hypot", v.tpe, v.x, v.y); }            //
-  );
+      [&](const Math::Hypot &v) -> ValPtr { return cg.extFn2("hypot", v.tpe, v.x, v.y); },           //
+      [&](const Math::Fma &v) -> ValPtr { return cg.intr3(llvm::Intrinsic::fma, v.tpe, v.x, v.y, v.z); });
 }

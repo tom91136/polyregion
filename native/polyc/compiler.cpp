@@ -22,7 +22,10 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/ThreadPool.h"
@@ -104,53 +107,32 @@ static backend::LLVMBackend::Options toLLVMBackendOptions(const compiler::Option
 
   auto opts = [&]() -> backend::LLVMBackend::Options {
     switch (options.target) {
-      case compiletime::Target::Object_LLVM_HOST: {
-        const auto host = backend::llvmc::defaultHostTriple();
-        validate(host.getArch());
-        switch (host.getArch()) {
-          case llvm::Triple::ArchType::x86_64: return {.target = backend::LLVMBackend::Target::x86_64, .arch = options.arch};
-          case llvm::Triple::ArchType::aarch64: return {.target = backend::LLVMBackend::Target::AArch64, .arch = options.arch};
-          case llvm::Triple::ArchType::arm: return {.target = backend::LLVMBackend::Target::ARM, .arch = options.arch};
-          case llvm::Triple::ArchType::riscv64: return {.target = backend::LLVMBackend::Target::RISCV64, .arch = options.arch};
-          case llvm::Triple::ArchType::ppc64le: return {.target = backend::LLVMBackend::Target::PPC64LE, .arch = options.arch};
-          default: throw std::logic_error(fmt::format("Unsupported host triplet: {}", host.str()));
-        }
-      }
-      case compiletime::Target::Object_LLVM_x86_64:
-        validate(llvm::Triple::ArchType::x86_64);
-        return {.target = backend::LLVMBackend::Target::x86_64, .arch = options.arch};
-      case compiletime::Target::Object_LLVM_AArch64:
-        validate(llvm::Triple::ArchType::aarch64);
-        return {.target = backend::LLVMBackend::Target::AArch64, .arch = options.arch};
-      case compiletime::Target::Object_LLVM_ARM:
-        validate(llvm::Triple::ArchType::arm);
-        return {.target = backend::LLVMBackend::Target::ARM, .arch = options.arch};
-      case compiletime::Target::Object_LLVM_NVPTX64:
-        validate(llvm::Triple::ArchType::nvptx64);
-        return {.target = backend::LLVMBackend::Target::NVPTX64, .arch = options.arch};
+      case compiletime::Target::Object_LLVM_HOST: validate(backend::llvmc::defaultHostTriple().getArch()); break;
+      case compiletime::Target::Object_LLVM_x86_64: validate(llvm::Triple::ArchType::x86_64); break;
+      case compiletime::Target::Object_LLVM_AArch64: validate(llvm::Triple::ArchType::aarch64); break;
+      case compiletime::Target::Object_LLVM_ARM: validate(llvm::Triple::ArchType::arm); break;
+      case compiletime::Target::Object_LLVM_NVPTX64: validate(llvm::Triple::ArchType::nvptx64); break;
       case compiletime::Target::Object_LLVM_AMDGCN:
 #if LLVM_VERSION_MAJOR >= 23
         validate(llvm::Triple::ArchType::amdgpu);
 #else
         validate(llvm::Triple::ArchType::amdgcn);
 #endif
-        return {.target = backend::LLVMBackend::Target::AMDGCN, .arch = options.arch};
+        break;
       case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
-        return {.target = backend::LLVMBackend::Target::SPIRV32_Kernel, .arch = options.arch};
       case compiletime::Target::Object_LLVM_SPIRV64_Kernel:
-        return {.target = backend::LLVMBackend::Target::SPIRV64_Kernel, .arch = options.arch};
-      case compiletime::Target::Object_LLVM_SPIRV_GLCompute:
-        return {.target = backend::LLVMBackend::Target::SPIRV_GLCompute, .arch = options.arch};
+      case compiletime::Target::Object_LLVM_SPIRV_GLCompute: break;
       case compiletime::Target::Source_C_OpenCL1_1: //
       case compiletime::Target::Source_C_OpenCL2_0: //
       case compiletime::Target::Source_C_Metal1_0:  //
       case compiletime::Target::Source_C_C11:       //
         throw std::logic_error("Not an object target");
-      default: throw std::logic_error(fmt::format("Unknown target: {}", magic_enum::enum_name(options.target)));
     }
+    return {.target = options.target, .arch = options.arch};
   }();
   opts.emitBitcode = options.hostMirroring;
   opts.workgroupMemoryBytes = options.workgroupMemoryBytes;
+  opts.triple = options.triple;
   return opts;
 }
 
@@ -192,21 +174,17 @@ FunctionIndex indexFunctions(const polyast::Program &program) {
 
 using ReferenceGraph = std::unordered_map<polyast::Sym, std::vector<polyast::Sym>>;
 
+std::vector<polyast::Sym> referencesOf(const polyast::Function &function) {
+  return function.collect_all<polyast::Type::FnRef>() | map([](const auto &reference) { return reference.name; }) | to_vector();
+}
+
 ReferenceGraph referenceGraph(const polyast::Program &program) {
   ReferenceGraph graph;
-  const auto add = [&](const polyast::Function &function) {
-    auto &references = graph[function.decl.name];
-    for (const auto &reference : function.collect_all<polyast::Type::FnRef>())
-      references.emplace_back(reference.name);
-  };
+  const auto add = [&](const polyast::Function &function) { graph[function.decl.name] ^= concat(referencesOf(function)); };
   if (program.entry) add(*program.entry);
   for (const auto &function : program.functions)
     add(function);
   return graph;
-}
-
-std::vector<polyast::Sym> referencesOf(const polyast::Function &function) {
-  return function.collect_all<polyast::Type::FnRef>() | map([](const auto &reference) { return reference.name; }) | to_vector();
 }
 
 std::unordered_set<polyast::Sym> reachableFrom(const ReferenceGraph &graph, std::vector<polyast::Sym> frontier) {
@@ -260,15 +238,7 @@ PluginRegistry &sharedPlugins() {
 std::vector<std::string> packageErrors(std::string diagnostic) {
   if (diagnostic.starts_with("PolyPackage "))
     if (const auto separator = diagnostic.find(": "); separator != std::string::npos) diagnostic.erase(0, separator + 2);
-  std::vector<std::string> errors;
-  for (size_t offset = 0; offset <= diagnostic.size();) {
-    const auto end = diagnostic.find('\n', offset);
-    const auto line = diagnostic.substr(offset, end - offset);
-    if (!line.empty()) errors.emplace_back(line);
-    if (end == std::string::npos) break;
-    offset = end + 1;
-  }
-  return errors;
+  return diagnostic ^ split('\n') ^ filter([](const auto &line) { return !line.empty(); });
 }
 
 std::mutex &packageMutex() {
@@ -338,17 +308,22 @@ compiler::package::Result<std::vector<compiler::package::Selection>> compiler::p
 
 namespace {
 
-std::string packageEntryPipeline(const compiletime::Target target, const std::string &arch, const std::optional<int> stackDepth) {
-  const auto opt = stackDepth ? fmt::format("DeadFunctionElimination;Intrinsify;RecursionLower(maxDepth={});FnInline;Intrinsify;"
-                                            "FullOpt(level=1)",
-                                            *stackDepth)
-                              : std::string("DeadFunctionElimination;Intrinsify;RecursionLower;FnInline;Intrinsify;FullOpt(level=1)");
+bool hasJvmSemantics(const polyast::Program &program) {
+  return program.metadata
+         ^ exists([](const auto &entry) { return entry.key == conventions::SemanticsMeta && entry.value == conventions::SemanticsJvm; });
+}
+
+std::string packageEntryPipeline(const compiletime::Target target, const std::string &arch, const std::optional<int> stackDepth,
+                                 const bool jvm) {
+  const auto recursion = stackDepth ? fmt::format("RecursionLower(maxDepth={})", *stackDepth) : std::string("RecursionLower");
+  const auto opt = fmt::format("DeadFunctionElimination;{}Intrinsify;{};FnInline;Intrinsify;FullOpt(level=1){}", //
+                               jvm ? "ArithmeticGuard;" : "", recursion, jvm ? ";EscapeAnalysis(refuse=true);ZeroAlloc" : "");
   const auto groups = compiletime::groupLowerArgs(target, arch);
   switch (target) {
     case compiletime::Target::Object_LLVM_SPIRV_GLCompute:
       return opt
-             + fmt::format(";SubgroupLower(lowerSubgroups=false,{});StructuredExit;PartialEval(canonicaliseAddresses=true);ArenaView;"
-                           "RegionRespace;VerifyAnchors(strict=true)",
+             + fmt::format(";SubgroupLower(lowerSubgroups=false,{});StructuredExit;PartialEval(canonicaliseAddresses=true);TermCaptureRoot;"
+                           "ArenaView;RegionRespace;VerifyAnchors(strict=true)",
                            groups);
     case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
     case compiletime::Target::Object_LLVM_SPIRV64_Kernel:
@@ -389,15 +364,15 @@ std::vector<std::string> linkMetadata(const polyast::Program &program, const std
 
 std::vector<polyast::CompileRoot> compileRoots(const polyast::Program &program, const std::vector<polyast::Sym> &roots,
                                                const ReferenceGraph &graph) {
-  std::unordered_map<polyast::Sym, std::string> moduleNames;
-  for (const auto &function : program.functions)
-    if (function.convention.is<polyast::CallConvention::OffloadEntry>())
-      moduleNames.emplace(function.decl.name, backend::normaliseSymbol(function.decl.name));
+  const auto moduleNames =
+      program.functions
+      | filter([](const auto &function) { return function.convention.template is<polyast::CallConvention::OffloadEntry>(); })
+      | map([](const auto &function) { return std::pair{function.decl.name, backend::normaliseSymbol(function.decl.name)}; })
+      | to<std::unordered_map>();
   return roots | map([&](const auto &root) {
-           std::vector<std::string> modules;
-           for (const auto &name : reachableFrom(graph, {root}))
-             if (const auto found = moduleNames.find(name); found != moduleNames.end()) modules.emplace_back(found->second);
-           std::ranges::sort(modules);
+           auto modules = reachableFrom(graph, {root})
+                          ^ collect([&](const auto &name) -> Opt<std::string> { return moduleNames ^ get_maybe(name); }) ^ to_vector()
+                          ^ sort();
            return polyast::CompileRoot(polyast::fqcn(root), std::move(modules),
                                        linkMetadata(program, {root}, conventions::LinkImplementationMeta),
                                        linkMetadata(program, {root}, conventions::LinkUnfitMeta));
@@ -435,8 +410,9 @@ std::vector<std::string> validateImportedEntries(const polyast::ProgramLinkReque
     const auto argumentTypesMatch = [&] {
       if (actual.args.size() != expectedArgs.size()) return false;
       const auto valueArguments = expectedArgs.size() - (hasResult ? 1 : 0);
-      for (size_t index = 0; index < valueArguments; ++index)
-        if (actual.args[index].named.tpe != expectedArgs[index]) return false;
+      if (!(actual.args ^ zip(expectedArgs) ^ take(valueArguments)
+            ^ forall([](const auto &arg, const auto &expected) { return arg.named.tpe == expected; })))
+        return false;
       if (!hasResult) return true;
       if (!root.decl.rtn.is<polyast::Type::Nothing>()) return actual.args.back().named.tpe == expectedArgs.back();
       const auto resolved = actual.args.back().named.tpe.get<polyast::Type::Ptr>();
@@ -472,17 +448,17 @@ std::vector<std::string> validateRemoteEntries(const polyast::Program &program) 
 }
 
 polyast::Program namespaceRemoteEntries(polyast::Program program,
-                                        const std::vector<std::pair<compiletime::Target, std::string>> &deviceTargets,
-                                        const std::optional<int> stackDepth) {
+                                        const std::vector<std::pair<compiletime::TargetSpec, std::string>> &deviceTargets,
+                                        const std::optional<int> stackDepth, const bool jvm) {
   const auto encoded = polyast::hashed_program_to_msgpack(program);
   llvm::SHA256 hash;
   hash.update(llvm::ArrayRef(encoded));
-  std::vector<std::string> profiles;
-  profiles.reserve(deviceTargets.size());
-  for (const auto &[target, arch] : deviceTargets) {
-    const auto pipeline = packageEntryPipeline(target, arch, stackDepth);
-    profiles.emplace_back(fmt::format("{}:{}:{}:{}:{}", magic_enum::enum_integer(target), arch.size(), arch, pipeline.size(), pipeline));
-  }
+  auto profiles =
+      deviceTargets | map([&](const auto &target, const auto &arch) {
+        const auto pipeline = packageEntryPipeline(target.codegen, arch, stackDepth, jvm);
+        return fmt::format("{}:{}:{}:{}:{}", magic_enum::enum_integer(target.codegen), arch.size(), arch, pipeline.size(), pipeline);
+      })
+      | to_vector();
   std::ranges::sort(profiles);
   hash.update(fmt::format("|compile-profiles:{}|", profiles.size()));
   for (const auto &profile : profiles) {
@@ -490,11 +466,12 @@ polyast::Program namespaceRemoteEntries(polyast::Program program,
     hash.update(profile);
   }
   const auto identity = llvm::toHex(hash.final(), true);
-  std::unordered_map<polyast::Sym, polyast::Sym> names;
-  for (const auto &function : program.functions) {
-    if (!function.convention.is<polyast::CallConvention::OffloadEntry>()) continue;
-    names.emplace(function.decl.name, polyast::Sym({polyast::offloadEntrySymbol(function.decl.name), "module", identity}));
-  }
+  const auto names =
+      program.functions | collect([&](const auto &function) -> Opt<std::pair<polyast::Sym, polyast::Sym>> {
+        if (!function.convention.template is<polyast::CallConvention::OffloadEntry>()) return {};
+        return std::pair{function.decl.name, polyast::Sym({polyast::offloadEntrySymbol(function.decl.name), "module", identity})};
+      })
+      | to<std::unordered_map>();
   const std::function<polyast::Type::FnRef(const polyast::Type::FnRef &)> rename = [&](const polyast::Type::FnRef &reference) {
     const auto found = names.find(reference.name);
     return found == names.end() ? reference : reference.withName(found->second);
@@ -515,12 +492,33 @@ polyast::Program namespaceRemoteEntries(polyast::Program program,
 
 } // namespace
 
+namespace polyregion::compiler {
+std::string packageEntryPipeline(const compiletime::Target target, const std::string &arch, const std::optional<int> stackDepth,
+                                 const bool jvm) {
+  return ::packageEntryPipeline(target, arch, stackDepth, jvm);
+}
+} // namespace polyregion::compiler
+
+std::vector<int8_t> compiler::package::bitcodeToObject(const std::vector<int8_t> &bitcode, const compiletime::Target target,
+                                                       const std::string &arch, const compiletime::OptLevel opt) {
+  initialise();
+  llvm::LLVMContext context;
+  const auto buffer = llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(reinterpret_cast<const char *>(bitcode.data()), bitcode.size()),
+                                                       "host-program", false);
+  auto module = llvm::parseBitcodeFile(buffer->getMemBufferRef(), context);
+  if (!module) throw std::runtime_error("cannot read the host program bitcode: " + llvm::toString(module.takeError()));
+  auto compiled =
+      backend::llvmc::compileModule(toLLVMBackendOptions(Options{.target = target, .arch = arch}).targetInfo(), opt, false, **module);
+  if (!compiled.binary) throw std::runtime_error("cannot compile the host program: " + compiled.messages);
+  return *compiled.binary;
+}
+
 compiler::package::Result<polyast::CompileBundle>
-compiler::package::compile(polyast::ProgramLinkRequest request, const compiletime::Target hostTarget, const std::string &hostArch,
-                           const std::vector<std::pair<compiletime::Target, std::string>> &deviceTargets,
+compiler::package::compile(polyast::ProgramLinkRequest request, const compiletime::TargetSpec hostTarget, const std::string &hostArch,
+                           const std::vector<std::pair<compiletime::TargetSpec, std::string>> &deviceTargets,
                            const std::optional<int> stackDepth) {
   if (!(deviceTargets
-        ^ forall([&](const auto &target) { return compiletime::logicalAddressing(target.first) == request.logicalAddressing; })))
+        ^ forall([&](const auto &target) { return compiletime::logicalAddressing(target.first.codegen) == request.logicalAddressing; })))
     return {.value = {},
             .errors = {fmt::format("device targets do not all use {} addressing", request.logicalAddressing ? "logical" : "physical")}};
   request.stackDepth = stackDepth;
@@ -544,7 +542,8 @@ compiler::package::compile(polyast::ProgramLinkRequest request, const compiletim
   if (request.consumer.entry) retainConsumerEntry(*request.consumer.entry);
   for (const auto &function : request.consumer.functions)
     retainConsumerEntry(function);
-  auto program = namespaceRemoteEntries(std::move(*linked.value), deviceTargets, stackDepth);
+  const auto jvm = hasJvmSemantics(request.consumer);
+  auto program = namespaceRemoteEntries(std::move(*linked.value), deviceTargets, stackDepth, jvm);
   for (auto &function : program.functions) {
     const auto exported = function.convention.is<polyast::CallConvention::OffloadEntry>() || consumerEntries.contains(function.decl.name);
     if (exported) function.visibility = polyast::FunctionVisibility::Exported();
@@ -554,10 +553,10 @@ compiler::package::compile(polyast::ProgramLinkRequest request, const compiletim
   const auto graph = referenceGraph(program);
   auto compileRootInfo = compileRoots(program, roots, graph);
   {
-    std::vector<polyast::Sym> seeds;
-    if (program.entry) seeds = referencesOf(*program.entry);
-    for (const auto &function : program.functions)
-      if (function.visibility.template is<polyast::FunctionVisibility::Exported>()) seeds.emplace_back(function.decl.name);
+    auto seeds = program.entry ? referencesOf(*program.entry) : std::vector<polyast::Sym>{};
+    seeds ^= concat(program.functions
+                    | filter([](const auto &function) { return function.visibility.template is<polyast::FunctionVisibility::Exported>(); })
+                    | map([](const auto &function) { return function.decl.name; }) | to_vector());
     const auto live = reachableFrom(graph, std::move(seeds));
     std::erase_if(program.functions, [&](const auto &function) { return !live.contains(function.decl.name); });
   }
@@ -595,45 +594,47 @@ compiler::package::compile(polyast::ProgramLinkRequest request, const compiletim
   const auto sharedMetadata = program.metadata;
 
   auto hostStaged = compiler::stage(
-      std::move(program), Options{.target = hostTarget, .arch = hostArch, .pipelineSpec = "StructuredExit", .hostMirroring = true});
+      std::move(program), Options{.target = hostTarget.codegen, .arch = hostArch, .pipelineSpec = "StructuredExit", .hostMirroring = true});
   const auto hostCompile = submit(std::move(hostStaged), compiletime::OptLevel::O3);
 
   struct DeviceCompile {
     std::string moduleName;
-    compiletime::Target target;
+    compiletime::TargetSpec target;
     std::shared_future<std::shared_ptr<polyast::CompileResult>> result;
   };
   std::vector<DeviceCompile> deviceCompiles;
   for (auto &job : entryJobs) {
     for (size_t index = 0; index < deviceTargets.size(); ++index) {
       const auto &[target, arch] = deviceTargets[index];
-      const auto pipeline = packageEntryPipeline(target, arch, stackDepth);
+      const auto pipeline = packageEntryPipeline(target.codegen, arch, stackDepth, jvm);
       const auto last = index + 1 == deviceTargets.size();
       auto entryProgram = last ? polyast::Program(std::move(job.entry), std::move(job.functions), sharedDefs, sharedPhase, sharedMetadata)
                                : polyast::Program(job.entry, job.functions, sharedDefs, sharedPhase, sharedMetadata);
-      deviceCompiles.push_back(
-          {.moduleName = job.moduleName,
-           .target = target,
-           .result = submit(compiler::stage(std::move(entryProgram), Options{.target = target, .arch = arch, .pipelineSpec = pipeline}),
-                            compiletime::OptLevel::O3)});
+      deviceCompiles.push_back({.moduleName = job.moduleName,
+                                .target = target,
+                                .result = submit(compiler::stage(std::move(entryProgram),
+                                                                 Options{.target = target.codegen, .arch = arch, .pipelineSpec = pipeline}),
+                                                 compiletime::OptLevel::O3)});
     }
   }
 
   const auto host = hostCompile.get();
   if (!host->binary) return {.value = {}, .errors = {"linked consumer program compilation failed: " + host->messages}};
   std::vector<polyast::CompileModule> remoteModules;
+  std::vector<std::string> scratchNeeds;
   for (const auto &[moduleName, target, result] : deviceCompiles) {
     const auto device = result.get();
     if (!device->binary)
       return {.value = {}, .errors = {"linked consumer entry compilation failed for " + moduleName + ": " + device->messages}};
-    const auto format = runtime::moduleFormatOf(target);
-    if (!format) continue;
-    auto features = device->features;
-    if (device->entryArgs ^ exists([](const auto &arg) { return arg.symbol == conventions::ErrorArg; }))
-      features.emplace_back(conventions::ErrorArg);
-    remoteModules.emplace_back(moduleName, static_cast<int32_t>(*format), static_cast<int32_t>(runtime::targetPlatformKind(target)),
-                               std::move(features), std::move(*device->binary));
+    scratchNeeds ^=
+        concat(device->scratch
+               | map([](const auto &entry) { return fmt::format("arena scratch staging is unavailable to this launcher: {}", entry); })
+               | to_vector());
+    remoteModules.emplace_back(moduleName, static_cast<int32_t>(target.moduleFormat), static_cast<int32_t>(target.platformKind()),
+                               static_cast<int32_t>(magic_enum::enum_integer(target.codegen)), device->features,
+                               std::move(*device->binary));
   }
+  unfit.insert(unfit.end(), scratchNeeds.begin(), scratchNeeds.end());
   return {.value = polyast::CompileBundle(std::move(*host->binary), std::move(remoteModules), std::move(implementations), std::move(unfit),
                                           std::move(compileRootInfo)),
           .errors = {}};
@@ -716,7 +717,7 @@ compiler::Staged compiler::stage(polyast::Program &&program, const Options &opti
   initialise();
   const bool hadEntry = program.entry.has_value();
 
-  const bool isGpuTarget = runtime::targetPlatformKind(options.target) == runtime::PlatformKind::Managed;
+  const bool isGpuTarget = runtime::targetSpecOf(options.target).platformKind() == runtime::PlatformKind::Managed;
   if (isGpuTarget && program.entry && !program.entry->decl.affinity.is<polyast::FunctionAffinity::Offload>())
     throw std::logic_error(
         fmt::format("GPU target {} requires an Offload-affinity entry function; got Host-affinity", magic_enum::enum_name(options.target)));
@@ -727,6 +728,19 @@ compiler::Staged compiler::stage(polyast::Program &&program, const Options &opti
     auto passRun = runPipelineChain(std::move(effective), options.pipelineSpec);
     effective = std::move(passRun.program);
     preEvents.emplace_back(std::move(passRun.event));
+  }
+
+  if (options.target == compiletime::Target::Object_LLVM_SPIRV_GLCompute && effective.entry) {
+    const auto &decl = effective.entry->decl;
+    const bool rooted = decl.args ^ exists([](const auto &arg) {
+                          return arg.named.symbol == conventions::CaptureArg && arg.named.tpe.template is<polyast::Type::Ptr>();
+                        });
+    if (!rooted && (!decl.termCaptures.empty() || !decl.moduleCaptures.empty()))
+      return {.program = {},
+              .options = options,
+              .hadEntry = hadEntry,
+              .events = std::move(preEvents),
+              .error = "logical SPIR-V entry has term captures without a capture root"};
   }
 
   switch (options.target) {
@@ -811,13 +825,29 @@ polyast::CompileResult compiler::emit(Staged staged, const compiletime::OptLevel
   auto &effective = *staged.program;
   polyast::CompileResult c = mkBackend()->compileProgram(effective, opt);
   if (staged.hadEntry && !effective.entry) throw std::logic_error("pipeline removed the Program entry");
-  if (effective.entry) c.entryArgs = effective.entry->decl.args ^ map([](const auto &a) { return a.named; });
-  for (const auto &entry : effective.metadata)
-    if (entry.key.starts_with(conventions::HostAbiNoteMeta)) c.messages += (c.messages.empty() ? "" : "\n") + entry.value;
+  if (effective.entry) {
+    const auto &decl = effective.entry->decl;
+    c.entryArgs = flatParams(decl) ^ map([](const auto &a) { return a.named; });
+  }
+  constexpr auto scratchMetaPrefix = conventions::ArenaScratchMeta;
+  c.scratch ^= concat(effective.metadata | collect([&](const auto &entry) -> Opt<std::string> {
+                        if (!entry.key.starts_with(scratchMetaPrefix)) return {};
+                        return fmt::format("{}|{}", entry.key.substr(std::string_view(scratchMetaPrefix).size()), entry.value);
+                      })
+                      | to_vector());
+  if (c.entryArgs ^ exists([](const auto &arg) { return arg.symbol == conventions::ErrorArg; }))
+    c.features.emplace_back(conventions::ErrorArg);
+  const auto notes = effective.metadata | collect([](const auto &entry) -> Opt<std::string> {
+                       return entry.key.starts_with(conventions::HostAbiNoteMeta) ? Opt<std::string>{entry.value} : std::nullopt;
+                     })
+                     | mk_string("\n");
+  if (!notes.empty()) c.messages += (c.messages.empty() ? "" : "\n") + notes;
   c.events ^= concat(staged.events);
   std::stable_sort(c.events.begin(), c.events.end(), [](const auto &l, const auto &r) { return l.epochMillis < r.epochMillis; });
   return c;
 }
+
+void compiler::loadPlugins() { sharedPlugins(); }
 
 polyast::CompileResult compiler::compile(const polyast::Program &program, const Options &options, const compiletime::OptLevel &opt) {
   return emit(stage(program, options), opt);

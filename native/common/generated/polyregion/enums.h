@@ -30,6 +30,10 @@ enum class POLYREGION_EXPORT AssertCode : uint32_t {
   Assert = 1414681409,
   RecursionLimit = 1296649298,
   Exception = 1346590789,
+  Arithmetic = 1414091329,
+  JvmException = 1129858378,
+  Runtime = 1297370706,
+  Allocation = 1129073729,
 };
 
 } // namespace polyregion::invoke
@@ -82,6 +86,15 @@ enum class POLYREGION_EXPORT Type : uint8_t {
   Scratch = 15,
 };
 
+enum class POLYREGION_EXPORT MirrorKind : uint8_t {
+  None = 0,
+  Capture = 1,
+  Aggregate = 2,
+  Pointer = 3,
+  ReadOnlyPointer = 4,
+  InAggregate = 5,
+};
+
 enum class POLYREGION_EXPORT PlatformKind : uint8_t {
   HostThreaded = 1,
   Managed = 2,
@@ -95,6 +108,14 @@ enum class POLYREGION_EXPORT ModuleFormat : uint8_t {
   HSACO = 5,
   SPIRV_Kernel = 6,
   SPIRV_GLCompute = 7,
+};
+
+enum class POLYREGION_EXPORT LoadOutcome : uint8_t {
+  Loaded = 0,
+  Format = 1,
+  Lacks = 2,
+  Unprepared = 3,
+  NoDevice = 4,
 };
 
 } // namespace polyregion::runtime

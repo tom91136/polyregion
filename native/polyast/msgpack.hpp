@@ -323,7 +323,7 @@ public:
   }
 };
 
-inline bool isInternedEnvelope(const uint8_t *begin, const uint8_t *end) {
+inline bool isInterned(const uint8_t *begin, const uint8_t *end) {
   return end - begin >= 6 && begin[0] == 0x93 && begin[1] == 0xd2 && begin[2] == 0x4d && begin[3] == 0x50 && begin[4] == 0x43
          && begin[5] == 0x49;
 }
@@ -347,11 +347,11 @@ template <typename F> std::vector<uint8_t> encodeInterned(F &&writeValue) {
 template <typename F>
 auto decodeMaybeInterned(const uint8_t *begin, const uint8_t *end, F &&readValue) -> decltype(readValue(std::declval<MsgpackReader &>())) {
   MsgpackReader r(begin, end);
-  if (isInternedEnvelope(begin, end)) {
+  if (isInterned(begin, end)) {
     const auto n = r.readArrayHeader();
-    if (n != 3) throw std::runtime_error("Expected interned envelope array of size 3");
+    if (n != 3) throw std::runtime_error("Expected interned header array of size 3");
     const auto magic = r.readInt32();
-    if (magic != MsgpackInternedMagic) throw std::runtime_error("Bad interned envelope magic");
+    if (magic != MsgpackInternedMagic) throw std::runtime_error("Bad interned header magic");
     const auto tableSize = r.readArrayHeader();
     std::vector<std::string> table;
     table.reserve(tableSize);

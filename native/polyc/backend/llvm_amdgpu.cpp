@@ -8,36 +8,17 @@
 
 using namespace polyregion::backend::details;
 
-void AMDGPUTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
+void AMDGPUTargetCodeGen::configureFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
   if (source.convention.is<CallConvention::OffloadEntry>()) {
     fn.setCallingConv(llvm::CallingConv::AMDGPU_KERNEL);
     // without this the AMDGPUAttributor skips the multi-dim workitem/workgroup-id ABI and y/z ids read 0
     fn.addFnAttr("amdgpu-flat-work-group-size", "1,1024");
   }
 }
-ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
+ValPtr AMDGPUTargetCodeGen::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
 
-  // HSA Sys Arch 1.2:  2.9.6 Kernel Dispatch Packet format:
-  //  15:0    header Packet header, see 2.9.1 Packet header (on page 25).
-  //  17:16   dimensions Number of dimensions specified in gridSize. Valid values are 1, 2, or 3.
-  //  31:18   Reserved, must be 0.
-  //  47:32   workgroup_size_x x dimension of work-group (measured in work-items).
-  //  63:48   workgroup_size_y y dimension of work-group (measured in work-items).
-  //  79:64   workgroup_size_z z dimension of work-group (measured in work-items).
-  //  95:80   Reserved, must be 0.
-  //  127:96  grid_size_x x dimension of grid (measured in work-items).
-  //  159:128 grid_size_y y dimension of grid (measured in work-items).
-  //  191:160 grid_size_z z dimension of grid (measured in work-items).
-  //  223:192 private_segment_size_bytes Total size in bytes of private memory allocation request (per
-  //          work-item).
-  //  255:224 group_segment_size_bytes Total size in bytes of group memory allocation request (per
-  //          work-group).
-  //  319:256 kernel_object Handle for an object in memory that includes an
-  //          implementation-defined executable ISA image for the kernel.
-  //  383:320 kernarg_address Address of memory containing kernel arguments.
-  //  447:384 Reserved, must be 0.
-  //  511:448 completion_signal HSA signaling object handle used to indicate completion of the job
-
+  // HSA Sys Arch 1.2, 2.9.6 Kernel Dispatch Packet:
+  //  47:32 workgroup_size_x/y/z (16-bit each), 127:96 grid_size_x/y/z
   // see llvm/libclc/amdgcn-amdhsa/lib/workitem/get_global_size.cl
   auto globalSizeU32 = [&](const size_t dim) -> ValPtr {
     if (dim >= 3) throw std::logic_error("Dim >= 3");
@@ -75,13 +56,6 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
     return cg.B.CreateAdd(q, rem);                                                                // q + rem
   };
 
-  auto dim3OrAssert = [&](const AnyTerm &dim, const ValPtr d0, const ValPtr d1, const ValPtr d2) {
-    return cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntS32Const(0))), d0,
-                             cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntS32Const(1))), d1,
-                                               cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntS32Const(2))),
-                                                                 d2, cg.mkTermVal(Term::IntS32Const(0)))));
-  };
-
   auto callIntr = [&](llvm::Intrinsic::ID id, llvm::ArrayRef<ValPtr> args) -> ValPtr {
     return cg.B.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&cg.M, id, {}), args);
   };
@@ -95,7 +69,7 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
                            llvm::ConstantInt::getTrue(cg.C.actual));
   };
   // ds_bpermute shuffle: out-of-range source lane selects the own word to match shfl clamp semantics
-  auto shuffle = [&](char kind, const Term::Any &value, const Term::Any &arg, const Term::Any &bound, const Term::Any &mask,
+  auto shuffle = [&](const ShuffleKind kind, const Term::Any &value, const Term::Any &arg, const Term::Any &bound, const Term::Any &mask,
                      const Type::Any &rtn) -> ValPtr {
     auto &B = cg.B;
     auto *i32Ty = cg.C.i32Ty();
@@ -105,27 +79,7 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
     auto *lid = laneId();
     auto *a = B.CreateIntCast(cg.mkTermVal(arg), i32Ty, false);
     auto *clamp = B.CreateIntCast(cg.mkTermVal(bound), i32Ty, false);
-    auto *segmentBase = B.CreateAnd(lid, B.CreateNot(clamp));
-    auto *segmentLast = B.CreateOr(segmentBase, clamp);
-    ValPtr srcLane, inRange;
-    switch (kind) {
-      case 'd':
-        srcLane = B.CreateAdd(lid, a);
-        inRange = B.CreateICmpULE(srcLane, segmentLast);
-        break;
-      case 'u':
-        srcLane = B.CreateSub(lid, a);
-        inRange = B.CreateICmpUGE(srcLane, segmentBase);
-        break;
-      case 'x':
-        srcLane = B.CreateXor(lid, a);
-        inRange = B.CreateAnd(B.CreateICmpUGE(srcLane, segmentBase), B.CreateICmpULE(srcLane, segmentLast));
-        break;
-      default:
-        srcLane = B.CreateOr(segmentBase, B.CreateAnd(a, clamp));
-        inRange = B.CreateICmpULE(srcLane, segmentLast);
-        break;
-    }
+    auto [srcLane, inRange] = segmentLaneRange(cg, kind, lid, a, clamp);
     inRange = B.CreateAnd(inRange, B.CreateICmpULT(srcLane, cg.intr0(llvm::Intrinsic::amdgcn_wavefrontsize)));
     auto *maskV = B.CreateIntCast(cg.mkTermVal(mask), i32Ty, false);
     auto *active = activeMask();
@@ -177,10 +131,7 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
     return cg.B.CreateIntCast(cg.B.CreateLShr(wide, shift), cg.C.i32Ty(), false);
   };
   auto memberMask = [&](const Term::Any &mask) -> llvm::Value * {
-    auto *requested = cg.B.CreateIntCast(cg.mkTermVal(mask), cg.C.i32Ty(), false);
-    auto *active = logicalWarpMask(activeMask());
-    auto *isAll = cg.B.CreateICmpEQ(requested, llvm::ConstantInt::get(cg.C.i32Ty(), 0xFFFFFFFFU));
-    return cg.B.CreateSelect(isAll, active, cg.B.CreateAnd(requested, active));
+    return effectiveMask(cg, cg.B.CreateIntCast(cg.mkTermVal(mask), cg.C.i32Ty(), false), logicalWarpMask(activeMask()));
   };
 
   return expr.op.match_total(                                                           //
@@ -197,47 +148,47 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
       [&](const Spec::GpuFenceAll &) -> ValPtr { return cg.B.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent); },
 
       [&](const Spec::GpuGlobalIdx &v) -> ValPtr {
-        return dim3OrAssert(v.dim,                                                                                         //
-                            globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_x, llvm::Intrinsic::amdgcn_workitem_id_x, 0), //
-                            globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_y, llvm::Intrinsic::amdgcn_workitem_id_y, 1), //
-                            globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_z, llvm::Intrinsic::amdgcn_workitem_id_z, 2));
+        return selectDim(cg, v.dim,                                                                                     //
+                         globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_x, llvm::Intrinsic::amdgcn_workitem_id_x, 0), //
+                         globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_y, llvm::Intrinsic::amdgcn_workitem_id_y, 1), //
+                         globalIdU32(llvm::Intrinsic::amdgcn_workgroup_id_z, llvm::Intrinsic::amdgcn_workitem_id_z, 2));
       },
       [&](const Spec::GpuGlobalSize &v) -> ValPtr {
-        return dim3OrAssert(v.dim,            //
-                            globalSizeU32(0), //
-                            globalSizeU32(1), //
-                            globalSizeU32(2));
+        return selectDim(cg, v.dim,        //
+                         globalSizeU32(0), //
+                         globalSizeU32(1), //
+                         globalSizeU32(2));
       },
       [&](const Spec::GpuGroupIdx &v) -> ValPtr {
-        return dim3OrAssert(v.dim,                                            //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_x), //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_y), //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_z));
+        return selectDim(cg, v.dim,                                        //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_x), //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_y), //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workgroup_id_z));
       },
       [&](const Spec::GpuGroupSize &v) -> ValPtr {
-        return dim3OrAssert(v.dim,           //
-                            numGroupsU32(0), //
-                            numGroupsU32(1), //
-                            numGroupsU32(2));
+        return selectDim(cg, v.dim,       //
+                         numGroupsU32(0), //
+                         numGroupsU32(1), //
+                         numGroupsU32(2));
       },
       [&](const Spec::GpuLocalIdx &v) -> ValPtr {
-        return dim3OrAssert(v.dim,                                           //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_x), //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_y), //
-                            cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_z));
+        return selectDim(cg, v.dim,                                       //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_x), //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_y), //
+                         cg.intr0(llvm::Intrinsic::amdgcn_workitem_id_z));
       },
       [&](const Spec::GpuLocalSize &v) -> ValPtr {
-        return dim3OrAssert(v.dim,           //
-                            localSizeU32(0), //
-                            localSizeU32(1), //
-                            localSizeU32(2));
+        return selectDim(cg, v.dim,       //
+                         localSizeU32(0), //
+                         localSizeU32(1), //
+                         localSizeU32(2));
       },
       [&](const Spec::GpuLaneIdx &) -> ValPtr { return laneId(); },
       [&](const Spec::GpuSubgroupSize &) -> ValPtr { return cg.intr0(llvm::Intrinsic::amdgcn_wavefrontsize); },
-      [&](const Spec::GpuShuffleDown &v) -> ValPtr { return shuffle('d', v.value, v.delta, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleUp &v) -> ValPtr { return shuffle('u', v.value, v.delta, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleIdx &v) -> ValPtr { return shuffle('i', v.value, v.srcLane, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleXor &v) -> ValPtr { return shuffle('x', v.value, v.laneMask, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleDown &v) -> ValPtr { return shuffle(ShuffleKind::Down, v.value, v.delta, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleUp &v) -> ValPtr { return shuffle(ShuffleKind::Up, v.value, v.delta, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleIdx &v) -> ValPtr { return shuffle(ShuffleKind::Index, v.value, v.srcLane, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleXor &v) -> ValPtr { return shuffle(ShuffleKind::Xor, v.value, v.laneMask, v.width, v.mask, v.rtn); },
       [&](const Spec::GpuSubgroupBarrier &v) -> ValPtr {
         const auto literal = v.mask.get<Term::IntU32Const>();
         if (!literal || literal->value != -1) throw BackendException("Masked subgroup barriers are unsupported for AMDGPU");
@@ -272,10 +223,11 @@ ValPtr AMDGPUTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &e
       [&](const Spec::RemoteFree &) -> ValPtr { throw BackendException("Spec::RemoteFree is a host-only operation"); },
       [&](const Spec::RemoteMemcpy &) -> ValPtr { throw BackendException("Spec::RemoteMemcpy is a host-only operation"); },
       [&](const Spec::RemoteSync &) -> ValPtr { throw BackendException("Spec::RemoteSync is a host-only operation"); },
+      [&](const Spec::RemoteExtent &) -> ValPtr { throw BackendException("Spec::RemoteExtent is a host-only operation"); },
       [&](const Spec::GpuVolatileLoad &v) -> ValPtr { return cg.mkVolatileLoad(v); },
       [&](const Spec::GpuVolatileStore &v) -> ValPtr { return cg.mkVolatileStore(v); });
 }
-ValPtr AMDGPUTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
+ValPtr AMDGPUTargetCodeGen::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
   // XXX OCML: `__ocml_<name>_f32` / `__ocml_<name>_f64`.
   const auto suffix = [&](const AnyType &rtn) { return cg.resolveType(rtn)->isFloatTy() ? "_f32" : "_f64"; };
   return mkExternMathVal(

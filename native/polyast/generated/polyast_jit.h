@@ -9,6 +9,23 @@
 #include "ast.h"
 
 namespace polyregion::polyast {
+[[nodiscard]] inline float halfToFloat(std::uint16_t h) {
+  const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+  std::uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu, bits = 0;
+  if (exp == 0 && mant == 0) bits = sign;
+  else if (exp == 0) {
+    exp = 113;
+    while (!(mant & 0x400u)) {
+      mant <<= 1;
+      --exp;
+    }
+    bits = sign | (exp << 23) | ((mant & 0x3ffu) << 13);
+  } else if (exp == 0x1fu) bits = sign | 0x7f800000u | (mant << 13);
+  else bits = sign | ((exp + 112) << 23) | (mant << 13);
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
 [[nodiscard]] inline std::optional<Term::Any> jitConstFromTypeName(std::string_view typeName, const void *bytes, size_t n) {
   const auto rd = [&](auto z) {
     decltype(z) x{};
@@ -26,6 +43,8 @@ namespace polyregion::polyast {
   if (typeName == "I16") return n == sizeof(std::int16_t) ? std::optional<Term::Any>(Term::IntS16Const(rd(std::int16_t{}))) : std::nullopt;
   if (typeName == "I32") return n == sizeof(std::int32_t) ? std::optional<Term::Any>(Term::IntS32Const(rd(std::int32_t{}))) : std::nullopt;
   if (typeName == "I64") return n == sizeof(std::int64_t) ? std::optional<Term::Any>(Term::IntS64Const(rd(std::int64_t{}))) : std::nullopt;
+  if (typeName == "F16")
+    return n == sizeof(std::uint16_t) ? std::optional<Term::Any>(Term::Float16Const(halfToFloat(rd(std::uint16_t{})))) : std::nullopt;
   if (typeName == "F32") return n == sizeof(float) ? std::optional<Term::Any>(Term::Float32Const(rd(float{}))) : std::nullopt;
   if (typeName == "F64") return n == sizeof(double) ? std::optional<Term::Any>(Term::Float64Const(rd(double{}))) : std::nullopt;
   return std::nullopt;

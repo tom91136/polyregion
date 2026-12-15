@@ -3,11 +3,11 @@
 #include "msgpack.hpp"
 
 namespace polyregion::polyast {
-constexpr auto AdtHash = "2ed29ea38d8b2713f746993b52e0949c";
-constexpr auto ProgramHash = "f62204b887e77b014700a7b3a718f079";
-constexpr auto PackageHash = "cea6ab38193bdb45ffe1d89f3bb37215";
-constexpr auto PackageWireHash = "51add37508362a9652dd5fee3f607e4e";
-constexpr auto CompileWireHash = "761bad2d8b6004abf355f5063d0116a9";
+constexpr auto AdtHash = "66cbe22433aa9afa9e63489e77634be1";
+constexpr auto ProgramHash = "c58fe1d26c68a852149faf062e8e7eac";
+constexpr auto PackageHash = "004b155c308f62acfb3744786fa8c489";
+constexpr auto PackageWireHash = "2f80f57e561c5aa755a21f1345959f50";
+constexpr auto CompileWireHash = "f1300ddff6331e8ab1eec99ac66daa04";
 using msgpack::decodeMaybeInterned;
 using msgpack::encodeInterned;
 using msgpack::MsgpackReader;
@@ -1509,6 +1509,20 @@ json Spec::remotesync_to_json(const Spec::RemoteSync &x_) {
   return json::array({context});
 }
 
+Spec::RemoteExtent Spec::remoteextent_from_json(const json &j_) {
+  auto context = Term::any_from_json(j_.at(0));
+  auto ptr = Term::any_from_json(j_.at(1));
+  auto bytes = Term::any_from_json(j_.at(2));
+  return {std::move(context), std::move(ptr), std::move(bytes)};
+}
+
+json Spec::remoteextent_to_json(const Spec::RemoteExtent &x_) {
+  const auto context = Term::any_to_json(x_.context);
+  const auto ptr = Term::any_to_json(x_.ptr);
+  const auto bytes = Term::any_to_json(x_.bytes);
+  return json::array({context, ptr, bytes});
+}
+
 Spec::Any Spec::any_from_json(const json &j_) {
   const auto ord_ = j_.at(0).get<size_t>();
   const auto &t_ = j_.at(1);
@@ -1549,6 +1563,7 @@ Spec::Any Spec::any_from_json(const json &j_) {
     case 33: return Spec::remotefree_from_json(t_);
     case 34: return Spec::remotememcpy_from_json(t_);
     case 35: return Spec::remotesync_from_json(t_);
+    case 36: return Spec::remoteextent_from_json(t_);
     default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
   }
 }
@@ -1589,7 +1604,8 @@ json Spec::any_to_json(const Spec::Any &x_) {
                         [](const Spec::RemoteTempAlloc &y_) -> json { return {32, Spec::remotetempalloc_to_json(y_)}; },
                         [](const Spec::RemoteFree &y_) -> json { return {33, Spec::remotefree_to_json(y_)}; },
                         [](const Spec::RemoteMemcpy &y_) -> json { return {34, Spec::remotememcpy_to_json(y_)}; },
-                        [](const Spec::RemoteSync &y_) -> json { return {35, Spec::remotesync_to_json(y_)}; });
+                        [](const Spec::RemoteSync &y_) -> json { return {35, Spec::remotesync_to_json(y_)}; },
+                        [](const Spec::RemoteExtent &y_) -> json { return {36, Spec::remoteextent_to_json(y_)}; });
 }
 
 Intr::BNot Intr::bnot_from_json(const json &j_) {
@@ -2297,6 +2313,22 @@ json Math::hypot_to_json(const Math::Hypot &x_) {
   return json::array({x, y, rtn});
 }
 
+Math::Fma Math::fma_from_json(const json &j_) {
+  auto x = Term::any_from_json(j_.at(0));
+  auto y = Term::any_from_json(j_.at(1));
+  auto z = Term::any_from_json(j_.at(2));
+  auto rtn = Type::any_from_json(j_.at(3));
+  return {std::move(x), std::move(y), std::move(z), std::move(rtn)};
+}
+
+json Math::fma_to_json(const Math::Fma &x_) {
+  const auto x = Term::any_to_json(x_.x);
+  const auto y = Term::any_to_json(x_.y);
+  const auto z = Term::any_to_json(x_.z);
+  const auto rtn = Type::any_to_json(x_.rtn);
+  return json::array({x, y, z, rtn});
+}
+
 Math::Any Math::any_from_json(const json &j_) {
   const auto ord_ = j_.at(0).get<size_t>();
   const auto &t_ = j_.at(1);
@@ -2326,6 +2358,7 @@ Math::Any Math::any_from_json(const json &j_) {
     case 22: return Math::pow_from_json(t_);
     case 23: return Math::atan2_from_json(t_);
     case 24: return Math::hypot_from_json(t_);
+    case 25: return Math::fma_from_json(t_);
     default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
   }
 }
@@ -2355,7 +2388,8 @@ json Math::any_to_json(const Math::Any &x_) {
                         [](const Math::Log10 &y_) -> json { return {21, Math::log10_to_json(y_)}; },
                         [](const Math::Pow &y_) -> json { return {22, Math::pow_to_json(y_)}; },
                         [](const Math::Atan2 &y_) -> json { return {23, Math::atan2_to_json(y_)}; },
-                        [](const Math::Hypot &y_) -> json { return {24, Math::hypot_to_json(y_)}; });
+                        [](const Math::Hypot &y_) -> json { return {24, Math::hypot_to_json(y_)}; },
+                        [](const Math::Fma &y_) -> json { return {25, Math::fma_to_json(y_)}; });
 }
 
 ExceptionKind exceptionkind_from_json(const json &j_) {
@@ -3055,6 +3089,59 @@ json function_to_json(const Function &x_) {
   return json::array({decl, body, visibility, fpMode, convention, implements, requiredCapabilities});
 }
 
+UnionTagTest::Eq UnionTagTest::eq_from_json(const json &j_) { return {}; }
+
+json UnionTagTest::eq_to_json(const UnionTagTest::Eq &x_) { return json::array({}); }
+
+UnionTagTest::Ne UnionTagTest::ne_from_json(const json &j_) { return {}; }
+
+json UnionTagTest::ne_to_json(const UnionTagTest::Ne &x_) { return json::array({}); }
+
+UnionTagTest::Lt UnionTagTest::lt_from_json(const json &j_) { return {}; }
+
+json UnionTagTest::lt_to_json(const UnionTagTest::Lt &x_) { return json::array({}); }
+
+UnionTagTest::Ge UnionTagTest::ge_from_json(const json &j_) { return {}; }
+
+json UnionTagTest::ge_to_json(const UnionTagTest::Ge &x_) { return json::array({}); }
+
+UnionTagTest::Any UnionTagTest::any_from_json(const json &j_) {
+  const auto ord_ = j_.at(0).get<size_t>();
+  const auto &t_ = j_.at(1);
+  switch (ord_) {
+    case 0: return UnionTagTest::eq_from_json(t_);
+    case 1: return UnionTagTest::ne_from_json(t_);
+    case 2: return UnionTagTest::lt_from_json(t_);
+    case 3: return UnionTagTest::ge_from_json(t_);
+    default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
+  }
+}
+
+json UnionTagTest::any_to_json(const UnionTagTest::Any &x_) {
+  return x_.match_total([](const UnionTagTest::Eq &y_) -> json { return {0, UnionTagTest::eq_to_json(y_)}; },
+                        [](const UnionTagTest::Ne &y_) -> json { return {1, UnionTagTest::ne_to_json(y_)}; },
+                        [](const UnionTagTest::Lt &y_) -> json { return {2, UnionTagTest::lt_to_json(y_)}; },
+                        [](const UnionTagTest::Ge &y_) -> json { return {3, UnionTagTest::ge_to_json(y_)}; });
+}
+
+UnionTag uniontag_from_json(const json &j_) {
+  const auto offsetInBytes = j_.at(0).get<int32_t>();
+  const auto widthInBytes = j_.at(1).get<int32_t>();
+  const auto mask = j_.at(2).get<int64_t>();
+  const auto value = j_.at(3).get<int64_t>();
+  auto test = UnionTagTest::any_from_json(j_.at(4));
+  return {offsetInBytes, widthInBytes, mask, value, std::move(test)};
+}
+
+json uniontag_to_json(const UnionTag &x_) {
+  const auto offsetInBytes = x_.offsetInBytes;
+  const auto widthInBytes = x_.widthInBytes;
+  const auto mask = x_.mask;
+  const auto value = x_.value;
+  const auto test = UnionTagTest::any_to_json(x_.test);
+  return json::array({offsetInBytes, widthInBytes, mask, value, test});
+}
+
 StructDef structdef_from_json(const json &j_) {
   auto name = sym_from_json(j_.at(0));
   std::vector<Type::Var> tpeVars;
@@ -3073,7 +3160,10 @@ StructDef structdef_from_json(const json &j_) {
     parents.emplace_back(Type::struct_from_json(v_));
   }
   const auto isUnion = j_.at(4).get<bool>();
-  return {std::move(name), std::move(tpeVars), std::move(members), std::move(parents), isUnion};
+  auto unionTag = j_.at(5).is_null() ? std::nullopt : std::make_optional(uniontag_from_json(j_.at(5)));
+  auto readOnlyMembers = j_.at(6).get<std::vector<std::string>>();
+  return {std::move(name), std::move(tpeVars),  std::move(members),        std::move(parents),
+          isUnion,         std::move(unionTag), std::move(readOnlyMembers)};
 }
 
 json structdef_to_json(const StructDef &x_) {
@@ -3094,7 +3184,9 @@ json structdef_to_json(const StructDef &x_) {
     parents.emplace_back(Type::struct_to_json(v_));
   }
   const auto isUnion = x_.isUnion;
-  return json::array({name, tpeVars, members, parents, isUnion});
+  const auto unionTag = x_.unionTag ? uniontag_to_json(*x_.unionTag) : json();
+  const auto readOnlyMembers = x_.readOnlyMembers;
+  return json::array({name, tpeVars, members, parents, isUnion, unionTag, readOnlyMembers});
 }
 
 Mirror mirror_from_json(const json &j_) {
@@ -3361,7 +3453,9 @@ CompileResult compileresult_from_json(const json &j_) {
   for (const auto &v_ : j_.at(5)) {
     entryArgs.emplace_back(named_from_json(v_));
   }
-  return {std::move(binary), std::move(features), std::move(events), std::move(layouts), std::move(messages), std::move(entryArgs)};
+  auto scratch = j_.at(6).get<std::vector<std::string>>();
+  return {std::move(binary),   std::move(features),  std::move(events), std::move(layouts),
+          std::move(messages), std::move(entryArgs), std::move(scratch)};
 }
 
 json compileresult_to_json(const CompileResult &x_) {
@@ -3383,7 +3477,8 @@ json compileresult_to_json(const CompileResult &x_) {
   for (const auto &v_ : x_.entryArgs) {
     entryArgs.emplace_back(named_to_json(v_));
   }
-  return json::array({binary, features, events, layouts, messages, entryArgs});
+  const auto scratch = x_.scratch;
+  return json::array({binary, features, events, layouts, messages, entryArgs, scratch});
 }
 
 Interface interface_from_json(const json &j_) {
@@ -3516,18 +3611,20 @@ CompileModule compilemodule_from_json(const json &j_) {
   auto moduleName = j_.at(0).get<std::string>();
   const auto format = j_.at(1).get<int32_t>();
   const auto kind = j_.at(2).get<int32_t>();
-  auto features = j_.at(3).get<std::vector<std::string>>();
-  auto image = j_.at(4).get<std::vector<int8_t>>();
-  return {std::move(moduleName), format, kind, std::move(features), std::move(image)};
+  const auto target = j_.at(3).get<int32_t>();
+  auto features = j_.at(4).get<std::vector<std::string>>();
+  auto image = j_.at(5).get<std::vector<int8_t>>();
+  return {std::move(moduleName), format, kind, target, std::move(features), std::move(image)};
 }
 
 json compilemodule_to_json(const CompileModule &x_) {
   const auto moduleName = x_.moduleName;
   const auto format = x_.format;
   const auto kind = x_.kind;
+  const auto target = x_.target;
   const auto features = x_.features;
   const auto image = x_.image;
-  return json::array({moduleName, format, kind, features, image});
+  return json::array({moduleName, format, kind, target, features, image});
 }
 
 CompileRoot compileroot_from_json(const json &j_) {
@@ -3662,60 +3759,6 @@ Stmt::Rethrow rethrow_fields_from_msgpack(MsgpackReader &, size_t);
 Stmt::Any any_from_msgpack(MsgpackReader &);
 void any_to_msgpack(MsgpackWriter &, const Stmt::Any &);
 }} // namespace Stmt
-namespace Math { namespace {
-Math::Abs abs_fields_from_msgpack(MsgpackReader &, size_t);
-void abs_fields_to_msgpack(MsgpackWriter &, const Math::Abs &);
-Math::Sin sin_fields_from_msgpack(MsgpackReader &, size_t);
-void sin_fields_to_msgpack(MsgpackWriter &, const Math::Sin &);
-Math::Cos cos_fields_from_msgpack(MsgpackReader &, size_t);
-void cos_fields_to_msgpack(MsgpackWriter &, const Math::Cos &);
-Math::Tan tan_fields_from_msgpack(MsgpackReader &, size_t);
-void tan_fields_to_msgpack(MsgpackWriter &, const Math::Tan &);
-Math::Asin asin_fields_from_msgpack(MsgpackReader &, size_t);
-void asin_fields_to_msgpack(MsgpackWriter &, const Math::Asin &);
-Math::Acos acos_fields_from_msgpack(MsgpackReader &, size_t);
-void acos_fields_to_msgpack(MsgpackWriter &, const Math::Acos &);
-Math::Atan atan_fields_from_msgpack(MsgpackReader &, size_t);
-void atan_fields_to_msgpack(MsgpackWriter &, const Math::Atan &);
-Math::Sinh sinh_fields_from_msgpack(MsgpackReader &, size_t);
-void sinh_fields_to_msgpack(MsgpackWriter &, const Math::Sinh &);
-Math::Cosh cosh_fields_from_msgpack(MsgpackReader &, size_t);
-void cosh_fields_to_msgpack(MsgpackWriter &, const Math::Cosh &);
-Math::Tanh tanh_fields_from_msgpack(MsgpackReader &, size_t);
-void tanh_fields_to_msgpack(MsgpackWriter &, const Math::Tanh &);
-Math::Signum signum_fields_from_msgpack(MsgpackReader &, size_t);
-void signum_fields_to_msgpack(MsgpackWriter &, const Math::Signum &);
-Math::Round round_fields_from_msgpack(MsgpackReader &, size_t);
-void round_fields_to_msgpack(MsgpackWriter &, const Math::Round &);
-Math::Ceil ceil_fields_from_msgpack(MsgpackReader &, size_t);
-void ceil_fields_to_msgpack(MsgpackWriter &, const Math::Ceil &);
-Math::Floor floor_fields_from_msgpack(MsgpackReader &, size_t);
-void floor_fields_to_msgpack(MsgpackWriter &, const Math::Floor &);
-Math::Rint rint_fields_from_msgpack(MsgpackReader &, size_t);
-void rint_fields_to_msgpack(MsgpackWriter &, const Math::Rint &);
-Math::Sqrt sqrt_fields_from_msgpack(MsgpackReader &, size_t);
-void sqrt_fields_to_msgpack(MsgpackWriter &, const Math::Sqrt &);
-Math::Cbrt cbrt_fields_from_msgpack(MsgpackReader &, size_t);
-void cbrt_fields_to_msgpack(MsgpackWriter &, const Math::Cbrt &);
-Math::Exp exp_fields_from_msgpack(MsgpackReader &, size_t);
-void exp_fields_to_msgpack(MsgpackWriter &, const Math::Exp &);
-Math::Expm1 expm1_fields_from_msgpack(MsgpackReader &, size_t);
-void expm1_fields_to_msgpack(MsgpackWriter &, const Math::Expm1 &);
-Math::Log log_fields_from_msgpack(MsgpackReader &, size_t);
-void log_fields_to_msgpack(MsgpackWriter &, const Math::Log &);
-Math::Log1p log1p_fields_from_msgpack(MsgpackReader &, size_t);
-void log1p_fields_to_msgpack(MsgpackWriter &, const Math::Log1p &);
-Math::Log10 log10_fields_from_msgpack(MsgpackReader &, size_t);
-void log10_fields_to_msgpack(MsgpackWriter &, const Math::Log10 &);
-Math::Pow pow_fields_from_msgpack(MsgpackReader &, size_t);
-void pow_fields_to_msgpack(MsgpackWriter &, const Math::Pow &);
-Math::Atan2 atan2_fields_from_msgpack(MsgpackReader &, size_t);
-void atan2_fields_to_msgpack(MsgpackWriter &, const Math::Atan2 &);
-Math::Hypot hypot_fields_from_msgpack(MsgpackReader &, size_t);
-void hypot_fields_to_msgpack(MsgpackWriter &, const Math::Hypot &);
-Math::Any any_from_msgpack(MsgpackReader &);
-void any_to_msgpack(MsgpackWriter &, const Math::Any &);
-}} // namespace Math
 namespace CallConvention { namespace {
 CallConvention::RegularCall regularcall_fields_from_msgpack(MsgpackReader &, size_t);
 CallConvention::OffloadEntry offloadentry_fields_from_msgpack(MsgpackReader &, size_t);
@@ -3810,6 +3853,8 @@ Spec::RemoteMemcpy remotememcpy_fields_from_msgpack(MsgpackReader &, size_t);
 void remotememcpy_fields_to_msgpack(MsgpackWriter &, const Spec::RemoteMemcpy &);
 Spec::RemoteSync remotesync_fields_from_msgpack(MsgpackReader &, size_t);
 void remotesync_fields_to_msgpack(MsgpackWriter &, const Spec::RemoteSync &);
+Spec::RemoteExtent remoteextent_fields_from_msgpack(MsgpackReader &, size_t);
+void remoteextent_fields_to_msgpack(MsgpackWriter &, const Spec::RemoteExtent &);
 Spec::Any any_from_msgpack(MsgpackReader &);
 void any_to_msgpack(MsgpackWriter &, const Spec::Any &);
 }} // namespace Spec
@@ -3901,6 +3946,10 @@ Function function_fields_from_msgpack(MsgpackReader &, size_t);
 void function_fields_to_msgpack(MsgpackWriter &, const Function &);
 Function function_from_msgpack(MsgpackReader &);
 void function_to_msgpack(MsgpackWriter &, const Function &);
+UnionTag uniontag_fields_from_msgpack(MsgpackReader &, size_t);
+void uniontag_fields_to_msgpack(MsgpackWriter &, const UnionTag &);
+UnionTag uniontag_from_msgpack(MsgpackReader &);
+void uniontag_to_msgpack(MsgpackWriter &, const UnionTag &);
 StructDef structdef_fields_from_msgpack(MsgpackReader &, size_t);
 void structdef_fields_to_msgpack(MsgpackWriter &, const StructDef &);
 StructDef structdef_from_msgpack(MsgpackReader &);
@@ -4086,6 +4135,70 @@ void indexdyn_fields_to_msgpack(MsgpackWriter &, const PathStep::IndexDyn &);
 PathStep::Any any_from_msgpack(MsgpackReader &);
 void any_to_msgpack(MsgpackWriter &, const PathStep::Any &);
 }} // namespace PathStep
+namespace Math { namespace {
+Math::Abs abs_fields_from_msgpack(MsgpackReader &, size_t);
+void abs_fields_to_msgpack(MsgpackWriter &, const Math::Abs &);
+Math::Sin sin_fields_from_msgpack(MsgpackReader &, size_t);
+void sin_fields_to_msgpack(MsgpackWriter &, const Math::Sin &);
+Math::Cos cos_fields_from_msgpack(MsgpackReader &, size_t);
+void cos_fields_to_msgpack(MsgpackWriter &, const Math::Cos &);
+Math::Tan tan_fields_from_msgpack(MsgpackReader &, size_t);
+void tan_fields_to_msgpack(MsgpackWriter &, const Math::Tan &);
+Math::Asin asin_fields_from_msgpack(MsgpackReader &, size_t);
+void asin_fields_to_msgpack(MsgpackWriter &, const Math::Asin &);
+Math::Acos acos_fields_from_msgpack(MsgpackReader &, size_t);
+void acos_fields_to_msgpack(MsgpackWriter &, const Math::Acos &);
+Math::Atan atan_fields_from_msgpack(MsgpackReader &, size_t);
+void atan_fields_to_msgpack(MsgpackWriter &, const Math::Atan &);
+Math::Sinh sinh_fields_from_msgpack(MsgpackReader &, size_t);
+void sinh_fields_to_msgpack(MsgpackWriter &, const Math::Sinh &);
+Math::Cosh cosh_fields_from_msgpack(MsgpackReader &, size_t);
+void cosh_fields_to_msgpack(MsgpackWriter &, const Math::Cosh &);
+Math::Tanh tanh_fields_from_msgpack(MsgpackReader &, size_t);
+void tanh_fields_to_msgpack(MsgpackWriter &, const Math::Tanh &);
+Math::Signum signum_fields_from_msgpack(MsgpackReader &, size_t);
+void signum_fields_to_msgpack(MsgpackWriter &, const Math::Signum &);
+Math::Round round_fields_from_msgpack(MsgpackReader &, size_t);
+void round_fields_to_msgpack(MsgpackWriter &, const Math::Round &);
+Math::Ceil ceil_fields_from_msgpack(MsgpackReader &, size_t);
+void ceil_fields_to_msgpack(MsgpackWriter &, const Math::Ceil &);
+Math::Floor floor_fields_from_msgpack(MsgpackReader &, size_t);
+void floor_fields_to_msgpack(MsgpackWriter &, const Math::Floor &);
+Math::Rint rint_fields_from_msgpack(MsgpackReader &, size_t);
+void rint_fields_to_msgpack(MsgpackWriter &, const Math::Rint &);
+Math::Sqrt sqrt_fields_from_msgpack(MsgpackReader &, size_t);
+void sqrt_fields_to_msgpack(MsgpackWriter &, const Math::Sqrt &);
+Math::Cbrt cbrt_fields_from_msgpack(MsgpackReader &, size_t);
+void cbrt_fields_to_msgpack(MsgpackWriter &, const Math::Cbrt &);
+Math::Exp exp_fields_from_msgpack(MsgpackReader &, size_t);
+void exp_fields_to_msgpack(MsgpackWriter &, const Math::Exp &);
+Math::Expm1 expm1_fields_from_msgpack(MsgpackReader &, size_t);
+void expm1_fields_to_msgpack(MsgpackWriter &, const Math::Expm1 &);
+Math::Log log_fields_from_msgpack(MsgpackReader &, size_t);
+void log_fields_to_msgpack(MsgpackWriter &, const Math::Log &);
+Math::Log1p log1p_fields_from_msgpack(MsgpackReader &, size_t);
+void log1p_fields_to_msgpack(MsgpackWriter &, const Math::Log1p &);
+Math::Log10 log10_fields_from_msgpack(MsgpackReader &, size_t);
+void log10_fields_to_msgpack(MsgpackWriter &, const Math::Log10 &);
+Math::Pow pow_fields_from_msgpack(MsgpackReader &, size_t);
+void pow_fields_to_msgpack(MsgpackWriter &, const Math::Pow &);
+Math::Atan2 atan2_fields_from_msgpack(MsgpackReader &, size_t);
+void atan2_fields_to_msgpack(MsgpackWriter &, const Math::Atan2 &);
+Math::Hypot hypot_fields_from_msgpack(MsgpackReader &, size_t);
+void hypot_fields_to_msgpack(MsgpackWriter &, const Math::Hypot &);
+Math::Fma fma_fields_from_msgpack(MsgpackReader &, size_t);
+void fma_fields_to_msgpack(MsgpackWriter &, const Math::Fma &);
+Math::Any any_from_msgpack(MsgpackReader &);
+void any_to_msgpack(MsgpackWriter &, const Math::Any &);
+}} // namespace Math
+namespace UnionTagTest { namespace {
+UnionTagTest::Eq eq_fields_from_msgpack(MsgpackReader &, size_t);
+UnionTagTest::Ne ne_fields_from_msgpack(MsgpackReader &, size_t);
+UnionTagTest::Lt lt_fields_from_msgpack(MsgpackReader &, size_t);
+UnionTagTest::Ge ge_fields_from_msgpack(MsgpackReader &, size_t);
+UnionTagTest::Any any_from_msgpack(MsgpackReader &);
+void any_to_msgpack(MsgpackWriter &, const UnionTagTest::Any &);
+}} // namespace UnionTagTest
 namespace TypeKind { namespace {
 }} // namespace TypeKind
 namespace FunctionVisibility { namespace {
@@ -4911,509 +5024,6 @@ void any_to_msgpack(MsgpackWriter &w_, const Stmt::Any &x_) {
       [&](const Stmt::Rethrow &y_) -> void { w_.writeInt32(12); });
 }
 }} // namespace Stmt
-namespace Math { namespace {
-
-Math::Abs abs_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Abs with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void abs_fields_to_msgpack(MsgpackWriter &w_, const Math::Abs &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Sin sin_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Sin with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void sin_fields_to_msgpack(MsgpackWriter &w_, const Math::Sin &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Cos cos_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Cos with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void cos_fields_to_msgpack(MsgpackWriter &w_, const Math::Cos &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Tan tan_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Tan with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void tan_fields_to_msgpack(MsgpackWriter &w_, const Math::Tan &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Asin asin_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Asin with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void asin_fields_to_msgpack(MsgpackWriter &w_, const Math::Asin &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Acos acos_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Acos with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void acos_fields_to_msgpack(MsgpackWriter &w_, const Math::Acos &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Atan atan_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Atan with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void atan_fields_to_msgpack(MsgpackWriter &w_, const Math::Atan &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Sinh sinh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Sinh with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void sinh_fields_to_msgpack(MsgpackWriter &w_, const Math::Sinh &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Cosh cosh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Cosh with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void cosh_fields_to_msgpack(MsgpackWriter &w_, const Math::Cosh &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Tanh tanh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Tanh with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void tanh_fields_to_msgpack(MsgpackWriter &w_, const Math::Tanh &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Signum signum_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Signum with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void signum_fields_to_msgpack(MsgpackWriter &w_, const Math::Signum &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Round round_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Round with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void round_fields_to_msgpack(MsgpackWriter &w_, const Math::Round &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Ceil ceil_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Ceil with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void ceil_fields_to_msgpack(MsgpackWriter &w_, const Math::Ceil &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Floor floor_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Floor with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void floor_fields_to_msgpack(MsgpackWriter &w_, const Math::Floor &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Rint rint_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Rint with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void rint_fields_to_msgpack(MsgpackWriter &w_, const Math::Rint &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Sqrt sqrt_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Sqrt with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void sqrt_fields_to_msgpack(MsgpackWriter &w_, const Math::Sqrt &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Cbrt cbrt_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Cbrt with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void cbrt_fields_to_msgpack(MsgpackWriter &w_, const Math::Cbrt &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Exp exp_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Exp with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void exp_fields_to_msgpack(MsgpackWriter &w_, const Math::Exp &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Expm1 expm1_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Expm1 with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void expm1_fields_to_msgpack(MsgpackWriter &w_, const Math::Expm1 &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Log log_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Log with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void log_fields_to_msgpack(MsgpackWriter &w_, const Math::Log &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Log1p log1p_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Log1p with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void log1p_fields_to_msgpack(MsgpackWriter &w_, const Math::Log1p &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Log10 log10_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 2) throw std::runtime_error("Expected Math::Log10 with 2 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(rtn)};
-}
-
-void log10_fields_to_msgpack(MsgpackWriter &w_, const Math::Log10 &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Pow pow_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 3) throw std::runtime_error("Expected Math::Pow with 3 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto y = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(y), std::move(rtn)};
-}
-
-void pow_fields_to_msgpack(MsgpackWriter &w_, const Math::Pow &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Term::any_to_msgpack(w_, x_.y);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Atan2 atan2_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 3) throw std::runtime_error("Expected Math::Atan2 with 3 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto y = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(y), std::move(rtn)};
-}
-
-void atan2_fields_to_msgpack(MsgpackWriter &w_, const Math::Atan2 &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Term::any_to_msgpack(w_, x_.y);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Hypot hypot_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 3) throw std::runtime_error("Expected Math::Hypot with 3 field(s)");
-  auto x = Term::any_from_msgpack(r_);
-  auto y = Term::any_from_msgpack(r_);
-  auto rtn = Type::any_from_msgpack(r_);
-  return {std::move(x), std::move(y), std::move(rtn)};
-}
-
-void hypot_fields_to_msgpack(MsgpackWriter &w_, const Math::Hypot &x_) {
-  Term::any_to_msgpack(w_, x_.x);
-  Term::any_to_msgpack(w_, x_.y);
-  Type::any_to_msgpack(w_, x_.rtn);
-}
-
-Math::Any any_from_msgpack(MsgpackReader &r_) {
-  if (r_.nextIsArray()) {
-    const auto n_ = r_.readArrayHeader();
-    if (n_ == 0) throw std::runtime_error("Expected non-empty sum payload");
-    const auto ord_ = r_.readInt32();
-    switch (ord_) {
-      case 0: return Math::abs_fields_from_msgpack(r_, n_ - 1);
-      case 1: return Math::sin_fields_from_msgpack(r_, n_ - 1);
-      case 2: return Math::cos_fields_from_msgpack(r_, n_ - 1);
-      case 3: return Math::tan_fields_from_msgpack(r_, n_ - 1);
-      case 4: return Math::asin_fields_from_msgpack(r_, n_ - 1);
-      case 5: return Math::acos_fields_from_msgpack(r_, n_ - 1);
-      case 6: return Math::atan_fields_from_msgpack(r_, n_ - 1);
-      case 7: return Math::sinh_fields_from_msgpack(r_, n_ - 1);
-      case 8: return Math::cosh_fields_from_msgpack(r_, n_ - 1);
-      case 9: return Math::tanh_fields_from_msgpack(r_, n_ - 1);
-      case 10: return Math::signum_fields_from_msgpack(r_, n_ - 1);
-      case 11: return Math::round_fields_from_msgpack(r_, n_ - 1);
-      case 12: return Math::ceil_fields_from_msgpack(r_, n_ - 1);
-      case 13: return Math::floor_fields_from_msgpack(r_, n_ - 1);
-      case 14: return Math::rint_fields_from_msgpack(r_, n_ - 1);
-      case 15: return Math::sqrt_fields_from_msgpack(r_, n_ - 1);
-      case 16: return Math::cbrt_fields_from_msgpack(r_, n_ - 1);
-      case 17: return Math::exp_fields_from_msgpack(r_, n_ - 1);
-      case 18: return Math::expm1_fields_from_msgpack(r_, n_ - 1);
-      case 19: return Math::log_fields_from_msgpack(r_, n_ - 1);
-      case 20: return Math::log1p_fields_from_msgpack(r_, n_ - 1);
-      case 21: return Math::log10_fields_from_msgpack(r_, n_ - 1);
-      case 22: return Math::pow_fields_from_msgpack(r_, n_ - 1);
-      case 23: return Math::atan2_fields_from_msgpack(r_, n_ - 1);
-      case 24: return Math::hypot_fields_from_msgpack(r_, n_ - 1);
-      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
-    }
-  } else {
-    const auto ord_ = r_.readInt32();
-    switch (ord_) {
-      case 0:
-      case 1:
-      case 2:
-      case 3:
-      case 4:
-      case 5:
-      case 6:
-      case 7:
-      case 8:
-      case 9:
-      case 10:
-      case 11:
-      case 12:
-      case 13:
-      case 14:
-      case 15:
-      case 16:
-      case 17:
-      case 18:
-      case 19:
-      case 20:
-      case 21:
-      case 22:
-      case 23:
-      case 24: throw std::runtime_error("Expected array payload for non-nullary sum ordinal");
-      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
-    }
-  }
-}
-
-void any_to_msgpack(MsgpackWriter &w_, const Math::Any &x_) {
-  x_.match_total(
-      [&](const Math::Abs &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(0);
-        Math::abs_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Sin &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(1);
-        Math::sin_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Cos &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(2);
-        Math::cos_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Tan &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(3);
-        Math::tan_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Asin &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(4);
-        Math::asin_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Acos &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(5);
-        Math::acos_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Atan &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(6);
-        Math::atan_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Sinh &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(7);
-        Math::sinh_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Cosh &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(8);
-        Math::cosh_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Tanh &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(9);
-        Math::tanh_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Signum &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(10);
-        Math::signum_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Round &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(11);
-        Math::round_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Ceil &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(12);
-        Math::ceil_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Floor &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(13);
-        Math::floor_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Rint &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(14);
-        Math::rint_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Sqrt &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(15);
-        Math::sqrt_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Cbrt &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(16);
-        Math::cbrt_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Exp &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(17);
-        Math::exp_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Expm1 &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(18);
-        Math::expm1_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Log &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(19);
-        Math::log_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Log1p &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(20);
-        Math::log1p_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Log10 &y_) -> void {
-        w_.writeArrayHeader(3);
-        w_.writeInt32(21);
-        Math::log10_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Pow &y_) -> void {
-        w_.writeArrayHeader(4);
-        w_.writeInt32(22);
-        Math::pow_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Atan2 &y_) -> void {
-        w_.writeArrayHeader(4);
-        w_.writeInt32(23);
-        Math::atan2_fields_to_msgpack(w_, y_);
-      },
-      [&](const Math::Hypot &y_) -> void {
-        w_.writeArrayHeader(4);
-        w_.writeInt32(24);
-        Math::hypot_fields_to_msgpack(w_, y_);
-      });
-}
-}} // namespace Math
 namespace CallConvention { namespace {
 
 CallConvention::RegularCall regularcall_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
@@ -6039,6 +5649,20 @@ Spec::RemoteSync remotesync_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
 
 void remotesync_fields_to_msgpack(MsgpackWriter &w_, const Spec::RemoteSync &x_) { Term::any_to_msgpack(w_, x_.context); }
 
+Spec::RemoteExtent remoteextent_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 3) throw std::runtime_error("Expected Spec::RemoteExtent with 3 field(s)");
+  auto context = Term::any_from_msgpack(r_);
+  auto ptr = Term::any_from_msgpack(r_);
+  auto bytes = Term::any_from_msgpack(r_);
+  return {std::move(context), std::move(ptr), std::move(bytes)};
+}
+
+void remoteextent_fields_to_msgpack(MsgpackWriter &w_, const Spec::RemoteExtent &x_) {
+  Term::any_to_msgpack(w_, x_.context);
+  Term::any_to_msgpack(w_, x_.ptr);
+  Term::any_to_msgpack(w_, x_.bytes);
+}
+
 Spec::Any any_from_msgpack(MsgpackReader &r_) {
   if (r_.nextIsArray()) {
     const auto n_ = r_.readArrayHeader();
@@ -6081,6 +5705,7 @@ Spec::Any any_from_msgpack(MsgpackReader &r_) {
       case 33: return Spec::remotefree_fields_from_msgpack(r_, n_ - 1);
       case 34: return Spec::remotememcpy_fields_from_msgpack(r_, n_ - 1);
       case 35: return Spec::remotesync_fields_from_msgpack(r_, n_ - 1);
+      case 36: return Spec::remoteextent_fields_from_msgpack(r_, n_ - 1);
       default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
     }
   } else {
@@ -6113,7 +5738,8 @@ Spec::Any any_from_msgpack(MsgpackReader &r_) {
       case 32:
       case 33:
       case 34:
-      case 35: throw std::runtime_error("Expected array payload for non-nullary sum ordinal");
+      case 35:
+      case 36: throw std::runtime_error("Expected array payload for non-nullary sum ordinal");
       case 1: return Spec::gpubarrierglobal_fields_from_msgpack(r_, 0);
       case 2: return Spec::gpubarrierlocal_fields_from_msgpack(r_, 0);
       case 3: return Spec::gpubarrierall_fields_from_msgpack(r_, 0);
@@ -6273,6 +5899,11 @@ void any_to_msgpack(MsgpackWriter &w_, const Spec::Any &x_) {
         w_.writeArrayHeader(2);
         w_.writeInt32(35);
         Spec::remotesync_fields_to_msgpack(w_, y_);
+      },
+      [&](const Spec::RemoteExtent &y_) -> void {
+        w_.writeArrayHeader(4);
+        w_.writeInt32(36);
+        Spec::remoteextent_fields_to_msgpack(w_, y_);
       });
 }
 }} // namespace Spec
@@ -7053,8 +6684,36 @@ void function_to_msgpack(MsgpackWriter &w_, const Function &x_) {
   function_fields_to_msgpack(w_, x_);
 }
 
+UnionTag uniontag_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 5) throw std::runtime_error("Expected UnionTag with 5 field(s)");
+  const auto offsetInBytes = r_.readInt32();
+  const auto widthInBytes = r_.readInt32();
+  const auto mask = r_.readInt64();
+  const auto value = r_.readInt64();
+  auto test = UnionTagTest::any_from_msgpack(r_);
+  return {offsetInBytes, widthInBytes, mask, value, std::move(test)};
+}
+
+void uniontag_fields_to_msgpack(MsgpackWriter &w_, const UnionTag &x_) {
+  w_.writeInt32(x_.offsetInBytes);
+  w_.writeInt32(x_.widthInBytes);
+  w_.writeInt64(x_.mask);
+  w_.writeInt64(x_.value);
+  UnionTagTest::any_to_msgpack(w_, x_.test);
+}
+
+UnionTag uniontag_from_msgpack(MsgpackReader &r_) {
+  const auto n_ = r_.readArrayHeader();
+  return uniontag_fields_from_msgpack(r_, n_);
+}
+
+void uniontag_to_msgpack(MsgpackWriter &w_, const UnionTag &x_) {
+  w_.writeArrayHeader(5);
+  uniontag_fields_to_msgpack(w_, x_);
+}
+
 StructDef structdef_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 5) throw std::runtime_error("Expected StructDef with 5 field(s)");
+  if (n_ != 7) throw std::runtime_error("Expected StructDef with 7 field(s)");
   auto name = sym_from_msgpack(r_);
   std::vector<Type::Var> tpeVars;
   {
@@ -7084,7 +6743,22 @@ StructDef structdef_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
     }
   }
   const auto isUnion = r_.readBoolean();
-  return {std::move(name), std::move(tpeVars), std::move(members), std::move(parents), isUnion};
+  std::optional<UnionTag> unionTag;
+  if (!r_.tryReadNil()) {
+    auto unionTag_value = uniontag_from_msgpack(r_);
+    unionTag = std::move(unionTag_value);
+  }
+  std::vector<std::string> readOnlyMembers;
+  {
+    const auto readOnlyMembers_size = r_.readArrayHeader();
+    readOnlyMembers.reserve(readOnlyMembers_size);
+    for (size_t readOnlyMembers_idx = 0; readOnlyMembers_idx < readOnlyMembers_size; ++readOnlyMembers_idx) {
+      auto readOnlyMembers_elem = r_.readString();
+      readOnlyMembers.emplace_back(std::move(readOnlyMembers_elem));
+    }
+  }
+  return {std::move(name), std::move(tpeVars),  std::move(members),        std::move(parents),
+          isUnion,         std::move(unionTag), std::move(readOnlyMembers)};
 }
 
 void structdef_fields_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
@@ -7102,6 +6776,15 @@ void structdef_fields_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
     Type::struct_to_msgpack(w_, v0_);
   }
   w_.writeBoolean(x_.isUnion);
+  if (x_.unionTag) {
+    uniontag_to_msgpack(w_, (*x_.unionTag));
+  } else {
+    w_.writeNil();
+  }
+  w_.writeArrayHeader(x_.readOnlyMembers.size());
+  for (const auto &v0_ : x_.readOnlyMembers) {
+    w_.writeString(v0_);
+  }
 }
 
 StructDef structdef_from_msgpack(MsgpackReader &r_) {
@@ -7110,7 +6793,7 @@ StructDef structdef_from_msgpack(MsgpackReader &r_) {
 }
 
 void structdef_to_msgpack(MsgpackWriter &w_, const StructDef &x_) {
-  w_.writeArrayHeader(5);
+  w_.writeArrayHeader(7);
   structdef_fields_to_msgpack(w_, x_);
 }
 
@@ -7328,7 +7011,7 @@ void passrunresult_to_msgpack(MsgpackWriter &w_, const PassRunResult &x_) {
 }
 
 CompileResult compileresult_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 6) throw std::runtime_error("Expected CompileResult with 6 field(s)");
+  if (n_ != 7) throw std::runtime_error("Expected CompileResult with 7 field(s)");
   std::optional<std::vector<int8_t>> binary;
   if (!r_.tryReadNil()) {
     std::vector<int8_t> binary_value;
@@ -7379,7 +7062,17 @@ CompileResult compileresult_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
       entryArgs.emplace_back(std::move(entryArgs_elem));
     }
   }
-  return {std::move(binary), std::move(features), std::move(events), std::move(layouts), std::move(messages), std::move(entryArgs)};
+  std::vector<std::string> scratch;
+  {
+    const auto scratch_size = r_.readArrayHeader();
+    scratch.reserve(scratch_size);
+    for (size_t scratch_idx = 0; scratch_idx < scratch_size; ++scratch_idx) {
+      auto scratch_elem = r_.readString();
+      scratch.emplace_back(std::move(scratch_elem));
+    }
+  }
+  return {std::move(binary),   std::move(features),  std::move(events), std::move(layouts),
+          std::move(messages), std::move(entryArgs), std::move(scratch)};
 }
 
 void compileresult_fields_to_msgpack(MsgpackWriter &w_, const CompileResult &x_) {
@@ -7408,6 +7101,10 @@ void compileresult_fields_to_msgpack(MsgpackWriter &w_, const CompileResult &x_)
   for (const auto &v0_ : x_.entryArgs) {
     named_to_msgpack(w_, v0_);
   }
+  w_.writeArrayHeader(x_.scratch.size());
+  for (const auto &v0_ : x_.scratch) {
+    w_.writeString(v0_);
+  }
 }
 
 CompileResult compileresult_from_msgpack(MsgpackReader &r_) {
@@ -7416,7 +7113,7 @@ CompileResult compileresult_from_msgpack(MsgpackReader &r_) {
 }
 
 void compileresult_to_msgpack(MsgpackWriter &w_, const CompileResult &x_) {
-  w_.writeArrayHeader(6);
+  w_.writeArrayHeader(7);
   compileresult_fields_to_msgpack(w_, x_);
 }
 
@@ -7652,10 +7349,11 @@ void packagelinkrequest_to_msgpack(MsgpackWriter &w_, const PackageLinkRequest &
 }
 
 CompileModule compilemodule_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
-  if (n_ != 5) throw std::runtime_error("Expected CompileModule with 5 field(s)");
+  if (n_ != 6) throw std::runtime_error("Expected CompileModule with 6 field(s)");
   auto moduleName = r_.readString();
   const auto format = r_.readInt32();
   const auto kind = r_.readInt32();
+  const auto target = r_.readInt32();
   std::vector<std::string> features;
   {
     const auto features_size = r_.readArrayHeader();
@@ -7674,13 +7372,14 @@ CompileModule compilemodule_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
       image.emplace_back(image_elem);
     }
   }
-  return {std::move(moduleName), format, kind, std::move(features), std::move(image)};
+  return {std::move(moduleName), format, kind, target, std::move(features), std::move(image)};
 }
 
 void compilemodule_fields_to_msgpack(MsgpackWriter &w_, const CompileModule &x_) {
   w_.writeString(x_.moduleName);
   w_.writeInt32(x_.format);
   w_.writeInt32(x_.kind);
+  w_.writeInt32(x_.target);
   w_.writeArrayHeader(x_.features.size());
   for (const auto &v0_ : x_.features) {
     w_.writeString(v0_);
@@ -7697,7 +7396,7 @@ CompileModule compilemodule_from_msgpack(MsgpackReader &r_) {
 }
 
 void compilemodule_to_msgpack(MsgpackWriter &w_, const CompileModule &x_) {
-  w_.writeArrayHeader(5);
+  w_.writeArrayHeader(6);
   compilemodule_fields_to_msgpack(w_, x_);
 }
 
@@ -8795,6 +8494,584 @@ void any_to_msgpack(MsgpackWriter &w_, const PathStep::Any &x_) {
       });
 }
 }} // namespace PathStep
+namespace Math { namespace {
+
+Math::Abs abs_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Abs with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void abs_fields_to_msgpack(MsgpackWriter &w_, const Math::Abs &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Sin sin_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Sin with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void sin_fields_to_msgpack(MsgpackWriter &w_, const Math::Sin &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Cos cos_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Cos with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void cos_fields_to_msgpack(MsgpackWriter &w_, const Math::Cos &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Tan tan_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Tan with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void tan_fields_to_msgpack(MsgpackWriter &w_, const Math::Tan &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Asin asin_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Asin with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void asin_fields_to_msgpack(MsgpackWriter &w_, const Math::Asin &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Acos acos_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Acos with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void acos_fields_to_msgpack(MsgpackWriter &w_, const Math::Acos &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Atan atan_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Atan with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void atan_fields_to_msgpack(MsgpackWriter &w_, const Math::Atan &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Sinh sinh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Sinh with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void sinh_fields_to_msgpack(MsgpackWriter &w_, const Math::Sinh &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Cosh cosh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Cosh with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void cosh_fields_to_msgpack(MsgpackWriter &w_, const Math::Cosh &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Tanh tanh_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Tanh with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void tanh_fields_to_msgpack(MsgpackWriter &w_, const Math::Tanh &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Signum signum_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Signum with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void signum_fields_to_msgpack(MsgpackWriter &w_, const Math::Signum &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Round round_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Round with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void round_fields_to_msgpack(MsgpackWriter &w_, const Math::Round &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Ceil ceil_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Ceil with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void ceil_fields_to_msgpack(MsgpackWriter &w_, const Math::Ceil &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Floor floor_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Floor with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void floor_fields_to_msgpack(MsgpackWriter &w_, const Math::Floor &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Rint rint_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Rint with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void rint_fields_to_msgpack(MsgpackWriter &w_, const Math::Rint &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Sqrt sqrt_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Sqrt with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void sqrt_fields_to_msgpack(MsgpackWriter &w_, const Math::Sqrt &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Cbrt cbrt_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Cbrt with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void cbrt_fields_to_msgpack(MsgpackWriter &w_, const Math::Cbrt &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Exp exp_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Exp with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void exp_fields_to_msgpack(MsgpackWriter &w_, const Math::Exp &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Expm1 expm1_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Expm1 with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void expm1_fields_to_msgpack(MsgpackWriter &w_, const Math::Expm1 &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Log log_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Log with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void log_fields_to_msgpack(MsgpackWriter &w_, const Math::Log &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Log1p log1p_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Log1p with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void log1p_fields_to_msgpack(MsgpackWriter &w_, const Math::Log1p &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Log10 log10_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 2) throw std::runtime_error("Expected Math::Log10 with 2 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(rtn)};
+}
+
+void log10_fields_to_msgpack(MsgpackWriter &w_, const Math::Log10 &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Pow pow_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 3) throw std::runtime_error("Expected Math::Pow with 3 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto y = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(y), std::move(rtn)};
+}
+
+void pow_fields_to_msgpack(MsgpackWriter &w_, const Math::Pow &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Term::any_to_msgpack(w_, x_.y);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Atan2 atan2_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 3) throw std::runtime_error("Expected Math::Atan2 with 3 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto y = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(y), std::move(rtn)};
+}
+
+void atan2_fields_to_msgpack(MsgpackWriter &w_, const Math::Atan2 &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Term::any_to_msgpack(w_, x_.y);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Hypot hypot_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 3) throw std::runtime_error("Expected Math::Hypot with 3 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto y = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(y), std::move(rtn)};
+}
+
+void hypot_fields_to_msgpack(MsgpackWriter &w_, const Math::Hypot &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Term::any_to_msgpack(w_, x_.y);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Fma fma_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 4) throw std::runtime_error("Expected Math::Fma with 4 field(s)");
+  auto x = Term::any_from_msgpack(r_);
+  auto y = Term::any_from_msgpack(r_);
+  auto z = Term::any_from_msgpack(r_);
+  auto rtn = Type::any_from_msgpack(r_);
+  return {std::move(x), std::move(y), std::move(z), std::move(rtn)};
+}
+
+void fma_fields_to_msgpack(MsgpackWriter &w_, const Math::Fma &x_) {
+  Term::any_to_msgpack(w_, x_.x);
+  Term::any_to_msgpack(w_, x_.y);
+  Term::any_to_msgpack(w_, x_.z);
+  Type::any_to_msgpack(w_, x_.rtn);
+}
+
+Math::Any any_from_msgpack(MsgpackReader &r_) {
+  if (r_.nextIsArray()) {
+    const auto n_ = r_.readArrayHeader();
+    if (n_ == 0) throw std::runtime_error("Expected non-empty sum payload");
+    const auto ord_ = r_.readInt32();
+    switch (ord_) {
+      case 0: return Math::abs_fields_from_msgpack(r_, n_ - 1);
+      case 1: return Math::sin_fields_from_msgpack(r_, n_ - 1);
+      case 2: return Math::cos_fields_from_msgpack(r_, n_ - 1);
+      case 3: return Math::tan_fields_from_msgpack(r_, n_ - 1);
+      case 4: return Math::asin_fields_from_msgpack(r_, n_ - 1);
+      case 5: return Math::acos_fields_from_msgpack(r_, n_ - 1);
+      case 6: return Math::atan_fields_from_msgpack(r_, n_ - 1);
+      case 7: return Math::sinh_fields_from_msgpack(r_, n_ - 1);
+      case 8: return Math::cosh_fields_from_msgpack(r_, n_ - 1);
+      case 9: return Math::tanh_fields_from_msgpack(r_, n_ - 1);
+      case 10: return Math::signum_fields_from_msgpack(r_, n_ - 1);
+      case 11: return Math::round_fields_from_msgpack(r_, n_ - 1);
+      case 12: return Math::ceil_fields_from_msgpack(r_, n_ - 1);
+      case 13: return Math::floor_fields_from_msgpack(r_, n_ - 1);
+      case 14: return Math::rint_fields_from_msgpack(r_, n_ - 1);
+      case 15: return Math::sqrt_fields_from_msgpack(r_, n_ - 1);
+      case 16: return Math::cbrt_fields_from_msgpack(r_, n_ - 1);
+      case 17: return Math::exp_fields_from_msgpack(r_, n_ - 1);
+      case 18: return Math::expm1_fields_from_msgpack(r_, n_ - 1);
+      case 19: return Math::log_fields_from_msgpack(r_, n_ - 1);
+      case 20: return Math::log1p_fields_from_msgpack(r_, n_ - 1);
+      case 21: return Math::log10_fields_from_msgpack(r_, n_ - 1);
+      case 22: return Math::pow_fields_from_msgpack(r_, n_ - 1);
+      case 23: return Math::atan2_fields_from_msgpack(r_, n_ - 1);
+      case 24: return Math::hypot_fields_from_msgpack(r_, n_ - 1);
+      case 25: return Math::fma_fields_from_msgpack(r_, n_ - 1);
+      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
+    }
+  } else {
+    const auto ord_ = r_.readInt32();
+    switch (ord_) {
+      case 0:
+      case 1:
+      case 2:
+      case 3:
+      case 4:
+      case 5:
+      case 6:
+      case 7:
+      case 8:
+      case 9:
+      case 10:
+      case 11:
+      case 12:
+      case 13:
+      case 14:
+      case 15:
+      case 16:
+      case 17:
+      case 18:
+      case 19:
+      case 20:
+      case 21:
+      case 22:
+      case 23:
+      case 24:
+      case 25: throw std::runtime_error("Expected array payload for non-nullary sum ordinal");
+      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
+    }
+  }
+}
+
+void any_to_msgpack(MsgpackWriter &w_, const Math::Any &x_) {
+  x_.match_total(
+      [&](const Math::Abs &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(0);
+        Math::abs_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Sin &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(1);
+        Math::sin_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Cos &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(2);
+        Math::cos_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Tan &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(3);
+        Math::tan_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Asin &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(4);
+        Math::asin_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Acos &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(5);
+        Math::acos_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Atan &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(6);
+        Math::atan_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Sinh &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(7);
+        Math::sinh_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Cosh &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(8);
+        Math::cosh_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Tanh &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(9);
+        Math::tanh_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Signum &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(10);
+        Math::signum_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Round &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(11);
+        Math::round_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Ceil &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(12);
+        Math::ceil_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Floor &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(13);
+        Math::floor_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Rint &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(14);
+        Math::rint_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Sqrt &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(15);
+        Math::sqrt_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Cbrt &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(16);
+        Math::cbrt_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Exp &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(17);
+        Math::exp_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Expm1 &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(18);
+        Math::expm1_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Log &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(19);
+        Math::log_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Log1p &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(20);
+        Math::log1p_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Log10 &y_) -> void {
+        w_.writeArrayHeader(3);
+        w_.writeInt32(21);
+        Math::log10_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Pow &y_) -> void {
+        w_.writeArrayHeader(4);
+        w_.writeInt32(22);
+        Math::pow_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Atan2 &y_) -> void {
+        w_.writeArrayHeader(4);
+        w_.writeInt32(23);
+        Math::atan2_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Hypot &y_) -> void {
+        w_.writeArrayHeader(4);
+        w_.writeInt32(24);
+        Math::hypot_fields_to_msgpack(w_, y_);
+      },
+      [&](const Math::Fma &y_) -> void {
+        w_.writeArrayHeader(5);
+        w_.writeInt32(25);
+        Math::fma_fields_to_msgpack(w_, y_);
+      });
+}
+}} // namespace Math
+namespace UnionTagTest { namespace {
+
+UnionTagTest::Eq eq_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 0) throw std::runtime_error("Expected UnionTagTest::Eq with 0 field(s)");
+  return {};
+}
+
+UnionTagTest::Ne ne_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 0) throw std::runtime_error("Expected UnionTagTest::Ne with 0 field(s)");
+  return {};
+}
+
+UnionTagTest::Lt lt_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 0) throw std::runtime_error("Expected UnionTagTest::Lt with 0 field(s)");
+  return {};
+}
+
+UnionTagTest::Ge ge_fields_from_msgpack(MsgpackReader &r_, size_t n_) {
+  if (n_ != 0) throw std::runtime_error("Expected UnionTagTest::Ge with 0 field(s)");
+  return {};
+}
+
+UnionTagTest::Any any_from_msgpack(MsgpackReader &r_) {
+  if (r_.nextIsArray()) {
+    const auto n_ = r_.readArrayHeader();
+    if (n_ == 0) throw std::runtime_error("Expected non-empty sum payload");
+    const auto ord_ = r_.readInt32();
+    switch (ord_) {
+      case 0: return UnionTagTest::eq_fields_from_msgpack(r_, n_ - 1);
+      case 1: return UnionTagTest::ne_fields_from_msgpack(r_, n_ - 1);
+      case 2: return UnionTagTest::lt_fields_from_msgpack(r_, n_ - 1);
+      case 3: return UnionTagTest::ge_fields_from_msgpack(r_, n_ - 1);
+      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
+    }
+  } else {
+    const auto ord_ = r_.readInt32();
+    switch (ord_) {
+      case 0: return UnionTagTest::eq_fields_from_msgpack(r_, 0);
+      case 1: return UnionTagTest::ne_fields_from_msgpack(r_, 0);
+      case 2: return UnionTagTest::lt_fields_from_msgpack(r_, 0);
+      case 3: return UnionTagTest::ge_fields_from_msgpack(r_, 0);
+      default: throw std::out_of_range("Bad ordinal " + std::to_string(ord_));
+    }
+  }
+}
+
+void any_to_msgpack(MsgpackWriter &w_, const UnionTagTest::Any &x_) {
+  x_.match_total(
+      [&](const UnionTagTest::Eq &y_) -> void { w_.writeInt32(0); }, [&](const UnionTagTest::Ne &y_) -> void { w_.writeInt32(1); },
+      [&](const UnionTagTest::Lt &y_) -> void { w_.writeInt32(2); }, [&](const UnionTagTest::Ge &y_) -> void { w_.writeInt32(3); });
+}
+}} // namespace UnionTagTest
 namespace TypeKind { namespace {
 }} // namespace TypeKind
 namespace FunctionVisibility { namespace {

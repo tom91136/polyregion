@@ -1,5 +1,7 @@
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/FileSystem.h"
@@ -15,7 +17,9 @@
 #include "ast.h"
 #include "generated/polyast.h"
 #include "generated/polyast_codec.h"
+#include "generated/polyast_jit.h"
 #include "polyc_jit_cache.h"
+#include "spirv_val.h"
 
 using namespace polyregion;
 using namespace polyregion::compiletime;
@@ -41,16 +45,9 @@ TEST_CASE("polyc JIT C ABI compiles and owns its result", "[jit]") {
 }
 
 TEST_CASE("polyc JIT cache rebuilds from a damaged entry", "[jit]") {
-  struct CacheDir {
-    llvm::SmallString<256> dir;
-    std::optional<env::ScopedEnv> scoped;
-    CacheDir() {
-      REQUIRE(!llvm::sys::fs::createUniqueDirectory("polyc-jit-cache-test", dir));
-      scoped.emplace(env::PolyregionCacheDir, dir.c_str());
-    }
-    ~CacheDir() { llvm::sys::fs::remove_directories(dir); }
-  } cacheDir;
-  const auto &dir = cacheDir.dir;
+  const test::ScratchDir cacheDir("jit-cache");
+  const env::ScopedEnv scoped(env::PolyregionCacheDir, cacheDir.path.c_str());
+  const auto &dir = cacheDir.path;
 
   const auto entry = function("jit_cached", {}, Type::Unit0(), FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
                               CallConvention::OffloadEntry())({ret(Term::Unit0Const())});
@@ -95,17 +92,13 @@ TEST_CASE("polyc JIT cache key follows the compiler identity", "[jit]") {
   CHECK(key("a") == key("a"));
   CHECK(key("a") != key("b"));
 
-  struct TempPlugins {
-    llvm::SmallString<256> dir;
-    TempPlugins() { REQUIRE(!llvm::sys::fs::createUniqueDirectory("polyc-jit-identity-test", dir)); }
-    ~TempPlugins() { llvm::sys::fs::remove_directories(dir); }
-    std::string write(const std::string &name, const std::string &content) const {
-      llvm::SmallString<256> path(dir);
-      llvm::sys::path::append(path, name);
-      std::ofstream(path.c_str(), std::ios::binary) << content;
-      return path.str().str();
-    }
-  } plugins;
+  const test::ScratchDir plugins("jit-identity");
+  const auto writePlugin = [&](const std::string &name, const std::string &content) {
+    llvm::SmallString<256> path(plugins.path);
+    llvm::sys::path::append(path, name);
+    std::ofstream(path.c_str(), std::ios::binary) << content;
+    return path.str().str();
+  };
 #if defined(_WIN32)
   constexpr auto suffix = ".dll";
 #elif defined(__APPLE__)
@@ -113,8 +106,8 @@ TEST_CASE("polyc JIT cache key follows the compiler identity", "[jit]") {
 #else
   constexpr auto suffix = ".so";
 #endif
-  const auto first = plugins.write(std::string("first") + suffix, "one");
-  const auto second = plugins.write(std::string("second") + suffix, "two plus");
+  const auto first = writePlugin(std::string("first") + suffix, "one");
+  const auto second = writePlugin(std::string("second") + suffix, "two plus");
   const auto identityWith = [](const std::string &plugin) {
     const env::ScopedEnv scoped(env::PolypassPlugins, plugin.c_str());
     return jit::compilerIdentity();
@@ -148,4 +141,27 @@ TEST_CASE("polyc JIT C ABI rejects invalid argument spans", "[jit]") {
                           static_cast<uint32_t>(OptLevel::O0), nullptr, 1, &image, &imageLen)
         == POLYC_JIT_FAILED);
   REQUIRE(polyc_jit_last_error() != nullptr);
+}
+
+TEST_CASE("JIT specialisation constants materialise half floats", "[jit]") {
+  const auto half = [](const uint16_t bits) {
+    const auto term = jitConstFromTypeName("F16", &bits, sizeof(bits));
+    REQUIRE(term);
+    const auto constant = term->get<Term::Float16Const>();
+    REQUIRE(constant);
+    return constant->value;
+  };
+  CHECK(half(0x0000) == 0.0f);
+  CHECK(half(0x3c00) == 1.0f);
+  CHECK(half(0xc000) == -2.0f);
+  CHECK(half(0x3555) == Catch::Approx(0.333251953125f));
+  CHECK(half(0x7bff) == 65504.0f);
+  CHECK(half(0x0400) == std::ldexp(1.0f, -14));
+  CHECK(half(0x0001) == std::ldexp(1.0f, -24));
+  CHECK(half(0x03ff) == std::ldexp(1023.0f, -24));
+  CHECK(half(0x7c00) == std::numeric_limits<float>::infinity());
+  CHECK(std::isnan(half(0x7e00)));
+
+  const uint32_t wide = 0;
+  CHECK_FALSE(jitConstFromTypeName("F16", &wide, sizeof(wide)));
 }

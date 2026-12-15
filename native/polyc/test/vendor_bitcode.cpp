@@ -12,23 +12,12 @@
 #include "catch2/catch_all.hpp"
 
 #include "backend/llvmc.h"
+#include "spirv_val.h"
 
 using namespace polyregion::backend;
+using polyregion::test::ScratchDir;
 
 namespace {
-
-struct ScratchDir {
-  std::string path;
-  explicit ScratchDir(const std::string &suffix) {
-    llvm::SmallString<256> dir;
-    if (auto ec = llvm::sys::fs::createUniqueDirectory("polyc-vendor-bitcode-" + suffix, dir))
-      FAIL("ScratchDir createUniqueDirectory failed: " << ec.message());
-    path = dir.str().str();
-  }
-  ScratchDir(const ScratchDir &) = delete;
-  ScratchDir &operator=(const ScratchDir &) = delete;
-  ~ScratchDir() { llvm::sys::fs::remove_directories(path); }
-};
 
 std::string joined(const std::string &dir, llvm::StringRef name) {
   llvm::SmallString<256> p(dir);

@@ -31,12 +31,15 @@ POLYREGION_EXPORT const CpuInfo &hostCpuInfo();
 POLYREGION_EXPORT const llvm::Target *targetFromTriple(const llvm::Triple &tripleName);
 POLYREGION_EXPORT Pair<Opt<std::string>, std::string> verifyModule(const llvm::Module &mod);
 POLYREGION_EXPORT bool captureModuleIr();
-// Internal translation seam kept visible for focused static-library tests; this is not part of the shared ABI.
+POLYREGION_EXPORT void dropDeadAggregateZeroing(llvm::Module &M);
 [[nodiscard]] std::string normaliseSpirvNarrowIntegerOperands(std::string spv);
 // appends an OpModuleProcessed after the debug instructions, which no dead-code elimination can drop
 [[nodiscard]] std::string patchSpirvWorkgroupSpecConstant(std::string spv);
 [[nodiscard]] std::string appendSpirvModuleProcessed(std::string spv, std::string_view text);
 void restoreLeafGeps(llvm::Function &F);
+void normaliseTypePunnedForTest(llvm::Module &M);
+void normaliseConstantAggregateForTest(llvm::Module &M);
+void normaliseVulkanIntrinsicsForTest(llvm::Module &M);
 // module metadata naming the first binding of a logical kernel's arena views
 inline constexpr auto ArenaViewStartMetadata = "polyregion.arena_view_start";
 POLYREGION_EXPORT polyast::CompileResult compileModule(const TargetInfo &info, const compiletime::OptLevel &opt, bool emitDisassembly,

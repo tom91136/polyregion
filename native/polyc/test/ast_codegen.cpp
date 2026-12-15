@@ -1,18 +1,23 @@
+#include <cstdlib>
+
 #include "aspartame/all.hpp"
 #include "catch2/catch_all.hpp"
 
+#include "polyregion/env.h"
 #include "polyregion/env_keys.h"
 
 #include "ast.h"
 #include "compiler.h"
 #include "generated/polyast.h"
 #include "generated/polyast_codec.h"
-#include "scoped_env.h"
+#include "spirv_val.h"
 
 using namespace polyregion::polyast;
 using namespace polyregion::compiletime;
 using namespace aspartame;
 using Catch::Matchers::ContainsSubstring;
+using polyregion::env::ScopedEnv;
+using polyregion::test::mkFn;
 
 using namespace Stmt;
 using namespace Expr;
@@ -23,19 +28,10 @@ using namespace Math;
 using namespace polyregion;
 using namespace polyast::dsl;
 
-static Function mkFn(const std::string &name, std::vector<Arg> args, Type::Any rtn, std::vector<Stmt::Any> body,
-                     FunctionVisibility::Any visibility = FunctionVisibility::Exported(),
-                     FunctionFpMode::Any fpMode = FunctionFpMode::Relaxed(), bool offloadEntry = false) {
-  return Function(FunctionDecl(Sym({name}), {}, {}, std::move(args), {}, {}, std::move(rtn), FunctionAffinity::Offload()), std::move(body),
-                  std::move(visibility), std::move(fpMode),
-                  offloadEntry ? CallConvention::OffloadEntry().widen() : CallConvention::RegularCall().widen());
-}
-
 static Expr::Invoke mkInvoke(const std::string &name, std::vector<Term::Any> args, Type::Any rtn) {
   return Expr::Invoke(Type::FnRef(Sym({name})), {}, {}, std::move(args), std::move(rtn));
 }
 
-// Stmt::Mut takes Expr::Any. The DSL helper auto-wraps a Term in Expr::Alias.
 static Stmt::Mut MutT(const Term::Select &name, const Term::Any &term) { return Stmt::Mut(name, Expr::Any(Expr::Alias(term))); }
 
 static Term::Any generateConstTerm(const Tpe::Any &t) {
@@ -92,31 +88,7 @@ static std::vector<Tpe::Any> PrimitiveTypes = {
     Type::IntU64(), //
 };
 
-Expr::Any generateConstValue(const Tpe::Any &t) {
-  const auto unsupported = [&]() -> Expr::Any { throw std::logic_error("No constant for type " + to_string(t)); };
-  auto liftTerm = [](const Term::Any &term) -> Expr::Any { return Expr::Alias(term); };
-  return t.match_total(                                                       //
-      [&](const Type::Float16 &) -> Expr::Any { return liftTerm(42.0_(t)); }, //
-      [&](const Type::Float32 &) -> Expr::Any { return liftTerm(42.0_(t)); }, //
-      [&](const Type::Float64 &) -> Expr::Any { return liftTerm(42.0_(t)); }, //
-      [&](const Type::Bool1 &) -> Expr::Any { return Expr::Alias(Term::Bool1Const(true)); },
-
-      [&](const Type::IntS8 &) -> Expr::Any { return liftTerm(0xFF_(t)); },        //
-      [&](const Type::IntS16 &) -> Expr::Any { return liftTerm(42_(t)); },         //
-      [&](const Type::IntS32 &) -> Expr::Any { return liftTerm(42_(t)); },         //
-      [&](const Type::IntS64 &) -> Expr::Any { return liftTerm(0xDEADBEEF_(t)); }, //
-
-      [&](const Type::IntU8 &) -> Expr::Any { return liftTerm(0xFF_(t)); },        //
-      [&](const Type::IntU16 &) -> Expr::Any { return liftTerm(42_(t)); },         //
-      [&](const Type::IntU32 &) -> Expr::Any { return liftTerm(42_(t)); },         //
-      [&](const Type::IntU64 &) -> Expr::Any { return liftTerm(0xDEADBEEF_(t)); }, //
-
-      [&](const Type::Unit0 &) -> Expr::Any { return Expr::Alias(Term::Unit0Const()); },
-      [&](const Type::Nothing &) -> Expr::Any { return unsupported(); }, [&](const Type::Struct &) -> Expr::Any { return unsupported(); },
-      [&](const Type::Ptr &) -> Expr::Any { return unsupported(); }, [&](const Type::Arr &) -> Expr::Any { return unsupported(); },
-      [&](const Type::Var &) -> Expr::Any { return unsupported(); }, [&](const Type::Exec &) -> Expr::Any { return unsupported(); },
-      [&](const Type::FnRef &) -> Expr::Any { return unsupported(); });
-}
+Expr::Any generateConstValue(const Tpe::Any &t) { return Expr::Alias(generateConstTerm(t)); }
 
 template <typename P> static auto assertCompile(const P &p) {
   CAPTURE(repr(p));
@@ -129,8 +101,6 @@ template <typename P> static auto assertCompile(const P &p) {
     REQUIRE_THAT(e.data, !ContainsSubstring(" undef"));
     REQUIRE_THAT(e.data, !ContainsSubstring("unreachable"));
   }
-  //  FAIL("debug");
-  //  INFO(c);
   return c;
 }
 
@@ -170,6 +140,19 @@ TEST_CASE("spirv64 minimal", "[compiler]") {
   auto c = compiler::compile(p, compiler::Options{Target::Object_LLVM_SPIRV64_Kernel, "intel"}, OptLevel::O3);
   CAPTURE(c.messages);
   CHECK(c.binary.has_value());
+}
+
+TEST_CASE("spirv64 kernel heap alloc lowers its address space", "[compiler][spirv]") {
+  compiler::initialise();
+  auto fn = function("alloc_kernel", {}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry())({
+      let("xs") = Alloc(SInt, Term::IntS64Const(4), Global, Region::Opaque()),
+      ret() //
+  });
+  auto p = program({}, {fn});
+  CAPTURE(repr(p));
+  // The kernel allocator is absent from the vendor bitcode, so the only expected failure is the symbol check.
+  CHECK_THROWS_WITH(compiler::compile(p, compiler::Options{Target::Object_LLVM_SPIRV64_Kernel, "1_1"}, OptLevel::O3),
+                    ContainsSubstring("unresolved kernel-side symbols") && !ContainsSubstring("invalid cast"));
 }
 
 TEST_CASE("recursive struct", "[compiler]") {
@@ -471,15 +454,6 @@ TEST_CASE("index sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Arr(tpe, 10))()}, tpe)({
@@ -494,15 +468,6 @@ TEST_CASE("mut sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Arr(tpe, 10))()}, Arr(tpe, 10))({
@@ -517,15 +482,6 @@ TEST_CASE("mut ptr to sized prim array", "[compiler]") {
   const auto tpe = SInt; // GENERATE(from_range(PrimitiveTypes));
 
   auto idx = 3; // GENERATE(0, 1, 3, 7, 10);
-  //  DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (local)") {
-  //    CAPTURE(repr(tpe), idx);
-  //    assertCompile(program(function("foo", {}, tpe)({
-  //        let("xs") = Alloc(tpe, 42_(SInt)),
-  //        "xs"_(Ptr(tpe))[integral(SInt, idx)] = generateConstTerm(tpe), //
-  //        let("x") = "xs"_(Ptr(tpe))[integral(SInt, idx)], //
-  //        ret("x"_(tpe))                                     //
-  //    })));
-  //  }
   DYNAMIC_SECTION("xs[" << idx << "]:" << repr(tpe) << " (args)") {
     CAPTURE(repr(tpe), idx);
     assertCompile(program(function("foo", {"xs"_(Ptr(Arr(tpe, 10)))()}, tpe)({
@@ -637,7 +593,6 @@ TEST_CASE("index struct array member", "[compiler]") {
 
                          Var(Named("b", Type::IntS32()), {Expr::Alias(Select({Named("a", myStruct)}, defX))}, false),
 
-                         //                  Mut(Select({Named("s",  Ptr(myStruct ))}, defX),  (Term::IntS32Const(42 ),
                          Return(Expr::Alias(Term::IntS32Const(69))),
                      },
                      {FunctionVisibility::Exported()});
@@ -738,16 +693,8 @@ TEST_CASE("mut struct", "[compiler]") {
 
   Function fn = mkFn("foo", {Arg(Named("out", myStruct), {})}, Unit,
                      {
-                         //                  Var(Named("s", myStruct), {}, false),
-                         //                  Var(Named("t", myStruct), {}, false),
-
-                         //                  Mut(Select({}, Named("t", myStruct)),  (Select({}, Named("out", myStruct ),
-
                          MutT(Select({Named("out", myStruct)}, defX), Term::IntS32Const(42)),
                          MutT(Select({Named("out", myStruct)}, defY), Term::IntS32Const(43)),
-                         //                  Mut(Select({}, Named("s", myStruct)),  (Select({}, Named("t", myStruct ),
-
-                         //                  Return( (Term::Unit0Const())),
                          Return(Expr::Alias(Term::Unit0Const())),
                      },
                      {FunctionVisibility::Exported()});
@@ -806,8 +753,6 @@ TEST_CASE("alloc struct", "[compiler]") {
                          MutT(Select({Named("s", myStruct)}, defY), Term::IntS32Const(43)),
                          Var(Named("t", myStruct2), {}, false),
 
-                         //                  Mut(Select({}, Named("out", myStruct)),  (Select({}, Named("s", myStruct))),
-                         //                  true), Return( (Term::Unit0Const())),
                          Return(IntrOp(Add(Select({Named("s", myStruct)}, defX), Select({Named("s", myStruct)}, defY), SInt))),
                      },
                      {FunctionVisibility::Exported()});
@@ -912,9 +857,7 @@ TEST_CASE("cast aggregate value to pointer aliases its storage", "[compiler]") {
 TEST_CASE("cast fp to int expr", "[compiler]") {
   compiler::initialise();
 
-  //  auto from = DoubleConst(0x1.fffffffffffffP+1023);
   const auto from = Term::Float32Const(0x1.fffffeP+127f);
-  //    auto from = Term::IntS32Const( (1<<31)-1);
   const auto to = SInt;
 
   Function fn = mkFn("foo", {}, to,
@@ -962,55 +905,58 @@ TEST_CASE("while false", "[compiler]") {
 static Function mkMathKernel(const Type::Any &tpe) {
   auto outPtr = "out"_(Ptr(tpe));
   const Term::Select inSel = "in"_(tpe);
+  const auto signum = call(Signum(inSel, tpe));
   return function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
                   CallConvention::OffloadEntry())({
-      let("rsin") = call(Sin(inSel, tpe)),            //
-      let("rcos") = call(Cos(inSel, tpe)),            //
-      let("rtan") = call(Tan(inSel, tpe)),            //
-      let("rasin") = call(Asin(inSel, tpe)),          //
-      let("racos") = call(Acos(inSel, tpe)),          //
-      let("ratan") = call(Atan(inSel, tpe)),          //
-      let("rsinh") = call(Sinh(inSel, tpe)),          //
-      let("rcosh") = call(Cosh(inSel, tpe)),          //
-      let("rtanh") = call(Tanh(inSel, tpe)),          //
-      let("rsqrt") = call(Sqrt(inSel, tpe)),          //
-      let("rcbrt") = call(Cbrt(inSel, tpe)),          //
-      let("rexp") = call(Exp(inSel, tpe)),            //
-      let("rexpm1") = call(Expm1(inSel, tpe)),        //
-      let("rlog") = call(Log(inSel, tpe)),            //
-      let("rlog1p") = call(Log1p(inSel, tpe)),        //
-      let("rlog10") = call(Log10(inSel, tpe)),        //
-      let("rceil") = call(Ceil(inSel, tpe)),          //
-      let("rfloor") = call(Floor(inSel, tpe)),        //
-      let("rrint") = call(Rint(inSel, tpe)),          //
-      let("rpow") = call(Pow(inSel, inSel, tpe)),     //
-      let("ratan2") = call(Atan2(inSel, inSel, tpe)), //
-      let("rhypot") = call(Hypot(inSel, inSel, tpe)), //
-      let("rsignum") = call(Signum(inSel, tpe)),      //
-      outPtr[0_(SInt)] = "rsin"_(tpe),                //
-      outPtr[1_(SInt)] = "rcos"_(tpe),                //
-      outPtr[2_(SInt)] = "rtan"_(tpe),                //
-      outPtr[3_(SInt)] = "rasin"_(tpe),               //
-      outPtr[4_(SInt)] = "racos"_(tpe),               //
-      outPtr[5_(SInt)] = "ratan"_(tpe),               //
-      outPtr[6_(SInt)] = "rsinh"_(tpe),               //
-      outPtr[7_(SInt)] = "rcosh"_(tpe),               //
-      outPtr[8_(SInt)] = "rtanh"_(tpe),               //
-      outPtr[9_(SInt)] = "rsqrt"_(tpe),               //
-      outPtr[10_(SInt)] = "rcbrt"_(tpe),              //
-      outPtr[11_(SInt)] = "rexp"_(tpe),               //
-      outPtr[12_(SInt)] = "rexpm1"_(tpe),             //
-      outPtr[13_(SInt)] = "rlog"_(tpe),               //
-      outPtr[14_(SInt)] = "rlog1p"_(tpe),             //
-      outPtr[15_(SInt)] = "rlog10"_(tpe),             //
-      outPtr[16_(SInt)] = "rceil"_(tpe),              //
-      outPtr[17_(SInt)] = "rfloor"_(tpe),             //
-      outPtr[18_(SInt)] = "rrint"_(tpe),              //
-      outPtr[19_(SInt)] = "rpow"_(tpe),               //
-      outPtr[20_(SInt)] = "ratan2"_(tpe),             //
-      outPtr[21_(SInt)] = "rhypot"_(tpe),             //
-      outPtr[22_(SInt)] = "rsignum"_(tpe),            //
-      ret()                                           //
+      let("rsin") = call(Sin(inSel, tpe)),               //
+      let("rcos") = call(Cos(inSel, tpe)),               //
+      let("rtan") = call(Tan(inSel, tpe)),               //
+      let("rasin") = call(Asin(inSel, tpe)),             //
+      let("racos") = call(Acos(inSel, tpe)),             //
+      let("ratan") = call(Atan(inSel, tpe)),             //
+      let("rsinh") = call(Sinh(inSel, tpe)),             //
+      let("rcosh") = call(Cosh(inSel, tpe)),             //
+      let("rtanh") = call(Tanh(inSel, tpe)),             //
+      let("rsqrt") = call(Sqrt(inSel, tpe)),             //
+      let("rcbrt") = call(Cbrt(inSel, tpe)),             //
+      let("rexp") = call(Exp(inSel, tpe)),               //
+      let("rexpm1") = call(Expm1(inSel, tpe)),           //
+      let("rlog") = call(Log(inSel, tpe)),               //
+      let("rlog1p") = call(Log1p(inSel, tpe)),           //
+      let("rlog10") = call(Log10(inSel, tpe)),           //
+      let("rceil") = call(Ceil(inSel, tpe)),             //
+      let("rfloor") = call(Floor(inSel, tpe)),           //
+      let("rrint") = call(Rint(inSel, tpe)),             //
+      let("rpow") = call(Pow(inSel, inSel, tpe)),        //
+      let("ratan2") = call(Atan2(inSel, inSel, tpe)),    //
+      let("rhypot") = call(Hypot(inSel, inSel, tpe)),    //
+      let("rfma") = call(Fma(inSel, inSel, inSel, tpe)), //
+      let("rsignum") = signum,                           //
+      outPtr[0_(SInt)] = "rsin"_(tpe),                   //
+      outPtr[1_(SInt)] = "rcos"_(tpe),                   //
+      outPtr[2_(SInt)] = "rtan"_(tpe),                   //
+      outPtr[3_(SInt)] = "rasin"_(tpe),                  //
+      outPtr[4_(SInt)] = "racos"_(tpe),                  //
+      outPtr[5_(SInt)] = "ratan"_(tpe),                  //
+      outPtr[6_(SInt)] = "rsinh"_(tpe),                  //
+      outPtr[7_(SInt)] = "rcosh"_(tpe),                  //
+      outPtr[8_(SInt)] = "rtanh"_(tpe),                  //
+      outPtr[9_(SInt)] = "rsqrt"_(tpe),                  //
+      outPtr[10_(SInt)] = "rcbrt"_(tpe),                 //
+      outPtr[11_(SInt)] = "rexp"_(tpe),                  //
+      outPtr[12_(SInt)] = "rexpm1"_(tpe),                //
+      outPtr[13_(SInt)] = "rlog"_(tpe),                  //
+      outPtr[14_(SInt)] = "rlog1p"_(tpe),                //
+      outPtr[15_(SInt)] = "rlog10"_(tpe),                //
+      outPtr[16_(SInt)] = "rceil"_(tpe),                 //
+      outPtr[17_(SInt)] = "rfloor"_(tpe),                //
+      outPtr[18_(SInt)] = "rrint"_(tpe),                 //
+      outPtr[19_(SInt)] = "rpow"_(tpe),                  //
+      outPtr[20_(SInt)] = "ratan2"_(tpe),                //
+      outPtr[21_(SInt)] = "rhypot"_(tpe),                //
+      outPtr[22_(SInt)] = "rsignum"_(tpe),               //
+      outPtr[23_(SInt)] = "rfma"_(tpe),                  //
+      ret()                                              //
   });
 }
 
@@ -1028,6 +974,7 @@ TEST_CASE("math ops compile across targets", "[compiler][math]") {
   compiler::initialise();
   const auto tpe = GENERATE(values<Type::Any>({Float, Double}));
   auto p = program({}, {mkMathKernel(tpe)});
+  auto vulkan = program({}, {mkMathKernel(tpe)});
   DYNAMIC_SECTION(repr(tpe)) {
     SECTION("CPU host") { assertCompileTarget(p, {Target::Object_LLVM_HOST, "native"}); }
     SECTION("NVPTX64") {
@@ -1043,5 +990,109 @@ TEST_CASE("math ops compile across targets", "[compiler][math]") {
     }
     SECTION("SPIRV64 Kernel 1_1") { assertCompileTarget(p, {Target::Object_LLVM_SPIRV64_Kernel, "1_1"}); }
     SECTION("SPIRV64 Kernel 2_0") { assertCompileTarget(p, {Target::Object_LLVM_SPIRV64_Kernel, "2_0"}); }
+    if (tpe.is<Type::Float32>()) {
+      SECTION("SPIRV Vulkan") { assertCompileTarget(vulkan, {Target::Object_LLVM_SPIRV_GLCompute, ""}); }
+    }
   }
+}
+
+TEST_CASE("Vulkan maths passes spirv-val", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  const auto c = compiler::compile(program({}, {mkMathKernel(Float)}), {Target::Object_LLVM_SPIRV_GLCompute, ""}, OptLevel::O3);
+  REQUIRE(c.binary.has_value());
+  polyregion::test::validateSpirvBytes(*c.binary, "polyc_vulkan_math");
+}
+
+static Expr::Any mkDefMath(const std::string &name, const Term::Select &x, const Type::Any &t) {
+  if (name == "exp") return call(Exp(x, t));
+  if (name == "cos") return call(Cos(x, t));
+  if (name == "acos") return call(Acos(x, t));
+  if (name == "asin") return call(Asin(x, t));
+  if (name == "sin") return call(Sin(x, t));
+  if (name == "tan") return call(Tan(x, t));
+  if (name == "atan") return call(Atan(x, t));
+  if (name == "sinh") return call(Sinh(x, t));
+  if (name == "cosh") return call(Cosh(x, t));
+  if (name == "tanh") return call(Tanh(x, t));
+  if (name == "expm1") return call(Expm1(x, t));
+  if (name == "log1p") return call(Log1p(x, t));
+  if (name == "hypot") return call(Hypot(x, x, t));
+  throw std::logic_error("no test node for " + name);
+}
+
+static const std::vector<std::string> libmDefNames = {
+#define POLYREGION_LIBM_FN(N, A, K, F) #N,
+#include "../backend/spirv_libm.def"
+#undef POLYREGION_LIBM_FN
+};
+
+TEST_CASE("Vulkan lowers every listed f64 maths function", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  const auto name = GENERATE(from_range(libmDefNames));
+  const Type::Any tpe = Double;
+  const Term::Select in = "in"_(tpe);
+  const auto fn =
+      function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+               CallConvention::OffloadEntry())({let("r") = mkDefMath(name, in, tpe), "out"_(Ptr(tpe))[0_(SInt)] = "r"_(tpe), ret()});
+  DYNAMIC_SECTION(name) {
+    const auto c = compiler::compile(program({}, {fn}), {Target::Object_LLVM_SPIRV_GLCompute, ""}, OptLevel::O3);
+    CHECK(c.messages == "");
+    REQUIRE(c.binary.has_value());
+    polyregion::test::validateSpirvBytes(*c.binary, "polyc_vulkan_math");
+  }
+}
+
+TEST_CASE("Vulkan refuses f64 maths with no legalizable lowering", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  using MathFn = std::function<Expr::Any(const Term::Select &, const Type::Any &)>;
+  const auto [name, mk, message] = GENERATE(table<std::string, MathFn, std::string>({
+      {"log", [](const auto &x, const auto &t) { return call(Log(x, t)); }, "Vulkan has no 64-bit float form of GLSL.std.450 Log"},
+      {"log10", [](const auto &x, const auto &t) { return call(Log10(x, t)); }, "Vulkan has no 64-bit float form of GLSL.std.450 Log2"},
+      {"pow", [](const auto &x, const auto &t) { return call(Pow(x, x, t)); }, "Vulkan has no 64-bit float form of GLSL.std.450 Pow"},
+      {"cbrt", [](const auto &x, const auto &t) { return call(Cbrt(x, t)); }, "Vulkan has no 64-bit float form of cbrt"},
+      {"atan2", [](const auto &x, const auto &t) { return call(Atan2(x, x, t)); }, "Vulkan has no 64-bit float form of atan2"},
+  }));
+  const Type::Any tpe = Double;
+  const Term::Select in = "in"_(tpe);
+  const auto fn = function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+                           CallConvention::OffloadEntry())({let("r") = mk(in, tpe), "out"_(Ptr(tpe))[0_(SInt)] = "r"_(tpe), ret()});
+  DYNAMIC_SECTION(name) {
+    CHECK_THROWS_WITH(compiler::compile(program({}, {fn}), {Target::Object_LLVM_SPIRV_GLCompute, ""}, OptLevel::O3),
+                      ContainsSubstring(message));
+  }
+}
+
+TEST_CASE("Vulkan keeps 64-bit maths that has a 64-bit form", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  const Type::Any tpe = Double;
+  const Term::Select in = "in"_(tpe);
+  const auto fn = function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+                           CallConvention::OffloadEntry())(
+      {let("a") = call(Sqrt(in, tpe)), let("b") = call(Floor(in, tpe)), let("c") = call(Fma(in, in, in, tpe)),
+       let("d") = call(Exp(in, tpe)), "out"_(Ptr(tpe))[0_(SInt)] = "a"_(tpe), "out"_(Ptr(tpe))[1_(SInt)] = "b"_(tpe),
+       "out"_(Ptr(tpe))[2_(SInt)] = "c"_(tpe), "out"_(Ptr(tpe))[3_(SInt)] = "d"_(tpe), ret()});
+  assertCompileTarget(program({}, {fn}), {Target::Object_LLVM_SPIRV_GLCompute, ""});
+}
+
+TEST_CASE("Vulkan 64-bit signum passes spirv-val", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  const Type::Any tpe = Double;
+  const Term::Select in = "in"_(tpe);
+  const auto fn =
+      function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+               CallConvention::OffloadEntry())({let("r") = call(Signum(in, tpe)), "out"_(Ptr(tpe))[0_(SInt)] = "r"_(tpe), ret()});
+  const auto c = compiler::compile(program({}, {fn}), {Target::Object_LLVM_SPIRV_GLCompute, ""}, OptLevel::O3);
+  REQUIRE(c.binary.has_value());
+  polyregion::test::validateSpirvBytes(*c.binary, "polyc_vulkan_f64_signum");
+}
+
+TEST_CASE("Vulkan f64 exp passes spirv-val", "[compiler][math][vulkan]") {
+  compiler::initialise();
+  const Type::Any tpe = Double;
+  const Term::Select in = "in"_(tpe);
+  const auto fn = function("k", {"out"_(Ptr(tpe))(), "in"_(tpe)()}, Unit, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+                           CallConvention::OffloadEntry())({let("r") = call(Exp(in, tpe)), "out"_(Ptr(tpe))[0_(SInt)] = "r"_(tpe), ret()});
+  const auto c = compiler::compile(program({}, {fn}), {Target::Object_LLVM_SPIRV_GLCompute, ""}, OptLevel::O3);
+  REQUIRE(c.binary.has_value());
+  polyregion::test::validateSpirvBytes(*c.binary, "polyc_vulkan_f64_exp");
 }

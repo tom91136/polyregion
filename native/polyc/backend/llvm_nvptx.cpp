@@ -19,11 +19,20 @@
 using namespace aspartame;
 using namespace polyregion::backend::details;
 
+// LLVM exposes llvm.nvvm.activemask but the NVPTX selector does not lower it in the supported LLVM
+// toolchain. Keep the convergent register read explicit instead of failing during instruction selection.
+static ValPtr activeLaneMask(CodeGen &cg) {
+  auto *fnTy = llvm::FunctionType::get(cg.C.i32Ty(), {}, false);
+  auto *asmFn = llvm::InlineAsm::get(fnTy, "activemask.b32 $0;", "=r", false);
+  auto *active = cg.B.CreateCall(asmFn);
+  active->addFnAttr(llvm::Attribute::Convergent);
+  return active;
+}
+
 namespace {
 
-// during AST codegen the module still carries LLVM's default layout (i64 ABI align 4); the NVPTX layout
-// with i64:64 binds only after codegen. sizing words off the default under-counts an i64-padded aggregate,
-// leaving its tail words unshuffled, so resolve the target layout while the module's is still default
+// during AST codegen the module still has LLVM's default layout (i64 ABI align 4), so sizing words off it
+// under-counts an i64-padded aggregate; resolve the NVPTX layout explicitly
 uint64_t nvptxShuffleWords(const CodeGen &cg, llvm::Type *valTy) {
   const auto &moduleDL = cg.M.getDataLayout();
   const llvm::DataLayout dl = moduleDL.isDefault() ? cg.C.options.targetInfo().resolveDataLayout() : moduleDL;
@@ -32,7 +41,7 @@ uint64_t nvptxShuffleWords(const CodeGen &cg, llvm::Type *valTy) {
 
 } // namespace
 
-void NVPTXTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
+void NVPTXTargetCodeGen::configureFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
   if (source.convention.is<CallConvention::OffloadEntry>()) {
     // XXX as of LLVM 21, it seems that the annotation method of marking kernel entries is now standardised to normal calling conventions,
     // keeping both for compatibility reasons
@@ -51,13 +60,10 @@ static bool lockstepWarps(const CodeGen &cg) {
   return archNumber != 0 && archNumber < 70;
 }
 
-ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
+ValPtr NVPTXTargetCodeGen::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
   const bool legacySubgroup = lockstepWarps(cg);
 
-  // threadId =  @llvm.nvvm.read.ptx.sreg.tid.*
-  // blockIdx =  @llvm.nvvm.read.ptx.sreg.ctaid.*
-  // blockDim =  @llvm.nvvm.read.ptx.sreg.ntid.*
-  // gridDim  =  @llvm.nvvm.read.ptx.sreg.nctaid.*
+  // threadId/blockIdx/blockDim/gridDim = @llvm.nvvm.read.ptx.sreg.{tid,ctaid,ntid,nctaid}.*
   auto globalSize = [&](const llvm::Intrinsic::ID nctaid, const llvm::Intrinsic::ID ntid) -> ValPtr {
     return cg.B.CreateMul(cg.intr0(nctaid), cg.intr0(ntid));
   };
@@ -68,10 +74,11 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
     if (dim.tpe() != Type::IntU32()) {
       throw std::logic_error("dim selector should be a " + to_string(Type::IntU32()) + " but got " + to_string(dim.tpe()));
     }
-    return cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntU32Const(0))), d0,
-                             cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntU32Const(1))), d1,
-                                               cg.B.CreateSelect(cg.B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntU32Const(2))),
-                                                                 d2, cg.mkTermVal(Term::IntU32Const(0)))));
+    return selectDim(cg, dim, d0, d1, d2);
+  };
+
+  auto laneMask = [&](const Term::Any &mask, llvm::Value *active) {
+    return effectiveMask(cg, cg.B.CreateIntCast(cg.mkTermVal(mask), cg.C.i32Ty(), false), active);
   };
 
   auto barrier0 = [&] {
@@ -87,27 +94,12 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
     return call;
   };
   auto activeMask = [&]() -> llvm::Value * {
-    if (legacySubgroup) return legacyBallot(llvm::ConstantInt::getTrue(cg.C.actual));
-    // LLVM exposes llvm.nvvm.activemask but the NVPTX selector does not lower it in the supported LLVM
-    // toolchain. Keep the convergent register read explicit instead of failing during instruction selection.
-    auto *fnTy = llvm::FunctionType::get(cg.C.i32Ty(), {}, false);
-    auto *asmFn = llvm::InlineAsm::get(fnTy, "activemask.b32 $0;", "=r", false);
-    auto *active = cg.B.CreateCall(asmFn);
-    active->addFnAttr(llvm::Attribute::Convergent);
-    return active;
-  };
-  auto effectiveMask = [&](const Term::Any &mask, llvm::Value *active) -> llvm::Value * {
-    auto *requested = cg.B.CreateIntCast(cg.mkTermVal(mask), cg.C.i32Ty(), false);
-    auto *isAll = cg.B.CreateICmpEQ(requested, llvm::ConstantInt::get(cg.C.i32Ty(), 0xFFFFFFFFU));
-    // Literal masks cannot make inactive lanes valid sources; the all-lanes sentinel means every lane
-    // active at this convergent operation, including a partial warp.
-    return cg.B.CreateSelect(isAll, active, cg.B.CreateAnd(requested, active));
+    return legacySubgroup ? legacyBallot(llvm::ConstantInt::getTrue(cg.C.actual)) : activeLaneMask(cg);
   };
 
-  // Per-word nvvm shfl. The public clamp is an inclusive segment mask; PTX packs its inverse into
-  // c[12:8] and the clamp into c[4:0]. Every currently executing lane participates in shfl.sync,
-  // while the requested mask is applied logically so excluded callers/sources retain their own value.
-  auto shuffle = [&](char kind, llvm::Intrinsic::ID id, const Term::Any &value, const Term::Any &delta, const Term::Any &width,
+  // PTX packs the inverse clamp into c[12:8] and the clamp into c[4:0]; every executing lane participates in
+  // shfl.sync, so apply the requested mask logically and keep the caller's value when excluded
+  auto shuffle = [&](const ShuffleKind kind, llvm::Intrinsic::ID id, const Term::Any &value, const Term::Any &delta, const Term::Any &width,
                      const Term::Any &mask, const Type::Any &rtn) -> ValPtr {
     auto &B = cg.B;
     auto *valTy = cg.resolveType(rtn);
@@ -117,46 +109,23 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
     auto *lane = cg.intr0(llvm::Intrinsic::nvvm_read_ptx_sreg_laneid);
     auto *a = B.CreateIntCast(cg.mkTermVal(delta), i32Ty, false);
     auto *clamp = B.CreateAnd(B.CreateIntCast(cg.mkTermVal(width), i32Ty, false), llvm::ConstantInt::get(i32Ty, 31));
-    auto *segmentBase = B.CreateAnd(lane, B.CreateNot(clamp));
-    auto *segmentLast = B.CreateOr(segmentBase, clamp);
-    llvm::Value *srcLane = nullptr;
-    llvm::Value *shuffleArg = a;
-    llvm::Value *inRange = nullptr;
-    switch (kind) {
-      case 'd':
-        srcLane = B.CreateAdd(lane, a);
-        inRange = B.CreateICmpULE(a, B.CreateSub(segmentLast, lane));
-        break;
-      case 'u':
-        srcLane = B.CreateSub(lane, a);
-        inRange = B.CreateICmpULE(a, B.CreateSub(lane, segmentBase));
-        break;
-      case 'x':
-        srcLane = B.CreateXor(lane, a);
-        inRange = B.CreateAnd(B.CreateICmpUGE(srcLane, segmentBase), B.CreateICmpULE(srcLane, segmentLast));
-        break;
-      default:
-        shuffleArg = B.CreateAnd(a, clamp);
-        srcLane = B.CreateOr(segmentBase, shuffleArg);
-        inRange = B.CreateICmpULE(srcLane, segmentLast);
-        break;
-    }
+    auto [srcLane, inRange] = segmentLaneRange(cg, kind, lane, a, clamp);
+    auto *shuffleArg = kind == ShuffleKind::Index ? B.CreateAnd(a, clamp) : a;
     inRange = B.CreateAnd(inRange, B.CreateICmpULT(srcLane, llvm::ConstantInt::get(i32Ty, 32)));
     auto *active = activeMask();
-    auto *members = effectiveMask(mask, active);
+    // Literal masks cannot make inactive lanes valid sources; the all-lanes sentinel means every lane
+    // active at this convergent operation, including a partial warp.
+    auto *members = effectiveMask(cg, B.CreateIntCast(cg.mkTermVal(mask), i32Ty, false), active);
     const auto member = [&](llvm::Value *laneV) {
-      auto *bit = B.CreateAnd(laneV, llvm::ConstantInt::get(i32Ty, 31));
-      auto *set =
-          B.CreateICmpNE(B.CreateAnd(B.CreateLShr(members, bit), llvm::ConstantInt::get(i32Ty, 1)), llvm::ConstantInt::get(i32Ty, 0));
-      return B.CreateAnd(B.CreateICmpULT(laneV, llvm::ConstantInt::get(i32Ty, 32)), set);
+      return B.CreateAnd(B.CreateICmpULT(laneV, llvm::ConstantInt::get(i32Ty, 32)), maskBit(cg, members, laneV));
     };
     inRange = B.CreateAnd(inRange, B.CreateAnd(member(lane), member(srcLane)));
-    auto *ownArg = kind == 'i' ? B.CreateAnd(lane, clamp) : llvm::ConstantInt::get(i32Ty, 0);
+    auto *ownArg = kind == ShuffleKind::Index ? B.CreateAnd(lane, clamp) : llvm::ConstantInt::get(i32Ty, 0);
     auto *safeArg = B.CreateSelect(inRange, shuffleArg, ownArg);
     auto *segmentMask = B.CreateAnd(B.CreateNot(clamp), llvm::ConstantInt::get(i32Ty, 31));
     // PTX interprets c[4:0] as the upper bound for down/idx/bfly, but as the lower bound for up.
     // The segment mask supplies the per-segment base, so shfl.up needs a zero low clamp.
-    auto *controlClamp = kind == 'u' ? llvm::ConstantInt::get(i32Ty, 0) : clamp;
+    auto *controlClamp = kind == ShuffleKind::Up ? llvm::ConstantInt::get(i32Ty, 0) : clamp;
     auto *control = B.CreateOr(controlClamp, B.CreateShl(segmentMask, llvm::ConstantInt::get(i32Ty, 8)));
     const auto legacyId = [&] {
       if (id == llvm::Intrinsic::nvvm_shfl_sync_down_i32) return llvm::Intrinsic::nvvm_shfl_down_i32;
@@ -165,9 +134,8 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
       return llvm::Intrinsic::nvvm_shfl_idx_i32;
     }();
     auto *shfl = llvm::Intrinsic::getOrInsertDeclaration(&cg.M, legacySubgroup ? legacyId : id, {});
-    // the shuffle yields a value of the declared element type; a pointer arg (an aggregate passed by
-    // address) still returns the shuffled value, not dstPtr - the caller stores the result into a
-    // value-typed slot, so returning the pointer would write the pointer bits over the aggregate
+    // the shuffle returns the element type even for a pointer arg: the caller stores it into a value-typed
+    // slot, so returning the pointer would overwrite the aggregate with pointer bits
     return cg.shuffleStage(valTy, valTy, words, srcVal, "shfl", [&](llvm::Value *word) {
       auto *shuffled = legacySubgroup ? B.CreateCall(shfl, {word, safeArg, control}) : B.CreateCall(shfl, {active, word, safeArg, control});
       return B.CreateSelect(inRange, shuffled, word);
@@ -243,43 +211,42 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
       [&](const Spec::GpuLaneIdx &) -> ValPtr { return cg.intr0(llvm::Intrinsic::nvvm_read_ptx_sreg_laneid); },
       [&](const Spec::GpuSubgroupSize &) -> ValPtr { return cg.intr0(llvm::Intrinsic::nvvm_read_ptx_sreg_warpsize); },
       [&](const Spec::GpuShuffleDown &v) -> ValPtr {
-        return shuffle('d', llvm::Intrinsic::nvvm_shfl_sync_down_i32, v.value, v.delta, v.width, v.mask, v.rtn);
+        return shuffle(ShuffleKind::Down, llvm::Intrinsic::nvvm_shfl_sync_down_i32, v.value, v.delta, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuShuffleUp &v) -> ValPtr {
-        return shuffle('u', llvm::Intrinsic::nvvm_shfl_sync_up_i32, v.value, v.delta, v.width, v.mask, v.rtn);
+        return shuffle(ShuffleKind::Up, llvm::Intrinsic::nvvm_shfl_sync_up_i32, v.value, v.delta, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuShuffleIdx &v) -> ValPtr {
-        return shuffle('i', llvm::Intrinsic::nvvm_shfl_sync_idx_i32, v.value, v.srcLane, v.width, v.mask, v.rtn);
+        return shuffle(ShuffleKind::Index, llvm::Intrinsic::nvvm_shfl_sync_idx_i32, v.value, v.srcLane, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuShuffleXor &v) -> ValPtr {
-        return shuffle('x', llvm::Intrinsic::nvvm_shfl_sync_bfly_i32, v.value, v.laneMask, v.width, v.mask, v.rtn);
+        return shuffle(ShuffleKind::Xor, llvm::Intrinsic::nvvm_shfl_sync_bfly_i32, v.value, v.laneMask, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuSubgroupBarrier &v) -> ValPtr {
-        // Before Volta, a warp executes in lockstep and has no warp execution-barrier instruction.
-        // Preserve subgroup memory ordering without strengthening this into a CTA execution barrier,
-        // which could deadlock when only one warp reaches a subgroup-uniform barrier.
+        // before Volta a warp is lockstep with no execution-barrier instruction: preserve subgroup memory
+        // ordering without strengthening it into a CTA barrier, which could deadlock
         if (legacySubgroup) {
           const auto literal = v.mask.get<Term::IntU32Const>();
           if (!literal || literal->value != -1) throw BackendException("Masked subgroup barriers require sm_70 or newer");
           return cg.intr0(llvm::Intrinsic::nvvm_membar_cta);
         }
         auto *active = activeMask();
-        auto *mask = effectiveMask(v.mask, active);
+        auto *mask = laneMask(v.mask, active);
         return cg.B.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&cg.M, llvm::Intrinsic::nvvm_bar_warp_sync, {}), mask);
       },
       [&](const Spec::GpuBallot &v) -> ValPtr {
         auto *active = activeMask();
-        auto *mask = effectiveMask(v.mask, active);
+        auto *mask = laneMask(v.mask, active);
         return cg.B.CreateAnd(ballot(active, v.pred), mask);
       },
       [&](const Spec::GpuVoteAny &v) -> ValPtr {
         auto *active = activeMask();
-        auto *mask = effectiveMask(v.mask, active);
+        auto *mask = laneMask(v.mask, active);
         return cg.B.CreateICmpNE(cg.B.CreateAnd(ballot(active, v.pred), mask), llvm::ConstantInt::get(mask->getType(), 0));
       },
       [&](const Spec::GpuVoteAll &v) -> ValPtr {
         auto *active = activeMask();
-        auto *mask = effectiveMask(v.mask, active);
+        auto *mask = laneMask(v.mask, active);
         return cg.B.CreateICmpEQ(cg.B.CreateAnd(ballot(active, v.pred), mask), mask);
       },
       [&](const Spec::GpuAtomicRMW &v) -> ValPtr { return cg.mkAtomicRMW(v, nvptxScope(v.scope)); },
@@ -412,26 +379,23 @@ ValPtr NVPTXTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &ex
       [&](const Spec::RemoteFree &) -> ValPtr { throw BackendException("Spec::RemoteFree is a host-only operation"); },
       [&](const Spec::RemoteMemcpy &) -> ValPtr { throw BackendException("Spec::RemoteMemcpy is a host-only operation"); },
       [&](const Spec::RemoteSync &) -> ValPtr { throw BackendException("Spec::RemoteSync is a host-only operation"); },
+      [&](const Spec::RemoteExtent &) -> ValPtr { throw BackendException("Spec::RemoteExtent is a host-only operation"); },
       [&](const Spec::GpuVolatileLoad &v) -> ValPtr { return cg.mkVolatileLoad(v); },
       [&](const Spec::GpuVolatileStore &v) -> ValPtr { return cg.mkVolatileStore(v); });
 }
 
-llvm::Value *NVPTXTargetSpecificHandler::loopLanes(CodeGen &cg) {
+llvm::Value *NVPTXTargetCodeGen::loopLanes(CodeGen &cg) {
   if (lockstepWarps(cg)) return nullptr;
-  auto *fnTy = llvm::FunctionType::get(cg.C.i32Ty(), {}, false);
-  auto *active = cg.B.CreateCall(llvm::InlineAsm::get(fnTy, "activemask.b32 $0;", "=r", false));
-  active->addFnAttr(llvm::Attribute::Convergent);
-  return active;
+  return activeLaneMask(cg);
 }
 
-void NVPTXTargetSpecificHandler::reconvergeLoopExit(CodeGen &cg, llvm::Value *lanes) {
+void NVPTXTargetCodeGen::reconvergeLoopExit(CodeGen &cg, llvm::Value *lanes) {
   cg.B.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&cg.M, llvm::Intrinsic::nvvm_bar_warp_sync, {}), lanes);
 }
 
-void NVPTXTargetSpecificHandler::postProcessModule(CodeGen &cg) {
-  // XXX Lower addrspace(3) kernel params to a module-level `extern addrspace(3) global` and
-  // coerce the param's AS to default; positional arg layout is preserved so the launcher slot
-  // stays aligned with the OpenCL kernarg ABI.
+void NVPTXTargetCodeGen::postProcessModule(CodeGen &cg) {
+  // XXX lower addrspace(3) kernel params to a module-level `extern addrspace(3) global` and coerce the
+  // param's AS to default; positional layout stays aligned with the OpenCL kernarg ABI
   llvm::Module &M = cg.M;
   llvm::LLVMContext &ctx = cg.C.actual;
   llvm::GlobalVariable *sharedGlobal = nullptr;
@@ -459,26 +423,21 @@ void NVPTXTargetSpecificHandler::postProcessModule(CodeGen &cg) {
     if (fn->hasLocalLinkage()) fn->setLinkage(llvm::GlobalValue::ExternalLinkage);
 
   for (auto *fn : kernels) {
-    bool hasSharedParam = false;
-    for (const auto &arg : fn->args()) {
-      if (const auto *pty = llvm::dyn_cast<llvm::PointerType>(arg.getType()); pty && pty->getAddressSpace() == 3) {
-        hasSharedParam = true;
-        break;
-      }
-    }
+    const bool hasSharedParam = fn->args() ^ exists([](const auto &arg) {
+                                  const auto *pty = llvm::dyn_cast<llvm::PointerType>(arg.getType());
+                                  return pty && pty->getAddressSpace() == 3;
+                                });
     if (!hasSharedParam) continue;
 
     auto *sg = getSharedGlobal();
     auto *defaultPtrTy = llvm::PointerType::get(ctx, 0);
-    std::vector<llvm::Type *> newParamTys;
-    std::vector<bool> coerceArg;
-    coerceArg.reserve(fn->arg_size());
-    for (const auto &arg : fn->args()) {
-      const auto *pty = llvm::dyn_cast<llvm::PointerType>(arg.getType());
-      const bool isShared = pty && pty->getAddressSpace() == 3;
-      coerceArg.push_back(isShared);
-      newParamTys.push_back(isShared ? defaultPtrTy : arg.getType());
-    }
+    const auto coerced = fn->args() | map([&](const auto &arg) {
+                           const auto *pty = llvm::dyn_cast<llvm::PointerType>(arg.getType());
+                           const bool isShared = pty && pty->getAddressSpace() == 3;
+                           return std::pair{isShared, isShared ? defaultPtrTy : arg.getType()};
+                         })
+                         | to_vector();
+    const auto [coerceArg, newParamTys] = coerced ^ unzip();
     auto *newFnTy = llvm::FunctionType::get(fn->getReturnType(), newParamTys, false);
     auto *newFn = llvm::Function::Create(newFnTy, fn->getLinkage(), fn->getAddressSpace(), "", &M);
     newFn->copyAttributesFrom(fn);
@@ -501,8 +460,7 @@ void NVPTXTargetSpecificHandler::postProcessModule(CodeGen &cg) {
       for (auto &inst : bb)
         llvm::RemapInstruction(&inst, vmap, llvm::RF_IgnoreMissingLocals);
 
-    // Repoint the kernel-entry annotation; without this, `nvvm.annotations` would dangle after
-    // we erase the old function and the verifier rejects the module.
+    // nvvm.annotations must be repointed at the replacement kernel or the verifier rejects the module
     if (auto *md = M.getNamedMetadata("nvvm.annotations")) {
       for (unsigned i = 0; i < md->getNumOperands(); ++i) {
         const llvm::MDNode *node = md->getOperand(i);
@@ -521,7 +479,7 @@ void NVPTXTargetSpecificHandler::postProcessModule(CodeGen &cg) {
     fn->eraseFromParent();
   }
 }
-ValPtr NVPTXTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
+ValPtr NVPTXTargetCodeGen::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
   // XXX libdevice: `__nv_<name>` for f64, `__nv_<name>f` for f32.
   const auto suffix = [&](const AnyType &rtn) { return cg.resolveType(rtn)->isFloatTy() ? "f" : ""; };
   return mkExternMathVal(

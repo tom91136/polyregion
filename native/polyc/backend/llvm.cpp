@@ -21,6 +21,7 @@
 #include "llvm/IR/Verifier.h"
 
 #include "aspartame/all.hpp"
+#include "aspartame/ext/llvm.hpp"
 #include "fmt/core.h"
 #include "fmt/format.h"
 #include "magic_enum/magic_enum.hpp"
@@ -40,6 +41,7 @@ using namespace aspartame;
 using namespace polyregion;
 using namespace polyregion::polyast;
 using namespace polyregion::backend;
+using namespace polyregion::compiletime;
 using namespace polyregion::backend::details;
 
 template <typename T> static std::string llvm_tostring(const T *t) {
@@ -49,31 +51,36 @@ template <typename T> static std::string llvm_tostring(const T *t) {
   return rso.str();
 }
 
-std::unique_ptr<TargetSpecificHandler> TargetSpecificHandler::from(LLVMBackend::Target target) {
+std::unique_ptr<TargetCodeGen> TargetCodeGen::from(compiletime::Target target) {
   switch (target) {
-    case LLVMBackend::Target::x86_64: [[fallthrough]];
-    case LLVMBackend::Target::AArch64: [[fallthrough]];
-    case LLVMBackend::Target::ARM: [[fallthrough]];
-    case LLVMBackend::Target::RISCV64: [[fallthrough]];
-    case LLVMBackend::Target::PPC64LE: return std::make_unique<CPUTargetSpecificHandler>();
-    case LLVMBackend::Target::NVPTX64: return std::make_unique<NVPTXTargetSpecificHandler>();
-    case LLVMBackend::Target::AMDGCN: return std::make_unique<AMDGPUTargetSpecificHandler>();
-    case LLVMBackend::Target::SPIRV32_Kernel: [[fallthrough]];
-    case LLVMBackend::Target::SPIRV64_Kernel: return std::make_unique<SPIRVOpenCLTargetSpecificHandler>();
-    case LLVMBackend::Target::SPIRV_GLCompute: return std::make_unique<SPIRVVulkanTargetSpecificHandler>();
+    case compiletime::Target::Object_LLVM_x86_64: [[fallthrough]];
+    case compiletime::Target::Object_LLVM_AArch64: [[fallthrough]];
+    case compiletime::Target::Object_LLVM_ARM: [[fallthrough]];
+    case compiletime::Target::Object_LLVM_HOST: return std::make_unique<CPUTargetCodeGen>();
+    case compiletime::Target::Object_LLVM_NVPTX64: return std::make_unique<NVPTXTargetCodeGen>();
+    case compiletime::Target::Object_LLVM_AMDGCN: return std::make_unique<AMDGPUTargetCodeGen>();
+    case compiletime::Target::Object_LLVM_SPIRV32_Kernel: [[fallthrough]];
+    case compiletime::Target::Object_LLVM_SPIRV64_Kernel: return std::make_unique<SPIRVOpenCLTargetCodeGen>();
+    case compiletime::Target::Object_LLVM_SPIRV_GLCompute: return std::make_unique<SPIRVVulkanTargetCodeGen>();
     default: throw BackendException(fmt::format("Unknown target {}", magic_enum::enum_name(target)));
   }
 }
 
-TargetSpecificHandler::~TargetSpecificHandler() = default;
-ValPtr TargetSpecificHandler::isNaN(CodeGen &gen, llvm::Value *from) { return gen.B.CreateFCmpUNO(from, from); }
+TargetCodeGen::~TargetCodeGen() = default;
+ValPtr TargetCodeGen::isNaN(CodeGen &gen, llvm::Value *from) { return gen.B.CreateFCmpUNO(from, from); }
+
+llvm::Type *CodeGen::boolMemoryType() { return llvm::Type::getInt8Ty(C.actual); }
+
+llvm::Value *CodeGen::asMemoryValue(llvm::Value *value, llvm::Type *slotTy) {
+  if (value->getType() == slotTy) return value;
+  if (value->getType()->isIntegerTy(1) && slotTy->isIntegerTy() && slotTy->getIntegerBitWidth() > 1) return B.CreateZExt(value, slotTy);
+  return value;
+}
 
 namespace {
 
-// step a base pointer by `offset` elements of `compTpe`. used where a length-0 Local Arr collapsed to a
-// scalar on SPIR-V kernel (no [0 x T] runtime array), so the [N x T] two-index GEP has no aggregate base.
-// SPIR-V kernel routes through a byte-offset i8 chain (a scalar base takes a single index and matches the
-// Ptr-branch's Arc OpenCL handling)
+// step a base pointer by `offset` elements of `compTpe`. a length-0 Local Arr collapses to a scalar on
+// SPIR-V kernel (no [0 x T] runtime array), so route through a byte-offset i8 chain instead of a two-index GEP.
 ValPtr elemStepPtr(CodeGen &gen, const Type::Any &compTpe, llvm::Value *base, llvm::Value *offset, const std::string &key) {
   auto &B = gen.B;
   auto &C = gen.C;
@@ -85,10 +92,8 @@ ValPtr elemStepPtr(CodeGen &gen, const Type::Any &compTpe, llvm::Value *base, ll
   return B.CreateInBoundsGEP(elemTy, base, offset, key);
 }
 
-// centralises the "scalar-collapsed length-0 Local Arr vs [N x T] aggregate" GEP decision so no pointer-forming
-// site re-derives the isArrayTy guard. resolveType collapses a length-0 dynamic-local Arr to a scalar on SPIR-V
-// kernel (no [0 x T]), so the two-index aggregate GEP is invalid there and `collapsedStep` forms the pointer
-// instead; the normal [N x T] arr indexes the aggregate with a leading 0
+// resolveType collapses a length-0 dynamic-local Arr to a scalar on SPIR-V kernel (no [0 x T]), where the
+// two-index aggregate GEP is invalid; `collapsedStep` forms the pointer instead.
 template <typename CollapsedStep>
 ValPtr arrElemPtr(CodeGen &gen, llvm::Type *arrTy, llvm::Value *base, llvm::Value *offset, const std::string &key,
                   const CollapsedStep &collapsedStep) {
@@ -101,7 +106,7 @@ ValPtr arrElemPtr(CodeGen &gen, llvm::Type *arrTy, const Type::Any &comp, llvm::
 }
 
 ValPtr loadBool(CodeGen &gen, llvm::Value *ptr, llvm::Type *ty) {
-  auto *storedTy = gen.C.isSpirv() ? llvm::Type::getInt8Ty(gen.C.actual) : ty;
+  auto *storedTy = gen.C.isSpirv() ? gen.boolMemoryType() : ty;
   return gen.B.CreateICmpNE(gen.B.CreateLoad(storedTy, ptr), llvm::ConstantInt::get(storedTy, 0, true));
 }
 
@@ -114,10 +119,7 @@ ValPtr physicalIndexVal(CodeGen &gen, const Expr::Index &x, const std::string &k
   if (const auto lhs = x.lhs.template get<Term::Select>()) {
     if (const auto arrTpe = lhs->tpe.template get<Type::Ptr>()) {
       if (arrTpe->comp.is<Type::Unit0>()) {
-        auto *const val = gen.mkTermVal(Term::Unit0Const());
-        auto *basePtr = gen.mkTermVal(*lhs);
-        B.CreateInBoundsGEP(val->getType(), basePtr, gen.i64Index(x.idx), key + "_ptr");
-        return val;
+        return gen.mkTermVal(Term::Unit0Const());
       } else if (auto innerArr = arrTpe->comp.get<Type::Arr>()) {
         auto *const arrLlvmTy = gen.resolveType(*innerArr);
         auto *const compLlvmTy = gen.resolveType(innerArr->comp);
@@ -174,9 +176,8 @@ ValPtr physicalRefToPtr(CodeGen &gen, const Expr::RefTo &x, const std::string &k
   const auto stepPtr = [&](const Type::Ptr &ptrTpe, const Term::Any &baseTerm) -> ValPtr {
     auto *base = [&]() -> ValPtr {
       if (const auto select = baseTerm.template get<Term::Select>(); select && !select->steps.empty()) {
-        // A selected pointer field is a slot: walk to that slot using the RefTo's proven address space, then load
-        // the pointer value in that space before applying the element offset. The generic mkTermVal path would
-        // load an already-shared offset as AS0 and physicalRefToVal would subsequently convert it a second time.
+        // walk to the selected pointer field's slot in the RefTo's proven space, then load it there: the
+        // generic path would load it as AS0 and convert it a second time
         auto *const slot = selectPtrImpl(gen, *select, /*oneGep*/ false, x.space);
         return B.CreateLoad(B.getPtrTy(C.addressSpace(x.space)), slot);
       }
@@ -196,17 +197,14 @@ ValPtr physicalRefToPtr(CodeGen &gen, const Expr::RefTo &x, const std::string &k
   };
   if (auto lhs = x.lhs.template get<Term::Select>()) {
     if (auto arrTpe = lhs->tpe.template get<Type::Ptr>(); arrTpe) {
-      // `&p` on a pointer-typed variable (no index, comp is the operand's own pointer type = one more
-      // indirection) is the address of its slot, not a decay `&p[0]`. lowering it as base+offset loads the
-      // pointer value and GEPs off that - null for an unwritten local - so a later `*dest = x` through the
-      // stored address faults
+      // `&p` on a pointer-typed variable is the address of its slot, not a decay `&p[0]`; lowering it as
+      // base+offset would fault on an unwritten local
       if (isPointerSlotReference(x)) return gen.mkSelectPtr(*lhs);
       return stepPtr(*arrTpe, x.lhs);
     } else if (auto arrTpe = lhs->tpe.template get<Type::Arr>(); arrTpe) {
       auto *arrLlvmTy = gen.resolveType(*arrTpe);
-      // An array field can itself be reached through a pointer field whose declared space is generic but whose
-      // stored value has proven shared/local provenance. Walk that path in the RefTo's address space before
-      // applying the runtime index; otherwise the final addrspacecast converts an already-shared offset twice.
+      // walk this path in the RefTo's space: the final addrspacecast would otherwise convert an already-shared
+      // offset twice
       auto *base = lhs->steps.empty() ? gen.mkTermVal(*lhs) : selectPtrImpl(gen, *lhs, /*oneGep*/ false, x.space);
       auto *offset = x.idx ? gen.i64Index(*x.idx) : llvm::ConstantInt::get(C.i64Ty(), 0, true);
       return arrElemPtr(gen, arrLlvmTy, base, offset, key + "_ref_to_" + llvm_tostring(arrLlvmTy),
@@ -215,19 +213,16 @@ ValPtr physicalRefToPtr(CodeGen &gen, const Expr::RefTo &x, const std::string &k
       if (x.idx) throw BackendException::semantic("Cannot take reference of scalar with index in " + to_string(x));
       if (lhs->tpe.is<Type::Unit0>())
         throw BackendException::semantic("Cannot take reference of an select with unit type in " + to_string(x));
-      // RegionRespace records the actual address space on RefTo. Use it while walking an aggregate path so a
-      // pointer field containing shared storage is loaded as addrspace(3) at its origin, rather than loaded as
-      // generic and cast only after all GEPs have already lost the storage provenance.
+      // RegionRespace records the actual space on RefTo; use it so shared storage is loaded as addrspace(3) at its
+      // origin rather than as generic and cast after the GEPs lose the provenance
       return selectPtrImpl(gen, *lhs, /*oneGep*/ false, x.space);
     }
   } else {
-    // a constant pointer base (a null/poison argument substituted into a by-value pointer param by inlining) has
-    // no slot to spill, but it is itself the address, so step it like a pointer-typed select
+    // a constant pointer base has no slot to spill, but it is itself the address; step it like a pointer-typed select
     if (const auto ptrTpe = x.lhs.tpe().template get<Type::Ptr>(); ptrTpe && x.idx) return stepPtr(*ptrTpe, x.lhs);
     if (x.idx) throw BackendException::semantic("Cannot take reference of a constant with index in " + to_string(x));
     auto *const val = gen.mkTermVal(x.lhs);
-    // a struct-typed parameter is lowered to a pointer at the function boundary; the value IS
-    // already the address, so return it directly instead of boxing it in an alloca.
+    // a struct-typed parameter is already a pointer at the function boundary; return it instead of boxing it
     if (val->getType()->isPointerTy() && !x.lhs.tpe().template is<Type::Ptr>() && !x.lhs.tpe().template is<Type::Arr>()) return val;
     auto *const slot = C.allocaAS(B, val->getType(), C.AllocaAS, key + "_const_ref");
     B.CreateStore(val, slot);
@@ -240,9 +235,8 @@ ValPtr physicalRefToPtr(CodeGen &gen, const Expr::RefTo &x, const std::string &k
 ValPtr physicalRefToVal(CodeGen &gen, const Expr::RefTo &x, const std::string &key) {
   auto *const ptr = physicalRefToPtr(gen, x, key);
   if (!ptr->getType()->isPointerTy()) return ptr;
-  // The slot of a pointer-valued local has the target's physical alloca space, regardless of
-  // stale pointee-space metadata on RefTo. Casting it to the pointee's space turns `T*&` into an
-  // address in global/workgroup storage and makes rebinding write to the wrong object.
+  // a pointer-valued local's slot has the target's alloca space; casting it to the pointee's space makes
+  // rebinding write to the wrong object
   if (isPointerSlotReference(x)) return ptr;
   auto *const want = gen.B.getPtrTy(gen.C.addressSpace(x.space));
   return ptr->getType() == want ? ptr : gen.B.CreateAddrSpaceCast(ptr, want);
@@ -254,7 +248,7 @@ void physicalStoreUpdate(CodeGen &gen, const Term::Select &lhs, const Term::Any 
   auto &M = gen.M;
   const bool componentIsSizedArray = lhs.tpe.template is<Type::Arr>();
   auto *const dest = gen.mkTermVal(lhs);
-  auto *const valTy = value.tpe().template is<Type::Bool1>() ? llvm::Type::getInt8Ty(C.actual) : gen.resolveType(value.tpe());
+  auto *const valTy = value.tpe().template is<Type::Bool1>() ? gen.boolMemoryType() : gen.resolveType(value.tpe());
   auto *const gepTy = componentIsSizedArray ? gen.resolveType(lhs.tpe) : valTy;
   const auto getPtr = [&]() -> llvm::Value * {
     if (componentIsSizedArray)
@@ -269,10 +263,8 @@ void physicalStoreUpdate(CodeGen &gen, const Term::Select &lhs, const Term::Any 
   auto *const ptr = getPtr();
   if (gen.structByPtr() && value.tpe().template is<Type::Struct>()) {
     gen.copyStruct(ptr, gen.mkTermVal(value), value.tpe());
-  } else if (value.tpe().template is<Type::Bool1>()) {
-    B.CreateStore(B.CreateZExt(gen.mkTermVal(value), valTy), ptr);
   } else {
-    B.CreateStore(gen.mkTermVal(value), ptr);
+    B.CreateStore(gen.asMemoryValue(gen.mkTermVal(value), valTy), ptr);
   }
 }
 
@@ -295,14 +287,13 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
     } else if (auto p = tpe.get<Type::Ptr>(); p) {
       if (auto _s = p->comp.get<Type::Struct>(); _s) return findTy(*_s);
       else
-        throw BackendException("Illegal select path involving pointer to non-struct type " + to_string(s->name) + " in select path"
+        throw BackendException("Illegal select path involving pointer to non-struct type " + to_string(p->comp) + " in select path"
                                + fail());
     } else throw BackendException("Illegal select path involving non-struct type " + to_string(tpe) + fail());
   };
 
-  // a `#base_X` step may name a transitively-inherited base reached through intermediate `#base_*` members;
-  // return the member-index hops from `si` down to and including the target, or empty if unreachable. only
-  // descends base subobjects, so it never crosses a data field
+  // a `#base_X` step may be transitively inherited; return the member-index hops down to the target, descending
+  // only base subobjects
   std::function<std::vector<size_t>(const StructInfo &, const std::string &)> baseChain =
       [&](const StructInfo &si, const std::string &name) -> std::vector<size_t> {
     return si.memberIndices | collect_first([&](const auto &field, const size_t index) -> Opt<std::vector<size_t>> {
@@ -320,35 +311,34 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
   auto tpe = select.root.tpe;
   auto *root = gen.findStackVar(select.root);
 
-  // A preferred space describes the storage reached by the complete select, not every enclosing object pointer.
-  // Find the deepest pointer hop so an outer private `this` remains private while (for example) its final CUB
-  // `TempStorage *` field can be loaded as shared. Applying the space to every hop produces `ld.shared [%SP+...]`.
+  // the preferred space describes the storage of the complete select, not every enclosing pointer: find the
+  // deepest pointer hop, or an outer private `this` becomes `ld.shared [%SP+...]`
   Opt<size_t> preferredPointerStep;
   if (preferredSpace) {
-    auto probeTpe = tpe;
+    auto currentTpe = tpe;
     for (size_t i = 0; i < select.steps.size(); ++i) {
       const auto &step = select.steps[i];
       if (step.template is<PathStep::Deref>()) {
-        if (const auto p = probeTpe.template get<Type::Ptr>()) {
+        if (const auto p = currentTpe.template get<Type::Ptr>()) {
           if (i > 0) preferredPointerStep = i;
-          probeTpe = p->comp;
+          currentTpe = p->comp;
         }
         continue;
       }
       if (step.template is<PathStep::Index>() || step.template is<PathStep::IndexDyn>()) {
-        if (const auto a = probeTpe.template get<Type::Arr>()) probeTpe = a->comp;
+        if (const auto a = currentTpe.template get<Type::Arr>()) currentTpe = a->comp;
         continue;
       }
       const auto field = step.template get<PathStep::Field>();
-      if (!field) continue;
-      if (const auto p = probeTpe.template get<Type::Ptr>()) {
+      if (!field || field->name == conventions::CellSlotField) continue;
+      if (const auto p = currentTpe.template get<Type::Ptr>()) {
         if (i > 0) preferredPointerStep = i;
-        probeTpe = p->comp;
+        currentTpe = p->comp;
       }
-      if (const auto a = probeTpe.template get<Type::Arr>()) probeTpe = a->comp;
-      const auto info = structTypeOf(probeTpe);
+      if (const auto a = currentTpe.template get<Type::Arr>()) currentTpe = a->comp;
+      const auto info = structTypeOf(currentTpe);
       if (const auto idx = info.memberIndices ^ get_maybe(field->name); idx && *idx < info.def.members.size())
-        probeTpe = info.def.members[*idx].tpe;
+        currentTpe = info.def.members[*idx].tpe;
     }
   }
   const auto loadPointer = [&](llvm::Value *slot, const Type::Ptr &pointer, const size_t step) -> ValPtr {
@@ -373,10 +363,8 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
   llvm::Type *gepBaseTy = nullptr;
   auto flush = [&] {
     if (idxs.empty()) return;
-    // Logical SPIR-V may carry a nullable local pointer through structured control flow. LLVM's SSA
-    // construction can materialise the untaken value of a guarded field projection, so `inbounds` would
-    // make that harmless null-derived value poison before the branch selects it. Keep the access chain
-    // non-inbounds; an actually executed null dereference remains invalid in the usual way.
+    // Logical SPIR-V may carry a nullable local pointer; `inbounds` would turn a guarded null-derived value
+    // into poison before the branch selects it, so keep the access chain non-inbounds.
     root = oneGep ? B.CreateGEP(gepBaseTy, root, idxs, qualified(select) + "_select_ptr")
                   : B.CreateInBoundsGEP(gepBaseTy, root, idxs, qualified(select) + "_select_ptr");
     idxs.clear();
@@ -385,9 +373,8 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
 
   // GEP to member `idx` of `info`, advancing root/tpe (shared by direct fields and transitive-base hops)
   const auto emitMember = [&](const StructInfo &info, const size_t idx) {
-    // a union reinterprets its members over shared storage. an overlaid union puts every member at offset 0; a
-    // de-aliased union gives its discontinuity members a distinct byte offset (see resolveLayouts) so the AMDGPU
-    // O3 optimiser cannot confuse the tail-flag storage with an overlapping block_exchange buffer
+    // a union reinterprets its members over shared storage; a de-aliased union gives discontinuity members a
+    // distinct byte offset so the AMDGPU O3 optimiser cannot confuse the tail-flag storage with block_exchange
     if (info.def.isUnion) {
       flush();
       if (idx < info.def.members.size()) {
@@ -450,11 +437,18 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
       tpe = arr->comp;
       continue;
     }
-    // runtime index into an inline array element; folds into the one access chain
+    // runtime index into an inline array element
     if (auto dyn = step.template get<PathStep::IndexDyn>()) {
+      auto *idxV = gen.i64Index(dyn->idx);
+      if (auto p = tpe.template get<Type::Ptr>()) {
+        if (oneGep) throw BackendException("Cannot index a pointer at runtime in a logical access chain: " + to_string(tpe) + fail());
+        flush();
+        root = elemStepPtr(gen, p->comp, loadPointer(root, *p, stepIndex), idxV, qualified(select) + "_select_ptr");
+        tpe = p->comp;
+        continue;
+      }
       auto arr = tpe.template get<Type::Arr>();
       if (!arr) throw BackendException("IndexDyn step on non-array type " + to_string(tpe) + fail());
-      auto *idxV = gen.i64Index(dyn->idx);
       // typed access chain even on SPIR-V kernel: a byte-offset inttoptr loses the per-lane provenance IGC needs
       if (oneGep) {
         if (idxs.empty()) {
@@ -471,6 +465,7 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
     }
     const auto fieldStep = step.template get<PathStep::Field>();
     if (!fieldStep) throw BackendException("Unhandled PathStep variant" + fail());
+    if (fieldStep->name == conventions::CellSlotField) continue;
     // a Field on a Ptr type means implicit deref (load) then GEP
     if (auto p = tpe.template get<Type::Ptr>()) {
       flush();
@@ -478,7 +473,6 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
       tpe = p->comp;
     }
     // a Field on an Arr type means implicit index [0]: a __shared__ struct is backed as Arr(Struct,1,Local)
-    // (annotateLocalSpace), and by-ref decay reads &ts[0] - a direct member access reaches element 0 the same way
     if (auto a = tpe.template get<Type::Arr>()) {
       flush();
       root = arrElemPtr(gen, gen.resolveType(tpe), a->comp, root, llvm::ConstantInt::get(C.i64Ty(), 0), qualified(select) + "_select_arr0");
@@ -504,8 +498,7 @@ ValPtr selectPtrImpl(CodeGen &gen, const Term::Select &select, const bool oneGep
 struct PhysicalPointerModel final : PointerModel {
   ValPtr selectPtr(CodeGen &gen, const Term::Select &select) override { return selectPtrImpl(gen, select, /*oneGep*/ false); }
   void copyAggregate(CodeGen &gen, ValPtr dst, ValPtr src, const AnyType &tpe) override {
-    // memcpy copies between two pointers; an aggregate rvalue (poison/constant/SSA, e.g. an uninitialised
-    // struct local) arrives as a value, not a pointer, so store it directly as the by-value path does
+    // memcpy copies between two pointers; an aggregate rvalue arrives as a value, so store it directly
     if (!src->getType()->isPointerTy()) {
       gen.B.CreateStore(src, dst);
       return;
@@ -537,6 +530,10 @@ struct LogicalPointerModel final : VulkanLowering {
   using VulkanLowering::VulkanLowering;
   ValPtr selectPtr(CodeGen &gen, const Term::Select &select) override { return selectPtrImpl(gen, select, /*oneGep*/ true); }
   void copyAggregate(CodeGen &gen, ValPtr dst, ValPtr src, const AnyType &tpe) override {
+    if (!src->getType()->isPointerTy()) {
+      gen.B.CreateStore(src, dst);
+      return;
+    }
     structFieldCopy(dst, src, gen.resolveType(tpe), tpe, {llvm::ConstantInt::get(gen.C.i32Ty(), 0)});
   }
   void zeroAggregate(CodeGen &gen, ValPtr dst, const AnyType &tpe) override {
@@ -582,7 +579,7 @@ static constexpr int64_t nIntMin(uint64_t bits) { return -(int64_t(1) << (bits -
 static constexpr int64_t nIntMax(uint64_t bits) { return (int64_t(1) << (bits - 1)) - 1; }
 
 CodeGen::CodeGen(const LLVMBackend::Options &options, const std::string &moduleName)
-    : C(options), targetHandler(TargetSpecificHandler::from(options.target)), B(C.actual), M(moduleName, C.actual) {
+    : C(options), targetCodeGen(TargetCodeGen::from(options.target)), B(C.actual), M(moduleName, C.actual) {
   if (C.isVulkan()) ptrModel = std::make_unique<LogicalPointerModel>(*this);
   else ptrModel = std::make_unique<PhysicalPointerModel>();
   // bind the target datalayout up front so codegen-time getTypeAllocSize/alloca/GEP offsets match the authoritative StructInfo layout
@@ -595,6 +592,61 @@ llvm::Type *CodeGen::resolveType(const AnyType &tpe, const bool functionBoundary
   return C.resolveType(tpe, structTypes, functionBoundary, kernelEntryArg);
 }
 
+namespace polyregion::backend::details {
+
+Pair<ValPtr, ValPtr> segmentLaneRange(CodeGen &cg, const ShuffleKind kind, ValPtr lane, ValPtr arg, ValPtr clamp) {
+  auto &B = cg.B;
+  auto *segmentBase = B.CreateAnd(lane, B.CreateNot(clamp));
+  auto *segmentLast = B.CreateOr(segmentBase, clamp);
+  ValPtr srcLane, inRange;
+  switch (kind) {
+    case ShuffleKind::Down:
+      srcLane = B.CreateAdd(lane, arg);
+      inRange = B.CreateICmpULE(arg, B.CreateSub(segmentLast, lane));
+      break;
+    case ShuffleKind::Up:
+      srcLane = B.CreateSub(lane, arg);
+      inRange = B.CreateICmpULE(arg, B.CreateSub(lane, segmentBase));
+      break;
+    case ShuffleKind::Xor:
+      srcLane = B.CreateXor(lane, arg);
+      inRange = B.CreateAnd(B.CreateICmpUGE(srcLane, segmentBase), B.CreateICmpULE(srcLane, segmentLast));
+      break;
+    case ShuffleKind::Index:
+      srcLane = B.CreateOr(segmentBase, B.CreateAnd(arg, clamp));
+      inRange = B.CreateICmpULE(srcLane, segmentLast);
+      break;
+  }
+  return {srcLane, inRange};
+}
+
+ValPtr effectiveMask(CodeGen &cg, ValPtr requested, ValPtr active) {
+  auto &B = cg.B;
+  auto *isAll = B.CreateICmpEQ(requested, llvm::ConstantInt::get(requested->getType(), 0xFFFFFFFFU));
+  return B.CreateSelect(isAll, active, B.CreateAnd(requested, active));
+}
+
+ValPtr maskBit(CodeGen &cg, ValPtr mask, ValPtr lane) {
+  auto &B = cg.B;
+  auto *i32 = cg.C.i32Ty();
+  auto *bit = B.CreateAnd(lane, llvm::ConstantInt::get(i32, 31));
+  return B.CreateICmpNE(B.CreateAnd(B.CreateLShr(mask, bit), llvm::ConstantInt::get(i32, 1)), llvm::ConstantInt::get(i32, 0));
+}
+
+ValPtr maskMember(CodeGen &cg, ValPtr requested, ValPtr active, ValPtr lane) {
+  auto &B = cg.B;
+  auto *isAll = B.CreateICmpEQ(requested, llvm::ConstantInt::get(cg.C.i32Ty(), 0xFFFFFFFFU));
+  return B.CreateAnd(maskBit(cg, active, lane), B.CreateOr(isAll, maskBit(cg, requested, lane)));
+}
+
+ValPtr selectDim(CodeGen &cg, const AnyTerm &dim, ValPtr d0, ValPtr d1, ValPtr d2) {
+  auto &B = cg.B;
+  const auto is = [&](const int32_t k) { return B.CreateICmpEQ(cg.mkTermVal(dim), cg.mkTermVal(Term::IntS32Const(k))); };
+  return B.CreateSelect(is(0), d0, B.CreateSelect(is(1), d1, B.CreateSelect(is(2), d2, cg.mkTermVal(Term::IntS32Const(0)))));
+}
+
+} // namespace polyregion::backend::details
+
 llvm::Value *CodeGen::byteOffsetPtr(llvm::Value *base, llvm::Value *byteOff, const std::string &name) {
   // a byte-typed access chain, not a ptr<->int round-trip IGC can't track per-lane
   return B.CreateInBoundsGEP(B.getInt8Ty(), base, byteOff, name);
@@ -603,10 +655,6 @@ llvm::Value *CodeGen::byteOffsetPtr(llvm::Value *base, llvm::Value *byteOff, con
 llvm::Value *CodeGen::i64Index(const Term::Any &idx) {
   auto *v = mkTermVal(idx);
   return isUnsigned(idx.tpe()) ? B.CreateZExtOrTrunc(v, C.i64Ty()) : B.CreateSExtOrTrunc(v, C.i64Ty());
-}
-
-bool CodeGen::sameIntSlot(const AnyType &a, const AnyType &b) {
-  return a.kind().is<TypeKind::Integral>() && b.kind().is<TypeKind::Integral>() && resolveType(a) == resolveType(b);
 }
 
 ValPtr CodeGen::toI1(const AnyTerm &p) {
@@ -626,7 +674,20 @@ llvm::Function *CodeGen::resolveExtFn(const Type::Any &rtn, const std::string &n
 }
 
 ValPtr CodeGen::invokeMalloc(ValPtr size) {
-  return B.CreateCall(resolveExtFn(Type::Ptr(Type::IntS8(), TypeSpace::Global()), "malloc", {Type::IntS64()}), size);
+  auto *call = B.CreateCall(resolveExtFn(Type::Ptr(Type::IntS8(), TypeSpace::Global()), "malloc", {Type::IntS64()}), size);
+  if (C.isNVPTX() && !stackVarPtrs.contains(conventions::ErrorArg)) {
+    auto *fn = B.GetInsertBlock()->getParent();
+    auto *cont = llvm::BasicBlock::Create(M.getContext(), "malloc.cont", fn);
+    auto *fail = llvm::BasicBlock::Create(M.getContext(), "malloc.fail", fn);
+    auto *null = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(call->getType()));
+    auto *zero = llvm::ConstantInt::get(size->getType(), 0);
+    B.CreateCondBr(B.CreateOr(B.CreateICmpNE(call, null), B.CreateICmpEQ(size, zero)), cont, fail);
+    B.SetInsertPoint(fail);
+    B.CreateCall(llvm::Intrinsic::getOrInsertDeclaration(&M, llvm::Intrinsic::trap));
+    B.CreateUnreachable();
+    B.SetInsertPoint(cont);
+  }
+  return call;
 }
 
 ValPtr CodeGen::extFn1(const std::string &name, const AnyType &rtn, const AnyTerm &arg) { //
@@ -667,11 +728,16 @@ ValPtr CodeGen::intr2(const llvm::Intrinsic::ID id, const AnyType &overload, //
   return B.CreateCall(callee, {mkTermVal(lhs), mkTermVal(rhs)});
 }
 
+ValPtr CodeGen::intr3(const llvm::Intrinsic::ID id, const AnyType &overload,  //
+                      const AnyTerm &x, const AnyTerm &y, const AnyTerm &z) { //
+  auto *const callee = llvm::Intrinsic::getOrInsertDeclaration(&M, id, resolveType(overload));
+  return B.CreateCall(callee, {mkTermVal(x), mkTermVal(y), mkTermVal(z)});
+}
+
 ValPtr CodeGen::findStackVar(const Named &named) {
   if (named.tpe.is<Type::Unit0>()) return mkTermVal(Term::Unit0Const());
-  // Nothing-typed names are absent from stackVarPtrs (FunctionType::get rejects void params).
-  // Return a pointer-typed poison so synthetic refs from the rewriter compile - downstream
-  // GEP/load expect a pointer slot.
+  // Nothing-typed names have no slot (FunctionType::get rejects void params); return a pointer poison so
+  // synthetic refs from the rewriter still compile
   if (named.tpe.is<Type::Nothing>()) return llvm::PoisonValue::get(llvm::PointerType::getUnqual(C.actual));
   //  check the LUT table for known variables defined by var or brought in scope by parameters
   return stackVarPtrs              //
@@ -753,13 +819,27 @@ ValPtr CodeGen::mkTermVal(const Term::Any &term, const std::string &key) {
       });
 }
 
+// a kernel reference is a FnRef but the formals it feeds can be Ptr(Nothing), so callers try both
+static Pair<Signature, Signature> invocationSignatures(const Expr::Invoke &x) {
+  const auto args = runtimeCallArgs(x);
+  const auto name = calleeName(x);
+  return {Signature(name, /*tpeVars*/ {}, /*receiver*/ {}, args ^ map([](const auto &arg) { return arg.tpe(); }), /*moduleCaptures*/ {},
+                    /*termCaptures*/ {}, x.rtn),
+          Signature(name, /*tpeVars*/ {}, /*receiver*/ {}, args ^ map([](const auto &arg) -> Type::Any {
+                                                             return arg.tpe().template is<Type::FnRef>()
+                                                                        ? Type::Any(Type::Ptr(Type::Nothing(), TypeSpace::Global()))
+                                                                        : arg.tpe();
+                                                           }),
+                    /*moduleCaptures*/ {}, /*termCaptures*/ {}, x.rtn)};
+}
+
 ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
   using llvm::ConstantFP;
   using llvm::ConstantInt;
   return expr.match_total( //
       [&](const Expr::Alias &x) -> ValPtr { return mkTermVal(x.ref, key); },
-      [&](const Expr::SpecOp &x) -> ValPtr { return targetHandler->mkSpecVal(*this, x); },
-      [&](const Expr::MathOp &x) -> ValPtr { return targetHandler->mkMathVal(*this, x); },
+      [&](const Expr::SpecOp &x) -> ValPtr { return targetCodeGen->mkSpecVal(*this, x); },
+      [&](const Expr::MathOp &x) -> ValPtr { return targetCodeGen->mkMathVal(*this, x); },
       [&](const Expr::IntrOp &x) -> ValPtr {
         const auto intr = x.op;
         const auto comparePointers = [&](const AnyTerm &lhs, const AnyTerm &rhs, bool equal) -> ValPtr {
@@ -863,7 +943,7 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
               return binaryNumOp(
                   expr, v.x, v.y, v.x.tpe(), //
                   [&](const auto &l, const auto &r) { return B.CreateICmpNE(l, r); },
-                  [&](const auto &l, const auto &r) { return B.CreateFCmpONE(l, r); });
+                  [&](const auto &l, const auto &r) { return B.CreateFCmpUNE(l, r); });
             },
             [&](const Intr::LogicLte &v) -> ValPtr {
               return binaryNumOp(
@@ -924,9 +1004,7 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
         if (const auto rhsPtr = x.from.tpe().get<Type::Ptr>()) {
           if (const auto lhsPtr = x.as.get<Type::Ptr>()) {
             // TODO check layout and loss of information
-            // Cross-AS pointer casts need an explicit addrspacecast (e.g. NVPTX `addrspace(3)`
-            // shared -> generic), otherwise the AS is silently dropped on the next load and
-            // shared accesses degrade to generic stores.
+            // cross-AS casts need addrspacecast or NVPTX shared accesses degrade to generic stores
             const auto fromAS = C.addressSpace(rhsPtr->space);
             const auto toAS = C.addressSpace(lhsPtr->space);
             if (fromAS != toAS) return B.CreateAddrSpaceCast(from, toTpe);
@@ -965,10 +1043,13 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
           return slot;
         }
 
-        // Casts to/from a None-kind type (Nothing/Unit0/Exec) are no-ops: void-shaped types carry no value.
-        if (x.from.tpe().kind().is<TypeKind::None>() || x.as.kind().is<TypeKind::None>()) {
+        // Unit0 and Nothing are i1 in SSA, which cannot be stored into a byte or word slot
+        if (x.from.tpe().kind().is<TypeKind::None>()) {
+          if (x.as.kind().is<TypeKind::Integral>()) return llvm::ConstantInt::get(toTpe, 0);
+          if (x.as.kind().is<TypeKind::Fractional>()) return llvm::ConstantFP::get(toTpe, 0.0);
           return from;
         }
+        if (x.as.kind().is<TypeKind::None>()) return from;
 
         // Both disallowed on Logical SPIR-V; permitted elsewhere.
         if (x.from.tpe().is<Type::Ptr>() && x.as.kind().is<TypeKind::Integral>()) {
@@ -1012,7 +1093,7 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
           c = B.CreateIntCast(c, toTpe, !isUnsigned(x.as));
 
           auto *zero = llvm::ConstantInt::get(toTpe, 0);
-          auto *isNan = targetHandler->isNaN(*this, from);
+          auto *isNan = targetCodeGen->isNaN(*this, from);
           return B.CreateSelect(isNan, zero, c);
         } else if (fromKind == NumKind::Integral && toKind == NumKind::Fractional) {
           // XXX this is a *widening* conversion, even though we may lose precision
@@ -1033,26 +1114,8 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
         return B.CreateBitCast(from, to);
       },
       [&](const Expr::Invoke &x) -> ValPtr {
-        auto allArgs = x.args;
-        if (x.receiver) allArgs ^= prepend(*x.receiver);
-        // Mirror the declaration filter: drop Unit0/Nothing args; both lower to LLVM void at the boundary.
-        const auto argNoUnit = allArgs ^ filter([](const auto &arg) {
-                                 return !arg.tpe().template is<Type::Unit0>() //
-                                        && !arg.tpe().template is<Type::Nothing>();
-                               });
-        // a kernel reference (`&trampoline_kernel`) is a FnRef poison, but the function-pointer formals it feeds are
-        // harvested as Ptr(Nothing); both lower to the same stub pointer, so try that form of the signature too when
-        // the exact lookup misses (some defs keep FnRef formals for direct lambda handles)
-        const auto sig =
-            Signature(calleeName(x), /*tpeVars*/ {}, /*receiver*/ {}, argNoUnit ^ map([](const auto &arg) { return arg.tpe(); }),
-                      /*moduleCaptures*/ {}, /*termCaptures*/ {}, x.rtn);
-        const auto sigPtr = Signature(calleeName(x), /*tpeVars*/ {}, /*receiver*/ {},
-                                      argNoUnit ^ map([](const auto &arg) -> Type::Any {
-                                        return arg.tpe().template is<Type::FnRef>()
-                                                   ? Type::Any(Type::Ptr(Type::Nothing(), TypeSpace::Global()))
-                                                   : arg.tpe();
-                                      }),
-                                      /*moduleCaptures*/ {}, /*termCaptures*/ {}, x.rtn);
+        const auto argNoUnit = runtimeCallArgs(x);
+        const auto [sig, sigPtr] = invocationSignatures(x);
         return functions                                                                           //
                    ^ get_maybe(sig)                                                                //
                | or_else([&]() -> Opt<llvm::Function *> { return functions ^ get_maybe(sigPtr); }) //
@@ -1069,9 +1132,8 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
                      for (size_t i = 0; i < argNoUnit.size(); ++i) {
                        const auto &term = argNoUnit[i];
                        auto *formalTy = fn->getFunctionType()->getParamType(i + sretOffset);
-                       // a FnRef is a stubbed kernel handle: its boundary lowering depends on the formal (FnRef
-                       // formals take a scalar i8, Ptr(Nothing) formals take a pointer), so materialise the poison
-                       // in the formal type instead of guessing in mkTermVal
+                       // a FnRef is a stubbed kernel handle: its boundary form depends on the formal, so
+                       // materialise the poison in the formal type instead of guessing in mkTermVal
                        if (term.tpe().template is<Type::FnRef>()) {
                          params.push_back(llvm::PoisonValue::get(formalTy));
                          continue;
@@ -1095,9 +1157,8 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
                        auto *val = mkTermVal(term);
                        params.push_back(term.tpe().template is<Type::Bool1>() ? B.CreateZExt(val, resolveType(Type::Bool1(), true)) : val);
                      }
-                     // an actual whose AS differs from the formal's crosses spaces explicitly: SPIR-V widens
-                     // Function/CrossWorkgroup to Generic, and on AMDGCN/NVPTX a workgroup address reaching a
-                     // flat formal takes the aperture. reinterpreting instead would narrow the pointer silently
+                     // an actual whose AS differs from the formal's crosses spaces explicitly: reinterpreting
+                     // instead would narrow the pointer silently (SPIR-V widens to Generic, AMDGCN/NVPTX use the aperture)
                      for (size_t i = 0; i < params.size(); ++i) {
                        auto *formal = fn->getFunctionType()->getParamType(i);
                        const llvm::Type *actual = params[i]->getType();
@@ -1151,11 +1212,11 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
       [&](const Expr::Index &x) -> ValPtr { return ptrModel->indexVal(*this, x, key); },
       [&](const Expr::RefTo &x) -> ValPtr { return ptrModel->refToVal(*this, x, key); },
       [&](const Expr::Alloc &x) -> ValPtr { //
-        auto *const componentTpe = B.getPtrTy(0);
+        auto *const componentTpe = resolveType(x.tpe);
         auto *const size = mkTermVal(x.size);
         auto *const elemSize = C.sizeOf(B, componentTpe);
         auto *const ptr = invokeMalloc(B.CreateMul(B.CreateIntCast(size, resolveType(Type::IntS64()), true), elemSize));
-        return B.CreateBitCast(ptr, componentTpe);
+        return ptr->getType() == componentTpe ? ptr : B.CreateAddrSpaceCast(ptr, componentTpe);
       });
 }
 
@@ -1164,6 +1225,15 @@ static bool leavesFunction(const std::vector<Stmt::Any> &body) {
            return !stmt.template collect_all<Stmt::Return>().empty() || !stmt.template collect_all<Stmt::Raise>().empty()
                   || !stmt.template collect_all<Stmt::Rethrow>().empty();
          });
+}
+
+CodeGen::BlockKind CodeGen::emitBody(const Vector<Stmt::Any> &body, llvm::Function &fn, const Opt<WhileCtx> &whileCtx) {
+  auto kind = BlockKind::Normal;
+  for (const auto &stmt : body) {
+    kind = mkStmt(stmt, fn, whileCtx);
+    if (kind == BlockKind::Terminal) break;
+  }
+  return kind;
 }
 
 CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, const Opt<WhileCtx> &whileCtx) {
@@ -1195,11 +1265,8 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
               if (ptrModel->defineLocalString(*this, x.name.symbol, sc->value, pc->comp)) return BlockKind::Normal;
         }
 
-        // An immutable array alias is a view of the selected storage, not a new value.  Keeping the
-        // selected pointer directly avoids a per-work-item alloca/memcpy; for large arrays that can
-        // exhaust the OpenCL worker stack (and it is also unnecessary since the binding cannot rebind).
-        // Physical LLVM targets keep arrays behind a pointer slot, so this representation is specific
-        // to SPIR-V kernels where an array local is already represented by its storage pointer.
+        // an immutable array alias is a view of the selected storage: keeping the pointer avoids a per-work-item
+        // alloca/memcpy, which can exhaust the OpenCL worker stack. SPIR-V kernels only; physical targets use a slot.
         if (C.isSpirvKernel() && !x.isMutable && x.name.tpe.template is<Type::Arr>() && x.expr)
           if (const auto alias = x.expr->template get<Expr::Alias>())
             if (const auto select = alias->ref.template get<Term::Select>();
@@ -1228,10 +1295,8 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
           if (logicalLocal) {
             stackPtr = *logicalLocal;
           } else if (dynShared && (C.isNVPTX() || C.isAMDGPU())) {
-            // NVPTX dynamic shared memory is a single module-level external `[0 x i8]` addrspace(3) global; the
-            // launch-configured shared bytes back it, and align 16 keeps reinterpreted block-exchange scratch
-            // naturally aligned. reuse-by-name so every extern __shared__ decl (and postProcessModule) refers to
-            // the same storage
+            // NVPTX dynamic shared memory is one module-level extern `[0 x i8]` addrspace(3) global, backed by the
+            // launch's shared bytes; reuse by name so every extern __shared__ decl refers to the same storage
             if (auto *existing = M.getNamedGlobal(details::PolycDynSharedGlobal)) stackPtr = existing;
             else {
               auto *dynTy = llvm::ArrayType::get(llvm::Type::getInt8Ty(C.actual), 0);
@@ -1242,12 +1307,9 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
               stackPtr = g;
             }
           } else if (dynShared && C.isSpirvKernel()) {
-            // SPIR-V (OpenCL) forbids a runtime-sized [0 x T] workgroup variable, and there is no
-            // launch-sized dynamic shared global as on NVPTX. A sycl::local_accessor inlines a fresh
-            // length-0 Local array per operator[], so minting a per-var global scatters one block's scratch
-            // across several 1-byte buffers and the reduction's threads never share storage. Back them all
-            // with one fixed-size named workgroup global (reused by name), sized to cover a full work-group's
-            // packed accessors; the remapper's per-accessor __off offsets then address this single region.
+            // SPIR-V (OpenCL) forbids a runtime-sized [0 x T] workgroup variable and has no launch-sized dynamic
+            // shared global: back every length-0 Local array with one named fixed-size workgroup global, sized for
+            // a full work-group's packed accessors, so a reduction's threads actually share storage.
             if (auto *existing = M.getNamedGlobal(details::PolycDynSharedGlobal)) stackPtr = existing;
             else {
               if (sharedDynamicLocalBytes == 0)
@@ -1266,27 +1328,22 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
               offset = hostLocalCursor;
               hostLocalCursor += llvm::alignTo(M.getDataLayout().getTypeAllocSize(allocTy).getFixedValue(), llvm::Align(16));
             }
-            stackPtr = B.CreateCall(M.getOrInsertFunction("__polyregion_host_group_local", B.getPtrTy(0), B.getInt64Ty()),
+            stackPtr = B.CreateCall(M.getOrInsertFunction(polyregion::program_meta::host_group_local, B.getPtrTy(0), B.getInt64Ty()),
                                     {B.getInt64(offset)}, x.name.symbol + "_wg");
           } else if (localArr && (!C.isSpirv() || C.isSpirvKernel())) {
-            // zero-init not undef/poison: a __shared__ slot one thread writes and another reads after a barrier is
-            // a store the optimiser cannot connect cross-thread, so an un-analysed read falls back to the initialiser.
-            // undef there makes a branch on the read UB - NVPTX O2 then proves the dependent store dead and drops it;
-            // poison is worse (AMDGPU folds it, DCEing the LDS). the initialiser is dropped in codegen, so shared
-            // memory stays runtime-uninitialised either way and this only tightens the optimiser's model.
-            // AMDGPU is the exception: its asm printer rejects any non-undef initialiser on an LDS (addrspace 3)
-            // global, so match what clang emits for HIP __shared__ and use undef there
+            // zero-init not undef/poison: a cross-thread read after a barrier is invisible to the optimiser, and
+            // undef lets NVPTX O2 prove the dependent store dead; poison is worse (AMDGPU DCEs the LDS)
+            // AMDGPU is the exception: its asm printer rejects a non-undef initialiser on an LDS global
             auto *init = C.isAMDGPU() ? llvm::UndefValue::get(allocTy) : llvm::Constant::getNullValue(allocTy);
             auto *wg = new llvm::GlobalVariable(M, allocTy, /*isConstant*/ false, llvm::GlobalValue::InternalLinkage, init,
                                                 x.name.symbol + "_wg", nullptr, llvm::GlobalValue::NotThreadLocal, C.LocalAS);
-            // a shared struct backing a byte buffer (an `alignas(16) char[N]`) reinterprets the storage to a wider
-            // type; the polyAST drops the alignas, so the natural i8 alignment is 1 and the reinterpreted load
-            // faults. floor the global at 16 (over-alignment is always sound)
+            // a byte-buffer-backed shared struct is reinterpreted to a wider type, and the polyAST drops the
+            // alignas; floor the global at 16 so the load does not fault
             std::function<bool(llvm::Type *)> hasByteBuffer = [&](llvm::Type *t) -> bool {
               if (const auto *at = llvm::dyn_cast<llvm::ArrayType>(t))
                 return at->getElementType()->isIntegerTy(8) ? at->getNumElements() > 8 : hasByteBuffer(at->getElementType());
               if (const auto *st = llvm::dyn_cast<llvm::StructType>(t))
-                return llvm::any_of(st->elements(), [&](auto *e) { return hasByteBuffer(e); });
+                return st->elements() ^ exists([&](auto *e) { return hasByteBuffer(e); });
               return false;
             };
             if (hasByteBuffer(allocTy)) wg->setAlignment(llvm::Align(16));
@@ -1294,9 +1351,8 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
           } else {
             stackPtr = C.allocaAS(B, allocTy, C.AllocaAS, x.name.symbol + "_stack_ptr");
           }
-          // NVPTX private memory can retain bytes from an earlier kernel launch. An indeterminate C++ integer is
-          // already undefined when read, so materialising its otherwise-unspecified value as zero is valid and
-          // prevents an inlined vendor temporary from making one launch depend on the width run immediately before it.
+          // NVPTX private memory can retain bytes from an earlier launch; zeroing an otherwise-unspecified
+          // integer value is valid and keeps launches independent
           if (C.isNVPTX() && !x.expr && !localArr && allocTy->isIntegerTy()) [[maybe_unused]]
             const auto *const initialised = B.CreateStore(llvm::Constant::getNullValue(allocTy), stackPtr);
           // inline Type::Arr needs a flat ptr slot (AMDGCN's 32-bit alloca AS overflows the 64-bit store); not on SPIR-V
@@ -1313,18 +1369,14 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
             B.CreateStore(stackPtr, refSlot);
             stackPtr = refSlot;
           }
-          // Rebind on same-name redeclaration (adjacent `for (int l = 0; ...)` loops);
-          // `emplace` would keep the prior slot and the second loop would see the stale value.
           if (const auto it = stackVarPtrs.find(x.name.symbol); it != stackVarPtrs.end() && it->second.first != x.name.tpe) {
             throw BackendException("Re-declaration of " + x.name.symbol + " changes type from " + to_string(it->second.first) + " to "
                                    + to_string(x.name.tpe));
           }
           stackVarPtrs.insert_or_assign(x.name.symbol, Pair<Type::Any, llvm::Value *>{x.name.tpe, stackPtr});
           if (dynShared) {
-            // A length-zero Local array is a view of the kernel's one work-group arena, not a value-bearing
-            // declaration.  Inlined local_accessor::operator[] creates several such aliases.  Initialising each
-            // alias used to store poison at byte zero of polyc_dyn_shared; every work-item then raced with the
-            // reduction's legitimate local[0] accesses.  Keep any RHS effects, but never write a zero-length view.
+            // a length-zero Local array is a view of the kernel's work-group arena; keep any RHS effects but
+            // never write a zero-length view (it used to race with legitimate local[0] accesses)
             if (x.expr) const llvm::Value *_ = mkExprVal(*x.expr, x.name.symbol + "_var_rhs");
           } else if (x.expr && x.expr->tpe().is<Type::FnRef>()) {
             if (tpe->isPointerTy()) storeStubbedHandle(*this, tpe, stackPtr);
@@ -1335,11 +1387,10 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
               copyStruct(stackPtr, rhs, x.name.tpe);
             } else {
               if (tpe->isPointerTy() && rhs->getType()->isPointerTy() && rhs->getType() != tpe) rhs = B.CreateAddrSpaceCast(rhs, tpe);
-              B.CreateStore(rhs, stackPtr);
+              B.CreateStore(asMemoryValue(rhs, allocTy), stackPtr);
             }
           } else if (x.name.tpe.template is<Type::Struct>() && !localArr) {
-            // zero an uninitialised struct declaration: a ctor that sets only some members otherwise leaves the
-            // rest at stale stack bytes, and a later by-value copy or destruction derefs the garbage
+            // zero an uninitialised struct: a partial ctor otherwise leaves stale stack bytes that a copy derefs
             zeroStruct(stackPtr, x.name.tpe);
           }
         }
@@ -1368,15 +1419,12 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         }
         auto *const slotTpe = resolveType(lhs.tpe);
         auto *storedTpe = slotTpe;
-        if (C.isSpirv() && lhs.tpe.template is<Type::Bool1>() && !lhs.steps.empty()) {
-          storedTpe = llvm::Type::getInt8Ty(C.actual);
-          rhs = B.CreateZExt(rhs, storedTpe);
-        }
+        if (C.isSpirv() && lhs.tpe.template is<Type::Bool1>() && !lhs.steps.empty()) storedTpe = boolMemoryType();
         if (C.isNVPTX())
           if (const auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(dst)) storedTpe = gep->getResultElementType();
         if (storedTpe->isPointerTy() && rhs->getType()->isPointerTy() && rhs->getType() != storedTpe)
           rhs = B.CreateAddrSpaceCast(rhs, storedTpe);
-        B.CreateStore(rhs, dst);
+        B.CreateStore(asMemoryValue(rhs, storedTpe), dst);
         return BlockKind::Normal;
       },
       [&](const Stmt::Update &x) -> BlockKind {
@@ -1405,7 +1453,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         WhileCtx ctx{.exit = loopExit, .cont = loopTest};
         // lanes that enter a loop together leave it together, as on lockstep and structured-convergence targets;
         // a subgroup collective after a lane-divergent exit otherwise sees only the lanes that left first
-        auto *lanes = leavesFunction(x.body) ? nullptr : targetHandler->loopLanes(*this);
+        auto *lanes = leavesFunction(x.body) ? nullptr : targetCodeGen->loopLanes(*this);
         B.CreateBr(loopTest);
         {
           B.SetInsertPoint(loopTest);
@@ -1413,20 +1461,11 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         }
         {
           B.SetInsertPoint(loopBody);
-          auto kind = BlockKind::Normal;
-          for (const auto &body : x.body) {
-            kind = mkStmt(body, fn, {ctx});
-            if (kind == BlockKind::Terminal) break;
-          }
+          const auto kind = emitBody(x.body, fn, ctx);
           if (kind != BlockKind::Terminal) B.CreateBr(loopTest);
         }
-        // The loopExit block is a normal continuation point — `loop_test` falls through to it
-        // when the condition first turns false. Return `Normal` (not `Terminal`) so that the
-        // caller knows the current block isn't yet closed; otherwise we may emerge from an
-        // enclosing Cond branch with `kind == Terminal` and skip emitting a branch into the
-        // surrounding cond_exit, leaving loopExit dangling without a terminator.
         B.SetInsertPoint(loopExit);
-        if (lanes) targetHandler->reconvergeLoopExit(*this, lanes);
+        if (lanes) targetCodeGen->reconvergeLoopExit(*this, lanes);
         return BlockKind::Normal;
       },
       [&](const Stmt::ForRange &x) -> BlockKind {
@@ -1439,7 +1478,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         static_cast<void>(mkStmt(Stmt::Var(x.induction, std::optional<Expr::Any>{}, /*isMutable*/ true), fn, whileCtx));
         static_cast<void>(mkStmt(Stmt::Mut(inductionSelect, Expr::Alias(x.lbIncl)), fn, whileCtx));
         WhileCtx ctx{.exit = loopExit, .cont = loopStep};
-        auto *lanes = leavesFunction(x.body) ? nullptr : targetHandler->loopLanes(*this);
+        auto *lanes = leavesFunction(x.body) ? nullptr : targetCodeGen->loopLanes(*this);
         B.CreateBr(loopTest);
         {
           B.SetInsertPoint(loopTest);
@@ -1447,11 +1486,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         }
         {
           B.SetInsertPoint(loopBody);
-          auto kind = BlockKind::Normal;
-          for (const auto &body : x.body) {
-            kind = mkStmt(body, fn, {ctx});
-            if (kind == BlockKind::Terminal) break;
-          }
+          const auto kind = emitBody(x.body, fn, ctx);
           const auto stepped = !loopStep->use_empty();
           if (stepped && kind != BlockKind::Terminal) B.CreateBr(loopStep);
           if (stepped) B.SetInsertPoint(loopStep);
@@ -1463,7 +1498,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
           }
         }
         B.SetInsertPoint(loopExit);
-        if (lanes) targetHandler->reconvergeLoopExit(*this, lanes);
+        if (lanes) targetCodeGen->reconvergeLoopExit(*this, lanes);
         return BlockKind::Normal;
       },
       [&](const Stmt::Break &) -> BlockKind {
@@ -1483,20 +1518,12 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         condBr(B, mkTermVal(x.cond, "cond"), condTrue, condFalse);
         {
           B.SetInsertPoint(condTrue);
-          auto kind = BlockKind::Normal;
-          for (const auto &body : x.trueBr) {
-            kind = mkStmt(body, fn, whileCtx);
-            if (kind == BlockKind::Terminal) break;
-          }
+          const auto kind = emitBody(x.trueBr, fn, whileCtx);
           if (kind != BlockKind::Terminal) B.CreateBr(condExit);
         }
         {
           B.SetInsertPoint(condFalse);
-          auto kind = BlockKind::Normal;
-          for (const auto &body : x.falseBr) {
-            kind = mkStmt(body, fn, whileCtx);
-            if (kind == BlockKind::Terminal) break;
-          }
+          const auto kind = emitBody(x.falseBr, fn, whileCtx);
           if (kind != BlockKind::Terminal) B.CreateBr(condExit);
         }
         if (condExit->getNumUses() > 0) {
@@ -1529,7 +1556,7 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
         } else {
           auto *expr = mkExprVal(x.value, "return");
           // Callable specialisation refines erased pointer values to FnRef while following them through forwarding
-          // helpers. FnRef has no device-side representation, so retain the helper's declared pointer boundary.
+          // functions. FnRef has no device-side representation, so retain the function's declared pointer boundary.
           if (expr->getType() != fn.getReturnType() && llvm::isa<llvm::PoisonValue>(expr) && fn.getReturnType()->isPointerTy())
             expr = llvm::PoisonValue::get(fn.getReturnType());
           if (rtnTpe.is<Type::Bool1>()) {
@@ -1547,8 +1574,8 @@ CodeGen::BlockKind CodeGen::mkStmt(const Stmt::Any &stmt, llvm::Function &fn, co
       [&](const Stmt::Rethrow &) -> BlockKind { throw BackendException("Stmt::Rethrow should be erased"); });
 }
 
-// SPIR-V: struct-by-value returns get coerced to a single i32 by the pre-legaliser. Convert
-// to sret form (leading out-pointer, void return) so no struct crosses a function boundary.
+// SPIR-V: struct-by-value returns get coerced to a single i32 by the pre-legaliser; convert to sret form
+// (leading out-pointer, void return) so no struct crosses a function boundary.
 static bool shouldUseSret(const CodeGen &cg, const Function &fn) { return fn.decl.rtn.is<Type::Struct>() && cg.C.isSpirv(); }
 
 // a dispatch binds the arena where the first view sits among the bound arguments, since unread views leave no slot behind
@@ -1558,7 +1585,7 @@ static void recordArenaViewStart(CodeGen &cg, const std::vector<Arg> &args) {
     return (ptr && !ptr->space.template is<TypeSpace::Local>()) || arg.named.tpe.template is<Type::Struct>();
   };
   const auto start = args ^ filter(bound) ^ zip_with_index<uint32_t>() ^ collect_first([](const Arg &arg, const uint32_t index) {
-                       return arg.named.symbol == "#av0" ? std::optional{index} : std::nullopt;
+                       return arg.named.symbol == std::string(conventions::ArenaViewPrefix) + "0" ? std::optional{index} : std::nullopt;
                      });
   if (start)
     cg.M.getOrInsertNamedMetadata(llvmc::ArenaViewStartMetadata)
@@ -1569,16 +1596,9 @@ static auto createPrototype(CodeGen &cg, llvm::Module &mod, const Function &fn) 
   // CPU HostThreaded kernels receive `tid` as a leading arg from the runtime; GPU launches
   // provide it via intrinsics, so adding `__tid` there would off-by-one the kernel ABI.
   const auto cpuTarget = LLVMBackend::isCpuTarget(cg.C.options.target);
-  auto allArgs = fn.decl.moduleCaptures | concat(fn.decl.termCaptures) | concat(fn.decl.args) | to_vector();
-  if (fn.decl.receiver) allArgs ^= prepend(*fn.decl.receiver);
+  auto argsNoUnit = runtimeParams(fn.decl);
   const auto offloadEntry = fn.convention.is<CallConvention::OffloadEntry>();
-  if (offloadEntry && cpuTarget) allArgs ^= prepend(Arg(Named("__tid", Type::IntS64()), {}));
-
-  // Drop Unit0/Nothing args: both lower to void, which FunctionType::get's isValidArgumentType asserts.
-  const auto argsNoUnit = allArgs ^ filter([](const auto &arg) {
-                            return !arg.named.tpe.template is<Type::Unit0>() //
-                                   && !arg.named.tpe.template is<Type::Nothing>();
-                          });
+  if (offloadEntry && cpuTarget) argsNoUnit ^= prepend(Arg(Named("__tid", Type::IntS64()), {}));
 
   const bool useSret = shouldUseSret(cg, fn);
 
@@ -1591,12 +1611,9 @@ static auto createPrototype(CodeGen &cg, llvm::Module &mod, const Function &fn) 
 
   auto argTys = argsNoUnit ^ map([&](const auto &arg) { return cg.resolveType(arg.named.tpe, true, offloadEntry); });
 
-  for (std::size_t i = 0; i < argTys.size(); ++i) {
-    if (argTys[i]->isEmptyTy()) {
-      throw BackendException(fmt::format("Function {} argument {} ({}) lowers to an empty parameter type", repr(fn.decl.name),
-                                         argsNoUnit[i].named.symbol, repr(argsNoUnit[i].named.tpe)));
-    }
-  }
+  if (const auto emptyArg = argTys ^ index_where([](const auto *tpe) { return tpe->isEmptyTy(); }); emptyArg != -1)
+    throw BackendException(fmt::format("Function {} argument {} ({}) lowers to an empty parameter type", repr(fn.decl.name),
+                                       argsNoUnit[emptyArg].named.symbol, repr(argsNoUnit[emptyArg].named.tpe)));
 
   // Vulkan compute entry takes no kernel params; args become descriptor-bound resources in the body
   if (cg.C.isVulkan() && offloadEntry) argTys.clear();
@@ -1604,9 +1621,8 @@ static auto createPrototype(CodeGen &cg, llvm::Module &mod, const Function &fn) 
   if (useSret) argTys.insert(argTys.begin(), llvm::PointerType::get(cg.C.actual, cg.C.AllocaAS));
   llvm::Type *sretStructTy = useSret ? cg.resolveType(fn.decl.rtn, /*functionBoundary*/ false) : nullptr;
 
-  // Internal PolyAST identities must not occupy process ABI names: a harvested wrapper named
-  // `malloc` may itself contain a ForeignCall("malloc"), which would otherwise recurse into the
-  // wrapper. Exported entry points keep their declared ABI identity.
+  // internal PolyAST identities must not occupy process ABI names: a harvested wrapper named `malloc` may
+  // contain a ForeignCall("malloc") and recurse into itself; exported entries keep their ABI identity
   const bool exported = fn.visibility.is<FunctionVisibility::Exported>();
   const auto normalisedName = (exported ? std::string{} : "polyregion_internal_") + normaliseSymbol(fn.decl.name);
 
@@ -1619,9 +1635,8 @@ static auto createPrototype(CodeGen &cg, llvm::Module &mod, const Function &fn) 
 
   if (fn.decl.affinity.is<FunctionAffinity::Host>()) llvmFn->addFnAttr(POLYREFLECT_RT_PROTECT_ANNOTATION);
 
-  // Attach sret attributes here, before any other prototype's body emission can look this
-  // function up via Expr::Invoke. Deferring until the body loop would let the first caller see
-  // the function without the sret marker and trip an LLVM signature mismatch.
+  // attach sret here: a later caller looking the function up via Expr::Invoke would otherwise see it without
+  // the marker and trip an LLVM signature mismatch
   if (useSret) {
     auto *sretArg = llvmFn->getArg(0);
     sretArg->setName("sret");
@@ -1629,17 +1644,15 @@ static auto createPrototype(CodeGen &cg, llvm::Module &mod, const Function &fn) 
     sretArg->addAttr(llvm::Attribute::NoAlias);
   }
 
-  cg.targetHandler->witnessFn(cg, *llvmFn, fn);
+  cg.targetCodeGen->configureFn(cg, *llvmFn, fn);
 
   cg.functions.emplace(sig, llvmFn);
-  return std::tuple{llvmFn, fn, argsNoUnit};
+  return std::pair{llvmFn, std::move(argsNoUnit)};
 }
 
-// unions used as reused (not type-punned) storage in LDS/shared memory: rocPRIM's block-primitive temp_storage
-// overlays its phase buffers through one union, which the AMDGPU O3 memory optimiser miscompiles. de-aliasing lays
-// such a union out struct-like. scope by address space (Local): a union reached inline from a Local Arr/Ptr holds
-// barrier-separated phase storage, never a cross-member reinterpret; genuine type-punning unions (std::optional,
-// std::variant, SSO string) live in private/global and are left overlaid
+// unions reused (not type-punned) as LDS storage: rocPRIM's block-primitive temp_storage overlays its phase buffers
+// through one union, which the AMDGPU O3 memory optimiser miscompiles. De-aliasing lays it out struct-like. Scoped by
+// address space (Local): genuine type-punning unions (std::optional, std::variant, SSO string) live in private/global.
 static Set<std::string> localReuseUnionsRaw(const Program &program) {
   const auto byName = program.defs | map([](const auto &d) { return std::pair{fqcn(d.name), &d}; }) | to<Map>();
 
@@ -1700,7 +1713,7 @@ static bool isDiscontinuityName(const std::string &name) { return containsDelimi
 // de-aliasing grows a union from its largest member to the sum of members; drop any union whose de-aliased size
 // would blow the workgroup LDS budget, re-checking until stable. scoped to AMDGPU, the only miscompiling target
 static Set<std::string> localReuseUnions(const Program &program, const LLVMBackend::Options &options, const Set<std::string> &raw) {
-  if (options.target != LLVMBackend::Target::AMDGCN) return {};
+  if (options.target != compiletime::Target::Object_LLVM_AMDGCN) return {};
   auto deAlias = raw;
   TargetedContext ctx(options);
   for (;;) {
@@ -1721,9 +1734,8 @@ static bool hasSelectReuseUnion(const Set<std::string> &rawLocalUnions) {
   return rawLocalUnions ^ exists([](auto &n) { return isSelectReuseUnionName(n); });
 }
 
-// LLVM O3 miscompiles the shared-storage scatter phase of CCCL's compaction agents. Keep the workaround tied to
-// the vendor implementation shape rather than exported entry-point names: copy/remove, partition, and unique all
-// lower through one of these agents, while unrelated merge/sort partition agents retain O3.
+// LLVM O3 miscompiles the shared-storage scatter phase of CCCL's compaction agents. Tie the workaround to the
+// vendor implementation shape, not entry-point names: copy/remove, partition and unique all lower through these.
 static bool hasNvptxCompactionAgent(const Program &program) {
   const auto isOwner = [](const std::string_view name, const std::string_view owner) {
     if (!name.starts_with(owner)) return false;
@@ -1742,12 +1754,12 @@ std::string polyregion::backend::normaliseSymbol(const Sym &sym) {
   return fqcn(sym) ^ map([](const char c) { return !std::isalnum(c) && c != '_' ? '_' : c; });
 }
 
-Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, const Set<std::string> &rawLocalUnions) {
+std::string CodeGen::transform(const Program &program, const Set<std::string> &rawLocalUnions) {
   deAliasedUnions = localReuseUnions(program, C.options, rawLocalUnions);
   structTypes = C.resolveLayouts(program.defs, deAliasedUnions, isDiscontinuityName);
 
-  auto allFns = program.functions;
-  if (program.entry) allFns ^= prepend(*program.entry);
+  Vector<const Function *> allFns = program.functions | map([](const auto &fn) { return &fn; }) | to_vector();
+  if (program.entry) allFns ^= prepend(&*program.entry);
 
   sharedDynamicLocalBytes = 0;
   sharedStaticLocalBytes = 0;
@@ -1760,16 +1772,12 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
   Map<Signature, size_t> functionBySignature;
   bool hasAnyDynamicLocal = false;
   for (size_t i = 0; i < allFns.size(); ++i) {
-    auto allArgs = allFns[i].decl.moduleCaptures | concat(allFns[i].decl.termCaptures) | concat(allFns[i].decl.args) | to_vector();
-    if (allFns[i].decl.receiver) allArgs ^= prepend(*allFns[i].decl.receiver);
-    const auto argsNoUnit = allArgs ^ filter([](const auto &arg) {
-                              return !arg.named.tpe.template is<Type::Unit0>() && !arg.named.tpe.template is<Type::Nothing>();
-                            });
-    functionBySignature.emplace(Signature(allFns[i].decl.name, /*tpeVars*/ {}, /*receiver*/ {},
+    const auto argsNoUnit = runtimeParams(allFns[i]->decl);
+    functionBySignature.emplace(Signature(allFns[i]->decl.name, /*tpeVars*/ {}, /*receiver*/ {},
                                           argsNoUnit ^ map([](const auto &arg) { return arg.named.tpe; }), /*moduleCaptures*/ {},
-                                          /*termCaptures*/ {}, allFns[i].decl.rtn),
+                                          /*termCaptures*/ {}, allFns[i]->decl.rtn),
                                 i);
-    for (const auto &local : allFns[i].template collect_all<Stmt::Var>()) {
+    for (const auto &local : allFns[i]->template collect_all<Stmt::Var>()) {
       const auto arr = local.name.tpe.template get<Type::Arr>();
       if (!arr || !arr->space.template is<TypeSpace::Local>()) continue;
       if (arr->length == 0) {
@@ -1788,7 +1796,7 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
 
   uint64_t maxReachableStaticBytes = 0;
   for (size_t root = 0; root < allFns.size(); ++root) {
-    if (!allFns[root].convention.is<CallConvention::OffloadEntry>()) continue;
+    if (!allFns[root]->convention.is<CallConvention::OffloadEntry>()) continue;
     std::vector<bool> reachable(allFns.size(), false);
     std::vector<size_t> pending{root};
     uint64_t total = 0;
@@ -1800,21 +1808,8 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
       if (ownStaticBytes[i] > workgroupCapacity - total)
         throw BackendException(fmt::format("workgroup storage exceeds configured capacity of {} bytes", workgroupCapacity));
       total += ownStaticBytes[i];
-      for (const auto &invoke : allFns[i].template collect_all<Expr::Invoke>()) {
-        auto args = invoke.args;
-        if (invoke.receiver) args ^= prepend(*invoke.receiver);
-        const auto argsNoUnit =
-            args ^ filter([](const auto &arg) { return !arg.tpe().template is<Type::Unit0>() && !arg.tpe().template is<Type::Nothing>(); });
-        const auto sig = Signature(calleeName(invoke), /*tpeVars*/ {}, /*receiver*/ {},
-                                   argsNoUnit ^ map([](const auto &arg) { return arg.tpe(); }), /*moduleCaptures*/ {},
-                                   /*termCaptures*/ {}, invoke.rtn);
-        const auto sigPtr = Signature(calleeName(invoke), /*tpeVars*/ {}, /*receiver*/ {},
-                                      argsNoUnit ^ map([](const auto &arg) -> Type::Any {
-                                        return arg.tpe().template is<Type::FnRef>()
-                                                   ? Type::Any(Type::Ptr(Type::Nothing(), TypeSpace::Global()))
-                                                   : arg.tpe();
-                                      }),
-                                      /*moduleCaptures*/ {}, /*termCaptures*/ {}, invoke.rtn);
+      for (const auto &invoke : allFns[i]->template collect_all<Expr::Invoke>()) {
+        const auto [sig, sigPtr] = invocationSignatures(invoke);
         const auto callee = functionBySignature ^ get_maybe(sig) | or_else([&] { return functionBySignature ^ get_maybe(sigPtr); });
         if (callee && !reachable[*callee]) pending.push_back(*callee);
       }
@@ -1829,9 +1824,11 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
     sharedStaticLocalBytes = maxReachableStaticBytes;
     if (hasAnyDynamicLocal) sharedDynamicLocalBytes = workgroupCapacity - maxReachableStaticBytes;
   }
-  const auto prototypes = allFns ^ map([&](const auto &fn) { return createPrototype(*this, M, fn); });
+  const auto prototypes = allFns | map([&](const auto &fn) { return createPrototype(*this, M, *fn); }) | to_vector();
   if (cpuTarget) {
-    for (const auto &[llvmFn, fn, argsNoUnit] : prototypes) {
+    for (size_t i = 0; i < prototypes.size(); ++i) {
+      const auto &[llvmFn, argsNoUnit] = prototypes[i];
+      const auto &fn = *allFns[i];
       if (!fn.convention.is<CallConvention::OffloadEntry>()) continue;
       const auto exportConstant = [&](const std::string &suffix, const int64_t value) {
         const auto *const _ = new llvm::GlobalVariable(M, B.getInt64Ty(), /*isConstant*/ true, llvm::GlobalValue::ExternalLinkage,
@@ -1842,14 +1839,16 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
     }
   }
 
-  for (const auto &[llvmFn, fn, argsNoUnit] : prototypes) {
+  for (size_t i = 0; i < prototypes.size(); ++i) {
+    const auto &[llvmFn, argsNoUnit] = prototypes[i];
+    const auto &fn = *allFns[i];
     B.SetInsertPoint(llvm::BasicBlock::Create(C.actual, "entry", llvmFn));
     const bool useSret = shouldUseSret(*this, fn);
     currentSretParam = useSret ? llvmFn->getArg(0) : nullptr;
     const size_t argOffset = useSret ? 1 : 0;
     ptrModel->reset();
     if (fn.convention.is<CallConvention::OffloadEntry>()) recordArenaViewStart(*this, argsNoUnit);
-    // Vulkan entry: the model binds args as descriptor resources; helpers flow through the generic path below
+    // Vulkan entry: the model binds args as descriptor resources; other functions flow through the generic path below
     if (fn.convention.is<CallConvention::OffloadEntry>() && ptrModel->bindEntryArgs(*llvmFn, argsNoUnit, fn)) {
       stackVarPtrs.clear();
       currentSretParam = nullptr;
@@ -1891,14 +1890,11 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
                      }) //
                    | to<Map>();
     try {
-      for (const auto &stmt : fn.body)
-        if (mkStmt(stmt, *llvmFn) == BlockKind::Terminal) break;
+      static_cast<void>(emitBody(fn.body, *llvmFn));
     } catch (const BackendException &error) {
       throw BackendException(fmt::format("{} while lowering function `{}`", error.what(), fqcn(fn.decl.name)));
     }
-    // Abstract method bodies (e.g. typeclass methods like `Monoid.mempty`) emit no terminator.
-    // Insert an `unreachable` so LLVM module verification is happy — the symbol should never
-    // actually be invoked since DynamicDispatchPass routes calls through a vtable.
+    // abstract method bodies emit no terminator; unreachable keeps module verification happy
     if (auto *bb = B.GetInsertBlock(); bb && (bb->empty() || !bb->back().isTerminator())) {
       B.CreateUnreachable();
     }
@@ -1907,7 +1903,7 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
     currentSretParam = nullptr;
   }
 
-  targetHandler->postProcessModule(*this);
+  targetCodeGen->postProcessModule(*this);
 
   const auto moduleIr = [&] {
     std::string ir;
@@ -1916,14 +1912,7 @@ Pair<Opt<std::string>, std::string> CodeGen::transform(const Program &program, c
     return ir;
   };
 
-  std::string err;
-  llvm::raw_string_ostream errOut(err);
-  if (verifyModule(M, &errOut)) {
-    auto ir = moduleIr();
-    fmt::print(stderr, "Verification failed:\n{}\nIR=\n{}\n", errOut.str(), ir);
-    return {errOut.str(), ir};
-  }
-  return {{}, llvmc::captureModuleIr() ? moduleIr() : std::string{}};
+  return llvmc::captureModuleIr() ? moduleIr() : std::string{};
 }
 
 ValPtr CodeGen::unaryExpr(const AnyExpr &expr, const AnyTerm &l, const AnyType &rtn, const ValPtrFn1 &fn) { //
@@ -1972,9 +1961,11 @@ ValPtr CodeGen::mkSignumVal(const AnyExpr &expr, const AnyTerm &x, const AnyType
         return B.CreateOr(B.CreateAShr(v, msb), B.CreateLShr(B.CreateNeg(v), msb));
       },
       [&](const auto &v) -> ValPtr {
-        auto isNaN = B.CreateFCmpUNO(v, v);
-        auto isZero = B.CreateFCmpOEQ(v, llvm::ConstantFP::get(v->getType(), 0.0));
-        return B.CreateSelect(B.CreateLogicalOr(isNaN, isZero), v, intr2(llvm::Intrinsic::copysign, tpe, dsl::fractional(tpe, 1.0L), x));
+        auto *zero = llvm::ConstantFP::get(v->getType(), 0.0);
+        auto *positive = B.CreateFCmpOGT(v, zero);
+        auto *negative = B.CreateFCmpOLT(v, zero);
+        return B.CreateSelect(positive, llvm::ConstantFP::get(v->getType(), 1.0),
+                              B.CreateSelect(negative, llvm::ConstantFP::get(v->getType(), -1.0), v));
       });
 }
 
@@ -1985,11 +1976,10 @@ static llvm::AtomicOrdering atomicOrdering(const MemOrder::Any &o) {
                        [](const MemOrder::SeqCst &) { return AO::SequentiallyConsistent; });
 }
 
-// ArenaView expresses a typed Vulkan buffer element address as a PolyAST RefTo binding. LLVM therefore
-// sees `resource.getpointer(as11) -> addrspacecast(as0) -> alloca -> load` before the memory operation.
-// InferAddressSpaces can normally fold that bridge back to StorageBuffer, but volatile/atomic operations
-// intentionally block the inference. Recover the original resource pointer for those operations so the
-// SPIR-V translator receives a legal StorageBuffer access instead of an unselectable address-space cast.
+// ArenaView expresses a Vulkan buffer element address as a RefTo binding, so LLVM sees
+// `resource.getpointer(as11) -> addrspacecast(as0) -> alloca -> load`. Volatile/atomic operations block
+// InferAddressSpaces from folding that back, so recover the resource pointer: the SPIR-V translator needs a
+// legal StorageBuffer access, not an unselectable address-space cast.
 static llvm::Value *vulkanResourcePointer(llvm::Value *ptr) {
   const auto resource = [](llvm::Value *candidate) -> llvm::Value * {
     if (const auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(candidate))
@@ -2067,8 +2057,7 @@ ValPtr CodeGen::mkAtomicRMW(const Spec::GpuAtomicRMW &op, const std::string &sco
   if (!valueType->isAggregateType())
     return B.CreateAtomicRMW(binop, ptr, value, llvm::MaybeAlign(), atomicOrdering(op.order), C.actual.getOrInsertSyncScopeID(scope));
   if (!op.op.is<AtomicOp::Xchg>()) throw BackendException("aggregate atomic read-modify-write supports exchange only");
-  // Aggregate atomic/volatile specs promise natural storage-width alignment even when the aggregate ABI alignment
-  // is weaker. Vendor descriptors live in device allocations whose base and element stride satisfy that contract.
+  // aggregate atomic/volatile specs promise natural storage-width alignment, even when the ABI alignment is weaker
   const auto aggregateAlignment = aggregateAtomicLayout(M.getDataLayout(), valueType, "exchange").second;
   auto *const packed = packAggregate(value, valueType, aggregateAlignment, "atomic.pack");
   auto *observed =
@@ -2116,11 +2105,9 @@ ValPtr CodeGen::mkVolatileLoad(const Spec::GpuVolatileLoad &op) {
     throw BackendException(fmt::format("volatile load pointer {} lowered to {}", to_string(op.ptr), llvm_tostring(ptr->getType())));
   const bool aggregateByPtr = structByPtr() && (op.rtn.is<Type::Struct>() || op.rtn.is<Type::Arr>());
   const auto sz = M.getDataLayout().getTypeStoreSize(ty).getFixedValue();
-  // an aggregate volatile load lowers to per-field ld.volatile, which tears an 8-byte descriptor when a peer
-  // block writes it concurrently (new status, stale value). access POD aggregates through the same-width
-  // integer so NVPTX emits a single transaction, then reinterpret via a stack slot. The spec carries the same
-  // natural storage-width alignment contract as aggregate atomics; using only the aggregate ABI alignment makes
-  // NVPTX split an eight-byte descriptor into two loads.
+  // an aggregate volatile load lowers to per-field ld.volatile, tearing an 8-byte descriptor when a peer block
+  // writes it concurrently. Access POD aggregates as a same-width integer so NVPTX emits one transaction, at the
+  // spec's natural storage-width alignment (the ABI alignment would split an eight-byte descriptor).
   if (!C.isVulkan() && ty->isAggregateType() && (sz == 2 || sz == 4 || sz == 8)) {
     auto *integerType = llvm::Type::getIntNTy(C.actual, sz * 8);
     const auto alignment = M.getDataLayout().getABIIntegerTypeAlignment(sz * 8);
@@ -2197,40 +2184,36 @@ CompileResult LLVMBackend::compileProgram(const Program &program, const compilet
   using namespace llvm;
 
   auto compileOptions = options;
-  if (options.target == Target::SPIRV32_Kernel || options.target == Target::SPIRV64_Kernel) {
-    compileOptions.spirvVersion13 =
+  if (options.target == compiletime::Target::Object_LLVM_SPIRV32_Kernel
+      || options.target == compiletime::Target::Object_LLVM_SPIRV64_Kernel) {
+    const bool version13 =
         !program.template collect_all<Spec::GpuShuffleDown>().empty() || !program.template collect_all<Spec::GpuShuffleUp>().empty()
         || !program.template collect_all<Spec::GpuShuffleIdx>().empty() || !program.template collect_all<Spec::GpuShuffleXor>().empty();
+    if (version13 != compileOptions.spirvVersion13) compileOptions.targetInfoCache.reset();
+    compileOptions.spirvVersion13 = version13;
   }
 
-  // AMDGPU O3 still miscompiles rocPRIM's unique/select temp_storage reuse (partition_kernel_impl) regardless of
-  // union layout; clamp just those programs to O0. scan/sort/reduce-by-key lack the union and keep the requested opt
-  const auto rawLocalUnions = compileOptions.target == Target::AMDGCN ? localReuseUnionsRaw(program) : Set<std::string>{};
+  // XXX AMDGPU O3 still miscompiles rocPRIM's unique/select temp_storage reuse (partition_kernel_impl) whatever
+  // the union layout; clamp just those programs to O0. scan/sort/reduce-by-key keep the requested opt
+  const auto rawLocalUnions =
+      compileOptions.target == compiletime::Target::Object_LLVM_AMDGCN ? localReuseUnionsRaw(program) : Set<std::string>{};
   auto effectiveOpt = opt;
-  if (compileOptions.target == Target::NVPTX64 && opt != compiletime::OptLevel::O0 && hasNvptxCompactionAgent(program))
+  if (compileOptions.target == compiletime::Target::Object_LLVM_NVPTX64 && opt != compiletime::OptLevel::O0
+      && hasNvptxCompactionAgent(program))
     effectiveOpt = compiletime::OptLevel::O0;
-  if (compileOptions.target == Target::AMDGCN && opt != compiletime::OptLevel::O0 && hasSelectReuseUnion(rawLocalUnions))
+  if (compileOptions.target == compiletime::Target::Object_LLVM_AMDGCN && opt != compiletime::OptLevel::O0
+      && hasSelectReuseUnion(rawLocalUnions))
     effectiveOpt = compiletime::OptLevel::O0;
   CodeGen cg(compileOptions, "program");
   const auto transformStart = compiler::nowMono();
-  auto [maybeTransformErr, transformMsg] = cg.transform(program, rawLocalUnions);
+  const auto transformMsg = cg.transform(program, rawLocalUnions);
   const CompileEvent ast2IR(compiler::nowMs(), compiler::elapsedNs(transformStart), "ast_to_llvm_ir", transformMsg, {});
 
   const auto verifyStart = compiler::nowMono();
   auto [maybeVerifyErr, verifyMsg] = llvmc::verifyModule(cg.M);
   const CompileEvent astOpt(compiler::nowMs(), compiler::elapsedNs(verifyStart), "llvm_ir_verify", verifyMsg, {});
 
-  if (maybeTransformErr || maybeVerifyErr) {
-    std::vector<std::string> errors;
-    if (maybeTransformErr) errors.push_back(*maybeTransformErr);
-    if (maybeVerifyErr) errors.push_back(*maybeVerifyErr);
-    return {{},
-            {},               //
-            {ast2IR, astOpt}, //
-            {},               //
-            errors ^ mk_string("\n"),
-            {}};
-  }
+  if (maybeVerifyErr) return {{}, {}, {ast2IR, astOpt}, {}, *maybeVerifyErr, {}};
 
   auto c = compileModule(compileOptions.targetInfo(), effectiveOpt, /*emitDisassembly*/ true, cg.M, compileOptions.emitBitcode);
   c.layouts = cg.structTypes | values() | map([&](auto &i) { return i.layout; }) | to_vector();

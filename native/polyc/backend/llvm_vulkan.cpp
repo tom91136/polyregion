@@ -152,77 +152,72 @@ llvm::Value *VulkanLowering::scalarValueOf(const Term::Select &select) {
   return cg.B.CreateLoad(ty, ptr);
 }
 
-void VulkanLowering::physicalFieldCopy(llvm::Value *dst, llvm::Value *src, llvm::Type *rootTy, llvm::Type *tpe,
-                                       std::vector<llvm::Value *> idxs) {
+namespace {
+template <typename Leaf>
+void walkPhysicalFields(CodeGen &cg, llvm::Type *rootTy, llvm::Type *tpe, std::vector<llvm::Value *> idxs, const Leaf &leaf) {
   if (const auto *s = llvm::dyn_cast<llvm::StructType>(tpe)) {
     for (unsigned i = 0; i < s->getNumElements(); ++i)
-      physicalFieldCopy(dst, src, rootTy, s->getElementType(i), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
+      walkPhysicalFields(cg, rootTy, s->getElementType(i), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)), leaf);
   } else if (const auto *a = llvm::dyn_cast<llvm::ArrayType>(tpe)) {
     for (uint64_t i = 0; i < a->getNumElements(); ++i)
-      physicalFieldCopy(dst, src, rootTy, a->getElementType(), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
-  } else {
-    auto *dstP = cg.B.CreateInBoundsGEP(rootTy, dst, idxs, "vkcopy_dst");
-    auto *srcP = cg.B.CreateInBoundsGEP(rootTy, src, idxs, "vkcopy_src");
-    cg.B.CreateStore(cg.B.CreateLoad(tpe, srcP), dstP);
-  }
+      walkPhysicalFields(cg, rootTy, a->getElementType(), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)), leaf);
+  } else leaf(tpe, idxs);
+}
+
+template <typename Leaf, typename Union>
+void walkStructFields(CodeGen &cg, llvm::Type *rootTy, const AnyType &tpe, std::vector<llvm::Value *> idxs, const Leaf &leaf,
+                      const Union &onUnion) {
+  if (auto s = tpe.template get<Type::Struct>()) {
+    const auto &info = cg.structTypes.at(fqcn(s->name));
+    if (info.def.isUnion) return onUnion(info.tpe, std::move(idxs));
+    info.def.members | zip_with_index<size_t>() | for_each([&](const auto &m, const auto &i) {
+      walkStructFields(cg, rootTy, m.tpe, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)), leaf, onUnion);
+    });
+  } else if (auto a = tpe.template get<Type::Arr>()) {
+    iota(int32_t{0}, a->length) | for_each([&](const auto &e) {
+      walkStructFields(cg, rootTy, a->comp, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), e)), leaf, onUnion);
+    });
+  } else leaf(tpe, std::move(idxs));
+}
+} // namespace
+
+void VulkanLowering::physicalFieldCopy(llvm::Value *dst, llvm::Value *src, llvm::Type *rootTy, llvm::Type *tpe,
+                                       std::vector<llvm::Value *> idxs) {
+  walkPhysicalFields(cg, rootTy, tpe, std::move(idxs), [&](llvm::Type *leafTy, const std::vector<llvm::Value *> &at) {
+    auto *dstP = cg.B.CreateInBoundsGEP(rootTy, dst, at, "vkcopy_dst");
+    auto *srcP = cg.B.CreateInBoundsGEP(rootTy, src, at, "vkcopy_src");
+    cg.B.CreateStore(cg.B.CreateLoad(leafTy, srcP), dstP);
+  });
 }
 
 void VulkanLowering::physicalFieldZero(llvm::Value *dst, llvm::Type *rootTy, llvm::Type *tpe, std::vector<llvm::Value *> idxs) {
-  if (auto *s = llvm::dyn_cast<llvm::StructType>(tpe)) {
-    iota(0U, s->getNumElements()) | for_each([&](const auto &i) {
-      physicalFieldZero(dst, rootTy, s->getElementType(i), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
-    });
-  } else if (auto *a = llvm::dyn_cast<llvm::ArrayType>(tpe)) {
-    iota(uint64_t{0}, a->getNumElements()) | for_each([&](const auto &i) {
-      physicalFieldZero(dst, rootTy, a->getElementType(), idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
-    });
-  } else {
-    auto *ptr = cg.B.CreateInBoundsGEP(rootTy, dst, idxs, "vkzero_dst");
-    cg.B.CreateStore(llvm::Constant::getNullValue(tpe), ptr);
-  }
+  walkPhysicalFields(cg, rootTy, tpe, std::move(idxs), [&](llvm::Type *leafTy, const std::vector<llvm::Value *> &at) {
+    cg.B.CreateStore(llvm::Constant::getNullValue(leafTy), cg.B.CreateInBoundsGEP(rootTy, dst, at, "vkzero_dst"));
+  });
 }
 
 void VulkanLowering::structFieldCopy(llvm::Value *dst, llvm::Value *src, llvm::Type *rootTy, const AnyType &tpe,
                                      std::vector<llvm::Value *> idxs) {
   if (llvm::isa<llvm::UndefValue>(src)) return;
-  if (auto s = tpe.template get<Type::Struct>()) {
-    const auto &info = cg.structTypes.at(fqcn(s->name));
-    if (info.def.isUnion) {
-      physicalFieldCopy(dst, src, rootTy, info.tpe, std::move(idxs));
-      return;
-    }
-    info.def.members | zip_with_index<size_t>() | for_each([&](const auto &m, const auto &i) {
-      structFieldCopy(dst, src, rootTy, m.tpe, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
-    });
-  } else if (auto a = tpe.template get<Type::Arr>()) {
-    for (int e = 0; e < a->length; ++e)
-      structFieldCopy(dst, src, rootTy, a->comp, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), e)));
-  } else {
-    auto *scalarTy = tpe.template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(tpe);
-    auto *dstP = cg.B.CreateInBoundsGEP(rootTy, dst, idxs, "vkcopy_dst");
-    auto *srcP = cg.B.CreateInBoundsGEP(rootTy, src, idxs, "vkcopy_src");
-    cg.B.CreateStore(cg.B.CreateLoad(scalarTy, srcP), dstP);
-  }
+  walkStructFields(
+      cg, rootTy, tpe, std::move(idxs),
+      [&](const AnyType &leafTpe, const std::vector<llvm::Value *> &at) {
+        auto *scalarTy = leafTpe.template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(leafTpe);
+        auto *dstP = cg.B.CreateInBoundsGEP(rootTy, dst, at, "vkcopy_dst");
+        auto *srcP = cg.B.CreateInBoundsGEP(rootTy, src, at, "vkcopy_src");
+        cg.B.CreateStore(cg.B.CreateLoad(scalarTy, srcP), dstP);
+      },
+      [&](llvm::Type *unionTy, std::vector<llvm::Value *> at) { physicalFieldCopy(dst, src, rootTy, unionTy, std::move(at)); });
 }
 
 void VulkanLowering::structFieldZero(llvm::Value *dst, llvm::Type *rootTy, const AnyType &tpe, std::vector<llvm::Value *> idxs) {
-  if (auto s = tpe.template get<Type::Struct>()) {
-    const auto &info = cg.structTypes.at(fqcn(s->name));
-    if (info.def.isUnion) {
-      physicalFieldZero(dst, rootTy, info.tpe, std::move(idxs));
-      return;
-    }
-    info.def.members | zip_with_index<size_t>() | for_each([&](const auto &m, const auto &i) {
-      structFieldZero(dst, rootTy, m.tpe, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), i)));
-    });
-  } else if (auto a = tpe.template get<Type::Arr>()) {
-    iota(int32_t{0}, a->length)
-        | for_each([&](const auto &e) { structFieldZero(dst, rootTy, a->comp, idxs ^ append(llvm::ConstantInt::get(cg.C.i32Ty(), e))); });
-  } else {
-    auto *scalarTy = tpe.template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(tpe);
-    auto *ptr = cg.B.CreateInBoundsGEP(rootTy, dst, idxs, "vkzero_dst");
-    cg.B.CreateStore(llvm::Constant::getNullValue(scalarTy), ptr);
-  }
+  walkStructFields(
+      cg, rootTy, tpe, std::move(idxs),
+      [&](const AnyType &leafTpe, const std::vector<llvm::Value *> &at) {
+        auto *scalarTy = leafTpe.template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(leafTpe);
+        cg.B.CreateStore(llvm::Constant::getNullValue(scalarTy), cg.B.CreateInBoundsGEP(rootTy, dst, at, "vkzero_dst"));
+      },
+      [&](llvm::Type *unionTy, std::vector<llvm::Value *> at) { physicalFieldZero(dst, rootTy, unionTy, std::move(at)); });
 }
 
 std::optional<ValPtr> VulkanLowering::termSelectVal(CodeGen &, const Term::Select &x) {
@@ -241,7 +236,7 @@ std::optional<ValPtr> VulkanLowering::mkIndex(const Term::Select &lhs, const Ter
   if (!compTpe) return std::nullopt;
   auto *const ty = cg.resolveType(*compTpe);
   if (compTpe->template is<Type::Bool1>()) {
-    auto *physicalTy = llvm::Type::getInt8Ty(cg.C.actual);
+    auto *physicalTy = cg.boolMemoryType();
     return ValPtr{B.CreateICmpNE(B.CreateLoad(physicalTy, ptr), llvm::ConstantInt::get(physicalTy, 0, true))};
   }
   if (compTpe->template is<Type::Struct>()) return ValPtr{ptr};
@@ -261,13 +256,13 @@ bool VulkanLowering::mkUpdate(const Term::Select &lhs, const Term::Any &idx, con
     cg.copyStruct(ptr, cg.mkTermVal(value), value.tpe());
     return true;
   }
-  auto *const valTy = value.tpe().template is<Type::Bool1>() ? llvm::Type::getInt8Ty(cg.C.actual) : cg.resolveType(value.tpe());
-  B.CreateStore(value.tpe().template is<Type::Bool1>() ? B.CreateZExt(cg.mkTermVal(value), valTy) : cg.mkTermVal(value), ptr);
+  auto *const valTy = value.tpe().template is<Type::Bool1>() ? cg.boolMemoryType() : cg.resolveType(value.tpe());
+  B.CreateStore(cg.asMemoryValue(cg.mkTermVal(value), valTy), ptr);
   return true;
 }
 
 static llvm::Type *physicalLocalType(CodeGen &gen, const Type::Any &logical) {
-  if (logical.template is<Type::Bool1>()) return llvm::Type::getInt8Ty(gen.C.actual);
+  if (logical.template is<Type::Bool1>()) return gen.boolMemoryType();
   if (const auto arr = logical.template get<Type::Arr>()) return llvm::ArrayType::get(physicalLocalType(gen, arr->comp), arr->length);
   return gen.resolveType(logical);
 }
@@ -394,8 +389,7 @@ bool VulkanLowering::bindEntryArgs(llvm::Function &llvmFn, const std::vector<Arg
                               }));
     copied | for_each([&](const auto &symbol, const auto &) { scalarSlots.erase(symbol); });
   }
-  for (const auto &stmt : fn.body)
-    const auto _ = cg.mkStmt(stmt, llvmFn);
+  static_cast<void>(cg.emitBody(fn.body, llvmFn));
   if (auto *bb = B.GetInsertBlock(); bb && (bb->empty() || !bb->back().isTerminator())) B.CreateUnreachable();
   return true;
 }

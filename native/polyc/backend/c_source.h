@@ -49,21 +49,40 @@ private:
   Type::Any resolveFieldType(const Type::Any &owner, const std::string &fieldName) const;
   std::string mkValueCopy(const std::string &lhs, const std::string &rhs, const Type::Any &tpe, int depth) const;
   std::string mkVolatileCopy(const std::string &lhs, const std::string &rhs, const Type::Any &tpe, int depth) const;
-  std::string mkVolatileHelper(bool load, const Type::Any &tpe, const std::string &space);
+  std::string mkVolatileFn(bool load, const Type::Any &tpe, const std::string &space);
   std::optional<std::string> mkZeroInit(const Type::Any &tpe) const;
   static std::string mslPtrSpace(const Term::Any &ptr);
   std::string mkTpe(const Type::Any &tpe);
   std::string mkArrayDecl(const Type::Any &element, const TypeSpace::Any &space, const std::string &name, const std::string &extent);
   std::string mkDecl(const Type::Any &tpe, const std::string &name);
+  struct TypeSizeAlign {
+    int64_t size;
+    int64_t align;
+  };
+  struct LayoutMember {
+    std::string name;
+    Type::Any tpe;
+    int64_t offset;
+  };
+  struct Layout {
+    int64_t size;
+    int64_t align;
+    std::vector<LayoutMember> members;
+  };
+  TypeSizeAlign sizeAlignOf(const Type::Any &tpe, size_t depth) const;
+  Layout layoutOf(const std::vector<std::pair<std::string, Type::Any>> &members, bool isUnion, size_t depth) const;
+  int64_t memberOffset(const Type::Any &owner, const std::string &fieldName) const;
+  std::string declaredExtent(int32_t extent) const;
   std::optional<std::string> mkArrayAliasDecl(const Type::Any &tpe, const Term::Any &source, const std::string &name);
   std::string reinterpretScalar(const std::string &value, const Type::Any &from, const Type::Any &to);
   std::string mkTerm(const Term::Any &term);
+  std::string mkMslOpaque(const Term::Any &term);
   std::string workGroupCollective(const std::string &spec, const compiletime::GroupKind kind, const AtomicOp::Any &op,
                                   const Term::Any &value, const Type::Any &rtn);
   std::string mkExpr(const Expr::Any &expr);
   std::string mkStmt(const Stmt::Any &stmt);
   std::string mkFnProto(const Function &);
-  std::string mkFn(const Function &);
+  std::string mkFn(const Function &, const std::string &proto, const std::vector<Stmt::Var> &localVars, const LocalUsage &usage);
 
 public:
   explicit CSource(const Dialect &dialect, uint32_t workgroupMemoryBytes) : dialect(dialect), workgroupMemoryBytes(workgroupMemoryBytes) {}

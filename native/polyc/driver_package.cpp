@@ -77,6 +77,24 @@ std::set<std::string> capabilitySet(const std::string &raw) {
   return {values.begin(), values.end()};
 }
 
+template <typename Checked> auto report(Checked checked) {
+  using Value = std::decay_t<decltype(checked.value)>;
+  if (!checked) {
+    llvm::errs() << (checked.errors | mk_string("\n")) << '\n';
+    return Value{};
+  }
+  return Value(std::move(checked.value));
+}
+
+template <typename Body> int packageCommand(const Body &body) {
+  try {
+    return body();
+  } catch (const std::exception &error) {
+    llvm::errs() << error.what() << '\n';
+    return UnexpectedError;
+  }
+}
+
 compiler::package::Result<polyast::Package> linkPackageFragment(const polyast::Interface &interface, polyast::Program program,
                                                                 const std::set<std::string> &capabilities, std::string fragmentIdentity) {
   std::vector<polyast::PackageFragment> fragments;
@@ -132,7 +150,7 @@ int packageLink(fire::optional<std::string> capabilities = fire::arg({"--capabil
     llvm::errs() << "package link requires an interface, output root and at least one program\n";
     return UsageError;
   }
-  try {
+  return packageCommand([&]() -> int {
     const auto interfaceBytes = readBytes(inputs[0]);
     if (!interfaceBytes) return IoError;
     const auto interface = polyast::interface_from_msgpack(*interfaceBytes);
@@ -141,28 +159,14 @@ int packageLink(fire::optional<std::string> capabilities = fire::arg({"--capabil
     for (size_t index = 2; index < inputs.size(); ++index) {
       const auto bytes = readBytes(inputs[index]);
       if (!bytes) return IoError;
-      auto program = polyast::hashed_program_from_msgpack(*bytes);
-      const auto linked = linkPackageFragment(interface, std::move(program), selectedCapabilities, std::to_string(index - 2));
-      if (!linked) {
-        llvm::errs() << (linked.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
-      const auto added = archive.addPackage(*linked.value);
-      if (!added) {
-        llvm::errs() << (added.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
+      const auto linked = report(
+          linkPackageFragment(interface, polyast::hashed_program_from_msgpack(*bytes), selectedCapabilities, std::to_string(index - 2)));
+      if (!linked) return PackageError;
+      if (!report(archive.addPackage(*linked))) return PackageError;
     }
-    const auto published = archive.publish(inputs[1]);
-    if (!published) {
-      llvm::errs() << (published.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
+    if (!report(archive.publish(inputs[1]))) return PackageError;
     return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    llvm::errs() << error.what() << '\n';
-    return UnexpectedError;
-  }
+  });
 }
 
 int packageLinkFragment(std::string interfacePath = fire::arg({0, "<interface.polyast>", "Package interface"}),
@@ -171,34 +175,19 @@ int packageLinkFragment(std::string interfacePath = fire::arg({0, "<interface.po
                         std::string outputPath = fire::arg({3, "<package.polyast>", "Output archive"}),
                         fire::optional<std::string> capabilities = fire::arg({"--capabilities",
                                                                               "Comma-separated implementation capabilities"})) {
-  try {
+  return packageCommand([&]() -> int {
     const auto interfaceBytes = readBytes(interfacePath);
     const auto programBytes = readBytes(programPath);
     if (!interfaceBytes || !programBytes) return IoError;
     const auto interface = polyast::interface_from_msgpack(*interfaceBytes);
-    auto program = polyast::hashed_program_from_msgpack(*programBytes);
-    const auto linked =
-        linkPackageFragment(interface, std::move(program), capabilitySet(capabilities.value_or("")), std::move(fragmentIdentity));
-    if (!linked) {
-      llvm::errs() << (linked.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
-    polyfront::package::ArchiveBuilder archive(linked.value->interface);
-    const auto added = archive.addPackage(*linked.value);
-    if (!added) {
-      llvm::errs() << (added.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
-    const auto published = archive.publishFile(outputPath);
-    if (!published) {
-      llvm::errs() << (published.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
+    const auto linked = report(linkPackageFragment(interface, polyast::hashed_program_from_msgpack(*programBytes),
+                                                   capabilitySet(capabilities.value_or("")), fragmentIdentity));
+    if (!linked) return PackageError;
+    polyfront::package::ArchiveBuilder archive(linked->interface);
+    if (!report(archive.addPackage(*linked))) return PackageError;
+    if (!report(archive.publishFile(outputPath))) return PackageError;
     return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    llvm::errs() << error.what() << '\n';
-    return UnexpectedError;
-  }
+  });
 }
 
 int packagePack(std::vector<std::string> inputs = fire::arg({fire::variadic(),
@@ -207,38 +196,21 @@ int packagePack(std::vector<std::string> inputs = fire::arg({fire::variadic(),
     llvm::errs() << "package pack requires an interface, output root and at least one fragment archive\n";
     return UsageError;
   }
-  try {
+  return packageCommand([&]() -> int {
     const auto interfaceBytes = readBytes(inputs[0]);
     if (!interfaceBytes) return IoError;
     const auto interface = polyast::interface_from_msgpack(*interfaceBytes);
     polyfront::package::ArchiveBuilder archive(interface);
     for (size_t index = 2; index < inputs.size(); ++index) {
-      const auto fragment = polyfront::package::loadPackageFile(inputs[index]);
-      if (!fragment) {
-        llvm::errs() << (fragment.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
-      auto validated = validatePackageFragment(std::move(*fragment.value));
-      if (!validated) {
-        llvm::errs() << (validated.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
-      const auto added = archive.addArchive(*validated.value);
-      if (!added) {
-        llvm::errs() << (added.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
+      const auto fragment = report(polyfront::package::loadPackageFile(inputs[index]));
+      if (!fragment) return PackageError;
+      const auto validated = report(validatePackageFragment(std::move(*fragment)));
+      if (!validated) return PackageError;
+      if (!report(archive.addArchive(*validated))) return PackageError;
     }
-    const auto published = archive.publish(inputs[1]);
-    if (!published) {
-      llvm::errs() << (published.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
+    if (!report(archive.publish(inputs[1]))) return PackageError;
     return EXIT_SUCCESS;
-  } catch (const std::exception &error) {
-    llvm::errs() << error.what() << '\n';
-    return UnexpectedError;
-  }
+  });
 }
 
 int packageCompile(std::string requestPath = fire::arg({0, "<request.msgpack>", "Package import request"}),
@@ -250,16 +222,16 @@ int packageCompile(std::string requestPath = fire::arg({0, "<request.msgpack>", 
                    int stackDepth = fire::arg({"--stack-depth", "Positive device stack-depth bound; zero uses the target default"}, 0),
                    fire::optional<std::string> archives =
                        fire::arg({"--archives", "Package archives holding the implementation bodies of header-only request packages"})) {
-  try {
+  return packageCommand([&]() -> int {
     if (stackDepth < 0) throw std::invalid_argument("--stack-depth must not be negative");
-    std::vector<std::pair<compiletime::Target, std::string>> deviceTargets;
+    std::vector<std::pair<compiletime::TargetSpec, std::string>> deviceTargets;
     for (const auto &raw : commaSeparated(devices.value_or(""), "--devices")) {
       const auto separator = raw.find('@');
       if (separator == std::string::npos || separator == 0)
         throw std::invalid_argument("device profile must be <target>@<architecture>: " + raw);
       const auto target = compiletime::TargetSpec::findByName(std::string_view(raw).substr(0, separator));
       if (!target) throw std::invalid_argument("unknown device target: " + raw.substr(0, separator));
-      deviceTargets.emplace_back(target->codegen, raw.substr(separator + 1));
+      deviceTargets.emplace_back(*target, raw.substr(separator + 1));
     }
     const auto hostTarget = compiletime::TargetSpec::findByName(hostTargetName);
     if (!hostTarget) throw std::invalid_argument("unknown host target: " + hostTargetName);
@@ -267,24 +239,15 @@ int packageCompile(std::string requestPath = fire::arg({0, "<request.msgpack>", 
     if (!requestBytes) return IoError;
     auto request = polyast::programlinkrequest_from_msgpack(*requestBytes);
     if (const auto paths = polyfront::package::splitPackageRoots(archives.value_or("")); !paths.empty()) {
-      auto hydrated = hydrateRequest(std::move(request), paths);
-      if (!hydrated) {
-        llvm::errs() << (hydrated.errors | mk_string("\n")) << '\n';
-        return PackageError;
-      }
-      request = std::move(*hydrated.value);
+      const auto hydrated = report(hydrateRequest(std::move(request), paths));
+      if (!hydrated) return PackageError;
+      request = std::move(*hydrated);
     }
-    const auto compiled = compiler::package::compile(std::move(request), hostTarget->codegen, hostArch, deviceTargets,
-                                                     stackDepth == 0 ? std::optional<int>{} : std::optional<int>{stackDepth});
-    if (!compiled) {
-      llvm::errs() << (compiled.errors | mk_string("\n")) << '\n';
-      return PackageError;
-    }
-    return writeBytes(outputPath, polyast::compilebundle_to_msgpack(*compiled.value)) ? EXIT_SUCCESS : IoError;
-  } catch (const std::exception &error) {
-    llvm::errs() << error.what() << '\n';
-    return UnexpectedError;
-  }
+    const auto compiled = report(compiler::package::compile(std::move(request), *hostTarget, hostArch, deviceTargets,
+                                                            stackDepth == 0 ? std::optional<int>{} : std::optional<int>{stackDepth}));
+    if (!compiled) return PackageError;
+    return writeBytes(outputPath, polyast::compilebundle_to_msgpack(*compiled)) ? EXIT_SUCCESS : IoError;
+  });
 }
 
 int runPackageLink(int argc, const char *argv[]) {

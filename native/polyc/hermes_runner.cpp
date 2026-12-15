@@ -6,19 +6,17 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 #include "aspartame/all.hpp"
 #include "fmt/format.h"
 
-#include "polyregion/io.hpp"
 #include "polyregion/polypackage_symbols.h"
 #include "polyregion/polypass.h"
 
 #include "generated/polypass_symbols.h"
 #include "js_cache.h"
-#include "js_runner.h"
+#include "js_engine.h"
 #include <hermes/BCGen/HBC/BytecodeVersion.h>
 #include <hermes/CompileJS.h>
 #include <hermes/hermes.h>
@@ -30,18 +28,6 @@ namespace polyregion::polypass {
 
 namespace jsi = facebook::jsi;
 namespace fbhm = facebook::hermes;
-
-struct JsPassRunner::Impl {
-  std::string path;
-  std::string tag;
-  std::unique_ptr<jsi::Runtime> runtime;
-  Vector<String> names;
-  std::unordered_map<String, String> descrs;
-  bool loaded = false;
-
-  String loadFromSource(std::string_view source, std::string_view moduleId);
-  String enumeratePasses();
-};
 
 namespace {
 
@@ -88,118 +74,43 @@ String formatException(const jsi::JSError &e) {
   return out;
 }
 
-jsi::Value getExport(jsi::Runtime &rt, const char *name) {
-  const auto exports = rt.global().getProperty(rt, "exports");
-  if (!exports.isObject()) return jsi::Value::undefined();
-  return exports.asObject(rt).getProperty(rt, name);
-}
+struct HermesEngine final : JsEngine {
+  std::unique_ptr<jsi::Runtime> runtime = fbhm::makeHermesRuntime();
 
-bool hasExport(jsi::Runtime &rt, const char *name) { return !getExport(rt, name).isUndefined(); }
-
-bool hasFunctionExport(jsi::Runtime &rt, const char *name) {
-  const auto value = getExport(rt, name);
-  return value.isObject() && value.asObject(rt).isFunction(rt);
-}
-
-// Invoke `exports.<name>()` and return the result, or undefined on missing.
-jsi::Value callExport(jsi::Runtime &rt, const char *name) {
-  const auto fnVal = getExport(rt, name);
-  if (!fnVal.isObject()) return jsi::Value::undefined();
-  const auto obj = fnVal.asObject(rt);
-  if (!obj.isFunction(rt)) return jsi::Value::undefined();
-  return obj.asFunction(rt).call(rt);
-}
-
-} // namespace
-
-JsPassRunner::JsPassRunner() : impl(std::make_unique<Impl>()) {
-  impl->runtime = fbhm::makeHermesRuntime();
-  auto &rt = *impl->runtime;
-  const auto g = rt.global();
-  const auto console = jsi::Object(rt);
-  for (const char *m : {"log", "error", "warn", "info", "debug"})
-    console.setProperty(rt, m, makeConsoleWrite(rt, m));
-  g.setProperty(rt, "console", console);
-}
-
-JsPassRunner::JsPassRunner(std::string path) : JsPassRunner() {
-  impl->path = std::move(path);
-  impl->tag = "PolyPass[" + impl->path + "]";
-}
-
-JsPassRunner::~JsPassRunner() = default;
-
-String JsPassRunner::load() {
-  if (impl->loaded) return {};
-  if (impl->path.empty()) return "JS plugin path not set";
-  const auto source = polyregion::read_string(impl->path);
-  if (source.empty()) return fmt::format("PolyPass JS: failed to read {}", impl->path);
-  if (auto err = impl->loadFromSource(source, impl->path); !err.empty()) return err;
-  if (auto err = impl->enumeratePasses(); !err.empty()) return err;
-  impl->loaded = true;
-  return {};
-}
-
-String JsPassRunner::loadModule(std::string_view source) {
-  if (auto err = impl->loadFromSource(source, "<inline>"); !err.empty()) return err;
-  if (auto err = impl->enumeratePasses(); !err.empty()) return err;
-  impl->loaded = true;
-  return {};
-}
-
-std::optional<int32_t> JsPassRunner::intExport(const std::string_view name, String &error) const {
-  if (!impl->loaded) {
-    error = "JS plugin not loaded";
-    return std::nullopt;
+  HermesEngine() {
+    auto &rt = *runtime;
+    const auto g = rt.global();
+    const auto console = jsi::Object(rt);
+    for (const char *m : {"log", "error", "warn", "info", "debug"})
+      console.setProperty(rt, m, makeConsoleWrite(rt, m));
+    g.setProperty(rt, "console", console);
   }
-  auto &rt = *impl->runtime;
-  try {
-    const String exportName(name);
-    const auto value = callExport(rt, exportName.c_str());
-    if (!value.isNumber()) {
-      error = fmt::format("PolyPass JS: exports.{} returned a non-integer", name);
-      return std::nullopt;
-    }
-    return static_cast<int32_t>(value.asNumber());
-  } catch (const jsi::JSError &e) {
-    error = formatException(e);
-    return std::nullopt;
-  } catch (const std::exception &e) {
-    error = String("intExport: ") + e.what();
-    return std::nullopt;
-  }
-}
 
-Vector<uint8_t> JsPassRunner::bytesExport(const std::string_view name, const Vector<uint8_t> &input, String &error) {
-  if (!impl->loaded) {
-    error = "JS plugin not loaded";
-    return {};
+  jsi::Value getExport(jsi::Runtime &rt, const char *name) const {
+    const auto exports = rt.global().getProperty(rt, "exports");
+    if (!exports.isObject()) return jsi::Value::undefined();
+    return exports.asObject(rt).getProperty(rt, name);
   }
-  auto &rt = *impl->runtime;
-  Vector<uint8_t> out;
-  try {
-    const String exportName(name);
-    const auto fnValue = getExport(rt, exportName.c_str());
-    if (!fnValue.isObject() || !fnValue.asObject(rt).isFunction(rt)) {
-      error = fmt::format("PolyPass JS: exports.{} is not a function", name);
-      return out;
-    }
-    const auto fn = fnValue.asObject(rt).asFunction(rt);
+
+  jsi::Value toUint8Array(jsi::Runtime &rt, const Vector<uint8_t> &input) const {
     const auto ctor = rt.global().getPropertyAsFunction(rt, "ArrayBuffer");
     const auto bufferValue = ctor.callAsConstructor(rt, {jsi::Value(static_cast<double>(input.size()))});
     const auto buffer = bufferValue.asObject(rt).getArrayBuffer(rt);
     if (!input.empty()) std::memcpy(buffer.data(rt), input.data(), input.size());
     const auto uint8Ctor = rt.global().getPropertyAsFunction(rt, "Uint8Array");
-    const auto uint8 = uint8Ctor.callAsConstructor(rt, {jsi::Value(rt, bufferValue)});
-    const auto result = fn.call(rt, {jsi::Value(rt, uint8)});
+    return uint8Ctor.callAsConstructor(rt, {jsi::Value(rt, bufferValue)});
+  }
+
+  Vector<uint8_t> fromTypedArray(jsi::Runtime &rt, const jsi::Value &result, String &error, const std::string_view what) const {
+    Vector<uint8_t> out;
     if (!result.isObject()) {
-      error = fmt::format("{}: return value must be Uint8Array", name);
+      error = fmt::format("{}: return value must be Uint8Array", what);
       return out;
     }
     const auto resultObject = result.asObject(rt);
     const auto resultBufferValue = resultObject.getProperty(rt, "buffer");
     if (!resultBufferValue.isObject() || !resultBufferValue.asObject(rt).isArrayBuffer(rt)) {
-      error = fmt::format("{}: return value must be Uint8Array", name);
+      error = fmt::format("{}: return value must be Uint8Array", what);
       return out;
     }
     const auto resultBuffer = resultBufferValue.asObject(rt).getArrayBuffer(rt);
@@ -207,7 +118,7 @@ Vector<uint8_t> JsPassRunner::bytesExport(const std::string_view name, const Vec
     const auto length = static_cast<size_t>(resultObject.getProperty(rt, "byteLength").asNumber());
     const auto capacity = resultBuffer.size(rt);
     if (offset > capacity || length > capacity - offset) {
-      error = fmt::format("{}: typed-array bounds out of range", name);
+      error = fmt::format("{}: typed-array bounds out of range", what);
       return out;
     }
     if (length > 0) {
@@ -215,195 +126,147 @@ Vector<uint8_t> JsPassRunner::bytesExport(const std::string_view name, const Vec
       out.assign(base, base + length);
     }
     return out;
-  } catch (const jsi::JSError &e) {
-    error = formatException(e);
-    return out;
-  } catch (const std::exception &e) {
-    error = String("bytesExport: ") + e.what();
-    return out;
   }
-}
 
-std::optional<uint32_t> JsPassRunner::packageAbiVersion() const {
-  String error;
-  const auto version = intExport(polypackage::abi::AbiVersion, error);
-  if (!version || !error.empty()) return std::nullopt;
-  return static_cast<uint32_t>(*version);
-}
+  String eval(const std::string_view source, const std::string_view moduleId) override {
+    auto &rt = *runtime;
+    try {
+      rt.global().setProperty(rt, "exports", jsi::Object(rt));
 
-Vector<uint8_t> JsPassRunner::runPackage(const std::string_view operation, const Vector<uint8_t> &request, String &error) {
-  if (operation != polypackage::abi::LinkPackage && operation != polypackage::abi::LinkProgram
-      && operation != polypackage::abi::SelectImplementations) {
-    error = fmt::format("unknown package operation {}", operation);
-    return {};
-  }
-  return bytesExport(operation, request, error);
-}
+      const auto tag = hermesCacheTag();
 
-// NOLINTNEXTLINE(readability-make-member-function-const)
-String JsPassRunner::Impl::loadFromSource(std::string_view source, std::string_view moduleId) {
-  auto &rt = *runtime;
-  try {
-    rt.global().setProperty(rt, "exports", jsi::Object(rt));
-
-    const auto tag = hermesCacheTag();
-
-    if (auto cached = readJsCache(tag, source)) {
-      try {
-        const auto buf = std::make_shared<VectorBuffer>(std::move(*cached));
-        const auto prepared = rt.prepareJavaScript(buf, String(moduleId));
-        rt.evaluatePreparedJavaScript(prepared);
-        return {};
-      } catch (const jsi::JSError &) {
-        // Cached HBC failed (corruption or intra-tag skew); recompile.
-      }
-    }
-
-    std::string bc;
-    if (!hermes::compileJS(String(source), String(moduleId), bc, /*optimize=*/true)) return "hermes::compileJS failed (syntax error)";
-    writeJsCache(tag, source, reinterpret_cast<const uint8_t *>(bc.data()), bc.size());
-    const auto buf = std::make_shared<StringBuffer>(std::move(bc));
-    const auto prepared = rt.prepareJavaScript(buf, String(moduleId));
-    rt.evaluatePreparedJavaScript(prepared);
-    return {};
-  } catch (const jsi::JSError &e) {
-    return formatException(e);
-  } catch (const std::exception &e) {
-    return String("loadFromSource: ") + e.what();
-  }
-}
-
-String JsPassRunner::Impl::enumeratePasses() {
-  auto &rt = *runtime;
-  try {
-    const bool anyPass = hasExport(rt, abi::AbiVersion) || hasExport(rt, abi::PassCount) || hasExport(rt, abi::PassName)
-                         || hasExport(rt, abi::PassDescr) || hasExport(rt, abi::RunPasses);
-    const bool completePass = hasFunctionExport(rt, abi::AbiVersion) && hasFunctionExport(rt, abi::PassCount)
-                              && hasFunctionExport(rt, abi::PassName) && hasFunctionExport(rt, abi::RunPasses);
-    const bool anyPackage = hasExport(rt, polypackage::abi::AbiVersion) || hasExport(rt, polypackage::abi::LinkPackage)
-                            || hasExport(rt, polypackage::abi::LinkProgram) || hasExport(rt, polypackage::abi::SelectImplementations);
-    const bool completePackage = hasFunctionExport(rt, polypackage::abi::AbiVersion) && hasFunctionExport(rt, polypackage::abi::LinkPackage)
-                                 && hasFunctionExport(rt, polypackage::abi::LinkProgram)
-                                 && hasFunctionExport(rt, polypackage::abi::SelectImplementations);
-    if (anyPass && !completePass) return "PolyPass JS: incomplete pass capability";
-    if (anyPackage && !completePackage) return "PolyPass JS: incomplete package capability";
-    if (!completePass && !completePackage) return "PolyPass JS: bundle exposes neither pass nor package capability";
-    if (!completePass) return {};
-
-    const auto abiVal = callExport(rt, abi::AbiVersion);
-    if (!abiVal.isNumber()) return fmt::format("PolyPass JS: missing or non-numeric exports.{}()", abi::AbiVersion);
-    const auto reported = static_cast<int64_t>(abiVal.asNumber());
-    if (reported < 0 || static_cast<uint32_t>(reported) != POLYPASS_ABI_VERSION)
-      return fmt::format("PolyPass ABI mismatch: plugin={} polyc={}", reported, POLYPASS_ABI_VERSION);
-
-    const auto countVal = callExport(rt, abi::PassCount);
-    if (!countVal.isNumber()) return fmt::format("PolyPass JS: missing or non-numeric exports.{}()", abi::PassCount);
-    const auto count = static_cast<int32_t>(countVal.asNumber());
-
-    const auto nameFnVal = getExport(rt, abi::PassName);
-    if (!nameFnVal.isObject()) return fmt::format("PolyPass JS: exports.{} is not a function", abi::PassName);
-    const auto nameObj = nameFnVal.asObject(rt);
-    if (!nameObj.isFunction(rt)) return fmt::format("PolyPass JS: exports.{} is not a function", abi::PassName);
-    const auto nameFn = nameObj.asFunction(rt);
-
-    const auto descrFnVal = getExport(rt, abi::PassDescr);
-    std::optional<jsi::Function> descrFn;
-    if (descrFnVal.isObject()) {
-      const auto descrObj = descrFnVal.asObject(rt);
-      if (descrObj.isFunction(rt)) descrFn = descrObj.asFunction(rt);
-    }
-
-    names.reserve(count);
-    for (int32_t i = 0; i < count; ++i) {
-      const auto rn = nameFn.call(rt, {jsi::Value(static_cast<double>(i))});
-      if (!rn.isString()) return fmt::format("PolyPass JS: {}({}) returned non-string", abi::PassName, i);
-      String nm = rn.asString(rt).utf8(rt);
-      if (descrFn) {
-        const auto rd = descrFn->call(rt, {jsi::Value(static_cast<double>(i))});
-        if (rd.isString()) {
-          String ds = rd.asString(rt).utf8(rt);
-          if (!ds.empty()) descrs.emplace(nm, std::move(ds));
+      if (auto cached = readJsCache(tag, source)) {
+        try {
+          const auto buf = std::make_shared<VectorBuffer>(std::move(*cached));
+          const auto prepared = rt.prepareJavaScript(buf, String(moduleId));
+          rt.evaluatePreparedJavaScript(prepared);
+          return {};
+        } catch (const jsi::JSError &) {
+          // Cached HBC failed (corruption or intra-tag skew); recompile.
         }
       }
-      names.emplace_back(std::move(nm));
+
+      std::string bc;
+      if (!hermes::compileJS(String(source), String(moduleId), bc, /*optimize=*/true)) return "hermes::compileJS failed (syntax error)";
+      writeJsCache(tag, source, reinterpret_cast<const uint8_t *>(bc.data()), bc.size());
+      const auto buf = std::make_shared<StringBuffer>(std::move(bc));
+      const auto prepared = rt.prepareJavaScript(buf, String(moduleId));
+      rt.evaluatePreparedJavaScript(prepared);
+      return {};
+    } catch (const jsi::JSError &e) {
+      return formatException(e);
+    } catch (const std::exception &e) {
+      return String("loadFromSource: ") + e.what();
     }
-    return {};
-  } catch (const jsi::JSError &e) {
-    return formatException(e);
-  } catch (const std::exception &e) {
-    return String("enumeratePasses: ") + e.what();
   }
-}
 
-const Vector<String> &JsPassRunner::passNames() const { return impl->names; }
-
-std::optional<String> JsPassRunner::passDescr(std::string_view name) const {
-  const auto it = impl->descrs.find(String(name));
-  if (it == impl->descrs.end()) return std::nullopt;
-  return it->second;
-}
-
-Vector<uint8_t> JsPassRunner::runPasses(const Vector<String> &steps, const Vector<uint8_t> &programBytes, String &error) {
-  if (!impl->loaded) {
-    error = "JS plugin not loaded";
-    return {};
+  bool hasExport(const std::string_view name) const override {
+    auto &rt = *runtime;
+    return !getExport(rt, String(name).c_str()).isUndefined();
   }
-  auto &rt = *impl->runtime;
-  Vector<uint8_t> out;
-  try {
-    const auto runFnVal = getExport(rt, abi::RunPasses);
-    if (!runFnVal.isObject() || !runFnVal.asObject(rt).isFunction(rt))
-      throw jsi::JSError(rt, fmt::format("PolyPass JS: exports.{} is not a function", abi::RunPasses));
-    const auto runFn = runFnVal.asObject(rt).asFunction(rt);
 
-    auto stepsArr = jsi::Array(rt, steps.size());
-    steps                                              //
-        | zip_with_index<size_t>()                     //
-        | for_each([&](const auto &s, const auto &i) { //
-            stepsArr.setValueAtIndex(rt, i, jsi::String::createFromUtf8(rt, s));
-          });
-
-    const auto ctor = rt.global().getPropertyAsFunction(rt, "ArrayBuffer");
-    const auto abVal = ctor.callAsConstructor(rt, {jsi::Value(static_cast<double>(programBytes.size()))});
-    const auto ab = abVal.asObject(rt).getArrayBuffer(rt);
-    if (!programBytes.empty()) std::memcpy(ab.data(rt), programBytes.data(), programBytes.size());
-    const auto u8Ctor = rt.global().getPropertyAsFunction(rt, "Uint8Array");
-    const auto u8 = u8Ctor.callAsConstructor(rt, {jsi::Value(rt, abVal)});
-
-    const jsi::Value result = runFn.call(rt, {jsi::Value(rt, stepsArr), jsi::Value(rt, u8)});
-
-    if (!result.isObject()) {
-      error = "runPasses: return value must be Uint8Array";
-      return out;
-    }
-    const auto resultObj = result.asObject(rt);
-    const auto bufProp = resultObj.getProperty(rt, "buffer");
-    if (!bufProp.isObject() || !bufProp.asObject(rt).isArrayBuffer(rt)) {
-      error = "runPasses: return value must be Uint8Array";
-      return out;
-    }
-    const auto resAb = bufProp.asObject(rt).getArrayBuffer(rt);
-    const size_t off = static_cast<size_t>(resultObj.getProperty(rt, "byteOffset").asNumber());
-    const size_t len = static_cast<size_t>(resultObj.getProperty(rt, "byteLength").asNumber());
-    const size_t cap = resAb.size(rt);
-    if (off > cap || len > cap - off) {
-      error = "runPasses: typed-array bounds out of range";
-      return out;
-    }
-    if (len > 0) {
-      auto *base = resAb.data(rt) + off;
-      out.assign(base, base + len);
-    }
-    return out;
-  } catch (const jsi::JSError &e) {
-    error = formatException(e);
-    return out;
-  } catch (const std::exception &e) {
-    error = String("runPasses: ") + e.what();
-    return out;
+  bool hasFunctionExport(const std::string_view name) const override {
+    auto &rt = *runtime;
+    const auto value = getExport(rt, String(name).c_str());
+    return value.isObject() && value.asObject(rt).isFunction(rt);
   }
-}
 
-std::string_view JsPassRunner::tag() const { return impl->tag; }
+  Opt<int32_t> callInt(const std::string_view name, String &error) const override {
+    auto &rt = *runtime;
+    try {
+      const String exportName(name);
+      const auto fnVal = getExport(rt, exportName.c_str());
+      if (!fnVal.isObject() || !fnVal.asObject(rt).isFunction(rt)) {
+        error = fmt::format("PolyPass JS: exports.{} is not a function", name);
+        return std::nullopt;
+      }
+      const auto value = fnVal.asObject(rt).asFunction(rt).call(rt);
+      if (!value.isNumber()) {
+        error = fmt::format("PolyPass JS: exports.{} returned a non-integer", name);
+        return std::nullopt;
+      }
+      return static_cast<int32_t>(value.asNumber());
+    } catch (const jsi::JSError &e) {
+      error = formatException(e);
+      return std::nullopt;
+    } catch (const std::exception &e) {
+      error = String("intExport: ") + e.what();
+      return std::nullopt;
+    }
+  }
+
+  Opt<String> callString(const std::string_view name, const int32_t arg, String &error) const override {
+    auto &rt = *runtime;
+    try {
+      const String exportName(name);
+      const auto fnVal = getExport(rt, exportName.c_str());
+      if (!fnVal.isObject() || !fnVal.asObject(rt).isFunction(rt)) {
+        error = fmt::format("PolyPass JS: exports.{} is not a function", name);
+        return std::nullopt;
+      }
+      const auto result = fnVal.asObject(rt).asFunction(rt).call(rt, {jsi::Value(static_cast<double>(arg))});
+      if (!result.isString()) return std::nullopt;
+      return result.asString(rt).utf8(rt);
+    } catch (const jsi::JSError &e) {
+      error = formatException(e);
+      return std::nullopt;
+    } catch (const std::exception &e) {
+      error = String("callString: ") + e.what();
+      return std::nullopt;
+    }
+  }
+
+  Vector<uint8_t> callBytes(const std::string_view name, const Vector<uint8_t> &input, String &error) override {
+    auto &rt = *runtime;
+    try {
+      const String exportName(name);
+      const auto fnValue = getExport(rt, exportName.c_str());
+      if (!fnValue.isObject() || !fnValue.asObject(rt).isFunction(rt)) {
+        error = fmt::format("PolyPass JS: exports.{} is not a function", name);
+        return {};
+      }
+      const auto result = fnValue.asObject(rt).asFunction(rt).call(rt, {toUint8Array(rt, input)});
+      return fromTypedArray(rt, result, error, name);
+    } catch (const jsi::JSError &e) {
+      error = formatException(e);
+      return {};
+    } catch (const std::exception &e) {
+      error = String("bytesExport: ") + e.what();
+      return {};
+    }
+  }
+
+  Vector<uint8_t> callPasses(const Vector<String> &steps, const Vector<uint8_t> &programBytes, String &error) override {
+    auto &rt = *runtime;
+    try {
+      const auto runFnVal = getExport(rt, abi::RunPasses);
+      if (!runFnVal.isObject() || !runFnVal.asObject(rt).isFunction(rt)) {
+        error = fmt::format("PolyPass JS: exports.{} is not a function", abi::RunPasses);
+        return {};
+      }
+      const auto runFn = runFnVal.asObject(rt).asFunction(rt);
+
+      auto stepsArr = jsi::Array(rt, steps.size());
+      steps                                              //
+          | zip_with_index<size_t>()                     //
+          | for_each([&](const auto &s, const auto &i) { //
+              stepsArr.setValueAtIndex(rt, i, jsi::String::createFromUtf8(rt, s));
+            });
+
+      const auto result = runFn.call(rt, {jsi::Value(rt, stepsArr), toUint8Array(rt, programBytes)});
+      return fromTypedArray(rt, result, error, abi::RunPasses);
+    } catch (const jsi::JSError &e) {
+      error = formatException(e);
+      return {};
+    } catch (const std::exception &e) {
+      error = String("runPasses: ") + e.what();
+      return {};
+    }
+  }
+};
+
+} // namespace
+
+std::unique_ptr<JsEngine> makeJsEngine() { return std::make_unique<HermesEngine>(); }
 
 } // namespace polyregion::polypass

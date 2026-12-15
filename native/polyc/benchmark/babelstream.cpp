@@ -204,14 +204,6 @@ static StreamFunctions mkStreamFunctions(std::string suffix, Type::Any type, boo
               },
               empty);
 
-  //
-
-  //  std::cout << repr(copy) << std::endl;
-  //  std::cout << repr(mul) << std::endl;
-  //  std::cout << repr(add) << std::endl;
-  //  std::cout << repr(triad) << std::endl;
-  //  std::cout << repr(dot) << std::endl;
-
   return StreamFunctions{.copy = copy, .mul = mul, .add = add, .triad = triad, .dot = dot};
 }
 
@@ -306,8 +298,6 @@ int main() {
             "Shared: " + platform->name(), platform->kind(), //
             *d, kernelSpecs, true, fValidate, fValidateSum);
       }
-
-      //
     }
   }
 }

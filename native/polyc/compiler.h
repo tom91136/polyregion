@@ -21,8 +21,11 @@ using TimePoint = std::chrono::steady_clock::time_point;
 [[nodiscard]] int64_t nowMs();
 
 POLYREGION_EXPORT void initialise();
+[[nodiscard]] POLYREGION_EXPORT std::string packageEntryPipeline(compiletime::Target target, const std::string &arch,
+                                                                 const std::optional<int> stackDepth, bool jvm);
 
 inline constexpr auto DefaultPipelineSpec = "FullOpt;StructuredExit";
+inline constexpr auto JvmPipelineSpec = "ArithmeticGuard;FullOpt;EscapeAnalysis(refuse=true);ZeroAlloc;PartialEval;StructuredExit";
 inline constexpr uint32_t DefaultWorkgroupMemoryBytes = 32768;
 
 [[nodiscard]] constexpr uint32_t defaultWorkgroupMemoryBytes(const compiletime::Target target) {
@@ -40,6 +43,8 @@ struct POLYREGION_EXPORT Options {
   POLYREGION_EXPORT std::string pipelineSpec = {}; // pipeline spec ("Name(k=v,k=v); Name; ...")
   POLYREGION_EXPORT bool hostMirroring = false;    // compile only Host-affinity functions, emit bitcode
   POLYREGION_EXPORT uint32_t workgroupMemoryBytes = defaultWorkgroupMemoryBytes(target);
+  // NOLINTNEXTLINE(readability-redundant-member-init)
+  POLYREGION_EXPORT std::string triple = {}; // CPU targets only; empty derives the triple from the host
 };
 
 struct POLYREGION_EXPORT Staged {
@@ -52,6 +57,8 @@ struct POLYREGION_EXPORT Staged {
 
 POLYREGION_EXPORT std::vector<polyast::StructLayout> layoutOf(const std::vector<polyast::StructDef> &sdefs, const Options &options);
 POLYREGION_EXPORT std::vector<polyast::StructLayout> layoutOf(const polyast::Bytes &bytes, const Options &options);
+
+POLYREGION_EXPORT void loadPlugins();
 
 POLYREGION_EXPORT polyast::Program runPipeline(const polyast::Program &program, const std::string &spec = {});
 // stage runs the PolyPass pipeline and must stay on one thread; emit is the code generator and may run concurrently

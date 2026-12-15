@@ -14,9 +14,11 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Error.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Regex.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -26,6 +28,7 @@
 #include "fmt/format.h"
 #include "spirv/unified1/spirv.hpp"
 
+#include "polyregion/env.h"
 #include "polyregion/env_keys.h"
 #include "polyregion/group_native.h"
 
@@ -34,22 +37,16 @@
 #include "compiler.h"
 #include "generated/polyast.h"
 #include "generated/polyast_codec.h"
-#include "scoped_env.h"
+#include "spirv_val.h"
 
 using namespace aspartame;
+using polyregion::env::ScopedEnv;
+using polyregion::test::mkFn;
 using namespace polyregion::polyast;
 using namespace polyregion::compiletime;
 using namespace Stmt;
 using namespace Expr;
 using namespace Intr;
-
-static Function mkFn(const std::string &name, std::vector<Arg> args, Type::Any rtn, std::vector<Stmt::Any> body,
-                     FunctionVisibility::Any visibility = FunctionVisibility::Exported(),
-                     FunctionFpMode::Any fpMode = FunctionFpMode::Relaxed(), bool offloadEntry = false) {
-  return Function(FunctionDecl(Sym({name}), {}, std::optional<Arg>{}, std::move(args), {}, {}, std::move(rtn), FunctionAffinity::Offload()),
-                  std::move(body), std::move(visibility), std::move(fpMode),
-                  offloadEntry ? CallConvention::OffloadEntry().widen() : CallConvention::RegularCall().widen());
-}
 
 template <typename C> static const std::string &eventDataOf(const C &c, const std::string &name) {
   const auto event = c.events ^ find_cref([&](const auto &e) { return e.name == name; });
@@ -60,15 +57,7 @@ template <typename C> static const std::string &eventDataOf(const C &c, const st
 template <typename C> static const std::string &llvmIrOf(const C &c) { return eventDataOf(c, "ast_to_llvm_ir"); }
 
 static polyregion::backend::LLVMBackend::Options llvmHostOptions() {
-  using Backend = polyregion::backend::LLVMBackend;
-  switch (polyregion::backend::llvmc::defaultHostTriple().getArch()) {
-    case llvm::Triple::x86_64: return {Backend::Target::x86_64, "native"};
-    case llvm::Triple::aarch64: return {Backend::Target::AArch64, "native"};
-    case llvm::Triple::arm: return {Backend::Target::ARM, "native"};
-    case llvm::Triple::riscv64: return {Backend::Target::RISCV64, "native"};
-    case llvm::Triple::ppc64le: return {Backend::Target::PPC64LE, "native"};
-    default: throw std::logic_error("Unsupported host architecture in LLVM backend test");
-  }
+  return {.target = polyregion::compiletime::Target::Object_LLVM_HOST, .arch = "native"};
 }
 
 static Program arenaOffsetCastProgram() {
@@ -130,6 +119,39 @@ TEST_CASE("LLVM stores a proven private pointer in a generic pointer binding", "
   const auto compiled = polyregion::compiler::compile(Program(entry, {}, {}, PassPhase::Initial(), {}), opts, OptLevel::O0);
   INFO(repr(compiled));
   REQUIRE(compiled.binary);
+}
+
+TEST_CASE("backends follow a cell marker without a member lookup", "[backend][pointer]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Sym cellName({"Cell"});
+  const auto cell = Type::Struct(cellName, {}).widen();
+  const StructDef cellDef(cellName, {}, {Named("x", Type::IntS32())}, {}, false);
+  const auto pointer = Type::Ptr(cell, TypeSpace::Global()).widen();
+  const Named slots("slots", Type::Ptr(pointer, TypeSpace::Global())), q("q", pointer);
+  const auto marked = [&](const int32_t i, std::vector<PathStep::Any> tail, const Type::Any &tpe) {
+    std::vector<PathStep::Any> steps{PathStep::IndexDyn(Term::IntS32Const(i)), PathStep::Field(polyregion::conventions::CellSlotField)};
+    steps.insert(steps.end(), tail.begin(), tail.end());
+    return Term::Select(slots, steps, tpe);
+  };
+  const Function entry =
+      mkFn("kernel", {Arg(slots, {})}, Type::Unit0(),
+           {Var(q, Expr::Alias(marked(0, {}, pointer)).widen(), false).widen(),
+            Mut(marked(1, {PathStep::Deref(), PathStep::Field("x")}, Type::IntS32()), Expr::Alias(Term::IntS32Const(1)).widen()).widen(),
+            Mut(marked(1, {}, pointer), Expr::Alias(selectNamed(q)).widen()).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {cellDef}, PassPhase::Initial(), {});
+
+  for (const auto &[target, arch] : std::vector<std::pair<Target, std::string>>{
+           {Target::Object_LLVM_HOST, "native"}, {Target::Object_LLVM_NVPTX64, "sm_89"}, {Target::Source_C_OpenCL1_1, ""}}) {
+    INFO(static_cast<int>(target));
+    const auto compiled = polyregion::compiler::compile(program, {target, arch}, OptLevel::O0);
+    INFO(repr(compiled));
+    REQUIRE(compiled.binary);
+    if (target == Target::Source_C_OpenCL1_1)
+      CHECK_FALSE(std::string(compiled.binary->begin(), compiled.binary->end()) ^ contains_slice("cell"));
+  }
 }
 
 TEST_CASE("LLVM lowers aggregate atomic exchange through an integer of the same width", "[backend][atomic]") {
@@ -241,11 +263,11 @@ TEST_CASE("entry-less libraries compile their exported closure", "[backend][libr
   polyregion::compiler::initialise();
   using namespace polyregion::polyast::dsl;
 
-  const Function helper = mkFn("helper", {}, Type::IntS32(), {ret(Term::IntS32Const(42))}, FunctionVisibility::Internal());
+  const Function callee = mkFn("callee", {}, Type::IntS32(), {ret(Term::IntS32Const(42))}, FunctionVisibility::Internal());
   const Function exported =
-      mkFn("exported", {}, Type::IntS32(), {ret(Expr::Invoke(Type::FnRef(helper.decl.name), {}, {}, {}, Type::IntS32()).widen())},
+      mkFn("exported", {}, Type::IntS32(), {ret(Expr::Invoke(Type::FnRef(callee.decl.name), {}, {}, {}, Type::IntS32()).widen())},
            FunctionVisibility::Exported());
-  const Program library({}, {exported, helper}, {}, PassPhase::Initial(), {});
+  const Program library({}, {exported, callee}, {}, PassPhase::Initial(), {});
 
   polyregion::compiler::Options llvmOptions{Target::Object_LLVM_HOST, "native"};
   llvmOptions.pipelineSpec = "DeadFunctionElimination";
@@ -259,6 +281,34 @@ TEST_CASE("entry-less libraries compile their exported closure", "[backend][libr
   REQUIRE(source.binary);
   CHECK(source.entryArgs.empty());
   CHECK_THAT(std::string(source.binary->begin(), source.binary->end()), Catch::Matchers::ContainsSubstring("exported"));
+}
+
+TEST_CASE("host runtime failures lower to a host assert instead of an abort", "[backend][host]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto pointer = Type::Ptr(Type::IntU8(), TypeSpace::Global());
+  const Named context("context", pointer);
+  const Named memory("memory", pointer);
+  const Function driver = mkFn(
+      "driver", {Arg(context, {})}, Type::Unit0(),
+      {Var(memory, Expr::SpecOp(Spec::RemoteAlloc(selectNamed(context).widen(), Term::IntU64Const(64).widen())).widen(), false).widen(),
+       Var(Named("freed", Type::Unit0()), Expr::SpecOp(Spec::RemoteFree(selectNamed(context).widen(), selectNamed(memory).widen())).widen(),
+           false)
+           .widen(),
+       ret()},
+      FunctionVisibility::Exported());
+  const Function host(FunctionDecl(driver.decl.name, {}, {}, driver.decl.args, {}, {}, Type::Unit0(), FunctionAffinity::Host()),
+                      driver.body, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::RegularCall().widen());
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  const auto compiled =
+      polyregion::compiler::compile(Program(host, {}, {}, PassPhase::Initial(), {}), {Target::Object_LLVM_HOST, "native"}, OptLevel::O0);
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("polyrt_remote_failed"));
+  CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("__polyregion_builtin_assert"));
+  CHECK_THAT(ir, !Catch::Matchers::ContainsSubstring("polyrt_abort"));
 }
 
 TEST_CASE("population count uses native backends with portable C source fallbacks", "[backend][intrinsic]") {
@@ -570,6 +620,29 @@ TEST_CASE("SPIR-V kernels load and store Bool fields as bytes", "[backend][spirv
   CHECK_THAT(ir, !Catch::Matchers::ContainsSubstring("store i1"));
 }
 
+TEST_CASE("SPIR-V kernel argument metadata skips the parameters the prototype drops", "[backend][spirv]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named unitCapture("unit_capture", Type::Unit0());
+  const Named pointer("pointer_arg", Type::Ptr(Type::IntS32(), TypeSpace::Global()));
+  const Function entry(FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {Arg(pointer, {})}, {}, {Arg(unitCapture, {})},
+                                    Type::Unit0(), FunctionAffinity::Offload()),
+                       {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Exported(),
+                       FunctionFpMode::Relaxed(), CallConvention::OffloadEntry().widen());
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+  const auto compiled = polyregion::compiler::compile(Program(entry, {}, {}, PassPhase::Initial(), {}),
+                                                      {Target::Object_LLVM_SPIRV64_Kernel, ""}, OptLevel::O0);
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  const auto names = ir.find("!kernel_arg_name");
+  REQUIRE(names != std::string::npos);
+  CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("!\"pointer_arg\""));
+  CHECK_THAT(ir, !Catch::Matchers::ContainsSubstring("!\"unit_capture\""));
+}
+
 TEST_CASE("SPIR-V kernels store bool array elements as bytes", "[backend][spirv]") {
   polyregion::compiler::initialise();
   using namespace polyregion::polyast::dsl;
@@ -755,9 +828,14 @@ TEST_CASE("Vulkan guards every 64-bit division behind a 32-bit fast path", "[bac
         if (op->getType()->isIntegerTy(32) && division) ++narrow;
         if (!op->getType()->isIntegerTy(64) || !(wide ^ contains(static_cast<unsigned>(op->getOpcode())))) continue;
         const auto *predecessor = op->getParent()->getSinglePredecessor();
+#if LLVM_VERSION_MAJOR >= 23
+        const auto *branch = predecessor ? llvm::dyn_cast<llvm::CondBrInst>(predecessor->getTerminator()) : nullptr;
+        REQUIRE(branch);
+#else
         const auto *branch = predecessor ? llvm::dyn_cast<llvm::BranchInst>(predecessor->getTerminator()) : nullptr;
         REQUIRE(branch);
         REQUIRE(branch->isConditional());
+#endif
         const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
         REQUIRE(cmp);
         CHECK(cmp->getPredicate() == llvm::CmpInst::ICMP_EQ);
@@ -823,10 +901,10 @@ TEST_CASE("Vulkan declares storage buffer access capabilities for 8 and 16-bit l
   };
   const auto capabilitiesOf = [](const auto &compiled) {
     const auto instructions = spirvInstructions(spirvWords(std::string(compiled.binary->begin(), compiled.binary->end())));
-    std::set<uint32_t> capabilities;
-    for (const auto &x : instructions)
-      if ((x[0] & 0xFFFFu) == spv::OpCapability) capabilities.insert(x[1]);
-    return capabilities;
+    return instructions | collect([](const auto &x) -> Opt<uint32_t> {
+             return (x[0] & 0xFFFFu) == spv::OpCapability ? Opt<uint32_t>{x[1]} : std::nullopt;
+           })
+           | to<std::set>();
   };
 
   const auto narrow16 = compileCopy(Type::IntU16().widen());
@@ -884,9 +962,12 @@ TEST_CASE("CPU remote-operation ABI follows the target pointer width", "[backend
                .widen(),
            false)
            .widen(),
-       Var(freed, Expr::SpecOp(Spec::RemoteFree(selectNamed(context).widen(), selectNamed(remote).widen())).widen(), false).widen(), ret()},
+       Var(freed, Expr::SpecOp(Spec::RemoteFree(selectNamed(context).widen(), selectNamed(remote).widen())).widen(), false).widen(),
+       Var(Named("synced", Type::Unit0()), Expr::SpecOp(Spec::RemoteSync(selectNamed(context).widen())).widen(), false).widen(), ret()},
       FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
-  const Program p(entry, {}, {}, PassPhase::Initial(), {});
+  const Function host(FunctionDecl(entry.decl.name, {}, {}, entry.decl.args, {}, {}, Type::Unit0(), FunctionAffinity::Host()), entry.body,
+                      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::RegularCall().widen());
+  const Program p(host, {}, {}, PassPhase::Initial(), {});
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
 
   const auto checkAbi = [&](const auto &result, const std::string &sizeType) {
@@ -898,17 +979,19 @@ TEST_CASE("CPU remote-operation ABI follows the target pointer width", "[backend
     CHECK_THAT(ir, Catch::Matchers::ContainsSubstring(fmt::format(
                        "declare i1 @polyrt_remote_launch_marshalled(ptr, ptr, ptr, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}", sizeType)));
     CHECK_THAT(ir, Catch::Matchers::ContainsSubstring(fmt::format("declare i1 @polyrt_remote_free(ptr, {})", sizeType)));
-    CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("call void @polyrt_abort()"));
+    CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("declare i1 @polyrt_remote_sync(ptr)"));
+    CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("call i8 @polyrt_remote_failed()"));
     if (sizeType == "i64") CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("zext i32"));
   };
 
   checkAbi(polyregion::compiler::compile(p, {Target::Object_LLVM_HOST, "native"}, OptLevel::O0), sizeof(void *) == 4 ? "i32" : "i64");
 
-  auto armTriple = llvm::Triple(llvm::sys::getProcessTriple());
-  armTriple.setArch(llvm::Triple::arm);
+  llvm::Triple arm32Triple("armv7-unknown-linux-gnueabihf");
   std::string targetError;
-  if (llvm::TargetRegistry::lookupTarget("", armTriple, targetError)) {
-    checkAbi(polyregion::compiler::compile(p, {Target::Object_LLVM_ARM, "cortex-a7"}, OptLevel::O0), "i32");
+  if (llvm::TargetRegistry::lookupTarget("", arm32Triple, targetError)) {
+    polyregion::compiler::Options arm32Options{Target::Object_LLVM_ARM, "cortex-a7"};
+    arm32Options.triple = arm32Triple.str();
+    checkAbi(polyregion::compiler::compile(p, arm32Options, OptLevel::O0), "i32");
   } else WARN("ARM target is unavailable in this LLVM distribution: " << targetError);
 }
 
@@ -1029,7 +1112,7 @@ static const std::vector<llvm::StringRef> hostIdGetters{"__polyregion_host_threa
 static bool callsHostIdGetter(const llvm::Instruction &I) {
   const auto *call = llvm::dyn_cast<llvm::CallBase>(&I);
   const auto *callee = call ? call->getCalledFunction() : nullptr;
-  return callee && llvm::is_contained(hostIdGetters, callee->getName());
+  return callee && hostIdGetters ^ contains(callee->getName());
 }
 
 TEST_CASE("host id getters are readnone", "[backend]") {
@@ -1181,6 +1264,140 @@ TEST_CASE("C source bounds local names and retains source names on request", "[b
     CHECK_THAT(readable, Catch::Matchers::ContainsSubstring("int value"));
     CHECK_THAT(readable, !Catch::Matchers::ContainsSubstring(input.symbol));
     CHECK_THAT(readable, !Catch::Matchers::ContainsSubstring(value.symbol));
+  }
+}
+
+TEST_CASE("opencl source kernel takes module captures, term captures, then arguments", "[backend]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Origin moduleOrigin(SourcePosition("captures.cpp", 2, 3), std::string("module_capture"), Sym({"source"}));
+  const Origin termOrigin(SourcePosition("captures.cpp", 3, 3), std::string("term_capture"), Sym({"source"}));
+  const Origin inputOrigin(SourcePosition("captures.cpp", 4, 3), std::string("input"), Sym({"source"}));
+  const Named moduleCapture("a_module_capture_symbol", Type::IntS64(), moduleOrigin);
+  const Named termCapture("a_term_capture_symbol", Type::IntS64(), termOrigin);
+  const Named input("an_input_symbol", Type::IntS32(), inputOrigin);
+  const Function entry(FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {Arg(input, {})}, {Arg(moduleCapture, {})},
+                                    {Arg(termCapture, {})}, Type::Unit0(), FunctionAffinity::Offload()),
+                       {}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry().widen());
+  const Program p(entry, {}, {}, PassPhase::Initial(), {});
+  polyregion::compiler::Options opts{Target::Source_C_OpenCL1_1, ""};
+  opts.pipelineSpec = "FullOpt(level=0)";
+
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+  const auto result = polyregion::compiler::compile(p, opts, OptLevel::O0);
+  REQUIRE(result.binary);
+  const std::string source(result.binary->begin(), result.binary->end());
+  CHECK_THAT(source, Catch::Matchers::ContainsSubstring("module_capture"));
+  CHECK_THAT(source, Catch::Matchers::ContainsSubstring("term_capture"));
+  CHECK_THAT(source, Catch::Matchers::ContainsSubstring("input"));
+  CHECK(source.find("module_capture") < source.find("term_capture"));
+  CHECK(source.find("term_capture") < source.find("input"));
+}
+
+TEST_CASE("an asserting entry takes the error buffer, then the receiver, captures, and arguments", "[backend]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto ptrTpe = Type::Ptr(Type::IntS32(), TypeSpace::Global());
+  const Named receiver("the_receiver", ptrTpe);
+  const Named moduleCapture("the_module_capture", ptrTpe);
+  const Named termCapture("the_term_capture", ptrTpe);
+  const Named input("the_input", ptrTpe);
+  const Function entry(FunctionDecl(Sym({"kernel"}), {}, Arg(receiver, {}), {Arg(input, {})}, {Arg(moduleCapture, {})},
+                                    {Arg(termCapture, {})}, Type::Unit0(), FunctionAffinity::Offload()),
+                       {Var(Named("trap", Type::Unit0()),
+                            Expr::SpecOp(Spec::Assert(Term::IntU32Const(1).widen(), Term::StringConst("trap").widen())).widen(), false)
+                            .widen(),
+                        Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()},
+                       FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), CallConvention::OffloadEntry().widen());
+  const Program p(entry, {}, {}, PassPhase::Initial(), {});
+  const std::vector<std::string> expected{polyregion::conventions::ErrorArg, "the_receiver", "the_module_capture", "the_term_capture",
+                                          "the_input"};
+
+  const auto entryOrder = [&](const auto &result) { return result.entryArgs ^ map([](const auto &named) { return named.symbol; }); };
+
+  SECTION("LLVM") {
+    const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+    const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+    const auto result = polyregion::compiler::compile(p, {Target::Object_LLVM_NVPTX64, "sm_89"}, OptLevel::O0);
+    INFO(repr(result));
+    REQUIRE(result.binary);
+    CHECK(entryOrder(result) == expected);
+    const auto &ir = llvmIrOf(result);
+    const auto signature = ir.substr(ir.find("define"), ir.find('{', ir.find("define")) - ir.find("define"));
+    INFO(signature);
+    const auto positions = expected ^ map([&](const auto &name) { return signature.find(name); });
+    CHECK(std::is_sorted(positions.begin(), positions.end()));
+    CHECK(positions.front() != std::string::npos);
+  }
+
+  SECTION("OpenCL source") {
+    polyregion::compiler::Options opts{Target::Source_C_OpenCL1_1, ""};
+    opts.pipelineSpec = "StructuredExit";
+    const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+    const auto result = polyregion::compiler::compile(p, opts, OptLevel::O0);
+    INFO(repr(result));
+    REQUIRE(result.binary);
+    CHECK(entryOrder(result) == expected);
+  }
+}
+
+TEST_CASE("an invoke passes the receiver, then the captures, then the arguments", "[backend]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto ptrTpe = Type::Ptr(Type::IntS32(), TypeSpace::Global());
+  const auto named = [&](const std::string &symbol, const Type::Any &tpe) {
+    return Named(symbol, tpe, Origin(SourcePosition("invoke.cpp", 1, 1), symbol, Sym({"source"})));
+  };
+  const Named self = named("the_receiver", ptrTpe), capture = named("the_capture", Type::IntS64()),
+              input = named("the_input", Type::IntS32());
+  const Function callee(FunctionDecl(Sym({"callee"}), {}, Arg(self, {}), {Arg(input, {})}, {}, {Arg(capture, {})}, Type::Unit0(),
+                                     FunctionAffinity::Offload()),
+                        {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Internal(),
+                        FunctionFpMode::Relaxed(), CallConvention::RegularCall().widen());
+  const Named outer = named("outer_pointer", ptrTpe), outerCapture = named("outer_capture", Type::IntS64()),
+              outerInput = named("outer_input", Type::IntS32());
+  const Function entry = mkFn("kernel", {Arg(outer, {}), Arg(outerCapture, {}), Arg(outerInput, {})}, Type::Unit0(),
+                              {Var(Named("called", Type::Unit0()),
+                                   Expr::Invoke(Type::FnRef(callee.decl.name), {}, selectNamed(outer).widen(),
+                                                {selectNamed(outerCapture).widen(), selectNamed(outerInput).widen()}, Type::Unit0())
+                                       .widen(),
+                                   false)
+                                   .widen(),
+                               ret()},
+                              FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program p(entry, {callee}, {}, PassPhase::Initial(), {});
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+
+  SECTION("LLVM") {
+    const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+    polyregion::compiler::Options opts{Target::Object_LLVM_NVPTX64, "sm_89"};
+    opts.pipelineSpec = "DeadFunctionElimination";
+    const auto result = polyregion::compiler::compile(p, opts, OptLevel::O0);
+    INFO(repr(result));
+    REQUIRE(result.binary);
+    const auto &ir = llvmIrOf(result);
+    const auto define = ir.find("define internal void @polyregion_internal_callee");
+    REQUIRE(define != std::string::npos);
+    const auto signature = ir.substr(define, ir.find('{', define) - define);
+    INFO(signature);
+    CHECK(signature.find("the_receiver") < signature.find("the_capture"));
+    CHECK(signature.find("the_capture") < signature.find("the_input"));
+  }
+
+  SECTION("OpenCL source") {
+    polyregion::compiler::Options opts{Target::Source_C_OpenCL1_1, ""};
+    opts.pipelineSpec = "DeadFunctionElimination";
+    const auto result = polyregion::compiler::compile(p, opts, OptLevel::O0);
+    INFO(repr(result));
+    REQUIRE(result.binary);
+    const std::string source(result.binary->begin(), result.binary->end());
+    const auto call = source.find("  callee(");
+    REQUIRE(call != std::string::npos);
+    CHECK(source.find("outer_pointer", call) < source.find("outer_capture", call));
+    CHECK(source.find("outer_capture", call) < source.find("outer_input", call));
   }
 }
 
@@ -1496,14 +1713,14 @@ TEST_CASE("C source specialises pointer-bearing structs by address space", "[bac
   INFO(repr(c));
   REQUIRE(c.binary != std::nullopt);
   const std::string source(reinterpret_cast<const char *>(c.binary->data()), c.binary->size());
-  CHECK(source ^ contains_slice("typedef struct Box_asp1 Box_asp1;"));
+  CHECK(source ^ contains_slice("typedef struct Box_asp_1 Box_asp_1;"));
   CHECK(source ^ contains_slice("typedef struct Box Box;"));
   CHECK(source ^ contains_slice("global int* ptr;"));
   CHECK(source ^ contains_slice("private int* ptr;"));
   CHECK(source ^ contains_slice("local int* ptr;"));
-  CHECK(source ^ contains_slice("Box_asp1 _v3;"));
-  CHECK(source ^ contains_slice("private Box_asp1* _v4"));
-  CHECK(source ^ contains_slice("private Box_asp1* _v5"));
+  CHECK(source ^ contains_slice("Box_asp_1 _v3;"));
+  CHECK(source ^ contains_slice("private Box_asp_1* _v4"));
+  CHECK(source ^ contains_slice("private Box_asp_1* _v5"));
   CHECK(source ^ contains_slice("Box_asl _v7;"));
 
   opts.target = Target::Source_C_Metal1_0;
@@ -1521,7 +1738,7 @@ TEST_CASE("C source specialises pointer-bearing structs by address space", "[bac
   REQUIRE(c11.binary != std::nullopt);
   const std::string c11Source(reinterpret_cast<const char *>(c11.binary->data()), c11.binary->size());
   CHECK_FALSE(c11Source ^ contains_slice("Box_asg"));
-  CHECK_FALSE(c11Source ^ contains_slice("Box_asp1"));
+  CHECK_FALSE(c11Source ^ contains_slice("Box_asp_1"));
 }
 
 TEST_CASE("C source propagates address-space specialisation through stored structs", "[backend]") {
@@ -2122,6 +2339,84 @@ TEST_CASE("MSL qualifies min and max intrinsics", "[backend][metal][intrinsic]")
   const std::string source(c.binary->begin(), c.binary->end());
   CHECK(source ^ contains_slice("metal::min("));
   CHECK(source ^ contains_slice("metal::max("));
+}
+
+TEST_CASE("MSL lowers a mutable flag loop through a constant condition", "[backend][metal]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named limit("limit", Type::IntS32(), Origin(SourcePosition("loop.cpp", 1, 1), std::string("limit"), Sym({"limit"})));
+  const Named skip("skip", Type::Bool1(), Origin(SourcePosition("loop.cpp", 1, 6), std::string("skip"), Sym({"skip"})));
+  const Named flag("flag", Type::Bool1(), Origin(SourcePosition("loop.cpp", 2, 3), std::string("flag"), Sym({"flag"})));
+  const Function entry = mkFn(
+      "kernel", {Arg(limit, {}), Arg(skip, {})}, Type::Unit0(),
+      {
+          Var(flag, Expr::IntrOp(LogicGt(selectNamed(limit), Term::IntS32Const(0).widen())).widen(), true).widen(),
+          Stmt::While(selectNamed(flag).widen(), {Stmt::Cond(selectNamed(skip).widen(), {Stmt::Cont().widen()}, {}).widen(),
+                                                  Mut(selectNamed(flag), Expr::Alias(Term::Bool1Const(false).widen()).widen()).widen()})
+              .widen(),
+          ret(),
+      },
+      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {}, PassPhase::Initial(), {});
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+
+  const auto source = [&](const Target target) {
+    polyregion::compiler::Options opts{target, ""};
+    opts.pipelineSpec = "Mirror";
+    const auto c = polyregion::compiler::compile(program, opts, OptLevel::O0);
+    INFO(repr(c));
+    REQUIRE(c.binary);
+    return std::string(c.binary->begin(), c.binary->end());
+  };
+
+  const auto metal = source(Target::Source_C_Metal1_0);
+  CHECK(metal ^ contains_slice("while(true) {"));
+  CHECK(metal ^ contains_slice("if (!(polyregion_opaque(flag))) break;"));
+  CHECK(metal ^ contains_slice("continue;"));
+  CHECK_FALSE(metal ^ contains_slice("while(flag)"));
+
+  const auto opencl = source(Target::Source_C_OpenCL1_1);
+  CHECK(opencl ^ contains_slice("while(flag)"));
+  CHECK_FALSE(opencl ^ contains_slice("while(true) {"));
+}
+
+TEST_CASE("MSL routes variable loop bounds through the opaque callee", "[backend][metal]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto named = [](const std::string &name, const int col) {
+    return Named(name, Type::IntS64(), Origin(SourcePosition("loop.cpp", 1, col), name, Sym({name})));
+  };
+  const Named n = named("n", 1), acc = named("acc", 2), i = named("i", 3), j = named("j", 4);
+  const auto sum = [&](const Named &ind) {
+    return Mut(selectNamed(acc), Expr::IntrOp(Add(selectNamed(acc), selectNamed(ind), Type::IntS64())).widen()).widen();
+  };
+  const Function entry =
+      mkFn("kernel", {Arg(n, {})}, Type::Unit0(),
+           {Var(acc, Expr::Alias(Term::IntS64Const(0).widen()).widen(), true).widen(),
+            ForRange(i, Term::IntS64Const(0).widen(), selectNamed(n).widen(), Term::IntS64Const(1).widen(), {sum(i)}).widen(),
+            ForRange(j, Term::IntS64Const(0).widen(), Term::IntS64Const(4).widen(), Term::IntS64Const(1).widen(), {sum(j)}).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program program(entry, {}, {}, PassPhase::Initial(), {});
+  const ScopedEnv verbose(polyregion::env::PolycVerboseNames, std::string("1"));
+  const auto source = [&](const Target target) {
+    polyregion::compiler::Options opts{target, ""};
+    opts.pipelineSpec = "Mirror";
+    const auto c = polyregion::compiler::compile(program, opts, OptLevel::O0);
+    INFO(repr(c));
+    REQUIRE(c.binary);
+    return std::string(c.binary->begin(), c.binary->end());
+  };
+
+  const auto metal = source(Target::Source_C_Metal1_0);
+  CHECK(metal ^ contains_slice("static inline T polyregion_opaque(T x) { volatile T v = x; return v; }"));
+  CHECK(metal ^ contains_slice("i < polyregion_opaque(n);"));
+  CHECK(metal ^ contains_slice("j < 4l;"));
+  CHECK_FALSE(metal ^ contains_slice("polyregion_opaque(4l)"));
+
+  const auto opencl = source(Target::Source_C_OpenCL1_1);
+  CHECK_FALSE(opencl ^ contains_slice("polyregion_opaque"));
 }
 
 TEST_CASE("MSL rejects unsupported atomic types", "[backend][metal][atomic]") {
@@ -3488,7 +3783,7 @@ TEST_CASE("AMDGPU isolates vendor reuse unions and clamps the affected optimisat
                                Var(temporary, Expr::Alias(Term::IntS32Const(1).widen()).widen(), false).widen(), ret()},
                               FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
-  polyregion::backend::LLVMBackend backend({.target = polyregion::backend::LLVMBackend::Target::AMDGCN, .arch = "gfx906"});
+  polyregion::backend::LLVMBackend backend({.target = polyregion::compiletime::Target::Object_LLVM_AMDGCN, .arch = "gfx906"});
   const auto compiled = backend.compileProgram(Program(entry, {}, {discontinuity, reuse}, PassPhase::Initial(), {}), OptLevel::O3);
   REQUIRE(compiled.binary);
   const auto layout = compiled.layouts ^ find_cref([&](const auto &x) { return x.name == fqcn(reuseName); });
@@ -3510,7 +3805,7 @@ TEST_CASE("NVPTX compaction workaround matches only canonical CCCL agent owners"
   };
   const auto entry = mkFn("kernel", {}, Type::Unit0(), {ret()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
-  polyregion::backend::LLVMBackend backend({.target = polyregion::backend::LLVMBackend::Target::NVPTX64, .arch = "sm_70"});
+  polyregion::backend::LLVMBackend backend({.target = polyregion::compiletime::Target::Object_LLVM_NVPTX64, .arch = "sm_70"});
 
   const auto canonical = backend.compileProgram(
       Program(entry, {agent("thrust::cuda_cub::__copy_if::CopyIfAgent<int>::run")}, {}, PassPhase::Initial(), {}), OptLevel::O3);
@@ -3614,10 +3909,45 @@ TEST_CASE("LLVM internal functions do not shadow foreign symbols", "[backend]") 
 
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
   polyregion::backend::details::CodeGen cg(llvmHostOptions(), "foreign_collision");
-  const auto [error, ir] = cg.transform(Program(entry, {wrapper}, {}, PassPhase::Initial(), {}), {});
-  REQUIRE_FALSE(error);
+  const auto ir = cg.transform(Program(entry, {wrapper}, {}, PassPhase::Initial(), {}), {});
   CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("define internal ptr @polyregion_internal_malloc"));
   CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("call ptr @malloc"));
+}
+
+TEST_CASE("NVPTX accepts device malloc and free while other targets refuse them", "[backend][nvptx]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named bytes("bytes", Type::IntU64());
+  const auto ptrTpe = Type::Ptr(Type::IntS8(), TypeSpace::Global());
+  const Named ptr("ptr", ptrTpe);
+  const Function kernel =
+      mkFn("kernel", {Arg(bytes, {})}, Type::Unit0(),
+           {Var(ptr, Expr::Alloc(Type::IntS8(), selectNamed(bytes).widen(), TypeSpace::Global(), Region::Opaque()).widen(), false).widen(),
+            ret(Expr::ForeignCall("free", {selectNamed(ptr).widen()}, Type::Unit0()).widen())},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const Program p(kernel, {}, {}, PassPhase::Initial(), {});
+
+  const auto nvptx = polyregion::compiler::compile(p, {Target::Object_LLVM_NVPTX64, "sm_89"}, OptLevel::O0);
+  INFO(repr(nvptx));
+  REQUIRE(nvptx.binary);
+  const auto &ptx = eventDataOf(nvptx, "llvm_to_ptx");
+  CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring(".extern .func  (.param .b64 func_retval0) malloc"));
+  CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring(".extern .func free"));
+  CHECK_THAT(ptx, !Catch::Matchers::ContainsSubstring("trap;"));
+  CHECK_THAT(ptx, Catch::Matchers::ContainsSubstring("1129073729"));
+
+  CHECK_THROWS_WITH(polyregion::compiler::compile(p, {Target::Object_LLVM_AMDGCN, "gfx1036"}, OptLevel::O0),
+                    Catch::Matchers::ContainsSubstring("unresolved kernel-side symbols for amdgpu-amd-amdhsa")
+                        && Catch::Matchers::ContainsSubstring("malloc") && Catch::Matchers::ContainsSubstring("free"));
+  const Function foreign = mkFn("foreign", {Arg(bytes, {})}, Type::Unit0(),
+                                {Var(ptr, Expr::ForeignCall("malloc", {selectNamed(bytes).widen()}, ptrTpe).widen(), false).widen(),
+                                 ret(Expr::ForeignCall("free", {selectNamed(ptr).widen()}, Type::Unit0()).widen())},
+                                FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  CHECK_THROWS_WITH(polyregion::compiler::compile(Program(foreign, {}, {}, PassPhase::Initial(), {}),
+                                                  {Target::Object_LLVM_SPIRV64_Kernel, ""}, OptLevel::O0),
+                    Catch::Matchers::ContainsSubstring("unresolved kernel-side symbols") && Catch::Matchers::ContainsSubstring("malloc")
+                        && Catch::Matchers::ContainsSubstring("free"));
 }
 
 TEST_CASE("LLVM gives stored callable references addressable bytes", "[backend][callable]") {
@@ -3750,14 +4080,6 @@ TEST_CASE("MSL rejects volatile union access", "[backend][metal][volatile]") {
                       Catch::Matchers::ContainsSubstring("volatile access to union Either is unsupported for MSL"));
 }
 
-template <typename P> static void assertCompilationSucceeded(const P &p) {
-  INFO(repr(p));
-  auto c = polyregion::compiler::compile(p, polyregion::compiler::Options{Target::Object_LLVM_HOST, "native"}, OptLevel::O3);
-  fmt::print("{}\n", repr(c));
-  CHECK(c.messages == "");
-  CHECK(c.binary != std::nullopt);
-}
-
 TEST_CASE("run", "[backend]") {
   polyregion::compiler::initialise();
 
@@ -3824,10 +4146,10 @@ TEST_CASE("HostThreaded topology uses the task id and launch size", "[backend]")
   using namespace polyregion::polyast::dsl;
 
   const Named globalIdx("global_idx", Type::IntU32());
-  const Named helperIdx("helper_idx", Type::IntU32());
+  const Named calleeIdx("callee_idx", Type::IntU32());
   const Named globalSize("global_size", Type::IntU32());
   const auto dimension = Term::IntU32Const(0).widen();
-  const Function helper = mkFn("index_helper", {}, Type::IntU32(),
+  const Function callee = mkFn("index_callee", {}, Type::IntU32(),
                                {
                                    Var(globalIdx, Expr::SpecOp(Spec::GpuGlobalIdx(dimension)).widen(), false).widen(),
                                    Return(Expr::Alias(selectNamed(globalIdx).widen()).widen()).widen(),
@@ -3836,19 +4158,18 @@ TEST_CASE("HostThreaded topology uses the task id and launch size", "[backend]")
   const Function entry = mkFn(
       "kernel", {}, Type::IntU32(),
       {
-          Var(helperIdx, Expr::Invoke(Type::FnRef(helper.decl.name), {}, std::optional<Term::Any>{}, {}, Type::IntU32()).widen(), false)
+          Var(calleeIdx, Expr::Invoke(Type::FnRef(callee.decl.name), {}, std::optional<Term::Any>{}, {}, Type::IntU32()).widen(), false)
               .widen(),
           Var(globalSize, Expr::SpecOp(Spec::GpuGlobalSize(dimension)).widen(), false).widen(),
-          Return(Expr::IntrOp(Add(selectNamed(helperIdx).widen(), selectNamed(globalSize).widen(), Type::IntU32())).widen()).widen(),
+          Return(Expr::IntrOp(Add(selectNamed(calleeIdx).widen(), selectNamed(globalSize).widen(), Type::IntU32())).widen()).widen(),
       },
       FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
   polyregion::backend::details::CodeGen codegen(llvmHostOptions(), "host_thread_topology");
-  const auto [error, ir] = codegen.transform(Program(entry, {helper}, {}, PassPhase::Initial(), {}), {});
-  REQUIRE_FALSE(error);
+  const auto ir = codegen.transform(Program(entry, {callee}, {}, PassPhase::Initial(), {}), {});
   CHECK(ir ^ contains_slice("@__polyregion_host_thread_global_idx"));
   CHECK(ir ^ contains_slice("@__polyregion_host_thread_global_size"));
-  CHECK(ir ^ contains_slice("define internal i32 @polyregion_internal_index_helper()"));
+  CHECK(ir ^ contains_slice("define internal i32 @polyregion_internal_index_callee()"));
   CHECK(ir ^ contains_slice("define i32 @kernel(i64"));
 }
 
@@ -3956,6 +4277,98 @@ TEST_CASE("host lowering emits remote launches through the context ABI", "[backe
   };
   CHECK(mirrorKindStores("2") == 1);
   CHECK(mirrorKindStores("3") == 4);
+}
+
+TEST_CASE("host lowering marks a remote argument read-only when any link of its path is", "[backend]") {
+  polyregion::compiler::initialise();
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  using namespace polyregion::polyast::dsl;
+
+  const auto context = Named("context", Type::Ptr(Type::IntU8(), TypeSpace::Global()));
+  const auto pointerType = Type::Ptr(Type::IntS32(), TypeSpace::Global()).widen();
+  const Sym envName({"Env"}), closureName({"Closure"});
+  const Type::Struct envType(envName, {}), closureType(closureName, {});
+  const auto env = StructDef(envName, {}, {Named("xs", pointerType), Named("out", pointerType)}, {}, false).withReadOnlyMembers({"xs"});
+  const auto closureDef =
+      StructDef(closureName, {}, {Named("owned", envType), Named("borrowed", Type::Ptr(envType, TypeSpace::Global()))}, {}, false)
+          .withReadOnlyMembers({"owned"});
+  const Named closure("closure", closureType);
+  const auto member = [&](const std::string &link, const std::string &leaf) {
+    std::vector<PathStep::Any> steps{PathStep::Field(link)};
+    if (link == "borrowed") steps.emplace_back(PathStep::Deref());
+    steps.emplace_back(PathStep::Field(leaf));
+    return Term::Select(closure, steps, pointerType).widen();
+  };
+  const auto kernel =
+      mkFn("remote.kernel", {Arg(Named("a", pointerType), {}), Arg(Named("b", pointerType), {}), Arg(Named("c", pointerType), {})},
+           Type::Unit0(), {ret()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const auto one = Term::IntU32Const(1).widen();
+  const auto launch =
+      Spec::RemoteLaunch(selectNamed(context).widen(), Term::Poison(Type::FnRef(kernel.decl.name)).widen(), {}, one, one, one, one, one,
+                         one, Term::IntU32Const(0).widen(), {member("owned", "out"), member("borrowed", "xs"), member("borrowed", "out")});
+  const Function driver(
+      FunctionDecl(Sym({"driver"}), {}, {}, {Arg(context, {}), Arg(closure, {})}, {}, {}, Type::Unit0(), FunctionAffinity::Host()),
+      {Var(Named("launched", Type::Unit0()), Expr::SpecOp(launch).widen(), false).widen(), ret()}, FunctionVisibility::Exported(),
+      FunctionFpMode::Relaxed(), CallConvention::RegularCall());
+  const Program program(driver, {kernel}, {env, closureDef}, PassPhase::Initial(), {});
+  polyregion::compiler::Options options{Target::Object_LLVM_HOST, "native"};
+  options.pipelineSpec = "FullOpt(level=0)";
+
+  const auto compiled = polyregion::compiler::compile(program, options, OptLevel::O0);
+  INFO(repr(compiled));
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  const auto mirrorKindStores = [&](const char *kind) {
+    return ir ^ split('\n') ^ count([&](const auto &line) { return line ^ contains_slice(fmt::format("store i8 {}, ptr", kind)); });
+  };
+  CHECK(mirrorKindStores("4") == 2);
+  CHECK(mirrorKindStores("3") == 1);
+}
+
+TEST_CASE("host capture layout describes nested arrays of pointer-bearing structs", "[backend]") {
+  polyregion::compiler::initialise();
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  using namespace polyregion::polyast::dsl;
+
+  const auto contextType = Type::Ptr(Type::IntU8(), TypeSpace::Global()).widen();
+  const Named context("context", contextType);
+  const Sym slotName({"Slot"});
+  const Type::Struct slotType(slotName, {});
+  const StructDef slot(slotName, {}, {Named("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()))}, {}, false);
+  const Sym gridName({"Grid"});
+  const Type::Struct gridType(gridName, {});
+  const StructDef grid(gridName, {}, {Named("grid", Type::Arr(Type::Arr(slotType, 2, TypeSpace::Private()), 2, TypeSpace::Private()))}, {},
+                       false);
+  const Named closure("closure", gridType);
+  const auto kernel = mkFn("remote.grid.kernel", {Arg(closure, {})}, Type::Unit0(), {ret()}, FunctionVisibility::Exported(),
+                           FunctionFpMode::Relaxed(), true);
+  const auto one = Term::IntU32Const(1).widen();
+  const auto zero = Term::IntU32Const(0).widen();
+  const auto launch = Spec::RemoteLaunch(selectNamed(context).widen(), Term::Poison(Type::FnRef(kernel.decl.name)).widen(), {}, one, one,
+                                         one, one, one, one, zero, {selectNamed(closure).widen()});
+  const Named launched("launched", Type::Unit0());
+  const Function driver(
+      FunctionDecl(Sym({"driver"}), {}, {}, {Arg(context, {}), Arg(closure, {})}, {}, {}, Type::Unit0(), FunctionAffinity::Host()),
+      {Var(launched, Expr::SpecOp(launch).widen(), false).widen(), ret()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+      CallConvention::RegularCall());
+  const Program program(driver, {kernel}, {slot, grid}, PassPhase::Initial(), {});
+  polyregion::compiler::Options options{Target::Object_LLVM_HOST, "native"};
+  options.pipelineSpec = "FullOpt(level=0)";
+
+  const auto compiled = polyregion::compiler::compile(program, options, OptLevel::O0);
+  INFO(repr(compiled));
+  REQUIRE(compiled.binary);
+  const auto &ir = llvmIrOf(compiled);
+  INFO(ir);
+  constexpr size_t slotCount = 2 * 2;
+  const auto pointerBytes = sizeof(void *);
+  const auto sizeType = fmt::format("i{}", pointerBytes * 8);
+  const auto member = [&](const char *owner) {
+    return fmt::format("{} {}, {} 0, {} {}, ptr {}", sizeType, slotCount * pointerBytes, sizeType, sizeType, pointerBytes, owner);
+  };
+  CHECK_FALSE(ir ^ contains_slice(member("null")));
+  CHECK(ir ^ contains_slice(member("@capture_layout")));
 }
 
 TEST_CASE("host lowering transports stateless callable kernel slots as one byte", "[backend]") {
@@ -4207,37 +4620,37 @@ TEST_CASE("LLVM GPU targets reject fixed workgroup storage beyond configured cap
   }
 }
 
-TEST_CASE("LLVM workgroup accounting includes reachable helper storage", "[backend][spirv]") {
+TEST_CASE("LLVM workgroup accounting includes reachable callee storage", "[backend][spirv]") {
   polyregion::compiler::initialise();
   using namespace polyregion::polyast::dsl;
 
-  const auto helperCall = [](const Function &helper) {
-    return Expr::Invoke(Type::FnRef(helper.decl.name), {}, std::optional<Term::Any>{}, {}, Type::Unit0()).widen();
+  const auto calleeCall = [](const Function &callee) {
+    return Expr::Invoke(Type::FnRef(callee.decl.name), {}, std::optional<Term::Any>{}, {}, Type::Unit0()).widen();
   };
   const auto local = [](const std::string &name, uint32_t bytes) {
     return Var(Named(name, Type::Arr(Type::IntU8(), bytes, TypeSpace::Local())), std::optional<Expr::Any>{}, false).widen();
   };
 
-  const Function tooLargeHelper =
-      mkFn("too_large_helper", {}, Type::Unit0(), {local("helper_storage", 80), ret()}, FunctionVisibility::Internal());
-  const Function tooLargeEntry = mkFn("too_large_kernel", {}, Type::Unit0(), {local("entry_storage", 80), ret(helperCall(tooLargeHelper))},
+  const Function tooLargeCallee =
+      mkFn("too_large_callee", {}, Type::Unit0(), {local("callee_storage", 80), ret()}, FunctionVisibility::Internal());
+  const Function tooLargeEntry = mkFn("too_large_kernel", {}, Type::Unit0(), {local("entry_storage", 80), ret(calleeCall(tooLargeCallee))},
                                       FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   polyregion::backend::LLVMBackend constrained(
-      {.target = polyregion::backend::LLVMBackend::Target::SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 128});
-  REQUIRE_THROWS_WITH(constrained.compileProgram(Program(tooLargeEntry, {tooLargeHelper}, {}, PassPhase::Initial(), {}), OptLevel::O0),
+      {.target = polyregion::compiletime::Target::Object_LLVM_SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 128});
+  REQUIRE_THROWS_WITH(constrained.compileProgram(Program(tooLargeEntry, {tooLargeCallee}, {}, PassPhase::Initial(), {}), OptLevel::O0),
                       Catch::Matchers::ContainsSubstring("workgroup storage exceeds configured capacity of 128 bytes"));
 
-  const Function dynamicHelper = mkFn("dynamic_helper", {}, Type::Unit0(), {local("dynamic", 0), ret()}, FunctionVisibility::Internal());
-  const Function boundedEntry = mkFn("bounded_kernel", {}, Type::Unit0(), {local("reserved", 48), ret(helperCall(dynamicHelper))},
+  const Function dynamicCallee = mkFn("dynamic_callee", {}, Type::Unit0(), {local("dynamic", 0), ret()}, FunctionVisibility::Internal());
+  const Function boundedEntry = mkFn("bounded_kernel", {}, Type::Unit0(), {local("reserved", 48), ret(calleeCall(dynamicCallee))},
                                      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
   polyregion::backend::details::CodeGen codegen(
-      {.target = polyregion::backend::LLVMBackend::Target::SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 64}, "workgroup_accounting");
-  const auto [error, ir] = codegen.transform(Program(boundedEntry, {dynamicHelper}, {}, PassPhase::Initial(), {}), {});
-  REQUIRE_FALSE(error);
+      {.target = polyregion::compiletime::Target::Object_LLVM_SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 64},
+      "workgroup_accounting");
+  const auto ir = codegen.transform(Program(boundedEntry, {dynamicCallee}, {}, PassPhase::Initial(), {}), {});
   CHECK_THAT(ir, Catch::Matchers::ContainsSubstring("[16 x i8]"));
 
-  const std::string overloadName = "overloaded_helper";
+  const std::string overloadName = "overloaded_callee";
   const Function dynamicOverload = mkFn(overloadName, {Arg(Named("value", Type::IntS32()), {})}, Type::Unit0(), {local("view", 0), ret()},
                                         FunctionVisibility::Internal());
   const Function unusedFixedOverload = mkFn(overloadName, {Arg(Named("value", Type::Float32()), {})}, Type::Unit0(),
@@ -4247,10 +4660,10 @@ TEST_CASE("LLVM workgroup accounting includes reachable helper storage", "[backe
   const Function overloadEntry =
       mkFn("overload_kernel", {}, Type::Unit0(), {ret(invokeDynamic)}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
   polyregion::backend::details::CodeGen overloadCodegen(
-      {.target = polyregion::backend::LLVMBackend::Target::SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 128}, "overload_accounting");
-  const auto [overloadError, overloadIr] =
+      {.target = polyregion::compiletime::Target::Object_LLVM_SPIRV64_Kernel, .arch = "", .workgroupMemoryBytes = 128},
+      "overload_accounting");
+  const auto overloadIr =
       overloadCodegen.transform(Program(overloadEntry, {dynamicOverload, unusedFixedOverload}, {}, PassPhase::Initial(), {}), {});
-  REQUIRE_FALSE(overloadError);
   CHECK_THAT(overloadIr, Catch::Matchers::ContainsSubstring("[128 x i8]"));
 }
 
@@ -4416,6 +4829,208 @@ TEST_CASE("metal source does not emit zero-size empty marker members", "[backend
   CHECK(source ^ contains_slice("thread Derived* _v1 = &(_v0"));
   CHECK(source ^ contains_slice("thread _nested* _v2 = ((thread _nested*) _v1)"));
   CHECK(source ^ contains_slice("uint8_t tail;"));
+}
+
+TEST_CASE("metal source drops zero-length array members and keeps the host layout", "[backend][metal]") {
+  polyregion::compiler::initialise();
+
+  const auto slotSym = Sym({"Slot"});
+  const auto slotsSym = Sym({"Slots"});
+  const auto tailSym = Sym({"Tail"});
+  const auto middleSym = Sym({"Middle"});
+  const auto gridSym = Sym({"Grid"});
+  const auto choiceSym = Sym({"Choice"});
+  const auto holderSym = Sym({"Holder"});
+  const auto allZeroSym = Sym({"AllZero"});
+  const auto shiftedSym = Sym({"Shifted"});
+  const auto slot = Type::Struct(slotSym, {}).widen();
+  const StructDef slotDef(slotSym, {}, {Named("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()))}, {}, false);
+  const StructDef slotsDef(slotsSym, {},
+                           {
+                               Named("tail", Type::IntS32()),
+                               Named("slot", Type::Arr(slot, 2, TypeSpace::Private())),
+                               Named("empty", Type::Arr(slot, 0, TypeSpace::Private())),
+                           },
+                           {}, false);
+  const StructDef tailDef(tailSym, {},
+                          {
+                              Named("tail", Type::IntS32()),
+                              Named("empty", Type::Arr(Type::IntS64(), 0, TypeSpace::Private())),
+                          },
+                          {}, false);
+  const StructDef middleDef(middleSym, {},
+                            {
+                                Named("head", Type::IntS32()),
+                                Named("empty", Type::Arr(Type::IntS64(), 0, TypeSpace::Private())),
+                                Named("next", Type::IntS32()),
+                            },
+                            {}, false);
+  const StructDef gridDef(gridSym, {},
+                          {
+                              Named("head", Type::IntS32()),
+                              Named("grid", Type::Arr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), 3, TypeSpace::Private())),
+                          },
+                          {}, false);
+  const StructDef choiceDef(choiceSym, {},
+                            {
+                                Named("tag", Type::IntS32()),
+                                Named("empty", Type::Arr(slot, 0, TypeSpace::Private())),
+                            },
+                            {}, true);
+  const StructDef holderDef(holderSym, {}, {Named("slots", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Global()))}, {}, false);
+  const StructDef allZeroDef(allZeroSym, {}, {Named("x", Type::Arr(Type::IntS64(), 0, TypeSpace::Private()))}, {}, false);
+  const StructDef shiftedDef(shiftedSym, {},
+                             {
+                                 Named("a", Type::IntS32()),
+                                 Named("x", Type::Struct(allZeroSym, {})),
+                                 Named("b", Type::IntS32()),
+                             },
+                             {}, false);
+  const Named local("local", Type::Arr(Type::IntS32(), 0, TypeSpace::Private()));
+  const Named slots("slots", Type::Struct(slotsSym, {}));
+  const Named emptyRef("emptyRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named emptySize("emptySize", Type::IntU64());
+  const Named holder("holder", Type::Struct(holderSym, {}));
+  const Named nestedRef("nestedRef", Type::Ptr(slot, TypeSpace::Global()));
+  const Named gridLocal("gridLocal", Type::Struct(gridSym, {}));
+  const Named gridElem("gridElem", Type::Ptr(Type::IntS64(), TypeSpace::Private()));
+  const Named tg("tg", Type::Arr(Type::Struct(slotsSym, {}), 2, TypeSpace::Local()));
+  const Named tgRef("tgRef", Type::Ptr(slot, TypeSpace::Local()));
+  const Named slotsPtrA("slotsPtrA", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Private()));
+  const Named derefRef("derefRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named slotsPtrB("slotsPtrB", Type::Ptr(Type::Struct(slotsSym, {}), TypeSpace::Private()));
+  const Named implicitRef("implicitRef", Type::Ptr(slot, TypeSpace::Private()));
+  const Named emptyStructSize("emptyStructSize", Type::IntU64());
+  const Named shiftedLocal("shiftedLocal", Type::Struct(shiftedSym, {}));
+  const Named shiftedPtr("shiftedPtr", Type::Ptr(Type::Struct(allZeroSym, {}), TypeSpace::Private()));
+  const Function entry = mkFn(
+      "kernel", {}, Type::Unit0(),
+      {
+          Var(local, Expr::Alias(Term::Poison(local.tpe).widen()).widen(), true).widen(),
+          Var(slots, Expr::Alias(Term::Poison(slots.tpe).widen()).widen(), true).widen(),
+          Var(emptyRef,
+              Expr::RefTo(Term::Select(slots, {PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {}, slot,
+                          TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(emptySize, Expr::SizeOf(Type::Arr(slot, 0, TypeSpace::Private())).widen(), true).widen(),
+          Var(holder, Expr::Alias(Term::Poison(holder.tpe).widen()).widen(), true).widen(),
+          Var(nestedRef,
+              Expr::RefTo(Term::Select(holder, {PathStep::Field("slots"), PathStep::Index(0), PathStep::Field("empty")},
+                                       Type::Arr(slot, 0, TypeSpace::Private()))
+                              .widen(),
+                          {}, slot, TypeSpace::Global(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(gridLocal, Expr::Alias(Term::Poison(gridLocal.tpe).widen()).widen(), true).widen(),
+          Var(gridElem,
+              Expr::RefTo(
+                  Term::Select(gridLocal, {PathStep::Field("grid"), PathStep::Index(1), PathStep::Index(0)}, Type::IntS64()).widen(), {},
+                  Type::IntS64(), TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(tg, std::optional<Expr::Any>{}, true).widen(),
+          Var(tgRef,
+              Expr::RefTo(
+                  Term::Select(tg, {PathStep::Index(0), PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {},
+                  slot, TypeSpace::Local(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(slotsPtrA,
+              Expr::RefTo(Term::Select(slots, {}, slots.tpe).widen(), {}, slots.tpe, TypeSpace::Private(), Region::Opaque()).widen(), false)
+              .widen(),
+          Var(derefRef,
+              Expr::RefTo(
+                  Term::Select(slotsPtrA, {PathStep::Deref(), PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(),
+                  {}, slot, TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(slotsPtrB,
+              Expr::RefTo(Term::Select(slots, {}, slots.tpe).widen(), {}, slots.tpe, TypeSpace::Private(), Region::Opaque()).widen(), false)
+              .widen(),
+          Var(implicitRef,
+              Expr::RefTo(Term::Select(slotsPtrB, {PathStep::Field("empty")}, Type::Arr(slot, 0, TypeSpace::Private())).widen(), {}, slot,
+                          TypeSpace::Private(), Region::Opaque())
+                  .widen(),
+              false)
+              .widen(),
+          Var(emptyStructSize, Expr::SizeOf(Type::Struct(allZeroSym, {})).widen(), true).widen(),
+          Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+      },
+      FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  polyregion::compiler::Options opts{Target::Source_C_Metal1_0, ""};
+  opts.pipelineSpec = "FullOpt(level=0)";
+  const auto c = polyregion::compiler::compile(
+      Program(entry, {}, {slotDef, slotsDef, tailDef, middleDef, gridDef, choiceDef, holderDef, allZeroDef, shiftedDef},
+              PassPhase::Initial(), {}),
+      opts, OptLevel::O0);
+  INFO(repr(c));
+  REQUIRE(c.binary != std::nullopt);
+  const std::string source(reinterpret_cast<const char *>(c.binary->data()), c.binary->size());
+  CHECK(source ^ contains_slice("struct Slots {\n  int32_t tail;\n  Slot slot[2];\n};"));
+  CHECK(source ^ contains_slice("struct Tail {\n  int32_t tail;\n} __attribute__((aligned(8)));"));
+  CHECK(source
+        ^ contains_slice(
+            "struct Middle {\n  int32_t head;\n  uint8_t _polyregion_layout_pad_0[4];\n  int32_t next;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("struct Grid {\n  int32_t head;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("union Choice {\n  int32_t tag;\n} __attribute__((aligned(8)));"));
+  CHECK_FALSE(source ^ contains_slice("empty[0]"));
+  CHECK_FALSE(source ^ contains_slice("grid[3][0]"));
+  CHECK(source ^ contains_slice("int32_t _v0[1];"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &(_v1) + 24))"));
+  CHECK(source ^ contains_slice("uint64_t _v3 = 0ul;"));
+  CHECK(source ^ contains_slice("(*(device Slot (*)[1]) ((device uint8_t*) &(_v4.slots[0]) + 24))"));
+  CHECK(source ^ contains_slice("(*(thread int64_t*) ((thread uint8_t*) &(_v6) + 8))"));
+  CHECK(source ^ contains_slice("(*(threadgroup Slot (*)[1]) ((threadgroup uint8_t*) &(_v8[0]) + 24))"));
+  CHECK(source ^ contains_slice("struct AllZero {\n\n} __attribute__((aligned(8)));"));
+  CHECK(source
+        ^ contains_slice(
+            "struct Shifted {\n  int32_t a;\n  uint8_t _polyregion_layout_pad_0[4];\n  int32_t b;\n} __attribute__((aligned(8)));"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &((*_va)) + 24))"));
+  CHECK(source ^ contains_slice("(*(thread Slot (*)[1]) ((thread uint8_t*) &((*_vc)) + 24))"));
+  CHECK(source ^ contains_slice("uint64_t _ve = 0ul;"));
+
+  const Function badEntry =
+      mkFn("kernel", {}, Type::Unit0(),
+           {
+               Var(shiftedLocal, Expr::Alias(Term::Poison(shiftedLocal.tpe).widen()).widen(), true).widen(),
+               Var(shiftedPtr,
+                   Expr::RefTo(Term::Select(shiftedLocal, {PathStep::Field("x")}, Type::Struct(allZeroSym, {})).widen(), {},
+                               Type::Struct(allZeroSym, {}), TypeSpace::Private(), Region::Opaque())
+                       .widen(),
+                   false)
+                   .widen(),
+               Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+           },
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  REQUIRE_THROWS_WITH(
+      polyregion::compiler::compile(Program(badEntry, {}, {allZeroDef, shiftedDef}, PassPhase::Initial(), {}), opts, OptLevel::O0),
+      Catch::Matchers::ContainsSubstring("zero-size member x"));
+
+  const Named gridBad("gridBad", Type::Ptr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), TypeSpace::Private()));
+  const Function badIndexEntry =
+      mkFn("kernel", {}, Type::Unit0(),
+           {
+               Var(gridLocal, Expr::Alias(Term::Poison(gridLocal.tpe).widen()).widen(), true).widen(),
+               Var(gridBad,
+                   Expr::RefTo(Term::Select(gridLocal, {PathStep::Field("grid")},
+                                            Type::Arr(Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), 3, TypeSpace::Private()))
+                                   .widen(),
+                               Term::IntS32Const(1).widen(), Type::Arr(Type::IntS64(), 0, TypeSpace::Private()), TypeSpace::Private(),
+                               Region::Opaque())
+                       .widen(),
+                   false)
+                   .widen(),
+               Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen(),
+           },
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  REQUIRE_THROWS_WITH(polyregion::compiler::compile(Program(badIndexEntry, {}, {gridDef}, PassPhase::Initial(), {}), opts, OptLevel::O0),
+                      Catch::Matchers::ContainsSubstring("zero-size member grid"));
 }
 
 TEST_CASE("metal source canonicalises empty true branches", "[backend]") {
@@ -4762,7 +5377,9 @@ TEST_CASE("a range loop continue runs the induction step", "[backend]") {
     for (const auto *loop : info.getLoopsInPreorder()) {
       ++loops;
       REQUIRE(loop->getLoopLatch());
-      CHECK(llvm::any_of(*loop->getLoopLatch(), [](const llvm::Instruction &I) { return I.getOpcode() == llvm::Instruction::Add; }));
+      const auto hasAdd =
+          *loop->getLoopLatch() | exists([](const llvm::Instruction &I) { return I.getOpcode() == llvm::Instruction::Add; });
+      CHECK(hasAdd);
     }
   }
   CHECK(loops == 1);
@@ -5030,6 +5647,40 @@ TEST_CASE("a narrowing struct-to-struct cast reads the source members, not its a
   CHECK_THAT(eventDataOf(compiled, "llvm_to_obj_opt"), ContainsSubstring("store i32 305"));
 }
 
+TEST_CASE("a runtime index on a pointer in a select path strides from the loaded pointer", "[backend]") {
+  polyregion::compiler::initialise();
+  const ScopedEnv captureIr(polyregion::env::PolyregionDebug, std::string("1"));
+  using namespace polyregion::polyast::dsl;
+
+  const Named buf("buf", Type::Ptr(SInt.widen(), TypeSpace::Global())), r("r", SInt);
+  const auto outTpe = Type::Struct(Sym({"Out"}), {});
+  const StructDef outDef(Sym({"Out"}), {}, {buf, r}, {}, false);
+
+  const Named capture("#capture", Type::Ptr(outTpe.widen(), TypeSpace::Global()));
+  const Named i("i", SInt);
+  const Term::Select elem(capture, {PathStep::Field("buf").widen(), PathStep::IndexDyn(selectNamed(i).widen()).widen()}, SInt);
+
+  Function entry = mkFn("kernel", {Arg(capture, {})}, Unit,
+                        {
+                            Var(i, Expr::Alias(Term::IntS32Const(3).widen()).widen(), false).widen(),
+                            Mut(Select({capture}, r), Expr::Alias(elem.widen()).widen()).widen(),
+                            ret(),
+                        },
+                        FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), /*offloadEntry*/ true);
+  Program p(entry, {}, {outDef}, PassPhase::Initial(), {});
+
+  polyregion::compiler::Options opts{Target::Object_LLVM_HOST, "native"};
+  opts.pipelineSpec = "FullOpt(level=0)";
+  auto compiled = polyregion::compiler::compile(p, opts, OptLevel::O3);
+  INFO(repr(compiled));
+  CHECK(compiled.messages == "");
+  REQUIRE(compiled.binary != std::nullopt);
+
+  using Catch::Matchers::ContainsSubstring;
+  const auto &ir = llvmIrOf(compiled);
+  CHECK_THAT(ir, ContainsSubstring("getelementptr inbounds i32, ptr"));
+}
+
 static Program absToCaptureProgram(const Type::Any &tpe, const Term::Any &input) {
   using namespace polyregion::polyast::dsl;
 
@@ -5115,4 +5766,435 @@ TEST_CASE("a widening struct-to-struct cast is rejected", "[backend]") {
   opts.pipelineSpec = "FullOpt(level=0)";
   REQUIRE_THROWS_WITH(polyregion::compiler::compile(p, opts, OptLevel::O0),
                       Catch::Matchers::ContainsSubstring("would read past the source allocation"));
+}
+
+namespace {
+static polyregion::polyast::CompileResult compileRawVulkanModule(const std::string &ir, OptLevel opt) {
+  polyregion::compiler::initialise();
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(ir, diagnostic, ctx);
+  REQUIRE(module);
+  const llvm::Triple triple("spirv-unknown-vulkan-compute");
+  polyregion::backend::llvmc::TargetInfo info{
+      .triple = triple,
+      .layout = {},
+      .target = polyregion::backend::llvmc::targetFromTriple(triple),
+      .cpu = {},
+  };
+  return polyregion::backend::llvmc::compileModule(info, opt, false, *module);
+}
+
+} // namespace
+
+TEST_CASE("Vulkan lowers a constant aggregate table copy through typed fields", "[backend][spirv][vulkan][aggregate]") {
+  const auto compiled = compileRawVulkanModule(R"(
+%triple = type { double, double, double }
+@idx = internal global i32 2
+@out = internal global double 0.0
+@table = internal addrspace(1) constant [4 x %triple] [
+  %triple {double 1.0, double 2.0, double 3.0},
+  %triple {double 4.0, double 5.0, double 6.0},
+  %triple {double 7.0, double 8.0, double 9.0},
+  %triple {double 10.0, double 11.0, double 12.0}]
+declare void @llvm.memcpy.p0.p1.i64(ptr, ptr addrspace(1), i64, i1)
+define void @k() #0 {
+entry:
+  %i = load i32, ptr @idx, align 4
+  %elem = getelementptr inbounds [4 x %triple], ptr addrspace(1) @table, i64 0, i32 %i
+  %local = alloca %triple, align 8
+  call void @llvm.memcpy.p0.p1.i64(ptr %local, ptr addrspace(1) %elem, i64 24, i1 false)
+  %f = getelementptr inbounds %triple, ptr %local, i32 0, i32 1
+  %v = load double, ptr %f, align 8
+  store double %v, ptr @out, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary.has_value());
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_const_table");
+}
+
+TEST_CASE("Vulkan lowers a type-punned scalar load through a typed field", "[backend][spirv][vulkan][typepun]") {
+  const auto compiled = compileRawVulkanModule(R"(
+@table = internal constant [4 x double] [double 1.0, double 2.0, double 3.0, double 4.0]
+@idx = internal global i32 2
+@out = internal global i64 0
+define void @k() #0 {
+entry:
+  %i = load i32, ptr @idx, align 4
+  %j = zext i32 %i to i64
+  %p = getelementptr inbounds [4 x double], ptr @table, i64 0, i64 %j
+  %bits = load i64, ptr %p, align 8
+  store i64 %bits, ptr @out, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary.has_value());
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_type_pun");
+}
+
+TEST_CASE("Vulkan lowers a type-punned scalar store through a typed field", "[backend][spirv][vulkan][typepun]") {
+  const auto compiled = compileRawVulkanModule(R"(
+@table = internal global [4 x double] zeroinitializer
+@bits = internal global i64 4616189618054758400
+define void @k() #0 {
+entry:
+  %p = getelementptr inbounds [4 x double], ptr @table, i64 0, i64 1
+  %v = load i64, ptr @bits, align 8
+  store i64 %v, ptr %p, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary.has_value());
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_type_pun_store");
+}
+
+TEST_CASE("Vulkan lowers a type-punned memcpy through a typed field", "[backend][spirv][vulkan][typepun]") {
+  const auto compiled = compileRawVulkanModule(R"(
+@table = internal constant [4 x double] [double 1.0, double 2.0, double 3.0, double 4.0]
+@out = internal global i64 0
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+define void @k() #0 {
+entry:
+  %p = getelementptr inbounds [4 x double], ptr @table, i64 0, i64 2
+  call void @llvm.memcpy.p0.p0.i64(ptr @out, ptr %p, i64 8, i1 false)
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary.has_value());
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_type_pun_memcpy");
+}
+
+TEST_CASE("Vulkan leaves atomic accesses untouched", "[backend][spirv][vulkan][typepun][atomic]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+@v = internal global [2 x double] zeroinitializer
+@o = internal global [2 x double] zeroinitializer
+define void @k() #0 {
+entry:
+  %p = getelementptr inbounds [2 x double], ptr @v, i64 0, i64 1
+  %q = getelementptr inbounds [2 x double], ptr @o, i64 0, i64 1
+  %a = load atomic i64, ptr %p acquire, align 8
+  store atomic i64 %a, ptr %q release, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseTypePunnedForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("load atomic i64") != std::string::npos);
+  CHECK(ir.find("store atomic i64") != std::string::npos);
+}
+
+TEST_CASE("Vulkan refuses out-of-range constant byte offsets", "[backend][spirv][vulkan][aggregate]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+@t = internal constant [4 x double] [double 1.0, double 2.0, double 3.0, double 4.0]
+@o = internal global double 0.0
+define void @k() #0 {
+entry:
+  %p = getelementptr inbounds i8, ptr @t, i64 32
+  %v = load double, ptr %p, align 8
+  store double %v, ptr @o, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseConstantAggregateForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("getelementptr inbounds i8, ptr @t, i64 32") != std::string::npos);
+  CHECK(ir.find("[4 x double], ptr @t, i32 0, i64 3") == std::string::npos);
+}
+
+TEST_CASE("Vulkan maps byte offsets inside scalar fields to the containing field", "[backend][spirv][vulkan][aggregate]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+%S = type { i8, i32, i64 }
+@v = internal global i32 0
+define void @k() #0 {
+entry:
+  %p = alloca %S, align 8
+  %a = getelementptr i8, ptr %p, i64 4
+  store i8 1, ptr %a, align 1
+  %b = getelementptr i8, ptr %p, i64 5
+  store i8 2, ptr %b, align 1
+  %c = getelementptr i8, ptr %p, i64 8
+  store i8 3, ptr %c, align 1
+  %x = load i32, ptr @v, align 4
+  store i32 %x, ptr @v, align 4
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseConstantAggregateForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("getelementptr %S, ptr %p, i32 0, i32 1") != std::string::npos);
+  CHECK(ir.find("getelementptr %S, ptr %p, i32 0, i32 1, i32 1") == std::string::npos);
+  llvm::LLVMContext reparseContext;
+  llvm::SMDiagnostic reparseDiagnostic;
+  const auto reparsed = llvm::parseAssemblyString(ir, reparseDiagnostic, reparseContext);
+  REQUIRE(reparsed != nullptr);
+}
+
+TEST_CASE("Vulkan rewrites f64 copysign without G_FCOPYSIGN", "[backend][spirv][vulkan][intrinsics]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+declare double @llvm.copysign.f64(double, double)
+declare i64 @llvm.cttz.i64(i64, i1 immarg)
+declare i64 @llvm.umin.i64(i64, i64)
+define void @k(double %x, ptr %out) #0 {
+entry:
+  %r = call double @llvm.copysign.f64(double 1.0, double %x)
+  store double %r, ptr %out, align 8
+  %t = call i64 @llvm.cttz.i64(i64 1024, i1 true)
+  store i64 %t, ptr %out, align 8
+  %m = call i64 @llvm.umin.i64(i64 3, i64 4)
+  store i64 %m, ptr %out, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseVulkanIntrinsicsForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("call double @llvm.copysign.f64") == std::string::npos);
+  CHECK(ir.find("call i64 @llvm.cttz.i64") == std::string::npos);
+  CHECK(ir.find("call i64 @llvm.umin.i64") == std::string::npos);
+  CHECK(ir.find("bitcast i64") != std::string::npos);
+}
+
+TEST_CASE("Vulkan cttz of zero returns the bit width when zero is not poison", "[backend][spirv][vulkan][intrinsics]") {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  const auto module = llvm::parseAssemblyString(R"(
+declare i64 @llvm.cttz.i64(i64, i1 immarg)
+define void @k(ptr %out) #0 {
+entry:
+  %n = call i64 @llvm.cttz.i64(i64 0, i1 false)
+  store i64 %n, ptr %out, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                                diagnostic, context);
+  REQUIRE(module);
+  polyregion::backend::llvmc::normaliseVulkanIntrinsicsForTest(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CAPTURE(ir);
+  CHECK(ir.find("call i64 @llvm.cttz.i64") == std::string::npos);
+  CHECK(ir.find("i64 64") != std::string::npos);
+}
+
+TEST_CASE("Vulkan f64 modules preserve signed zero inf and nan", "[backend][spirv][vulkan][floatcontrols]") {
+  const auto compiled = compileRawVulkanModule(R"(
+@out = internal global double 0.0
+define void @k() #0 {
+entry:
+  %a = load double, ptr @out, align 8
+  %b = fadd double %a, 1.0
+  store double %b, ptr @out, align 8
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary.has_value());
+  const auto instructions = spirvInstructions(spirvWords(std::string(compiled.binary->begin(), compiled.binary->end())));
+  const auto has = [&](const auto &p) { return instructions ^ exists(p); };
+  CHECK(has([](const auto &x) { return (x[0] & 0xFFFFu) == spv::OpCapability && x[1] == spv::CapabilitySignedZeroInfNanPreserve; }));
+  CHECK(has([](const auto &x) {
+    return (x[0] & 0xFFFFu) == spv::OpExecutionMode && x[2] == spv::ExecutionModeSignedZeroInfNanPreserve && x[3] == 64;
+  }));
+  CHECK_FALSE(has([](const auto &x) {
+    return (x[0] & 0xFFFFu) == spv::OpExecutionMode && x[2] == spv::ExecutionModeSignedZeroInfNanPreserve && x[3] == 32;
+  }));
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_float_controls");
+}
+
+TEST_CASE("Vulkan entry with term captures gains a capture root", "[backend][spirv][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named data("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()));
+  const Named count("count", Type::IntS32());
+  const Function entry(FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {}, {}, {Arg(data, {}), Arg(count, {})}, Type::Unit0(),
+                                    FunctionAffinity::Offload()),
+                       {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Exported(),
+                       FunctionFpMode::Relaxed(), CallConvention::OffloadEntry().widen());
+  const auto staged = polyregion::compiler::stage(
+      Program(entry, {}, {}, PassPhase::Initial(), {}),
+      {Target::Object_LLVM_SPIRV_GLCompute, "", "PartialEval(canonicaliseAddresses=true);TermCaptureRoot;ArenaView;RegionRespace"});
+  REQUIRE(staged.error.empty());
+  REQUIRE(staged.program.has_value());
+  REQUIRE(staged.program->entry.has_value());
+  const auto &decl = staged.program->entry->decl;
+  bool root = false;
+  for (const auto &arg : decl.args)
+    if (arg.named.symbol == polyregion::conventions::CaptureArg) root = true;
+  CHECK(root);
+  CHECK(decl.termCaptures.empty());
+}
+
+TEST_CASE("Vulkan reports term captures that lack a capture root", "[backend][spirv][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named data("data", Type::Ptr(Type::IntS32(), TypeSpace::Global()));
+  const Function entry(
+      FunctionDecl(Sym({"kernel"}), {}, std::optional<Arg>{}, {}, {}, {Arg(data, {})}, Type::Unit0(), FunctionAffinity::Offload()),
+      {Return(Expr::Alias(Term::Unit0Const().widen()).widen()).widen()}, FunctionVisibility::Exported(), FunctionFpMode::Relaxed(),
+      CallConvention::OffloadEntry().widen());
+  const auto staged = polyregion::compiler::stage(Program(entry, {}, {}, PassPhase::Initial(), {}),
+                                                  {Target::Object_LLVM_SPIRV_GLCompute, "", "PartialEval(canonicaliseAddresses=true)"});
+  CHECK_THAT(staged.error, Catch::Matchers::ContainsSubstring("capture root"));
+}
+
+TEST_CASE("Vulkan bool locals use the physical i8 representation", "[backend][spirv][vulkan][bool]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Named flag("flag", Type::Bool1());
+  const Named out("out", Type::Ptr(Type::IntS64(), TypeSpace::Global()));
+  const Named word("word", Type::IntS64());
+  const Function entry =
+      mkFn("kernel", {Arg(out, {})}, Type::Unit0(),
+           {Var(flag, Expr::Alias(Term::Bool1Const(false).widen()).widen(), false).widen(),
+            Mut(Term::Select(out, {PathStep::Deref().widen()}, Type::Bool1()), Expr::Alias(selectNamed(flag).widen()).widen()).widen(),
+            Var(word, Expr::Cast(Term::Unit0Const().widen(), Type::IntS64()).widen(), false).widen(),
+            Stmt::Update(selectNamed(out), Term::IntS32Const(1).widen(), selectNamed(word).widen()).widen(), ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), /*offloadEntry*/ true);
+  const auto staged =
+      polyregion::compiler::stage(Program(entry, {}, {}, PassPhase::Initial(), {}), {Target::Object_LLVM_SPIRV_GLCompute, ""});
+  REQUIRE(staged.program);
+  using polyregion::backend::details::CodeGen;
+  using Backend = polyregion::backend::LLVMBackend;
+  Backend::Options opts{Target::Object_LLVM_SPIRV_GLCompute, ""};
+  CodeGen cg(opts, "program");
+  auto ir = cg.transform(*staged.program, {});
+  INFO(ir);
+  CHECK_FALSE(ir.find("store i1 ") != std::string::npos);
+  CHECK_FALSE(ir.find("load i1 ") != std::string::npos);
+}
+
+TEST_CASE("Vulkan drops dead aggregate zeroing before translation", "[backend][spirv][vulkan][aggregate]") {
+  const auto compiled = compileRawVulkanModule(R"(
+%pair = type { double, double }
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+define void @k() #0 {
+  %s = alloca %pair, align 8
+  call void @llvm.lifetime.start.p0(ptr %s)
+  call void @llvm.memset.p0.i64(ptr align 8 %s, i8 0, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(ptr %s)
+  ret void
+}
+attributes #0 = { "hlsl.shader"="compute" "hlsl.numthreads"="256,1,1" }
+)",
+                                               OptLevel::O0);
+  REQUIRE(compiled.binary);
+  polyregion::test::validateSpirvBytes(*compiled.binary, "polyc_dead_zeroing");
+}
+
+TEST_CASE("dead aggregate cleanup keeps a memcpy that reads the slot", "[backend][spirv][aggregate]") {
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic diagnostic;
+  auto module = llvm::parseAssemblyString(R"(
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+
+define void @copy_after_fill(ptr %g, ptr %out) {
+  %s = alloca [16 x i8], align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %s)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %s, ptr align 8 %g, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %s, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %s)
+  ret void
+}
+
+define void @zero_then_copy(ptr %out) {
+  %s = alloca [16 x i8], align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr %s)
+  call void @llvm.memset.p0.i64(ptr align 8 %s, i8 0, i64 16, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %s, i64 16, i1 false)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %s)
+  ret void
+}
+)",
+                                          diagnostic, ctx);
+  REQUIRE(module);
+  polyregion::backend::llvmc::dropDeadAggregateZeroing(*module);
+  std::string ir;
+  llvm::raw_string_ostream out(ir);
+  module->print(out, nullptr);
+  CHECK(ir.find("llvm.memcpy") != std::string::npos);
+  CHECK(ir.find("ptr align 8 %s, ptr align 8 %g") != std::string::npos);
+}
+
+TEST_CASE("a field select through a pointer to a non-struct names the pointee in its diagnostic", "[backend][pointer]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const auto intPtr = Type::Ptr(Type::Ptr(Type::IntS32(), TypeSpace::Global()), TypeSpace::Global()).widen();
+  const Named p("p", intPtr);
+  const Function entry =
+      mkFn("kernel", {Arg(p, {})}, Type::Unit0(),
+           {Mut(Term::Select(p, {PathStep::Field("a").widen()}, Type::IntS32()), Expr::Alias(Term::IntS32Const(1).widen()).widen()).widen(),
+            ret()},
+           FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  CHECK_THROWS_WITH(
+      polyregion::compiler::compile(Program(entry, {}, {}, PassPhase::Initial(), {}), {Target::Object_LLVM_HOST, "native"}, OptLevel::O0),
+      Catch::Matchers::ContainsSubstring("pointer to non-struct type " + to_string(Type::IntS32())));
+}
+
+TEST_CASE("Vulkan stops lowering an entry body after a return", "[backend][vulkan]") {
+  polyregion::compiler::initialise();
+  using namespace polyregion::polyast::dsl;
+
+  const Sym pairSym({"Pair"});
+  const auto pair = Type::Struct(pairSym, {}).widen();
+  const StructDef pairDef(pairSym, {}, {Named("a", Type::IntS32()), Named("b", Type::IntS32())}, {}, false);
+  const Named out("out", Type::Ptr(pair, TypeSpace::Global()));
+  const auto store = [&](const char *field, int32_t value) {
+    return Mut(Term::Select(out, {PathStep::Field(field).widen()}, Type::IntS32()), Expr::Alias(Term::IntS32Const(value).widen()).widen())
+        .widen();
+  };
+  const Function entry = mkFn("kernel", {Arg(out, {})}, Type::Unit0(), {store("a", 1), ret(), store("b", 2)},
+                              FunctionVisibility::Exported(), FunctionFpMode::Relaxed(), true);
+  const ScopedEnv debug(polyregion::env::PolyregionDebug, std::string("1"));
+  polyregion::backend::LLVMBackend backend({.target = polyregion::compiletime::Target::Object_LLVM_SPIRV_GLCompute, .arch = ""});
+  const auto compiled = backend.compileProgram(Program(entry, {}, {pairDef}, PassPhase::Initial(), {}), OptLevel::O0);
+  INFO(repr(compiled));
+  CHECK(compiled.binary);
 }

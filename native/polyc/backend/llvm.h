@@ -19,16 +19,20 @@ using namespace polyregion::polyast;
 
 class LLVMBackend final : public Backend {
 public:
-  enum class Target { x86_64, AArch64, ARM, RISCV64, PPC64LE, NVPTX64, AMDGCN, SPIRV32_Kernel, SPIRV64_Kernel, SPIRV_GLCompute };
-  static constexpr bool isCpuTarget(Target t) {
-    return t == Target::x86_64 || t == Target::AArch64 || t == Target::ARM || t == Target::RISCV64 || t == Target::PPC64LE;
+  static constexpr bool isCpuTarget(const compiletime::Target t) {
+    return t == compiletime::Target::Object_LLVM_HOST || t == compiletime::Target::Object_LLVM_x86_64
+           || t == compiletime::Target::Object_LLVM_AArch64 || t == compiletime::Target::Object_LLVM_ARM;
   }
   struct Options {
-    Target target;
+    compiletime::Target target;
     std::string arch;
     bool emitBitcode = false;
     uint32_t workgroupMemoryBytes = 32768;
     bool spirvVersion13 = false;
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::string triple = {};
+    // lazy, and invalidated by hand when a field that feeds the triple changes
+    mutable Opt<llvmc::TargetInfo> targetInfoCache = {};
     [[nodiscard]] llvmc::TargetInfo targetInfo() const;
   };
 
@@ -49,7 +53,6 @@ using ValPtrFn1 = std::function<ValPtr(ValPtr)>;
 using AnyType = Type::Any;
 using AnyExpr = Expr::Any;
 using AnyTerm = Term::Any;
-using AnyStmt = Stmt::Any;
 
 // numeric kind for atomic/collective op lowering: float vs integer, and (for integers) signed vs unsigned
 struct NumericKind {
@@ -82,15 +85,17 @@ struct TargetedContext {
   [[nodiscard]] llvm::Type *i32Ty();
   [[nodiscard]] llvm::Type *i64Ty();
   [[nodiscard]] bool isSpirv() const {
-    return options.target == LLVMBackend::Target::SPIRV32_Kernel || options.target == LLVMBackend::Target::SPIRV64_Kernel
-           || options.target == LLVMBackend::Target::SPIRV_GLCompute;
+    return options.target == compiletime::Target::Object_LLVM_SPIRV32_Kernel
+           || options.target == compiletime::Target::Object_LLVM_SPIRV64_Kernel
+           || options.target == compiletime::Target::Object_LLVM_SPIRV_GLCompute;
   }
   [[nodiscard]] bool isSpirvKernel() const {
-    return options.target == LLVMBackend::Target::SPIRV32_Kernel || options.target == LLVMBackend::Target::SPIRV64_Kernel;
+    return options.target == compiletime::Target::Object_LLVM_SPIRV32_Kernel
+           || options.target == compiletime::Target::Object_LLVM_SPIRV64_Kernel;
   }
-  [[nodiscard]] bool isVulkan() const { return options.target == LLVMBackend::Target::SPIRV_GLCompute; }
-  [[nodiscard]] bool isNVPTX() const { return options.target == LLVMBackend::Target::NVPTX64; }
-  [[nodiscard]] bool isAMDGPU() const { return options.target == LLVMBackend::Target::AMDGCN; }
+  [[nodiscard]] bool isVulkan() const { return options.target == compiletime::Target::Object_LLVM_SPIRV_GLCompute; }
+  [[nodiscard]] bool isNVPTX() const { return options.target == compiletime::Target::Object_LLVM_NVPTX64; }
+  [[nodiscard]] bool isAMDGPU() const { return options.target == compiletime::Target::Object_LLVM_AMDGCN; }
 
   [[nodiscard]] AS addressSpace(const TypeSpace::Any &s) const;
   [[nodiscard]] AS addressSpaceForKernelArg(const TypeSpace::Any &s) const;
@@ -99,7 +104,6 @@ struct TargetedContext {
   [[nodiscard]] ValPtr sizeOf(llvm::IRBuilder<> &B, llvm::Type *ptrTpe);
   [[nodiscard]] llvm::Type *resolveType(const AnyType &tpe, const Map<std::string, StructInfo> &structs, bool functionBoundary = false,
                                         bool kernelEntryArg = false);
-  [[nodiscard]] StructInfo resolveStruct(const StructDef &def, const Map<std::string, StructInfo> &structs);
   // isDiscontinuityName flags the members a de-aliased union separates out; the layout engine itself carries no
   // vendor knowledge (llvm.cpp supplies the rocPRIM predicate)
   [[nodiscard]] Map<std::string, StructInfo> resolveLayouts(const std::vector<StructDef> &structs,
@@ -129,18 +133,17 @@ struct PointerModel {
   virtual ~PointerModel() = default;
 };
 
-struct TargetSpecificHandler {
-  virtual void witnessFn(CodeGen &gen, llvm::Function &fn, const Function &source) = 0;
+struct TargetCodeGen {
+  virtual void configureFn(CodeGen &gen, llvm::Function &fn, const Function &source) = 0;
   virtual ValPtr mkSpecVal(CodeGen &gen, const Expr::SpecOp &op) = 0;
   virtual ValPtr mkMathVal(CodeGen &gen, const Expr::MathOp &op) = 0;
   virtual ValPtr isNaN(CodeGen &gen, llvm::Value *from);
   // Lanes entering a loop together that the target must explicitly reconverge at its exit, or null.
   virtual llvm::Value *loopLanes(CodeGen &gen) { return nullptr; }
   virtual void reconvergeLoopExit(CodeGen &gen, llvm::Value *lanes) {}
-  // Called after all kernel/function bodies have been generated. Default is a no-op.
   virtual void postProcessModule(CodeGen &gen) {}
-  virtual ~TargetSpecificHandler();
-  static std::unique_ptr<TargetSpecificHandler> from(LLVMBackend::Target target);
+  virtual ~TargetCodeGen();
+  static std::unique_ptr<TargetCodeGen> from(compiletime::Target target);
 };
 
 struct CodeGen {
@@ -152,7 +155,7 @@ struct CodeGen {
   };
 
   TargetedContext C;
-  std::unique_ptr<TargetSpecificHandler> targetHandler;
+  std::unique_ptr<TargetCodeGen> targetCodeGen;
   llvm::IRBuilder<> B;
   llvm::Module M;
 
@@ -166,7 +169,7 @@ struct CodeGen {
   // Out-pointer for sret-transformed bodies; `Stmt::Return` writes through it. Reset per body.
   llvm::Value *currentSretParam = nullptr;
   // SPIR-V kernels share one module workgroup arena; size it before emitting any body from the maximum
-  // fixed Local storage reachable by an entry point, so helper/emission order cannot change the ABI.
+  // fixed Local storage reachable by an entry point, so emission order cannot change the ABI.
   uint64_t sharedStaticLocalBytes = 0;
   uint64_t sharedDynamicLocalBytes = 0;
   uint64_t hostLocalCursor = 0;
@@ -179,6 +182,9 @@ struct CodeGen {
   [[nodiscard]] bool spirvStructByMemcpy() const { return C.isSpirvKernel(); }
   // structs travel by pointer on every SPIR-V target (no legalisable aggregate load)
   [[nodiscard]] bool structByPtr() const { return spirvStructByMemcpy() || C.isVulkan(); }
+  // Bool1 and Unit0 are i1 in SSA and a byte in memory on SPIR-V; all stores and loads use this mapping.
+  [[nodiscard]] llvm::Type *boolMemoryType();
+  [[nodiscard]] llvm::Value *asMemoryValue(llvm::Value *value, llvm::Type *slotTy);
   void copyStruct(llvm::Value *dst, llvm::Value *src, const AnyType &tpe);
   void zeroStruct(llvm::Value *dst, const AnyType &tpe);
 
@@ -191,7 +197,6 @@ struct CodeGen {
   [[nodiscard]] llvm::Value *byteOffsetPtr(llvm::Value *base, llvm::Value *byteOff, const std::string &name);
   [[nodiscard]] llvm::Value *i64Index(const Term::Any &idx);
   // signed/unsigned int mismatch shares one LLVM integer slot, so the store/compare is bit-identical
-  [[nodiscard]] bool sameIntSlot(const AnyType &a, const AnyType &b);
   // lower a term to an i1 predicate (already-i1 passes through, otherwise `!= 0`)
   [[nodiscard]] ValPtr toI1(const AnyTerm &p);
 
@@ -201,6 +206,7 @@ struct CodeGen {
   [[nodiscard]] ValPtr intr0(llvm::Intrinsic::ID id);
   [[nodiscard]] ValPtr intr1(llvm::Intrinsic::ID id, const AnyType &overload, const AnyTerm &arg);
   [[nodiscard]] ValPtr intr2(llvm::Intrinsic::ID id, const AnyType &overload, const AnyTerm &lhs, const AnyTerm &rhs);
+  [[nodiscard]] ValPtr intr3(llvm::Intrinsic::ID id, const AnyType &overload, const AnyTerm &x, const AnyTerm &y, const AnyTerm &z);
   [[nodiscard]] ValPtr intrAbs(const AnyType &overload, const AnyTerm &arg);
 
   [[nodiscard]] ValPtr findStackVar(const Named &named);
@@ -209,6 +215,7 @@ struct CodeGen {
   [[nodiscard]] ValPtr mkTermVal(const Term::Any &term, const std::string &key = "");
   [[nodiscard]] ValPtr mkExprVal(const Expr::Any &expr, const std::string &key = "");
   [[nodiscard]] BlockKind mkStmt(const Stmt::Any &stmt, llvm::Function &fn, const Opt<WhileCtx> &whileCtx = {});
+  [[nodiscard]] BlockKind emitBody(const Vector<Stmt::Any> &body, llvm::Function &fn, const Opt<WhileCtx> &whileCtx = {});
 
   [[nodiscard]] ValPtr unaryExpr(const AnyExpr &expr, const AnyTerm &l, const AnyType &rtn, const ValPtrFn1 &fn);
   [[nodiscard]] ValPtr binaryExpr(const AnyExpr &expr, const AnyTerm &l, const AnyTerm &r, const AnyType &rtn, const ValPtrFn2 &fn);
@@ -233,8 +240,21 @@ struct CodeGen {
                                     const std::function<ValPtr(ValPtr)> &perWord);
 
   // rawLocalUnions is localReuseUnionsRaw(program), computed once per compile by compileProgram
-  Pair<Opt<std::string>, std::string> transform(const Program &program, const Set<std::string> &rawLocalUnions);
+  std::string transform(const Program &program, const Set<std::string> &rawLocalUnions);
 };
+
+enum class ShuffleKind { Down, Up, Xor, Index };
+
+Pair<ValPtr, ValPtr> segmentLaneRange(CodeGen &cg, ShuffleKind kind, ValPtr lane, ValPtr arg, ValPtr clamp);
+
+// lanes a requested mask allows: the 0xFFFFFFFF sentinel means the active set, any other value intersects it
+ValPtr effectiveMask(CodeGen &cg, ValPtr requested, ValPtr active);
+
+ValPtr maskBit(CodeGen &cg, ValPtr mask, ValPtr lane);
+
+ValPtr maskMember(CodeGen &cg, ValPtr requested, ValPtr active, ValPtr lane);
+
+ValPtr selectDim(CodeGen &cg, const AnyTerm &dim, ValPtr d0, ValPtr d1, ValPtr d2);
 
 template <typename Unary, typename Binary, typename AbsFractional>
 ValPtr mkExternMathVal(CodeGen &cg, const Expr::MathOp &expr, //
@@ -273,8 +293,8 @@ ValPtr mkExternMathVal(CodeGen &cg, const Expr::MathOp &expr, //
       [&](const Math::Log10 &v) -> ValPtr { return unary("log10", v.tpe, v.x); },                //
       [&](const Math::Pow &v) -> ValPtr { return binary("pow", v.tpe, v.x, v.y); },              //
       [&](const Math::Atan2 &v) -> ValPtr { return binary("atan2", v.tpe, v.x, v.y); },          //
-      [&](const Math::Hypot &v) -> ValPtr { return binary("hypot", v.tpe, v.x, v.y); }           //
-  );
+      [&](const Math::Hypot &v) -> ValPtr { return binary("hypot", v.tpe, v.x, v.y); },          //
+      [&](const Math::Fma &v) -> ValPtr { return cg.intr3(llvm::Intrinsic::fma, v.tpe, v.x, v.y, v.z); });
 }
 
 } // namespace details

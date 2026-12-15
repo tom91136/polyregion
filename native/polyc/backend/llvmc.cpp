@@ -1,5 +1,6 @@
 #include "llvmc.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +27,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 
 #define SPV_ENABLE_UTILITY_CODE
+#include "spirv/unified1/GLSL.std.450.h"
 #include "spirv/unified1/spirv.hpp"
 #undef SPV_ENABLE_UTILITY_CODE
 
@@ -42,13 +45,17 @@ extern "C" bool SPIRVTranslate(Module *M, std::string &SpirvObj, std::string &Er
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsSPIRV.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LLVMRemarkStreamer.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -88,8 +95,10 @@ extern "C" bool SPIRVTranslate(Module *M, std::string &SpirvObj, std::string &Er
 #include "aspartame/all.hpp"
 #include "aspartame/ext/llvm.hpp"
 
+#include "polyregion/dl.h"
 #include "polyregion/env_keys.h"
 #include "polyregion/llvm_utils.hpp"
+#include "polyregion/spirv.hpp"
 
 #include "compiler.h"
 #include "lld_lite.h"
@@ -102,17 +111,14 @@ using namespace ::backend;
 llvm::Triple llvmc::defaultHostTriple() { return llvm::Triple(llvm::sys::getProcessTriple()); }
 
 const llvmc::CpuInfo &llvmc::hostCpuInfo() {
-  // XXX This is cached because host CPU can never change (hopefully!) at runtime.
+  // XXX cached: the host CPU cannot change at runtime
   static std::optional<llvmc::CpuInfo> hostCpuInfo = {};
   static std::once_flag once;
   std::call_once(once, [] {
     // NOLINTNEXTLINE(misc-const-correctness)
     auto hostFeatures = llvm::sys::getHostCPUFeatures();
 #ifdef __riscv
-    // QEMU's riscv_hwprobe emulation can omit floating-point extensions even
-    // though the running process ABI requires them. The binary could not
-    // execute correctly without these ABI-mandated features, so restore them
-    // from the compiler's RISC-V ABI macros.
+    // XXX QEMU's riscv_hwprobe omits ABI-mandated FP extensions; restore them from the compiler's ABI macros
   #if defined(__riscv_float_abi_double)
     hostFeatures["f"] = true;
     hostFeatures["d"] = true;
@@ -129,9 +135,9 @@ const llvmc::CpuInfo &llvmc::hostCpuInfo() {
     for (const auto &F : hostFeatures) {
       if (hasV && !F.second && F.first().starts_with("zve")) continue;
 #if LLVM_VERSION_MAJOR >= 23
-      if (llvm::none_of(known, [&](const auto &kv) { return F.first() == kv.key(); })) continue;
+      if (known ^ none_match([&](const auto &kv) { return F.first() == kv.key(); })) continue;
 #else
-      if (llvm::none_of(known, [&](const auto &kv) { return F.first() == kv.Key; })) continue;
+      if (known ^ none_match([&](const auto &kv) { return F.first() == kv.Key; })) continue;
 #endif
       Features.AddFeature(F.first(), F.second);
     }
@@ -162,8 +168,6 @@ llvm::DataLayout llvmc::TargetInfo::resolveDataLayout() const {
 }
 
 void llvmc::initialise() {
-
-  // Initialize targets first, so that --version shows registered targets.
   llvm::InitializeAllTargets();
   llvm::InitializeAllTargetMCs();
   llvm::InitializeAllAsmPrinters();
@@ -176,8 +180,6 @@ void llvmc::initialise() {
   }();
   (void)nvptxShortPointers;
 
-  // Initialize codegen and IR passes used by llc so that the -print-after,
-  // -print-before, and -stop-after options work.
   auto *r = llvm::PassRegistry::getPassRegistry();
   initializeCore(*r);
   initializeCodeGen(*r);
@@ -193,15 +195,12 @@ void llvmc::initialise() {
   initializeReplaceWithVeclibLegacyPass(*r);
 }
 
-/// Set function attributes of function \p F based on CPU, Features, and command
-/// line flags.
 static void setFunctionAttributes(llvm::StringRef CPU, llvm::StringRef Features, llvm::Function &F, bool useUnsafeMath) {
   auto &Ctx = F.getContext();
   const llvm::AttributeList Attrs = F.getAttributes();
   llvm::AttrBuilder NewAttrs(Ctx);
 
-  // XXX overwrite, not merge: vendor bitcode pins gfx9/sm_<N> attrs that conflict with the
-  // kernel target (e.g. wavefrontsize32 vs 64) and produce illegal-instruction kernels.
+  // XXX overwrite, not merge: vendor bitcode pins gfx9/sm_<N> attrs that conflict with the kernel target
   if (!CPU.empty()) {
     F.removeFnAttr("target-cpu");
     NewAttrs.addAttribute("target-cpu", CPU);
@@ -215,18 +214,13 @@ static void setFunctionAttributes(llvm::StringRef CPU, llvm::StringRef Features,
   NewAttrs.addAttribute("denormal-fp-math", llvm::DenormalMode(DenormKind, DenormKind).str());
   NewAttrs.addAttribute("denormal-fp-math-f32", llvm::DenormalMode(DenormKind, DenormKind).str());
 
-  // XXX gate these on Ofast - they invite the optimiser to reorder/drop FP ops, which at -O>0 on
-  // NVPTX/AMDGCN can miscompile precision-sensitive math (e.g. inlined libdevice sin/cos argument
-  // reduction) into bad indices and OOB device writes. Match the TargetOptions branches below.
+  // XXX only at Ofast: the optimiser may reorder/drop FP ops, miscompiling precision-sensitive math on NVPTX/AMDGCN
   if (useUnsafeMath) {
     NewAttrs.addAttribute("unsafe-fp-math", "true");
     NewAttrs.addAttribute("no-infs-fp-math", "true");
     NewAttrs.addAttribute("no-signed-zeros-fp-math", "true");
   }
-  //  NewAttrs.addAttribute("amdgpu-early-inline-all", "true");
-  //  NewAttrs.addAttribute("amdgpu-function-calls", "true");
 
-  // Let NewAttrs override Attrs.
   F.setAttributes(Attrs.addFnAttributes(Ctx, NewAttrs));
 }
 
@@ -240,59 +234,40 @@ Pair<Opt<std::string>, std::string> llvmc::verifyModule(const llvm::Module &mod)
   }
 }
 
-// Rewrite `OpConstantNull %int %id` -> `OpConstant %int %id 0...0`. Intel IGC mis-handles
-// OpConstantNull when used as a scalar integer constant (the structure-member index of
-// OpInBoundsPtrAccessChain, an OpIAdd operand, etc.) even though SPIR-V semantically treats
-// it as a zero of the given integer type (Khronos SPIRV-Headers#50, still open). We catch
-// every integer width; pointer/null OpConstantNull entries are left alone.
+// XXX Intel IGC mis-handles OpConstantNull as a scalar integer constant (Khronos SPIRV-Headers#50):
+// rewrite `OpConstantNull %int %id` to `OpConstant %int %id 0...0`. Pointer entries are left alone.
 static std::string patchSpirvConstantNull(std::string spv) {
-  if (spv.size() < 5 * sizeof(uint32_t)) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t inst) { return static_cast<uint16_t>(inst & 0xFFFF); };
-  const auto wcount = [](uint32_t inst) { return static_cast<uint16_t>(inst >> 16); };
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   std::unordered_map<uint32_t, uint32_t> intTypeWidth;
   bool needsRewrite = false;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
-    if (opcode(src[i]) == spv::OpTypeInt && wc == 4) intTypeWidth[src[i + 1]] = src[i + 2];
-    else if (opcode(src[i]) == spv::OpConstantNull && wc == 3 && intTypeWidth.contains(src[i + 1])) needsRewrite = true;
-    i += wc;
+  for (const auto &inst : view) {
+    if (inst.opcode() == spv::OpTypeInt && inst.wordCount() == 4) intTypeWidth[inst[1]] = inst[2];
+    else if (inst.opcode() == spv::OpConstantNull && inst.wordCount() == 3 && intTypeWidth.contains(inst[1])) needsRewrite = true;
   }
   if (!needsRewrite) return spv;
-  std::vector<uint32_t> out(src, src + 5);
-  out.reserve(nWords + 16);
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
-    const auto it = (opcode(src[i]) == spv::OpConstantNull && wc == 3) ? intTypeWidth.find(src[i + 1]) : intTypeWidth.end();
+  std::vector<uint32_t> out(view.header(), view.header() + polyregion::spirv::SpirvView::HeaderWords);
+  out.reserve(view.wordCount() + 16);
+  for (const auto &inst : view) {
+    const auto it = (inst.opcode() == spv::OpConstantNull && inst.wordCount() == 3) ? intTypeWidth.find(inst[1]) : intTypeWidth.end();
     if (it != intTypeWidth.end()) {
       const uint32_t literalWords = (it->second + 31U) / 32U;
       out.push_back(((3U + literalWords) << 16) | spv::OpConstant);
-      out.push_back(src[i + 1]);
-      out.push_back(src[i + 2]);
+      out.push_back(inst[1]);
+      out.push_back(inst[2]);
       for (uint32_t w = 0; w < literalWords; ++w)
         out.push_back(0U);
-    } else out.insert(out.end(), src + i, src + i + wc);
-    i += wc;
+    } else out.insert(out.end(), inst.begin(), inst.end());
   }
   return {reinterpret_cast<const char *>(out.data()), out.size() * sizeof(uint32_t)};
 }
 
-// LLVM's SPIR-V translator can fold an integer truncation into an integer operation without converting its
-// operands first (observed in oneDPL's reduce-then-scan kernels), producing e.g.
-//   %bad = OpBitwiseAnd %uint %ulong_value %uint_255
-// The LLVM module is valid before translation, but the resulting SPIR-V is not.
-// Restore narrowing conversions immediately before integer operations whose value operands must match the result
-// width. Shift amounts are allowed to differ, so only their base operand is normalised. Leave widening and unknown
-// definitions untouched: the required extension signedness cannot be inferred here.
+// XXX LLVM's SPIR-V translator folds an integer truncation into an operation without converting its operands
+// (oneDPL reduce-then-scan emits e.g. `OpBitwiseAnd %uint %ulong_value %uint_255`), which is invalid SPIR-V.
+// Restore the narrowing conversion where the operand must match the result width; shift amounts may differ.
 std::string llvmc::normaliseSpirvNarrowIntegerOperands(std::string spv) {
-  if (spv.size() < 5 * sizeof(uint32_t) || spv.size() % sizeof(uint32_t) != 0) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t inst) { return static_cast<uint16_t>(inst & 0xFFFF); };
-  const auto wcount = [](uint32_t inst) { return static_cast<uint16_t>(inst >> 16); };
-  // Pair of {instruction value operands, operands constrained to the result type}.
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   const auto operandShape = [](const uint16_t op) -> std::pair<uint32_t, uint32_t> {
     switch (op) {
       case spv::OpIAdd:
@@ -320,60 +295,50 @@ std::string llvmc::normaliseSpirvNarrowIntegerOperands(std::string spv) {
     uint32_t lanes;
   };
   std::unordered_map<uint32_t, IntShape> intShapes;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
-    if (opcode(src[i]) == spv::OpTypeInt && wc == 4) intShapes.emplace(src[i + 1], IntShape{.width = src[i + 2], .lanes = 1});
-    i += wc;
-  }
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
-    if (opcode(src[i]) == spv::OpTypeVector && wc == 4)
-      if (const auto component = intShapes.find(src[i + 2]); component != intShapes.end())
-        intShapes.emplace(src[i + 1], IntShape{.width = component->second.width, .lanes = src[i + 3]});
-    i += wc;
-  }
+  for (const auto &inst : view)
+    if (inst.opcode() == spv::OpTypeInt && inst.wordCount() == 4) intShapes.emplace(inst[1], IntShape{.width = inst[2], .lanes = 1});
+  for (const auto &inst : view)
+    if (inst.opcode() == spv::OpTypeVector && inst.wordCount() == 4)
+      if (const auto component = intShapes.find(inst[2]); component != intShapes.end())
+        intShapes.emplace(inst[1], IntShape{.width = component->second.width, .lanes = inst[3]});
 
   std::unordered_map<uint32_t, uint32_t> valueTypes;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
+  for (const auto &inst : view) {
     bool hasResult = false, hasResultType = false;
-    spv::HasResultAndType(static_cast<spv::Op>(opcode(src[i])), &hasResult, &hasResultType);
-    if (hasResult && hasResultType && wc >= 3 && intShapes.contains(src[i + 1])) valueTypes[src[i + 2]] = src[i + 1];
-    i += wc;
+    spv::HasResultAndType(static_cast<spv::Op>(inst.opcode()), &hasResult, &hasResultType);
+    if (hasResult && hasResultType && inst.wordCount() >= 3 && intShapes.contains(inst[1])) valueTypes[inst[2]] = inst[1];
   }
 
-  uint32_t nextId = src[3];
+  uint32_t nextId = view.header()[3];
   bool changed = false;
-  std::vector<uint32_t> out(src, src + 5);
-  out.reserve(nWords + 16);
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
+  std::vector<uint32_t> out(view.header(), view.header() + polyregion::spirv::SpirvView::HeaderWords);
+  out.reserve(view.wordCount() + 16);
+  for (const auto &inst : view) {
+    const uint16_t wc = inst.wordCount(), op = inst.opcode();
     const auto [operandCount, constrainedCount] = operandShape(op);
-    if (operandCount != 0 && wc == 3 + operandCount && intShapes.contains(src[i + 1])) {
-      uint32_t operands[2] = {src[i + 3], operandCount == 2 ? src[i + 4] : 0};
+    if (operandCount != 0 && wc == 3 + operandCount && intShapes.contains(inst[1])) {
+      uint32_t operands[2] = {inst[3], operandCount == 2 ? inst[4] : 0};
       for (uint32_t operandIndex = 0; operandIndex < constrainedCount; ++operandIndex) {
         uint32_t &operand = operands[operandIndex];
         const auto found = valueTypes.find(operand);
-        if (found == valueTypes.end() || found->second == src[i + 1]) continue;
+        if (found == valueTypes.end() || found->second == inst[1]) continue;
         const auto &source = intShapes.at(found->second);
-        const auto &result = intShapes.at(src[i + 1]);
+        const auto &result = intShapes.at(inst[1]);
         if (source.lanes != result.lanes || source.width <= result.width) continue;
         const uint32_t converted = nextId++;
         out.push_back((4U << 16) | spv::OpUConvert);
-        out.push_back(src[i + 1]);
+        out.push_back(inst[1]);
         out.push_back(converted);
         out.push_back(operand);
         operand = converted;
         changed = true;
       }
-      out.push_back(src[i]);
-      out.push_back(src[i + 1]);
-      out.push_back(src[i + 2]);
+      out.push_back(inst[0]);
+      out.push_back(inst[1]);
+      out.push_back(inst[2]);
       out.push_back(operands[0]);
       if (operandCount == 2) out.push_back(operands[1]);
-    } else out.insert(out.end(), src + i, src + i + wc);
-    i += wc;
+    } else out.insert(out.end(), inst.begin(), inst.end());
   }
   if (!changed) return spv;
   out[3] = nextId;
@@ -382,47 +347,38 @@ std::string llvmc::normaliseSpirvNarrowIntegerOperands(std::string spv) {
 
 static std::string lowerSpirvControlBarrierCalls(std::string spv) {
   constexpr std::string_view stubName = "_Z22__spirv_ControlBarrierjjj";
-  if (spv.size() < 5 * sizeof(uint32_t)) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t inst) { return static_cast<uint16_t>(inst & 0xFFFF); };
-  const auto wcount = [](uint32_t inst) { return static_cast<uint16_t>(inst >> 16); };
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   uint32_t stub = 0;
   size_t linkages = 0;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
-    if (opcode(src[i]) == spv::OpName && wc >= 3 && std::string_view(reinterpret_cast<const char *>(&src[i + 2])) == stubName)
-      stub = src[i + 1];
-    if (opcode(src[i]) == spv::OpDecorate && wc >= 3 && src[i + 2] == spv::DecorationLinkageAttributes) ++linkages;
-    i += wc;
+  for (const auto &inst : view) {
+    if (inst.opcode() == spv::OpName && inst.wordCount() >= 3
+        && std::string_view(reinterpret_cast<const char *>(inst.begin() + 2)) == stubName)
+      stub = inst[1];
+    if (inst.opcode() == spv::OpDecorate && inst.wordCount() >= 3 && inst[2] == spv::DecorationLinkageAttributes) ++linkages;
   }
   if (stub == 0) return spv;
 
-  std::vector<uint32_t> out(src, src + 5);
-  out.reserve(nWords);
+  std::vector<uint32_t> out(view.header(), view.header() + polyregion::spirv::SpirvView::HeaderWords);
+  out.reserve(view.wordCount());
   bool inStub = false;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
-    if (op == spv::OpFunction && src[i + 2] == stub) inStub = true;
-    const bool drop = inStub || (op == spv::OpName && src[i + 1] == stub) || (op == spv::OpDecorate && src[i + 1] == stub)
-                      || (linkages == 1 && op == spv::OpCapability && src[i + 1] == spv::CapabilityLinkage);
-    if (op == spv::OpFunctionCall && wc == 7 && src[i + 3] == stub) {
+  for (const auto &inst : view) {
+    const uint16_t wc = inst.wordCount(), op = inst.opcode();
+    if (op == spv::OpFunction && inst[2] == stub) inStub = true;
+    const bool drop = inStub || (op == spv::OpName && inst[1] == stub) || (op == spv::OpDecorate && inst[1] == stub)
+                      || (linkages == 1 && op == spv::OpCapability && inst[1] == spv::CapabilityLinkage);
+    if (op == spv::OpFunctionCall && wc == 7 && inst[3] == stub) {
       out.push_back((4U << 16) | spv::OpControlBarrier);
-      out.insert(out.end(), src + i + 4, src + i + 7);
-    } else if (!drop) out.insert(out.end(), src + i, src + i + wc);
+      out.insert(out.end(), inst.begin() + 4, inst.begin() + 7);
+    } else if (!drop) out.insert(out.end(), inst.begin(), inst.end());
     if (op == spv::OpFunctionEnd) inStub = false;
-    i += wc;
   }
   return {reinterpret_cast<const char *>(out.data()), out.size() * sizeof(uint32_t)};
 }
 
 static std::string declareSpirvNarrowAccess(std::string spv) {
-  if (spv.size() < 5 * sizeof(uint32_t)) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t inst) { return static_cast<uint16_t>(inst & 0xFFFF); };
-  const auto wcount = [](uint32_t inst) { return static_cast<uint16_t>(inst >> 16); };
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   constexpr uint32_t narrow8 = 1, narrow16 = 2;
   std::unordered_map<uint32_t, uint32_t> scalarBits;
   std::unordered_map<uint32_t, std::vector<uint32_t>> children;
@@ -430,38 +386,34 @@ static std::string declareSpirvNarrowAccess(std::string spv) {
   std::unordered_set<uint32_t> declared;
   std::unordered_set<std::string_view> extensions;
   std::vector<std::pair<uint32_t, uint32_t>> blocks;
-  size_t capabilitiesEnd = 0;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
-    switch (op) {
+  const uint32_t *capabilitiesEnd = nullptr;
+  for (const auto &inst : view) {
+    switch (inst.opcode()) {
       case spv::OpCapability:
-        declared.insert(src[i + 1]);
-        capabilitiesEnd = i + wc;
+        declared.insert(inst[1]);
+        capabilitiesEnd = inst.end();
         break;
-      case spv::OpExtension: extensions.insert(reinterpret_cast<const char *>(&src[i + 1])); break;
+      case spv::OpExtension: extensions.insert(reinterpret_cast<const char *>(inst.begin() + 1)); break;
       case spv::OpTypeInt:
       case spv::OpTypeFloat:
-        scalarBits[src[i + 1]] = [&]() -> uint32_t {
-          if (src[i + 2] == 8) return narrow8;
-          if (src[i + 2] == 16) return narrow16;
+        scalarBits[inst[1]] = [&]() -> uint32_t {
+          if (inst[2] == 8) return narrow8;
+          if (inst[2] == 16) return narrow16;
           return 0;
         }();
         break;
       case spv::OpTypeVector:
       case spv::OpTypeArray:
-      case spv::OpTypeRuntimeArray: children[src[i + 1]] = {src[i + 2]}; break;
-      case spv::OpTypeStruct: children[src[i + 1]] = std::vector<uint32_t>(src + i + 2, src + i + wc); break;
-      case spv::OpTypePointer: pointee[src[i + 1]] = src[i + 3]; break;
+      case spv::OpTypeRuntimeArray: children[inst[1]] = {inst[2]}; break;
+      case spv::OpTypeStruct: children[inst[1]] = std::vector<uint32_t>(inst.begin() + 2, inst.end()); break;
+      case spv::OpTypePointer: pointee[inst[1]] = inst[3]; break;
       case spv::OpVariable:
-        if (src[i + 3] == spv::StorageClassStorageBuffer || src[i + 3] == spv::StorageClassUniform)
-          blocks.emplace_back(src[i + 1], src[i + 3]);
+        if (inst[3] == spv::StorageClassStorageBuffer || inst[3] == spv::StorageClassUniform) blocks.emplace_back(inst[1], inst[3]);
         break;
       default: break;
     }
-    i += wc;
   }
-  if (capabilitiesEnd == 0) return spv;
+  if (capabilitiesEnd == nullptr) return spv;
 
   const auto narrowBits = [&](const auto &self, uint32_t type) -> uint32_t {
     if (const auto scalar = scalarBits.find(type); scalar != scalarBits.end()) return scalar->second;
@@ -489,7 +441,7 @@ static std::string declareSpirvNarrowAccess(std::string spv) {
               "SPV_KHR_16bit_storage");
   }
   if (add.empty()) return spv;
-  std::vector<uint32_t> out(src, src + capabilitiesEnd);
+  std::vector<uint32_t> out(view.header(), capabilitiesEnd);
   for (const uint32_t capability : add) {
     out.push_back((2U << 16) | spv::OpCapability);
     out.push_back(capability);
@@ -501,47 +453,41 @@ static std::string declareSpirvNarrowAccess(std::string spv) {
     out.resize(at + words, 0);
     std::memcpy(&out[at], extension.data(), extension.size());
   }
-  out.insert(out.end(), src + capabilitiesEnd, src + nWords);
+  out.insert(out.end(), capabilitiesEnd, view.header() + view.wordCount());
   return {reinterpret_cast<const char *>(out.data()), out.size() * sizeof(uint32_t)};
 }
 
 static std::vector<std::string> spirvNarrowAccessFeatures(const std::string &spv) {
   std::vector<std::string> out;
-  if (spv.size() < 5 * sizeof(uint32_t)) return out;
-  const auto *words = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return out;
   const std::pair<uint32_t, const char *> tags[] = {{spv::CapabilityStorageBuffer8BitAccess, "storage8"},
                                                     {spv::CapabilityStorageBuffer16BitAccess, "storage16"},
                                                     {spv::CapabilityUniformAndStorageBuffer8BitAccess, "uniform8"},
                                                     {spv::CapabilityUniformAndStorageBuffer16BitAccess, "uniform16"}};
-  for (size_t i = 5; i < nWords && static_cast<uint16_t>(words[i] & 0xFFFF) == spv::OpCapability; i += words[i] >> 16)
+  for (const auto &inst : view) {
+    if (inst.opcode() != spv::OpCapability) break;
     for (const auto &[capability, tag] : tags)
-      if (words[i + 1] == capability) out.emplace_back(tag);
+      if (inst[1] == capability) out.emplace_back(tag);
+  }
   return out;
 }
 
-// the Vulkan/GLSL memory model assumes distinct OpVariables don't alias unless decorated Aliased. the arena
-// binds ONE VkBuffer to all typed views, so they genuinely alias - without the decoration an optimiser may
-// reorder a store past a load at the same byte (type-punning: std::list node membuf, widened tails).
-// decorate every StorageBuffer Aliased; it can only forbid an optimisation, so it is conservatively correct
+// XXX the arena binds one VkBuffer to all typed views, so they alias; without Aliased an optimiser may
+// reorder a store past a load at the same byte. Decorating can only forbid an optimisation.
 static std::string patchSpirvAliased(std::string spv) {
-  if (spv.size() < 5 * sizeof(uint32_t)) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t inst) { return static_cast<uint16_t>(inst & 0xFFFF); };
-  const auto wcount = [](uint32_t inst) { return static_cast<uint16_t>(inst >> 16); };
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   std::vector<uint32_t> ssboVars;
   std::unordered_set<uint32_t> aliased;
-  size_t lastDecorEnd = 0; // word index just past the last annotation instruction (decorations go here)
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
+  size_t lastDecorEnd = 0; // insertion point: just past the last decoration
+  for (const auto &inst : view) {
+    const uint16_t wc = inst.wordCount(), op = inst.opcode();
     if (op == spv::OpDecorate || op == spv::OpMemberDecorate || op == spv::OpDecorationGroup || op == spv::OpGroupDecorate
         || op == spv::OpGroupMemberDecorate)
-      lastDecorEnd = i + wc;
-    if (op == spv::OpDecorate && wc >= 3 && src[i + 2] == spv::DecorationAliased) aliased.insert(src[i + 1]);
-    if (op == spv::OpVariable && wc >= 4 && src[i + 3] == spv::StorageClassStorageBuffer) ssboVars.push_back(src[i + 2]);
-    i += wc;
+      lastDecorEnd = inst.index + wc;
+    if (op == spv::OpDecorate && wc >= 3 && inst[2] == spv::DecorationAliased) aliased.insert(inst[1]);
+    if (op == spv::OpVariable && wc >= 4 && inst[3] == spv::StorageClassStorageBuffer) ssboVars.push_back(inst[2]);
   }
   std::vector<uint32_t> add;
   for (const uint32_t id : ssboVars)
@@ -551,23 +497,18 @@ static std::string patchSpirvAliased(std::string spv) {
       add.push_back(spv::DecorationAliased);
     }
   if (add.empty() || lastDecorEnd == 0) return spv;
-  std::vector<uint32_t> out(src, src + lastDecorEnd);
+  std::vector<uint32_t> out(view.header(), view.header() + lastDecorEnd);
   out.insert(out.end(), add.begin(), add.end());
-  out.insert(out.end(), src + lastDecorEnd, src + nWords);
+  out.insert(out.end(), view.header() + lastDecorEnd, view.header() + view.wordCount());
   return {reinterpret_cast<const char *>(out.data()), out.size() * sizeof(uint32_t)};
 }
 
-// make the work-group size host-settable. the backend reads it via the WorkgroupSize built-in, which the LLVM
-// SPIR-V backend emits as an Input variable - invalid, the built-in must decorate a constant. rewrite it into a
-// spec-constant composite (SpecId 0/1/2, defaults from the LocalSize literal) decorated WorkgroupSize, redirect
-// each load to it via OpCopyObject (same word count, no id substitution), and drop the variable + LocalSize. the
-// runtime already supplies spec constants 0/1/2, so the host sets the group size at pipeline creation
+// XXX the LLVM SPIR-V backend emits WorkgroupSize as an Input variable, but the built-in must decorate a
+// constant. Rewrite it into a spec-constant composite (SpecId 0/1/2, defaults from LocalSize) that the
+// runtime supplies, so the host sets the group size at pipeline creation.
 std::string llvmc::patchSpirvWorkgroupSpecConstant(std::string spv) {
-  if (spv.size() < 5 * sizeof(uint32_t)) return spv;
-  const auto *src = reinterpret_cast<const uint32_t *>(spv.data());
-  const size_t nWords = spv.size() / sizeof(uint32_t);
-  const auto opcode = [](uint32_t x) { return static_cast<uint16_t>(x & 0xFFFF); };
-  const auto wcount = [](uint32_t x) { return static_cast<uint16_t>(x >> 16); };
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
   const auto declaration = [](uint16_t op) {
     return (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer) || (op >= spv::OpConstantTrue && op <= spv::OpSpecConstantOp)
            || op == spv::OpVariable || op == spv::OpUndef;
@@ -575,30 +516,27 @@ std::string llvmc::patchSpirvWorkgroupSpecConstant(std::string spv) {
 
   uint32_t wgVar = 0, uintTy = 0, v3uintTy = 0, defaults[3] = {0, 0, 0};
   size_t execModeIdx = 0, lastDecorEnd = 0, firstDeclaration = 0, funcStart = 0;
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
-    if (wc == 0 || i + wc > nWords) return spv;
-    if (op == spv::OpDecorate && wc == 4 && src[i + 2] == spv::DecorationBuiltIn && src[i + 3] == spv::BuiltInWorkgroupSize)
-      wgVar = src[i + 1];
-    else if (op == spv::OpTypeInt && wc == 4 && src[i + 2] == 32 && src[i + 3] == 0 && !uintTy) uintTy = src[i + 1];
-    else if (op == spv::OpTypeVector && wc == 4 && src[i + 2] == uintTy && src[i + 3] == 3 && !v3uintTy) v3uintTy = src[i + 1];
-    else if (op == spv::OpExecutionMode && wc == 6 && src[i + 2] == spv::ExecutionModeLocalSize)
-      execModeIdx = i, defaults[0] = src[i + 3], defaults[1] = src[i + 4], defaults[2] = src[i + 5];
-    if (op >= spv::OpDecorate && op <= spv::OpGroupMemberDecorate) lastDecorEnd = i + wc;
-    if (declaration(op) && !firstDeclaration && !funcStart) firstDeclaration = i;
-    if (op == spv::OpFunction && !funcStart) funcStart = i;
-    i += wc;
+  for (const auto &inst : view) {
+    const uint16_t wc = inst.wordCount(), op = inst.opcode();
+    if (op == spv::OpDecorate && wc == 4 && inst[2] == spv::DecorationBuiltIn && inst[3] == spv::BuiltInWorkgroupSize) wgVar = inst[1];
+    else if (op == spv::OpTypeInt && wc == 4 && inst[2] == 32 && inst[3] == 0 && !uintTy) uintTy = inst[1];
+    else if (op == spv::OpTypeVector && wc == 4 && inst[2] == uintTy && inst[3] == 3 && !v3uintTy) v3uintTy = inst[1];
+    else if (op == spv::OpExecutionMode && wc == 6 && inst[2] == spv::ExecutionModeLocalSize)
+      execModeIdx = inst.index, defaults[0] = inst[3], defaults[1] = inst[4], defaults[2] = inst[5];
+    if (op >= spv::OpDecorate && op <= spv::OpGroupMemberDecorate) lastDecorEnd = inst.index + wc;
+    if (declaration(op) && !firstDeclaration && !funcStart) firstDeclaration = inst.index;
+    if (op == spv::OpFunction && !funcStart) funcStart = inst.index;
   }
   if (!execModeIdx || !funcStart) return spv;
 
-  uint32_t next = src[3];
+  uint32_t next = view.header()[3];
   const bool declareUint = !uintTy, declareV3uint = !v3uintTy;
   if (declareUint) uintTy = next++;
   if (declareV3uint) v3uintTy = next++;
   const uint32_t sc0 = next, sc1 = next + 1, sc2 = next + 2, comp = next + 3;
   std::vector<uint32_t> out;
-  out.reserve(nWords + 40);
-  out.insert(out.end(), src, src + 5);
+  out.reserve(view.wordCount() + 40);
+  out.insert(out.end(), view.header(), view.header() + polyregion::spirv::SpirvView::HeaderWords);
   out[3] = next + 4;
   const auto decorations =
       iota(0U, 3U) //
@@ -611,62 +549,58 @@ std::string llvmc::patchSpirvWorkgroupSpecConstant(std::string spv) {
       | flat_map([&](const uint32_t d) { return std::vector<uint32_t>{(4U << 16) | spv::OpSpecConstant, uintTy, sc0 + d, defaults[d]}; }) //
       | concat(std::vector<uint32_t>{(6U << 16) | spv::OpSpecConstantComposite, v3uintTy, comp, sc0, sc1, sc2})                           //
       | to_vector();
-  for (size_t i = 5; i < nWords;) {
-    const uint16_t wc = wcount(src[i]), op = opcode(src[i]);
-    if (!lastDecorEnd && i == (firstDeclaration ? firstDeclaration : funcStart)) out ^= concat(decorations);
-    if (i == funcStart) { // emit the spec constants + composite just before the first function
+  for (const auto &inst : view) {
+    const uint16_t wc = inst.wordCount(), op = inst.opcode();
+    if (!lastDecorEnd && inst.index == (firstDeclaration ? firstDeclaration : funcStart)) out ^= concat(decorations);
+    if (inst.index == funcStart) {
       if (declareUint) out.insert(out.end(), {(4U << 16) | spv::OpTypeInt, uintTy, 32U, 0U});
       if (declareV3uint) out.insert(out.end(), {(4U << 16) | spv::OpTypeVector, v3uintTy, uintTy, 3U});
       out ^= concat(specConstants);
     }
-    if (i == execModeIdx) { /* drop the literal LocalSize execution mode */
-    } else if (wgVar && (op == spv::OpDecorate || op == spv::OpName) && wc >= 2
-               && src[i + 1] == wgVar) {                                           /* drop the var's name/decoration */
-    } else if (wgVar && op == spv::OpVariable && wc >= 3 && src[i + 2] == wgVar) { /* drop the WorkgroupSize Input variable */
-    } else if (wgVar && op == spv::OpLoad && wc == 4 && src[i + 3] == wgVar) {     // OpLoad %ty %res %wgVar -> OpCopyObject %ty %res %comp
+    if (inst.index == execModeIdx) { /* drop the literal LocalSize execution mode */
+    } else if (wgVar && (op == spv::OpDecorate || op == spv::OpName) && wc >= 2 && inst[1] == wgVar) { /* drop the var's name/decoration */
+    } else if (wgVar && op == spv::OpVariable && wc >= 3 && inst[2] == wgVar) { /* drop the WorkgroupSize Input variable */
+    } else if (wgVar && op == spv::OpLoad && wc == 4 && inst[3] == wgVar) {     // OpLoad %ty %res %wgVar -> OpCopyObject %ty %res %comp
       out.push_back((4U << 16) | spv::OpCopyObject);
-      out.push_back(src[i + 1]);
-      out.push_back(src[i + 2]);
+      out.push_back(inst[1]);
+      out.push_back(inst[2]);
       out.push_back(comp);
     } else if (wgVar && op == spv::OpEntryPoint) { // drop wgVar from the interface list
-      size_t w = i + 3;                            // skip ExecutionModel + entry id, then the name string
-      while (w < i + wc) {
-        const uint32_t word = src[w++];
+      size_t w = 3;                                // skip ExecutionModel, entry id and the name string
+      while (w < wc) {
+        const uint32_t word = inst[w++];
         if (!(word & 0xFFU) || !(word & 0xFF00U) || !(word & 0xFF0000U) || !(word & 0xFF000000U)) break;
       }
-      std::vector<uint32_t> ep(src + i, src + i + wc);
-      for (size_t k = w - i; k < ep.size();)
+      std::vector<uint32_t> ep(inst.begin(), inst.end());
+      for (size_t k = w; k < ep.size();)
         if (ep[k] == wgVar) ep.erase(ep.begin() + static_cast<long>(k));
         else ++k;
       ep[0] = (static_cast<uint32_t>(ep.size()) << 16) | spv::OpEntryPoint;
       out.insert(out.end(), ep.begin(), ep.end());
-    } else out.insert(out.end(), src + i, src + i + wc);
-    if (lastDecorEnd && i + wc == lastDecorEnd) out ^= concat(decorations);
-    i += wc;
+    } else out.insert(out.end(), inst.begin(), inst.end());
+    if (lastDecorEnd && inst.index + wc == lastDecorEnd) out ^= concat(decorations);
   }
   return {reinterpret_cast<const char *>(out.data()), out.size() * sizeof(uint32_t)};
 }
 
 std::string llvmc::appendSpirvModuleProcessed(std::string spv, std::string_view text) {
-  if (spv.size() % sizeof(uint32_t) != 0 || spv.size() < 5 * sizeof(uint32_t)) return spv;
-  std::vector<uint32_t> words(spv.size() / sizeof(uint32_t));
-  std::memcpy(words.data(), spv.data(), spv.size());
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return spv;
+  std::vector<uint32_t> words(view.header(), view.header() + view.wordCount());
   constexpr std::array debugOps{spv::OpString, spv::OpSourceExtension, spv::OpSource,         spv::OpSourceContinued,
                                 spv::OpName,   spv::OpMemberName,      spv::OpModuleProcessed};
   constexpr std::array annotationOps{spv::OpDecorate,       spv::OpMemberDecorate,       spv::OpDecorateId,
                                      spv::OpDecorateString, spv::OpMemberDecorateString, spv::OpDecorationGroup};
   // the marker joins the debug section: after its last instruction, else before the first annotation or type
   size_t at = words.size(), lastDebugEnd = 0;
-  for (size_t i = 5; i < words.size();) {
-    const uint32_t count = words[i] >> 16;
-    const auto op = static_cast<spv::Op>(words[i] & 0xFFFFU);
-    if (count == 0 || i + count > words.size()) return spv;
-    if (debugOps ^ contains(op)) lastDebugEnd = i + count;
+  for (const auto &inst : view) {
+    const uint32_t count = inst.wordCount();
+    const auto op = static_cast<spv::Op>(inst.opcode());
+    if (debugOps ^ contains(op)) lastDebugEnd = inst.index + count;
     else if ((annotationOps ^ contains(op)) || (op >= spv::OpTypeVoid && op <= spv::OpTypeForwardPointer)) {
-      at = lastDebugEnd ? lastDebugEnd : i;
+      at = lastDebugEnd ? lastDebugEnd : inst.index;
       break;
     }
-    i += count;
   }
   std::vector<uint32_t> literal((text.size() / sizeof(uint32_t)) + 1, 0);
   std::memcpy(literal.data(), text.data(), text.size());
@@ -687,33 +621,29 @@ bool llvmc::captureModuleIr() {
   return std::getenv(polyregion::env::PolyregionDebug) != nullptr || std::getenv(polyregion::env::PolycVerboseNames) != nullptr;
 }
 
-// XXX getMainExecutable() needs a function address it can dladdr/GetModuleHandleEx against to
-// find the binary; this trivial symbol is that anchor.
-[[maybe_unused]] static void vendorBitcodeAnchor() {}
-
 std::string llvmc::findInDirs(llvm::StringRef name, llvm::ArrayRef<llvm::StringRef> dirs) {
   namespace fs = llvm::sys::fs;
   namespace path = llvm::sys::path;
-  for (const auto dir : dirs) {
-    if (dir.empty()) continue;
-    llvm::SmallString<256> p(dir);
-    path::append(p, name);
-    if (fs::exists(p)) return p.str().str();
-  }
-  return {};
+  return dirs ^ collect_first([&](const auto dir) -> Opt<std::string> {
+           if (dir.empty()) return {};
+           llvm::SmallString<256> p(dir);
+           path::append(p, name);
+           if (fs::exists(p)) return p.str().str();
+           return {};
+         })
+         ^ get_or_else(std::string{});
 }
 
 std::string llvmc::findVendorBitcode(llvm::StringRef name) {
-  namespace fs = llvm::sys::fs;
   namespace path = llvm::sys::path;
   llvm::SmallVector<std::string, 4> owned;
   const char *env = std::getenv(polyregion::env::PolyregionBitcodeDir);
   if (env && *env) owned.emplace_back(env);
-  const auto exe = fs::getMainExecutable(nullptr, reinterpret_cast<void *>(&vendorBitcodeAnchor));
-  if (!exe.empty()) {
-    const auto exeDir = path::parent_path(exe);
-    owned.emplace_back(exeDir.str());
-    llvm::SmallString<256> lib(exeDir);
+  const auto binary = polyregion_dl_module_path(reinterpret_cast<const void *>(&findVendorBitcode));
+  if (!binary.empty()) {
+    const auto binaryDir = path::parent_path(binary);
+    owned.emplace_back(binaryDir.str());
+    llvm::SmallString<256> lib(binaryDir);
     path::append(lib, "../lib");
     owned.emplace_back(lib.str().str());
   }
@@ -737,16 +667,21 @@ bool llvmc::linkVendorBitcodeFile(llvm::Module &M, llvm::StringRef path) {
   (*mod)->setTargetTriple(M.getTargetTriple());
   (*mod)->setDataLayout(M.getDataLayout());
   // XXX strip vendor's pinned gfx9/sm_<N> attrs; setFunctionAttributes re-applies the kernel target post-link.
-  for (auto &F : **mod) {
+  const auto defined = **mod | tap_each([](llvm::Function &F) {
     F.removeFnAttr("target-cpu");
     F.removeFnAttr("target-features");
-  }
+  }) | filter([](const llvm::Function &F) { return !F.isDeclaration(); })
+                       | map([](const llvm::Function &F) { return F.getName().str(); }) | to_vector();
   llvm::Linker linker(M);
-  return !linker.linkInModule(std::move(*mod), llvm::Linker::LinkOnlyNeeded);
+  const bool linked = !linker.linkInModule(std::move(*mod), llvm::Linker::LinkOnlyNeeded);
+  // logical SPIR-V keeps one kernel body: inline the linked device-lib functions into their callers
+  if (linked && M.getTargetTriple().isSPIRV())
+    for (const auto &name : defined)
+      if (auto *F = M.getFunction(name); F && !F->isDeclaration()) F->addFnAttr(llvm::Attribute::AlwaysInline);
+  return linked;
 }
 
-// Newest-first; older variants fall through for arches the newer libdevice has dropped.
-// Generated by polyc/CMakeLists.txt from POLYREGION_CUDA_LIBDEVICE.
+// newest first; older variants cover arches the newer libdevice has dropped
 namespace {
 struct CudaLibDeviceVariant {
   const char *file;
@@ -761,6 +696,7 @@ static void linkVendorDeviceLibs(llvm::Module &M, const llvm::Triple &triple, ll
   const auto link = [&](const llvm::Twine &name) {
     if (const auto p = llvmc::findVendorBitcode(name.str()); !p.empty()) llvmc::linkVendorBitcodeFile(M, p);
   };
+  if (triple.isSPIRV() && triple.getOS() == llvm::Triple::Vulkan) link("spirv-libm.bc");
   if (triple.isNVPTX()) {
     unsigned arch = 0;
     auto suffix = cpu;
@@ -778,10 +714,7 @@ static void linkVendorDeviceLibs(llvm::Module &M, const llvm::Triple &triple, ll
       }
     }
     std::string msg = "no staged libdevice for " + cpu.str() + "; expected one of";
-    for (const auto t : tried) {
-      msg += ' ';
-      msg += t.str();
-    }
+    msg += tried | map([](const auto t) { return " " + t.str(); }) | mk_string();
     msg += " under POLYREGION_BITCODE_DIR";
     throw std::logic_error(msg);
   }
@@ -802,18 +735,23 @@ static void linkVendorDeviceLibs(llvm::Module &M, const llvm::Triple &triple, ll
   }
 }
 
-// XXX Device kernels are loaded as-is (cuModuleLoad / hipModuleLoad / OpenCL); the runtime
-// does no dynamic linking, so anything still undefined here would crash at module-load.
+[[noreturn]] static void throwUnresolvedSymbols(const llvm::Triple &triple, const llvm::ArrayRef<std::string> missing) {
+  std::string msg = "unresolved kernel-side symbols for " + triple.str() + " (stage vendor bitcode via POLYREGION_BITCODE_DIR):";
+  msg += missing | map([](const auto &s) { return " " + s; }) | mk_string();
+  throw std::logic_error(msg);
+}
+
+// XXX device kernels are loaded as-is (cuModuleLoad / hipModuleLoad / OpenCL); the runtime does no
+// dynamic linking, so anything still undefined here would crash at module load.
 static void verifyKernelSymbols(const llvm::Module &M, const llvm::Triple &triple) {
   if (!triple.isNVPTX() && !triple.isAMDGPU() && !triple.isSPIRV()) return;
   auto isLegitDecl = [&](llvm::StringRef name) {
-    // SPIR-V allows Itanium-mangled OpenCL and __spirv_* builtins (both `_Z`-prefixed); the
-    // translator rewrites those to OpExtInst OpenCL.std / SPIR-V opcodes. NVPTX/AMDGCN have
-    // no equivalent escape hatch -- their kernels must be self-contained.
+    // SPIR-V allows Itanium-mangled OpenCL and __spirv_* builtins; NVPTX/AMDGCN kernels must be self-contained
     if (triple.isSPIRV() && name.starts_with("_Z")) return true;
-    // NVPTX dynamic shared memory: postProcessModule emits an `extern addrspace(3) global` whose
-    // storage is supplied by `cuLaunchKernel`'s sharedMemBytes at runtime, so the decl is correct.
+    // NVPTX dynamic shared memory: cuLaunchKernel's sharedMemBytes supplies the storage
     if ((triple.isNVPTX() || triple.isAMDGPU()) && name == polyregion::backend::details::PolycDynSharedGlobal) return true;
+    // malloc/free are PTX system calls: the driver resolves them at module load from the device heap.
+    if (triple.isNVPTX() && (name == "malloc" || name == "free")) return true;
     return false;
   };
   llvm::SmallVector<std::string> missing;
@@ -823,24 +761,89 @@ static void verifyKernelSymbols(const llvm::Module &M, const llvm::Triple &tripl
   M.globals()                                                                                 //
       | filter([&](const auto &G) { return G.isDeclaration() && !isLegitDecl(G.getName()); }) //
       | for_each([&](const auto &G) { missing.emplace_back(G.getName().str()); });
-  if (missing.empty()) return;
-  std::string msg = "unresolved kernel-side symbols for " + triple.str() + " (stage vendor bitcode via POLYREGION_BITCODE_DIR):";
-  for (const auto &s : missing) {
-    msg += ' ';
-    msg += s;
-  }
-  throw std::logic_error(msg);
+  if (!missing.empty()) throwUnresolvedSymbols(triple, missing);
 }
 
-// SROA + mem2reg scalarise locals to SSA, dissolving the alloca round-trips SPIRVLegalizePointerCast aborts on;
-// FunctionAttrs is excluded (it would infer memory(none) -> Pure -> OpUnreachable)
-// a pointer OpPhi needs the VariablePointers capability (a Vulkan extension we exclude); std::max/min
-// return a reference, so `*std::max(a, b)` lowers to a load of a phi of two stack-slot pointers. Sink the
-// load through the phi (load each incoming pointer at its predecessor terminator, phi the loaded values)
-// so SROA can promote it away. Sound: a CFG edge holds no instructions, so loading at the predecessor
-// terminator reads the same memory as loading at the merge. NVIDIA tolerates the invalid module; Mesa
+static void collectFloatWidths(llvm::Type *t, std::set<unsigned> &widths) {
+  if (!t) return;
+  if (t->isHalfTy() || t->isFloatTy() || t->isDoubleTy()) {
+    widths.insert(t->getScalarSizeInBits());
+  } else if (auto *a = llvm::dyn_cast<llvm::ArrayType>(t)) {
+    collectFloatWidths(a->getElementType(), widths);
+  } else if (auto *v = llvm::dyn_cast<llvm::VectorType>(t)) {
+    collectFloatWidths(v->getElementType(), widths);
+  } else if (auto *s = llvm::dyn_cast<llvm::StructType>(t)) {
+    for (llvm::Type *e : s->elements())
+      collectFloatWidths(e, widths);
+  }
+}
+
+static void declareFloatControls(llvm::Module &M) {
+  std::set<unsigned> widths;
+  for (llvm::GlobalVariable &g : M.globals())
+    collectFloatWidths(g.getValueType(), widths);
+  for (llvm::Function &f : M) {
+    collectFloatWidths(f.getReturnType(), widths);
+    for (llvm::Argument &a : f.args())
+      collectFloatWidths(a.getType(), widths);
+    for (llvm::Instruction &i : llvm::instructions(f)) {
+      collectFloatWidths(i.getType(), widths);
+      for (llvm::Use &u : i.operands())
+        collectFloatWidths(u.get()->getType(), widths);
+    }
+  }
+  if (widths.empty()) return;
+  llvm::LLVMContext &ctx = M.getContext();
+  llvm::Type *i32 = llvm::Type::getInt32Ty(ctx);
+  llvm::NamedMDNode *node = M.getOrInsertNamedMetadata("spirv.ExecutionMode");
+  for (llvm::Function &f : M) {
+    if (f.isDeclaration() || !f.getFnAttribute("hlsl.shader").isValid()) continue;
+    for (unsigned width : widths) {
+      llvm::Metadata *ops[] = {llvm::ValueAsMetadata::get(&f), llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, 4461)),
+                               llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i32, width))};
+      node->addOperand(llvm::MDNode::get(ctx, ops));
+    }
+  }
+}
+
+// XXX the module is what a Vulkan driver sees: an Import-linkage function has no body to resolve against, and a
+// GLSL.std.450 instruction without a 64-bit form is invalid on an f64 operand (llvmpipe runs it and returns garbage)
+static void verifyVulkanModule(const std::string &spv, const llvm::Triple &triple) {
+  const polyregion::spirv::SpirvView view(spv);
+  if (!view.valid()) return;
+  static const std::unordered_map<uint32_t, std::string_view> narrowOnly = {
+      {GLSLstd450Radians, "Radians"}, {GLSLstd450Degrees, "Degrees"}, {GLSLstd450Sin, "Sin"},     {GLSLstd450Cos, "Cos"},
+      {GLSLstd450Tan, "Tan"},         {GLSLstd450Asin, "Asin"},       {GLSLstd450Acos, "Acos"},   {GLSLstd450Atan, "Atan"},
+      {GLSLstd450Sinh, "Sinh"},       {GLSLstd450Cosh, "Cosh"},       {GLSLstd450Tanh, "Tanh"},   {GLSLstd450Asinh, "Asinh"},
+      {GLSLstd450Acosh, "Acosh"},     {GLSLstd450Atanh, "Atanh"},     {GLSLstd450Atan2, "Atan2"}, {GLSLstd450Pow, "Pow"},
+      {GLSLstd450Exp, "Exp"},         {GLSLstd450Log, "Log"},         {GLSLstd450Exp2, "Exp2"},   {GLSLstd450Log2, "Log2"}};
+  std::unordered_set<uint32_t> wideFloats;
+  std::unordered_set<uint32_t> imported;
+  std::vector<std::string> unresolved;
+  uint32_t glsl = 0;
+  for (const auto &inst : view) {
+    const uint32_t op = inst.opcode(), wc = inst.wordCount();
+    if (op == spv::OpExtInstImport && wc >= 3) {
+      const auto *name = reinterpret_cast<const char *>(inst.begin() + 2);
+      if (std::string_view(name, strnlen(name, (wc - 2) * sizeof(uint32_t))) == "GLSL.std.450") glsl = inst[1];
+    } else if (op == spv::OpTypeFloat && wc >= 3 && inst[2] == 64) wideFloats.insert(inst[1]);
+    else if (op == spv::OpTypeVector && wc == 4 && wideFloats.contains(inst[2])) wideFloats.insert(inst[1]);
+    else if (op == spv::OpDecorate && wc >= 5 && inst[2] == spv::DecorationLinkageAttributes && inst[wc - 1] == spv::LinkageTypeImport) {
+      const auto *name = reinterpret_cast<const char *>(inst.begin() + 3);
+      unresolved.emplace_back(name, strnlen(name, (wc - 4) * sizeof(uint32_t)));
+    } else if (op == spv::OpExtInst && wc >= 5 && glsl != 0 && inst[3] == glsl && wideFloats.contains(inst[1])) {
+      if (const auto it = narrowOnly.find(inst[4]); it != narrowOnly.end())
+        throw std::logic_error("Vulkan has no 64-bit float form of GLSL.std.450 " + std::string(it->second));
+    }
+  }
+  if (!unresolved.empty()) throwUnresolvedSymbols(triple, unresolved);
+}
+
+// SROA + mem2reg scalarise locals to SSA, dissolving the alloca round-trips SPIRVLegalizePointerCast aborts on.
+// FunctionAttrs is excluded (it would infer memory(none) -> Pure -> OpUnreachable). A pointer OpPhi needs the
+// VariablePointers capability, so sink the load through the phi: a CFG edge holds no instructions, so loading at
+// the predecessor terminator reads the same memory as at the merge. NVIDIA tolerates the invalid module; Mesa
 // (RADV/lavapipe) reads it wrong.
-// dereferenceable on any control-flow edge: an alloca, or a pointer phi whose incomings are (recursively)
 static bool isStackDereferenceable(llvm::Value *v, unsigned depth = 0) {
   v = llvm::getUnderlyingObject(v);
   if (llvm::isa<llvm::AllocaInst>(v)) return true;
@@ -855,7 +858,7 @@ static void sinkLoadsThroughPointerPhis(llvm::Function &F) {
     auto *ld = llvm::dyn_cast<llvm::LoadInst>(u);
     return ld && ld->getPointerOperand() == ptr && !ld->isVolatile() ? ld : nullptr;
   };
-  // the loads one user of the phi performs: the user itself, or every user of a constant-index GEP of the phi
+  // the loads one user of the phi performs, directly or through a constant-index GEP
   const auto accessesVia = [&](llvm::PHINode &phi, llvm::User *u) -> std::optional<llvm::SmallVector<Access>> {
     if (auto *ld = loadOf(u, &phi)) return llvm::SmallVector<Access>{{nullptr, ld}};
     auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(u);
@@ -910,15 +913,16 @@ static void sinkLoadsThroughPointerPhis(llvm::Function &F) {
 }
 
 static void normaliseUnitSignSelects(llvm::Function &F) {
-  llvm::SmallVector<llvm::SelectInst *> targets;
-  for (llvm::Instruction &I : llvm::instructions(F)) {
-    auto *select = llvm::dyn_cast<llvm::SelectInst>(&I);
-    const auto *negative = select ? llvm::dyn_cast<llvm::ConstantFP>(select->getTrueValue()) : nullptr;
-    const auto *positive = select ? llvm::dyn_cast<llvm::ConstantFP>(select->getFalseValue()) : nullptr;
-    if (select && select->hasOneUse() && negative && negative->isExactlyValue(-1.0) && positive && positive->isExactlyValue(1.0)
-        && llvm::isa<llvm::BinaryOperator>(*select->user_begin()))
-      targets.push_back(select);
-  }
+  const auto targets = llvm::instructions(F) ^ collect([](llvm::Instruction &I) -> Opt<llvm::SelectInst *> {
+                         auto *select = llvm::dyn_cast<llvm::SelectInst>(&I);
+                         if (!select || !select->hasOneUse()) return {};
+                         const auto *negative = llvm::dyn_cast<llvm::ConstantFP>(select->getTrueValue());
+                         const auto *positive = llvm::dyn_cast<llvm::ConstantFP>(select->getFalseValue());
+                         if (!negative || !positive || !negative->isExactlyValue(-1.0) || !positive->isExactlyValue(1.0)
+                             || !llvm::isa<llvm::BinaryOperator>(*select->user_begin()))
+                           return {};
+                         return select;
+                       });
   for (llvm::SelectInst *select : targets) {
     auto *multiply = llvm::cast<llvm::BinaryOperator>(*select->user_begin());
     if (multiply->getOpcode() != llvm::Instruction::FMul) continue;
@@ -939,14 +943,18 @@ static void foldConstantBranches(llvm::Function &F) {
 }
 
 // SROA represents conditionally assigned pointer locals as phis. StructuredExit emits the condition in a parallel
-// boolean phi, so a use below its true/false successor has one provable pointer value. Preserve the structured CFG
-// while specialising those uses; otherwise LLVM's SPIR-V translator also translates an untaken null-derived GEP and
-// assigns its opaque pointer an i8 pointee, producing an invalid multi-index OpAccessChain.
+// boolean phi, so a use below its true/false successor has one provable pointer value. Otherwise LLVM's SPIR-V
+// translator also translates an untaken null-derived GEP, producing an invalid multi-index OpAccessChain.
 static void specialisePointersByBooleanPhi(llvm::Function &F) {
   llvm::DominatorTree DT(F);
   for (llvm::BasicBlock &BB : F) {
+#if LLVM_VERSION_MAJOR >= 23
+    const auto *branch = llvm::dyn_cast<llvm::CondBrInst>(BB.getTerminator());
+    auto *guard = branch ? llvm::dyn_cast<llvm::PHINode>(branch->getCondition()) : nullptr;
+#else
     const auto *branch = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
     auto *guard = branch && branch->isConditional() ? llvm::dyn_cast<llvm::PHINode>(branch->getCondition()) : nullptr;
+#endif
     if (!guard || guard->getParent() != &BB) continue;
     if (branch->getSuccessor(0) == branch->getSuccessor(1)) continue;
     if (!(guard->incoming_values() ^ forall([](const auto &value) { return llvm::isa<llvm::ConstantInt>(value); }))) continue;
@@ -986,8 +994,7 @@ static void specialisePointersByBooleanPhi(llvm::Function &F) {
 }
 
 // Logical SPIR-V reaches an array element only through an access chain from the array itself, so pointer
-// arithmetic on an element pointer, and pointer phis or selects, have no form there. Track each such pointer as an
-// element index into one array and rebuild every access from that array.
+// arithmetic on an element pointer, and pointer phis or selects, have no form there.
 static void indexPointerArithmetic(llvm::Function &F) {
   struct Origin {
     llvm::Value *base;
@@ -1004,7 +1011,6 @@ static void indexPointerArithmetic(llvm::Function &F) {
     if (auto *arr = llvm::dyn_cast_or_null<llvm::ArrayType>(ty)) return Origin{.base = v, .arrayTy = arr, .elemTy = arr->getElementType()};
     return std::nullopt;
   };
-  // gep [N x T], array, 0, i: the access chain every rebuilt pointer takes
   const auto elementOf = [&](llvm::Value *v) -> std::optional<std::pair<Origin, llvm::Value *>> {
     auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v);
     if (!gep || gep->getNumIndices() != 2) return std::nullopt;
@@ -1132,7 +1138,6 @@ static void indexPointerArithmetic(llvm::Function &F) {
 // Logical SPIR-V types every pointer by what it points to, but LLVM folds a GEP to a leading subobject (all-zero
 // indices) into its base, leaving a GEP whose source type is that subobject applied to the enclosing aggregate's
 // pointer. Restore the access chain down to the subobject so the translator indexes the right type.
-// the all-zero GEP path from an aggregate down its leading members to `target`, empty when `target` is not one of them
 static llvm::SmallVector<llvm::Value *> zeroPathTo(const llvm::Type *enclosing, const llvm::Type *target) {
   auto *zero = llvm::ConstantInt::get(llvm::Type::getInt32Ty(target->getContext()), 0);
   llvm::SmallVector<llvm::Value *> path{zero};
@@ -1257,8 +1262,7 @@ void llvmc::restoreLeafGeps(llvm::Function &F) {
 }
 
 // A logical SPIR-V pointer always addresses a resource, variable, or workgroup array, so comparing it against null
-// (C++ placement new guards its construction this way) has a known answer; folding it removes the null arm that
-// would otherwise reach a pointer phi.
+// (C++ placement new guards its construction this way) has a known answer; folding it removes the null branch.
 static void foldNonNullPointerChecks(llvm::Function &F) {
   const auto nonNull = [](llvm::Value *v) {
     auto *root = v->stripInBoundsOffsets();
@@ -1281,11 +1285,11 @@ static void foldNonNullPointerChecks(llvm::Function &F) {
 }
 
 static void bypassWideDivision(llvm::Function &F) {
-  llvm::SmallVector<llvm::BinaryOperator *> signedRemainders;
-  for (llvm::Instruction &I : llvm::instructions(F))
-    if (auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&I);
-        op && op->getOpcode() == llvm::Instruction::SRem && op->getType()->isIntegerTy(64))
-      signedRemainders.push_back(op);
+  const auto signedRemainders = llvm::instructions(F) ^ collect([](llvm::Instruction &I) -> Opt<llvm::BinaryOperator *> {
+                                  auto *op = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+                                  if (!op || op->getOpcode() != llvm::Instruction::SRem || !op->getType()->isIntegerTy(64)) return {};
+                                  return op;
+                                });
   for (llvm::BinaryOperator *op : signedRemainders) {
     llvm::IRBuilder<> B(op);
     auto *quotient = B.CreateSDiv(op->getOperand(0), op->getOperand(1));
@@ -1295,6 +1299,447 @@ static void bypassWideDivision(llvm::Function &F) {
   const llvm::DenseMap<unsigned, unsigned> widths{{64, 32}};
   for (llvm::BasicBlock &BB : llvm::make_early_inc_range(F))
     llvm::bypassSlowDivision(&BB, widths);
+}
+
+// Recover a typed scalar access for a punned pointer; logical SPIR-V cannot type the original pointer.
+static llvm::Type *realPointeeOf(llvm::Value *p) {
+  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p)) return gep->getResultElementType();
+  if (auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(p)) return gv->getValueType();
+  if (auto *a = llvm::dyn_cast<llvm::AllocaInst>(p)) return a->getAllocatedType();
+  return nullptr;
+}
+
+static bool punnedScalarPair(llvm::Type *pointee, llvm::Type *value, const llvm::DataLayout &dl) {
+  if (!pointee || pointee == value || pointee->isAggregateType() || value->isAggregateType()) return false;
+  if (dl.getTypeAllocSize(pointee) != dl.getTypeAllocSize(value)) return false;
+  return llvm::CastInst::isBitCastable(pointee, value);
+}
+
+static bool normaliseTypePunnedAccesses(llvm::Function &F, const llvm::DataLayout &dl) {
+  bool changed = false;
+  for (llvm::Instruction &I : llvm::make_early_inc_range(llvm::instructions(F))) {
+    if (auto *load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+      if (load->isAtomic()) continue;
+      auto *pointee = realPointeeOf(load->getPointerOperand());
+      if (!punnedScalarPair(pointee, load->getType(), dl)) continue;
+      llvm::IRBuilder<> B(load);
+      auto *typed = B.CreateLoad(pointee, load->getPointerOperand(), load->isVolatile(), load->getName());
+      typed->setAlignment(load->getAlign());
+      auto *value = B.CreateBitCast(typed, load->getType(), load->getName() + ".bc");
+      load->replaceAllUsesWith(value);
+      load->eraseFromParent();
+      changed = true;
+    } else if (auto *store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      if (store->isAtomic()) continue;
+      auto *pointee = realPointeeOf(store->getPointerOperand());
+      if (!punnedScalarPair(pointee, store->getValueOperand()->getType(), dl)) continue;
+      llvm::IRBuilder<> B(store);
+      auto *value = B.CreateBitCast(store->getValueOperand(), pointee);
+      auto *typed = B.CreateStore(value, store->getPointerOperand(), store->isVolatile());
+      typed->setAlignment(store->getAlign());
+      store->eraseFromParent();
+      changed = true;
+    } else if (auto *mc = llvm::dyn_cast<llvm::MemCpyInst>(&I)) {
+      auto *length = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength());
+      if (!length || mc->isVolatile()) continue;
+      const uint64_t size = length->getZExtValue();
+      auto *srcTy = realPointeeOf(mc->getSource());
+      auto *dstTy = realPointeeOf(mc->getDest());
+      if (!srcTy || !dstTy || srcTy == dstTy) continue;
+      if (srcTy->isAggregateType() || dstTy->isAggregateType()) continue;
+      if (dl.getTypeAllocSize(srcTy) != size || dl.getTypeAllocSize(dstTy) != size) continue;
+      if (!llvm::CastInst::isBitCastable(srcTy, dstTy)) continue;
+      llvm::IRBuilder<> B(mc);
+      auto *loaded = B.CreateLoad(srcTy, mc->getSource());
+      auto *value = B.CreateBitCast(loaded, dstTy);
+      B.CreateStore(value, mc->getDest());
+      mc->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+static llvm::Value *rootValueOf(llvm::Value *v) {
+  while (true) {
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(v)) v = gep->getPointerOperand();
+    else if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(v)) v = cast->getOperand(0);
+    else break;
+  }
+  return v;
+}
+
+static llvm::GlobalVariable *rootGlobalOf(llvm::Value *v) { return llvm::dyn_cast<llvm::GlobalVariable>(rootValueOf(v)); }
+
+using FlatConstants = llvm::DenseMap<llvm::GlobalVariable *, llvm::GlobalVariable *>;
+
+static llvm::GlobalVariable *flatConstantOf(llvm::Module &M, llvm::GlobalVariable *g, FlatConstants &clones) {
+  if (g->getAddressSpace() == 0) return g;
+  if (auto it = clones.find(g); it != clones.end()) return it->second;
+  auto *flat = new llvm::GlobalVariable(M, g->getValueType(), g->isConstant(), g->getLinkage(), g->getInitializer(), g->getName() + ".flat",
+                                        nullptr, llvm::GlobalValue::NotThreadLocal, 0);
+  flat->setUnnamedAddr(g->getUnnamedAddr());
+  flat->setAlignment(g->getAlign());
+  clones[g] = flat;
+  return flat;
+}
+
+static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, bool strict,
+                        llvm::SmallVectorImpl<llvm::Value *> &idxs, llvm::Type *&leaf);
+
+static llvm::Value *respaceChain(llvm::Value *p, llvm::Value *from, llvm::Value *to, llvm::IRBuilder<> &B, const llvm::DataLayout &dl) {
+  if (p == from) return to;
+  if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
+    auto *base = respaceChain(gep->getPointerOperand(), from, to, B, dl);
+    if (!base) return nullptr;
+    llvm::Type *src = gep->getSourceElementType();
+    const bool byteArray = llvm::isa<llvm::ArrayType>(src) && llvm::cast<llvm::ArrayType>(src)->getElementType()->isIntegerTy(8);
+    if (src->isIntegerTy(8) || byteArray) {
+      llvm::Type *baseTy = realPointeeOf(base);
+      if (!baseTy || gep->getNumIndices() != 1) return nullptr;
+      const uint64_t scale = byteArray ? llvm::cast<llvm::ArrayType>(src)->getNumElements() : 1;
+      llvm::SmallVector<llvm::Value *> idxs{llvm::ConstantInt::get(llvm::Type::getInt32Ty(p->getContext()), 0)};
+      if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1))) {
+        llvm::Type *leaf = nullptr;
+        const uint64_t offset = ci->getZExtValue() * scale;
+        llvm::SmallVector<llvm::Value *> exact(idxs);
+        if (descendPath(baseTy, dl, offset, true, exact, leaf)) idxs = exact;
+        else if (!descendPath(baseTy, dl, offset, false, idxs, leaf)) return nullptr;
+      } else {
+        llvm::Type *walk = baseTy;
+        uint64_t inner = 0;
+        while (auto *st = llvm::dyn_cast<llvm::StructType>(walk)) {
+          const auto *layout = dl.getStructLayout(st);
+          const unsigned field = layout->getElementContainingOffset(inner);
+          inner -= layout->getElementOffset(field);
+          idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt32Ty(p->getContext()), field));
+          walk = st->getElementType(field);
+        }
+        const auto *arr = llvm::dyn_cast<llvm::ArrayType>(walk);
+        if (!arr || dl.getTypeAllocSize(arr->getElementType()).getFixedValue() != scale) return nullptr;
+        idxs.push_back(gep->getOperand(1));
+      }
+      return gep->isInBounds() ? B.CreateInBoundsGEP(baseTy, base, idxs, gep->getName()) : B.CreateGEP(baseTy, base, idxs, gep->getName());
+    }
+    const auto indices = llvm::SmallVector<llvm::Value *>(gep->indices().begin(), gep->indices().end());
+    return gep->isInBounds() ? B.CreateInBoundsGEP(src, base, indices, gep->getName()) : B.CreateGEP(src, base, indices, gep->getName());
+  }
+  if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(p)) {
+    auto *base = respaceChain(cast->getOperand(0), from, to, B, dl);
+    return base ? B.CreateAddrSpaceCast(base, cast->getType(), cast->getName()) : nullptr;
+  }
+  return nullptr;
+}
+
+static llvm::Value *typedBaseOf(llvm::Value *p, llvm::Type *&type, uint64_t &offset) {
+  offset = 0;
+  while (true) {
+    if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p); gep && gep->getSourceElementType()->isIntegerTy(8) && gep->getNumIndices() == 1) {
+      auto *ci = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+      if (!ci) break;
+      offset += ci->getZExtValue();
+      p = gep->getPointerOperand();
+      continue;
+    }
+    if (auto *cast = llvm::dyn_cast<llvm::AddrSpaceCastInst>(p)) {
+      p = cast->getOperand(0);
+      continue;
+    }
+    break;
+  }
+  if (const auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p)) type = gep->getResultElementType();
+  else if (const auto *g = llvm::dyn_cast<llvm::GlobalVariable>(p)) type = g->getValueType();
+  else if (const auto *a = llvm::dyn_cast<llvm::AllocaInst>(p)) type = a->getAllocatedType();
+  return p;
+}
+
+static bool descendPath(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, bool strict,
+                        llvm::SmallVectorImpl<llvm::Value *> &idxs, llvm::Type *&leaf) {
+  if (!type->isAggregateType()) {
+    leaf = type;
+    return !strict || offset == 0;
+  }
+  if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(type)) {
+    auto *elem = arr->getElementType();
+    const uint64_t size = dl.getTypeAllocSize(elem).getFixedValue();
+    if (size == 0 || offset >= size * arr->getNumElements()) return false;
+    idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt64Ty(type->getContext()), offset / size));
+    return descendPath(elem, dl, offset % size, strict, idxs, leaf);
+  }
+  if (auto *st = llvm::dyn_cast<llvm::StructType>(type)) {
+    if (!strict && offset >= dl.getTypeAllocSize(st).getFixedValue()) return false;
+    const auto *layout = dl.getStructLayout(st);
+    const unsigned field = layout->getElementContainingOffset(offset);
+    const uint64_t inner = offset - layout->getElementOffset(field);
+    if (strict && inner >= dl.getTypeAllocSize(st->getElementType(field)).getFixedValue()) return false;
+    idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt32Ty(type->getContext()), field));
+    return descendPath(st->getElementType(field), dl, inner, strict, idxs, leaf);
+  }
+  return false;
+}
+
+static bool pathToSubobject(llvm::Type *type, const llvm::DataLayout &dl, uint64_t offset, llvm::Type *target,
+                            llvm::SmallVectorImpl<llvm::Value *> &idxs) {
+  llvm::Type *leaf = nullptr;
+  return descendPath(type, dl, offset, true, idxs, leaf) && leaf == target;
+}
+
+struct AggregateLeaf {
+  uint64_t offset;
+  llvm::Type *type;
+  llvm::SmallVector<llvm::Value *> idxs;
+};
+
+static void collectScalarLeaves(llvm::Type *type, const llvm::DataLayout &dl, uint64_t base, uint64_t begin, uint64_t end,
+                                llvm::SmallVectorImpl<llvm::Value *> &idxs, llvm::SmallVectorImpl<AggregateLeaf> &leaves) {
+  const uint64_t size = dl.getTypeAllocSize(type).getFixedValue();
+  if (base >= end || base + size <= begin) return;
+  if (!type->isAggregateType()) {
+    if (base >= begin && base + size <= end) leaves.push_back({base, type, llvm::SmallVector<llvm::Value *>(idxs.begin(), idxs.end())});
+    return;
+  }
+  if (auto *arr = llvm::dyn_cast<llvm::ArrayType>(type)) {
+    auto *elem = arr->getElementType();
+    const uint64_t stride = dl.getTypeAllocSize(elem).getFixedValue();
+    const uint64_t first = begin > base ? (begin - base) / stride : 0;
+    for (uint64_t i = first; i < arr->getNumElements() && base + i * stride < end; ++i) {
+      idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt64Ty(type->getContext()), i));
+      collectScalarLeaves(elem, dl, base + i * stride, begin, end, idxs, leaves);
+      idxs.pop_back();
+    }
+  } else if (auto *st = llvm::dyn_cast<llvm::StructType>(type)) {
+    const auto *layout = dl.getStructLayout(st);
+    for (unsigned i = 0; i < st->getNumElements(); ++i) {
+      const uint64_t fieldOffset = base + layout->getElementOffset(i);
+      if (fieldOffset >= end) break;
+      idxs.push_back(llvm::ConstantInt::get(llvm::Type::getInt32Ty(type->getContext()), i));
+      collectScalarLeaves(st->getElementType(i), dl, fieldOffset, begin, end, idxs, leaves);
+      idxs.pop_back();
+    }
+  }
+}
+
+static bool rewriteByteGepsToTyped(llvm::Function &F, llvm::Module &module, const llvm::DataLayout &dl, FlatConstants &clones) {
+  bool changed = false;
+  for (llvm::Instruction &I : llvm::make_early_inc_range(llvm::instructions(F))) {
+    auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I);
+    if (!gep) continue;
+    llvm::Type *src = gep->getSourceElementType();
+    const bool byteArray = llvm::isa<llvm::ArrayType>(src) && llvm::cast<llvm::ArrayType>(src)->getElementType()->isIntegerTy(8);
+    if (!src->isIntegerTy(8) && !byteArray) continue;
+    auto *root = rootValueOf(gep);
+    llvm::Type *rootTy = realPointeeOf(root);
+    if (!rootTy || !rootTy->isAggregateType()) continue;
+    llvm::Value *to = root;
+    if (auto *g = llvm::dyn_cast<llvm::GlobalVariable>(root); g && g->isConstant()) to = flatConstantOf(module, g, clones);
+    llvm::IRBuilder<> B(gep);
+    auto *replacement = respaceChain(gep, root, to, B, dl);
+    if (!replacement) continue;
+    if (replacement->getType() != gep->getType()) replacement = B.CreateAddrSpaceCast(replacement, gep->getType());
+    gep->replaceAllUsesWith(replacement);
+    gep->eraseFromParent();
+    changed = true;
+  }
+  return changed;
+}
+
+static bool normaliseConstantAggregateAccesses(llvm::Function &F, const llvm::DataLayout &dl) {
+  bool changed = false;
+  auto &ctx = F.getContext();
+  auto &module = *F.getParent();
+  auto *i32 = llvm::Type::getInt32Ty(ctx);
+  auto *i64 = llvm::Type::getInt64Ty(ctx);
+  FlatConstants clones;
+  changed |= rewriteByteGepsToTyped(F, module, dl, clones);
+
+  for (llvm::Instruction &I : llvm::make_early_inc_range(llvm::instructions(F))) {
+    auto *load = llvm::dyn_cast<llvm::LoadInst>(&I);
+    if (!load || load->isAtomic()) continue;
+    llvm::Type *baseTy = nullptr;
+    uint64_t offset = 0;
+    llvm::Value *base = typedBaseOf(load->getPointerOperand(), baseTy, offset);
+    if (!baseTy || !baseTy->isAggregateType() || offset == 0) continue;
+    auto *g = rootGlobalOf(base);
+    if (!g || !g->isConstant()) continue;
+    llvm::SmallVector<llvm::Value *> idxs{llvm::ConstantInt::get(i32, 0)};
+    if (!pathToSubobject(baseTy, dl, offset, load->getType(), idxs)) continue;
+    llvm::IRBuilder<> B(load);
+    auto *flatBase = respaceChain(base, g, flatConstantOf(module, g, clones), B, dl);
+    if (!flatBase) continue;
+    auto *value = B.CreateLoad(load->getType(), B.CreateInBoundsGEP(baseTy, flatBase, idxs), load->isVolatile(), load->getName());
+    value->setAlignment(load->getAlign());
+    load->replaceAllUsesWith(value);
+    load->eraseFromParent();
+    changed = true;
+  }
+
+  for (llvm::Instruction &I : llvm::make_early_inc_range(llvm::instructions(F))) {
+    auto *mc = llvm::dyn_cast<llvm::MemCpyInst>(&I);
+    if (!mc) continue;
+    auto *lengthValue = llvm::dyn_cast<llvm::ConstantInt>(mc->getLength());
+    if (!lengthValue) continue;
+    const uint64_t length = lengthValue->getZExtValue();
+    llvm::Type *srcTy = nullptr;
+    uint64_t offset = 0;
+    llvm::Value *srcBase = typedBaseOf(mc->getSource(), srcTy, offset);
+    auto *g = rootGlobalOf(mc->getSource());
+    if (!srcTy || !srcTy->isAggregateType() || !g || !g->isConstant() || length == 0) continue;
+    llvm::SmallVector<AggregateLeaf> leaves;
+    llvm::SmallVector<llvm::Value *> path;
+    collectScalarLeaves(srcTy, dl, 0, offset, offset + length, path, leaves);
+    llvm::IRBuilder<> B(mc);
+    if (leaves.empty()) {
+      // a run entirely inside a constant's padding has no typed field; its bytes are zero
+      for (uint64_t i = 0; i < length; ++i) {
+        auto *byte = B.CreateGEP(B.getInt8Ty(), mc->getDest(), llvm::ConstantInt::get(i64, i));
+        B.CreateStore(llvm::ConstantInt::get(B.getInt8Ty(), 0), byte)->setAlignment(llvm::Align(1));
+      }
+      mc->eraseFromParent();
+      changed = true;
+      continue;
+    }
+    auto *flatBase = respaceChain(srcBase, g, flatConstantOf(module, g, clones), B, dl);
+    if (!flatBase) continue;
+    for (const auto &leaf : leaves) {
+      llvm::SmallVector<llvm::Value *> idxs{llvm::ConstantInt::get(i32, 0)};
+      idxs.append(leaf.idxs.begin(), leaf.idxs.end());
+      auto *srcPtr = B.CreateInBoundsGEP(srcTy, flatBase, idxs);
+      auto *value = B.CreateLoad(leaf.type, srcPtr);
+      value->setAlignment(llvm::Align(1));
+      llvm::Value *dstPtr = mc->getDest();
+      if (const uint64_t delta = leaf.offset - offset; delta != 0)
+        dstPtr = B.CreateGEP(B.getInt8Ty(), dstPtr, llvm::ConstantInt::get(i64, delta));
+      B.CreateStore(value, dstPtr)->setAlignment(llvm::Align(1));
+    }
+    mc->eraseFromParent();
+    changed = true;
+  }
+
+  auto obsolete = clones | collect([](const auto &g, const auto &flat) -> Opt<llvm::GlobalVariable *> {
+                    return flat != g && g->use_empty() ? Opt<llvm::GlobalVariable *>{g} : std::nullopt;
+                  })
+                  | to_vector();
+  for (auto *g : obsolete)
+    g->eraseFromParent();
+  return changed;
+}
+
+static llvm::Value *lowerBitScan64(llvm::CallInst *call, llvm::IRBuilder<> &B, const bool trailing) {
+  llvm::Type *i64 = call->getType();
+  llvm::Value *original = call->getArgOperand(0);
+  llvm::Value *x = original;
+  llvm::Value *n = llvm::ConstantInt::get(i64, 0);
+  for (uint64_t s = 32; s; s >>= 1) {
+    const uint64_t mask = trailing ? (1ULL << s) - 1 : ~0ULL << (64 - s);
+    llvm::Value *zero = B.CreateICmpEQ(B.CreateAnd(x, llvm::ConstantInt::get(i64, mask)), llvm::ConstantInt::get(i64, 0));
+    n = B.CreateAdd(n, B.CreateSelect(zero, llvm::ConstantInt::get(i64, s), llvm::ConstantInt::get(i64, 0)));
+    llvm::Value *shifted = trailing ? B.CreateLShr(x, llvm::ConstantInt::get(i64, s)) : B.CreateShl(x, llvm::ConstantInt::get(i64, s));
+    x = B.CreateSelect(zero, shifted, x);
+  }
+  const auto *flag = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+  if (trailing && (!flag || flag->isOne())) return n;
+  return B.CreateSelect(B.CreateICmpEQ(original, llvm::ConstantInt::get(i64, 0)), llvm::ConstantInt::get(i64, 64), n);
+}
+
+static llvm::Value *lowerFunnelShift(llvm::CallInst *call, llvm::IRBuilder<> &B, bool right) {
+  llvm::Type *i64 = call->getType();
+  llvm::Value *a = call->getArgOperand(0), *b = call->getArgOperand(1), *amount = call->getArgOperand(2);
+  llvm::Value *shift = B.CreateURem(amount, llvm::ConstantInt::get(i64, 64));
+  llvm::Value *complement = B.CreateAnd(B.CreateNeg(shift), llvm::ConstantInt::get(i64, 63));
+  llvm::Value *first = right ? B.CreateLShr(a, shift) : B.CreateShl(a, shift);
+  llvm::Value *second = right ? B.CreateShl(b, complement) : B.CreateLShr(b, complement);
+  return B.CreateSelect(B.CreateICmpEQ(shift, llvm::ConstantInt::get(i64, 0)), a, B.CreateOr(first, second));
+}
+
+static void normaliseVulkanIntrinsics(llvm::Function &F) {
+  llvm::SmallVector<llvm::CallInst *, 16> calls;
+  for (auto &BB : F)
+    for (auto &I : BB)
+      if (auto *call = llvm::dyn_cast<llvm::CallInst>(&I); call) {
+        switch (call->getIntrinsicID()) {
+          case llvm::Intrinsic::copysign:
+          case llvm::Intrinsic::cttz:
+          case llvm::Intrinsic::ctlz:
+          case llvm::Intrinsic::fshl:
+          case llvm::Intrinsic::fshr:
+          case llvm::Intrinsic::umin:
+          case llvm::Intrinsic::umax: calls.push_back(call); break;
+          default: break;
+        }
+      }
+  for (auto *call : calls) {
+    const auto id = call->getIntrinsicID();
+    llvm::Type *ty = call->getType();
+    if (id == llvm::Intrinsic::copysign && !ty->isDoubleTy()) continue;
+    if (id != llvm::Intrinsic::copysign && !ty->isIntegerTy(64)) continue;
+    llvm::IRBuilder<> B(call);
+    llvm::Value *result = nullptr;
+    if (id == llvm::Intrinsic::copysign) {
+      auto *intTy = llvm::IntegerType::get(F.getContext(), 64);
+      llvm::APInt signBit(64, 1);
+      signBit <<= 63;
+      llvm::Value *magBits = B.CreateBitCast(call->getArgOperand(0), intTy);
+      llvm::Value *signBits = B.CreateBitCast(call->getArgOperand(1), intTy);
+      llvm::Value *mag = B.CreateAnd(magBits, llvm::ConstantInt::get(intTy, ~signBit));
+      llvm::Value *sign = B.CreateAnd(signBits, llvm::ConstantInt::get(intTy, signBit));
+      result = B.CreateBitCast(B.CreateOr(mag, sign), ty);
+    } else if (id == llvm::Intrinsic::cttz) {
+      result = lowerBitScan64(call, B, true);
+    } else if (id == llvm::Intrinsic::ctlz) {
+      result = lowerBitScan64(call, B, false);
+    } else if (id == llvm::Intrinsic::fshl || id == llvm::Intrinsic::fshr) {
+      result = lowerFunnelShift(call, B, id == llvm::Intrinsic::fshr);
+    } else {
+      llvm::Value *a = call->getArgOperand(0), *b = call->getArgOperand(1);
+      const auto pred = id == llvm::Intrinsic::umin ? llvm::ICmpInst::ICMP_ULT : llvm::ICmpInst::ICMP_UGT;
+      result = B.CreateSelect(B.CreateICmp(pred, a, b), a, b);
+    }
+    call->replaceAllUsesWith(result);
+    call->eraseFromParent();
+  }
+}
+
+template <typename Fn> static void forEachDefinedFn(llvm::Module &M, Fn &&fn) {
+  for (llvm::Function &F : M)
+    if (!F.isDeclaration() && !F.getEntryBlock().empty()) fn(F);
+}
+
+void llvmc::normaliseVulkanIntrinsicsForTest(llvm::Module &M) {
+  forEachDefinedFn(M, [](llvm::Function &F) { normaliseVulkanIntrinsics(F); });
+}
+
+void llvmc::normaliseTypePunnedForTest(llvm::Module &M) {
+  forEachDefinedFn(M, [&](llvm::Function &F) { normaliseTypePunnedAccesses(F, M.getDataLayout()); });
+}
+
+void llvmc::normaliseConstantAggregateForTest(llvm::Module &M) {
+  forEachDefinedFn(M, [&](llvm::Function &F) { normaliseConstantAggregateAccesses(F, M.getDataLayout()); });
+}
+
+// Drop fills of stack slots that are never read; logical SPIR-V cannot lower them.
+void llvmc::dropDeadAggregateZeroing(llvm::Module &M) {
+  for (auto &fn : M)
+    for (auto &block : fn)
+      for (auto it = block.begin(); it != block.end();) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&*it++);
+        if (!call) continue;
+        const auto id = call->getIntrinsicID();
+        if (id != llvm::Intrinsic::memset && id != llvm::Intrinsic::memcpy) continue;
+        auto *slot = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(0)->stripPointerCasts());
+        if (!slot) continue;
+        bool dead = true;
+        for (auto *user : slot->users()) {
+          if (auto *use = llvm::dyn_cast<llvm::CallInst>(user)) {
+            const auto uid = use->getIntrinsicID();
+            if (uid == llvm::Intrinsic::lifetime_start || uid == llvm::Intrinsic::lifetime_end) continue;
+            if ((uid == llvm::Intrinsic::memset || uid == llvm::Intrinsic::memcpy) && use->getArgOperand(0)->stripPointerCasts() == slot)
+              continue;
+          }
+          dead = false;
+          break;
+        }
+        if (dead) call->eraseFromParent();
+      }
 }
 
 static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bool logical) {
@@ -1309,6 +1754,26 @@ static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bo
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   FAM.registerPass([&] { return TM.getTargetIRAnalysis(); });
+
+  llvm::ModulePassManager inlineLinked;
+  inlineLinked.addPass(llvm::AlwaysInlinerPass());
+  inlineLinked.run(M, MAM);
+  llvmc::dropDeadAggregateZeroing(M);
+  // drop unreachable inlined definitions before per-function passes; they still translate
+  bool dropped = true;
+  while (dropped) {
+    dropped = false;
+    for (auto &F : llvm::make_early_inc_range(M))
+      if (!F.isDeclaration() && F.hasFnAttribute(llvm::Attribute::AlwaysInline) && F.use_empty()) {
+        F.eraseFromParent();
+        dropped = true;
+      }
+    for (auto &G : llvm::make_early_inc_range(M.globals()))
+      if (G.isConstant() && !G.isDeclaration() && G.use_empty()) {
+        G.eraseFromParent();
+        dropped = true;
+      }
+  }
 
   // O0 emits spill-everything IR and we lean on the device driver to optimise, but rusticl's Mesa nir_opt_cse runs
   // away (20GB+) on the load/store-heavy std::string-capture blob -- SROA/mem2reg the locals to SSA to defuse it
@@ -1332,43 +1797,56 @@ static void scalariseForSpirv(llvm::TargetMachine &TM, llvm::Module &M, const bo
   cleanup.addPass(llvm::InferAddressSpacesPass());
   cleanup.addPass(llvm::EarlyCSEPass());
   cleanup.addPass(llvm::DCEPass());
-  for (llvm::Function &F : M)
-    if (!F.isDeclaration() && !F.getEntryBlock().empty()) {
-      FPM.run(F, FAM);
-      if (logical) {
-        foldNonNullPointerChecks(F);
-        specialisePointersByBooleanPhi(F);
-        // Full SimplifyCFG drops SPIR-V merge structure from some lowered exits. Only fold constant
-        // guards, which releases otherwise unreachable null edges that pin private pointer phis.
-        foldConstantBranches(F);
-        sinkLoadsThroughPointerPhis(F); // a pointer OpPhi is only invalid under Vulkan's logical model
-        indexPointerArithmetic(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-      }
-      cleanup.run(F, FAM);
-      if (logical) {
-        // SROA can expose another constant guard around a now-scalar aggregate; finish the same
-        // narrow cleanup to a fixed shape without simplifying non-constant structured branches.
-        foldConstantBranches(F);
-        sinkLoadsThroughPointerPhis(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-        cleanup.run(F, FAM);
-        specialisePointersByBooleanPhi(F);
-        FAM.invalidate(F, llvm::PreservedAnalyses::none());
-        cleanup.run(F, FAM);
-        normaliseUnitSignSelects(F);
-        if (foldResourceByteOffsets(F)) {
-          FAM.invalidate(F, llvm::PreservedAnalyses::none());
-          cleanup.run(F, FAM);
-        }
-        restoreSubobjectGeps(F);
-      }
-      llvmc::restoreLeafGeps(F);
-      if (logical) {
-        normaliseByteGeps(F);
-        bypassWideDivision(F);
-      }
+  forEachDefinedFn(M, [&](llvm::Function &F) {
+    if (logical) {
+      normaliseConstantAggregateAccesses(F, M.getDataLayout());
+      normaliseTypePunnedAccesses(F, M.getDataLayout());
+      normaliseVulkanIntrinsics(F);
     }
+    FPM.run(F, FAM);
+    if (logical) {
+      foldNonNullPointerChecks(F);
+      specialisePointersByBooleanPhi(F);
+      // Full SimplifyCFG drops SPIR-V merge structure from some lowered exits. Only fold constant
+      // guards, which releases otherwise unreachable null edges that pin private pointer phis.
+      foldConstantBranches(F);
+      sinkLoadsThroughPointerPhis(F); // a pointer OpPhi is only invalid under Vulkan's logical model
+      indexPointerArithmetic(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+    }
+    cleanup.run(F, FAM);
+    if (logical) {
+      // SROA can expose another constant guard around a now-scalar aggregate; finish the same
+      // narrow cleanup to a fixed shape without simplifying non-constant structured branches.
+      foldConstantBranches(F);
+      sinkLoadsThroughPointerPhis(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+      cleanup.run(F, FAM);
+      specialisePointersByBooleanPhi(F);
+      FAM.invalidate(F, llvm::PreservedAnalyses::none());
+      cleanup.run(F, FAM);
+      normaliseUnitSignSelects(F);
+      if (foldResourceByteOffsets(F)) {
+        FAM.invalidate(F, llvm::PreservedAnalyses::none());
+        cleanup.run(F, FAM);
+      }
+      restoreSubobjectGeps(F);
+    }
+    llvmc::restoreLeafGeps(F);
+    if (logical) {
+      normaliseByteGeps(F);
+      bypassWideDivision(F);
+    }
+  });
+  if (logical) {
+    for (auto &G : llvm::make_early_inc_range(M.globals()))
+      if (G.isConstant() && G.getAddressSpace() != 0 && G.use_empty()) G.eraseFromParent();
+    for (llvm::GlobalVariable &G : M.globals())
+      if (!G.isDeclaration() && !G.hasLocalLinkage()) {
+        G.setLinkage(llvm::GlobalValue::PrivateLinkage);
+        G.setComdat(nullptr);
+      }
+  }
 }
 
 // See
@@ -1381,15 +1859,10 @@ static void optimise(llvm::TargetMachine &TM, llvm::Module &M, const llvm::Optim
   llvm::CGSCCAnalysisManager CGAM;
   llvm::ModuleAnalysisManager MAM;
 
-  // Create the new pass manager builder.
-  // Take a look at the PassBuilder constructor parameters for more
-  // customization, e.g. specifying a TargetMachine or various debugging
-  // options.
   llvm::PassBuilder PB(&TM);
 
   TM.registerPassBuilderCallbacks(PB);
 
-  // Register all the basic analyses with the managers.
   PB.registerModuleAnalyses(MAM);
   PB.registerCGSCCAnalyses(CGAM);
   PB.registerFunctionAnalyses(FAM);
@@ -1422,8 +1895,7 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
   const auto useUnsafeMath = opt == compiletime::OptLevel::Ofast;
   llvm::TargetOptions options;
   options.AllowFPOpFusion = useUnsafeMath ? llvm::FPOpFusion::Fast : llvm::FPOpFusion::Standard;
-  // LLVM 22 removed `TargetOptions::UnsafeFPMath` (was a meta-flag combining the granular ones
-  // below). Setting all four granular flags reproduces the same fast-math semantics.
+  // LLVM 22 removed UnsafeFPMath; setting the granular flags reproduces its fast-math semantics
   options.NoTrappingFPMath = useUnsafeMath;
 #if LLVM_VERSION_MAJOR < 23
   options.NoInfsFPMath = useUnsafeMath;
@@ -1442,10 +1914,7 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
     return {llvm::CodeGenOptLevel::Default, llvm::OptimizationLevel::O2};
   }(opt);
 
-  // We have two groups of targets:
-  //  * Ones that are enabled via LLVM_TARGETS_TO_BUILD, these will have a llvm::Target and we can create a TargetMachine from it
-  //  * Targets that aren't registered like SPIRV, we know the data layout of these but nothing else.
-
+  // SPIRV has no registered llvm::Target (only a layout); most other targets have one
   if (!info.target && !info.layout) {
     throw std::logic_error(info.triple.str() + " has no known data layout or registered LLVM target.");
   }
@@ -1457,15 +1926,13 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
   using TargetMachine = llvm::TargetMachine;
 
   const auto mkLLVMTargetMachine = [](const TargetInfo &info, const llvm::TargetOptions &options, const llvm::CodeGenOptLevel &level) {
-    // XXX RuntimeDyld objects can land anywhere in the address space:
-    // - x86_64: Large emits `.ltext` which SectionMemoryManager leaves non-executable, so use Medium.
-    // - AArch64 COFF: Large emits ADRP+ADD+BLR; RuntimeDyldCOFFAArch64 only synthesises stubs
-    //   for BRANCH26, so ADRP+ADD external refs land in unmapped VA when ucrtbase et al. sit
-    //   more than +-4GB from the JIT slab. Use Small here so codegen emits plain `BL sym` and
-    //   RTDyld inserts its 20-byte MOVZ/MOVK/BR stub when the target is out of +-128MB range.
-    // - AArch64 Mach-O: Large emits MOVZ/MOVK via Mach-O-specific absolute relocations; keep it.
+    // XXX RuntimeDyld objects can land anywhere in the address space: x86_64 ELF uses Small (Large's `.ltext`
+    // is left non-executable); AArch64 COFF uses Small (RTDyld only synthesises BRANCH26 stubs); AArch64 Mach-O
+    // keeps Large (its MOVZ/MOVK relocations are Mach-O-specific).
     const auto isSpirv = info.triple.isSPIRV();
     const auto codeModel = [&] {
+      // XXX JITLink resolves GOTOFF64 against an empty GOT to address 0, which Medium emits for large data
+      if (info.triple.getArch() == llvm::Triple::x86_64 && info.triple.isOSBinFormatELF()) return llvm::CodeModel::Small;
       if (info.triple.getArch() != llvm::Triple::aarch64) return llvm::CodeModel::Medium;
       return info.triple.isOSBinFormatCOFF() ? llvm::CodeModel::Small : llvm::CodeModel::Large;
     }();
@@ -1484,82 +1951,83 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
     M.setTargetTriple(TM.getTargetTriple());
   };
 
-  const auto mkLLVMTargetMachineArtefact = [optLevel, genOpt, useUnsafeMath](TargetMachine &TM,                               //
-                                                                             const std::optional<llvm::CodeGenFileType> &tpe, //
-                                                                             const llvm::Module &m0,                          //
-                                                                             std::vector<polyast::CompileEvent> &events,
-                                                                             const bool emplaceEvent) {
+  const auto prepareModule = [optLevel, useUnsafeMath](TargetMachine &TM, const llvm::Module &m0) {
     auto m = llvm::CloneModule(m0);
+    // SPIRV: skip the host-side opt pipeline; FunctionAttrs would infer memory(none) -> Pure -> OpUnreachable.
+    // Still inline `inline`/`always_inline` callees: IGC's SPIR-V loader doesn't reliably resolve nested
+    // empty-functor wrappers, and uninlined calls produce zero results.
+    const auto isSpirv = TM.getTargetTriple().isSPIRV();
+    // SPIR-V debug info can balloon Mesa's Intel brw compiler to 30 GB+
+    llvm::StripDebugInfo(*m);
+    // link vendor bodies before optimise so the inliner can fold them in
+    linkVendorDeviceLibs(*m, TM.getTargetTriple(), TM.getTargetCPU());
+    if (!isSpirv) {
+      for (llvm::Function &F : m->functions())
+        setFunctionAttributes(TM.getTargetCPU(), TM.getTargetFeatureString(), F, useUnsafeMath);
+      optimise(TM, *m, optLevel);
+#if LLVM_VERSION_MAJOR >= 23
+      // XXX codegen reads fast-math per instruction from LLVM 23; set after optimise so the middle-end input is unchanged
+      if (useUnsafeMath)
+        for (llvm::Function &F : m->functions())
+          for (llvm::Instruction &I : llvm::instructions(F))
+            if (llvm::isa<llvm::FPMathOperator>(I)) {
+              I.setHasNoNaNs(true);
+              I.setHasNoInfs(true);
+              I.setHasNoSignedZeros(true);
+            }
+#endif
+    }
+    verifyKernelSymbols(*m, TM.getTargetTriple());
+    return m;
+  };
+
+  const auto mkLLVMTargetMachineArtefact = [genOpt](TargetMachine &TM,                               //
+                                                    const std::optional<llvm::CodeGenFileType> &tpe, //
+                                                    const llvm::Module &prepared,                    //
+                                                    std::vector<polyast::CompileEvent> &events, const bool emplaceEvent) {
+    auto m = llvm::CloneModule(prepared);
     const auto iselPassStart = compiler::nowMono();
     llvm::SmallVector<char, 0> objBuffer;
     llvm::raw_svector_ostream objStream(objBuffer);
     {
       const auto optPassStart = compiler::nowMono();
-
-      // SPIRV: skip the host-side opt pipeline; FunctionAttrs would infer memory(none) -> Pure ->
-      // OpUnreachable. The driver / SPIRV-Tools run their own passes on the blob. We do still
-      // need to inline `inline`/`always_inline` callees -- IGC's SPIR-V loader doesn't reliably
-      // resolve nested empty-functor wrappers (e.g. polystl `transform_reduce` with
-      // `std::multiplies<>`/`std::plus<>`), and uninlined calls produce zero results.
       const auto isSpirv = TM.getTargetTriple().isSPIRV();
-      // SPIR-V debug info can balloon Mesa's Intel brw compiler to 30 GB+
-      llvm::StripDebugInfo(*m);
-      // Link vendor bodies before optimise so the inliner can fold them in.
-      linkVendorDeviceLibs(*m, TM.getTargetTriple(), TM.getTargetCPU());
-      if (!isSpirv) {
-        for (llvm::Function &F : m->functions())
-          setFunctionAttributes(TM.getTargetCPU(), TM.getTargetFeatureString(), F, useUnsafeMath);
-        optimise(TM, *m, optLevel);
-#if LLVM_VERSION_MAJOR >= 23
-        // XXX codegen reads fast-math per instruction from LLVM 23; set after optimise so the middle-end input is unchanged
-        if (useUnsafeMath)
-          for (llvm::Function &F : m->functions())
-            for (llvm::Instruction &I : llvm::instructions(F))
-              if (llvm::isa<llvm::FPMathOperator>(I)) {
-                I.setHasNoNaNs(true);
-                I.setHasNoInfs(true);
-                I.setHasNoSignedZeros(true);
-              }
-#endif
-      }
-      verifyKernelSymbols(*m, TM.getTargetTriple());
 
       if (isSpirv) {
-        // XXX SPIR-V uses its own translate API; the generic addPassesToEmitFile path crashes
-        // inside RegAlloc on SPIR-V due to subtarget init order.
-        // promote the O0 spill-everything allocas to SSA before translate: we emit unoptimised IR and lean on the
-        // device driver to optimise, but rusticl's Mesa nir_opt_cse runs away (20GB+) on the load/store-heavy
-        // std::string-capture blob; SROA shrinks the kernel ~10x and sidesteps that
-        scalariseForSpirv(TM, *m, TM.getTargetTriple().getOS() == llvm::Triple::Vulkan);
+        // XXX SPIR-V uses its own translate API; the generic addPassesToEmitFile path crashes in RegAlloc.
+        // Promote the O0 spill-everything allocas to SSA first: rusticl's Mesa nir_opt_cse runs away (20GB+)
+        // on the load/store-heavy std::string-capture blob, and SROA shrinks the kernel ~10x.
+        const bool isVulkanOS = TM.getTargetTriple().getOS() == llvm::Triple::Vulkan;
+        scalariseForSpirv(TM, *m, isVulkanOS);
+        if (isVulkanOS) declareFloatControls(*m);
         if (emplaceEvent && captureModuleIr())
           events.emplace_back(compiler::nowMs(), 0, "llvm_to_spirv_ir", module2Ir(*m), std::vector<polyast::CompileEvent>{});
         // Vulkan forces CodeGenOptLevel::None: at O1+ LoopStrengthReduce rewrites the array GEP into a
         // pointer induction var with no logical SPIR-V form; physical SPIR-V keeps genOpt
-        const auto spvOpt = TM.getTargetTriple().getOS() == llvm::Triple::Vulkan ? llvm::CodeGenOptLevel::None : genOpt;
+        const auto spvOpt = isVulkanOS ? llvm::CodeGenOptLevel::None : genOpt;
         std::string spvBlob, errMsg;
         std::optional<uint64_t> arenaViewStart;
         if (const auto *views = m->getNamedMetadata(ArenaViewStartMetadata); views && views->getNumOperands() > 0)
           if (const auto *value = llvm::mdconst::dyn_extract<llvm::ConstantInt>(views->getOperand(0)->getOperand(0)))
             arenaViewStart = value->getZExtValue();
-        const bool ok = llvm::SPIRVTranslate(m.get(), spvBlob, errMsg, /*AllowExtNames*/ {}, spvOpt, TM.getTargetTriple());
+        const std::vector<std::string> allowExt =
+            isVulkanOS ? std::vector<std::string>{"SPV_KHR_float_controls"} : std::vector<std::string>{};
+        const bool ok = llvm::SPIRVTranslate(m.get(), spvBlob, errMsg, allowExt, spvOpt, TM.getTargetTriple());
         if (!ok) throw std::logic_error("SPIRVTranslate failed: " + errMsg);
-        // XXX LLVM SPIRVTranslate emits OpConstantNull for u32 zero constants. SPIR-V's
-        // OpInBoundsPtrAccessChain forbids that for the structure-member index (must be
-        // OpConstant). Intel IGC silently miscompiles such kernels (e.g. polystl
-        // `transform_reduce` with `std::multiplies<>` returns 0). Rewrite each
-        // `OpConstantNull %u32 %id` into `OpConstant %u32 %id 0` (u32 only, leaving
-        // `OpConstantNull %ulong` and pointer-null alone).
+        // XXX Intel IGC silently miscompiles OpConstantNull used as a u32 zero constant (see patchSpirvConstantNull)
         spvBlob = patchSpirvConstantNull(std::move(spvBlob));
         spvBlob = normaliseSpirvNarrowIntegerOperands(std::move(spvBlob));
         // only Vulkan's logical memory model assumes no-alias by default; OpenCL is C-like (may-alias), already sound
-        if (TM.getTargetTriple().getOS() == llvm::Triple::Vulkan) {
+        if (isVulkanOS) {
           spvBlob = lowerSpirvControlBarrierCalls(std::move(spvBlob));
           spvBlob = declareSpirvNarrowAccess(std::move(spvBlob));
           spvBlob = patchSpirvAliased(std::move(spvBlob));
           spvBlob = llvmc::patchSpirvWorkgroupSpecConstant(std::move(spvBlob));
+          verifyVulkanModule(spvBlob, TM.getTargetTriple());
         }
         if (arenaViewStart)
-          spvBlob = appendSpirvModuleProcessed(std::move(spvBlob), "polyregion.arena-view-start=" + std::to_string(*arenaViewStart));
+          spvBlob = appendSpirvModuleProcessed(std::move(spvBlob),
+                                               std::string(conventions::ArenaViewStartMarker) + std::to_string(*arenaViewStart));
         objBuffer.append(spvBlob.begin(), spvBlob.end());
       } else {
         llvm::legacy::PassManager PM;
@@ -1629,14 +2097,14 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
       if (!M.getModuleFlag("amdhsa_code_object_version")) M.addModuleFlag(llvm::Module::Error, "amdhsa_code_object_version", 400);
       auto llvmTM = mkLLVMTargetMachine(info, options, genOpt);
       bindLLVMTargetMachineDataLayout(*llvmTM, M);
-      // We need to link the object file for AMDGPU at this stage to get a working ELF binary.
-      // This can only be done with LLD so just do it here after compiling.
+      // link the AMDGPU object here: only LLD can produce a working ELF binary
+      const auto prepared = prepareModule(*llvmTM, M);
       auto [_, object, objectStart, objectElapsed] = //
-          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::ObjectFile, M, events, true);
+          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::ObjectFile, *prepared, events, true);
       events.emplace_back(objectStart, objectElapsed, "llvm_to_obj", objectSize(object), std::vector<polyast::CompileEvent>{});
       if (emitDisassembly) {
         auto [m, assembly, assemblyStart, assemblyElapsed] = //
-            mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, M, events, false);
+            mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, *prepared, events, false);
         events.emplace_back(assemblyStart, assemblyElapsed, "llvm_to_asm", std::string(assembly.begin(), assembly.end()),
                             std::vector<polyast::CompileEvent>{});
       }
@@ -1647,9 +2115,9 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
       auto [err, result] = backend::lld_lite::linkElf({"-shared", "--gc-sections", "-O3", "--no-undefined"}, {kernelObject});
       const auto linkerElapsed = compiler::elapsedNs(linkerStart);
       events.emplace_back(compiler::nowMs(), linkerElapsed, "lld_link_amdgpu", "", std::vector<polyast::CompileEvent>{});
-      if (!result) { // linker failed
+      if (!result) {
         return {{}, {info.cpu.uArch}, events, {}, "Linker did not complete normally: " + err.value_or("(no message reported)"), {}};
-      } else { // linker succeeded, still report any stdout to as message
+      } else {
         auto features = collectPrecisionFeatures(M);
         features.insert(features.begin(), info.cpu.uArch);
         return {std::vector<int8_t>(result->begin(), result->end()), features, events, {}, err.value_or(""), {}};
@@ -1661,12 +2129,9 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
       // NVIDIA's documentation only supports up-to PTX generation and ingestion via the CUDA driver API, so we can't
       // assemble the PTX to a CUBIN (SASS). Given that PTX ingestion is supported, we just generate that for now.
       // XXX ignore emitDisassembly here as PTX *is* the binary
+      const auto prepared = prepareModule(*llvmTM, M);
       auto [_, ptx, ptxStart, ptxElapsed] = //
-          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, M, events, true);
-      // The NVPTX backend used to grow `.ptr .shared` kernel parameters that crash `cuModuleLoad`
-      // with `CUDA_ERROR_INVALID_IMAGE` (LLVM PR 114874). The polyc NVPTX postProcessModule pass
-      // now eliminates those parameters in favour of an `extern .shared` global, so no PTX-level
-      // patching is needed.
+          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, *prepared, events, true);
       auto ptxStr = std::string(ptx.begin(), ptx.end());
       events.emplace_back(ptxStart, ptxElapsed, "llvm_to_ptx", ptxStr, std::vector<polyast::CompileEvent>{});
       auto features = collectPrecisionFeatures(M);
@@ -1694,14 +2159,15 @@ polyast::CompileResult llvmc::compileModule(const TargetInfo &info, const compil
 
       auto llvmTM = mkLLVMTargetMachine(info, options, genOpt);
       bindLLVMTargetMachineDataLayout(*llvmTM, M);
+      const auto prepared = prepareModule(*llvmTM, M);
       auto [_, object, objectStart, objectElapsed] =
-          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::ObjectFile, M, events, true);
+          mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::ObjectFile, *prepared, events, true);
       events.emplace_back(objectStart, objectElapsed, "llvm_to_obj", objectSize(object), std::vector<polyast::CompileEvent>{});
 
       std::vector<int8_t> binary(object.begin(), object.end());
       if (emitDisassembly) {
         auto [_, assembly, assemblyStart, assemblyElapsed] =
-            mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, M, events, false);
+            mkLLVMTargetMachineArtefact(*llvmTM, llvm::CodeGenFileType::AssemblyFile, *prepared, events, false);
         events.emplace_back(assemblyStart, assemblyElapsed, "llvm_to_asm", std::string(assembly.begin(), assembly.end()),
                             std::vector<polyast::CompileEvent>{});
       }

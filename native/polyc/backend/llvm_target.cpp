@@ -24,49 +24,41 @@ using namespace aspartame;
 using namespace polyregion;
 using namespace polyregion::polyast;
 using namespace polyregion::backend;
+using namespace polyregion::compiletime;
 using namespace polyregion::backend::details;
 
 TargetedContext::TargetedContext(const LLVMBackend::Options &options)
     : options(options), dataLayout(options.targetInfo().resolveDataLayout()) {
-  // value names cost memory for the whole compile and only ever leave via the IR text captured into the compile
-  // events, so keep them for the same knob that keeps readable identifiers in the emitted C source. read per
-  // context, not once per process: a caller may set the knob between compiles
+  // value names cost memory and only leave via captured IR, so keep them for the same knob as readable C
+  // identifiers; read per context, not once per process
   actual.setDiscardValueNames(std::getenv(env::PolycVerboseNames) == nullptr);
   switch (options.target) {
-    case LLVMBackend::Target::x86_64:
-    case LLVMBackend::Target::AArch64:
-    case LLVMBackend::Target::ARM:
-    case LLVMBackend::Target::RISCV64:
-    case LLVMBackend::Target::PPC64LE: break;
-    // CPUs default to generic, so nothing to do here.
-    // For GPUs, any pointer passed in as args should be annotated global AS.
-    //             AMDGPU   |   NVVM
-    //      Generic (code)  0  Generic (code)
-    //       Global (Host)  1  Global
-    //        Region (GDS)  2  Internal Use
-    //         Local (LDS)  3  Shared
-    // Constant (Internal)  4  Constant
-    //             Private  5  Local
-    case LLVMBackend::Target::NVPTX64:
+    case compiletime::Target::Object_LLVM_HOST:
+    case compiletime::Target::Object_LLVM_x86_64:
+    case compiletime::Target::Object_LLVM_AArch64:
+    case compiletime::Target::Object_LLVM_ARM: break;
+    // CPU targets default to generic. GPU address spaces, AMDGPU | NVVM:
+    // Generic 0 | Generic 0, Global 1 | Global 1, GDS 2 | Internal 2, LDS 3 | Shared 3, Constant 4 | Constant 4, Private 5 | Local 5
+    case compiletime::Target::Object_LLVM_NVPTX64:
       GlobalAS = AddrSpace::Default; // When inspecting Clang's output, they don't explicitly annotate addrspace(1) for globals
       LocalAS = AddrSpace::Workgroup;
       AllocaAS = AddrSpace::Default;
       ConstantAS = AddrSpace::CrossWorkgroup; // module-level globals must be in a named AS; AS1=.global is used for constant data
       break;
-    case LLVMBackend::Target::AMDGCN:
+    case compiletime::Target::Object_LLVM_AMDGCN:
       GlobalAS = AddrSpace::Default;
       LocalAS = AddrSpace::Workgroup;
       AllocaAS = AddrSpace::Private;
       ConstantAS = AddrSpace::CrossWorkgroup;
       break;
-    case LLVMBackend::Target::SPIRV32_Kernel:
-    case LLVMBackend::Target::SPIRV64_Kernel:
+    case compiletime::Target::Object_LLVM_SPIRV32_Kernel:
+    case compiletime::Target::Object_LLVM_SPIRV64_Kernel:
       GlobalAS = AddrSpace::CrossWorkgroup;
       LocalAS = AddrSpace::Workgroup;
       AllocaAS = AddrSpace::Default; // Function/private
       GenericAS = compiletime::spirvKernelGeneric(options.arch) ? AddrSpace::Generic : 0;
       break;
-    case LLVMBackend::Target::SPIRV_GLCompute:
+    case compiletime::Target::Object_LLVM_SPIRV_GLCompute:
       // logical SPIR-V can't cast Function <-> StorageBuffer; emit the body in the flat AS and let
       // InferAddressSpaces promote buffers back from a StorageBuffer->flat cast
       GlobalAS = AddrSpace::Default;
@@ -74,9 +66,13 @@ TargetedContext::TargetedContext(const LLVMBackend::Options &options)
       AllocaAS = AddrSpace::Default;
       GenericAS = 0;
       break;
+    case compiletime::Target::Source_C_OpenCL1_1:
+    case compiletime::Target::Source_C_OpenCL2_0:
+    case compiletime::Target::Source_C_Metal1_0:
+    case compiletime::Target::Source_C_C11: throw BackendException("Source targets are not handled by the LLVM backend");
   }
-  spirvKernel = options.target == LLVMBackend::Target::SPIRV32_Kernel || //
-                options.target == LLVMBackend::Target::SPIRV64_Kernel;
+  spirvKernel = options.target == compiletime::Target::Object_LLVM_SPIRV32_Kernel || //
+                options.target == compiletime::Target::Object_LLVM_SPIRV64_Kernel;
 }
 
 llvm::Type *TargetedContext::i32Ty() { return llvm::Type::getInt32Ty(actual); }
@@ -90,7 +86,7 @@ TargetedContext::AS TargetedContext::addressSpace(const TypeSpace::Any &s) const
     return GenericAS != 0 ? GenericAS : GlobalAS;
   }();
   // SPIR-V Kernel: an internal (non-kernel-arg) Global pointer is the "flat" pointer the body threads
-  // through helpers. Map it to Generic so a Workgroup(local_accessor)->flat decay is a valid
+  // through internal functions. Map it to Generic so a Workgroup(local_accessor)->flat decay is a valid
   // OpPtrCastToGeneric and loads/stores dispatch to SLM. Workgroup and CrossWorkgroup are disjoint on
   // Intel; a direct 3->1 cast cannot address SLM. Kernel-arg pointers stay CrossWorkgroup (see
   // addressSpaceForKernelArg) and widen to Generic at use.
@@ -114,10 +110,7 @@ llvm::PointerType *TargetedContext::loadedPtrTy(llvm::IRBuilder<> &B, const Type
 }
 
 ValPtr TargetedContext::allocaAS(llvm::IRBuilder<> &B, llvm::Type *ty, const unsigned int AS, const std::string &key) const {
-  // SPIRV slots must use the value's AS (stores would otherwise cross disjoint spaces); other
-  // targets are happy with default-AS slots. Non-default-AS pointers (NVPTX `addrspace(3)` for
-  // shared memory) need their AS preserved -- coercing to default AS would have NVPTX emit
-  // `st.b64` instead of `st.shared.b64` on the load.
+  // non-default-AS pointers must keep their AS or NVPTX emits `st.b64` instead of `st.shared.b64`
   const auto preserveAS = ty->isPointerTy() && llvm::cast<llvm::PointerType>(ty)->getAddressSpace() != 0;
   auto *const allocaTy = (ty->isPointerTy() && GenericAS == 0 && !preserveAS) ? B.getPtrTy() : ty;
   llvm::Value *stackPtr;
@@ -151,10 +144,8 @@ llvm::Type *TargetedContext::resolveType(const AnyType &tpe, const Map<std::stri
   const auto ptrAS = [&](const TypeSpace::Any &space) {
     return (kernelEntryArg && functionBoundary) ? addressSpaceForKernelArg(space) : addressSpace(space);
   };
-  // void is fine as a return or discarded arg, but DataLayout::getAlignment asserts on a void
-  // struct member. Use [0 x i8] (size 0, align 1) inside a struct so layout queries succeed;
-  // SPIR-V Kernel lowers that to OpTypeRuntimeArray and rejects it outside shader modules, so
-  // fall back to plain i8 there.
+  // void is fine as a return or discarded arg, but getAlignment asserts on a void struct member: use a
+  // zero-size [0 x i8] inside a struct, or plain i8 on SPIR-V Kernel (no OpTypeRuntimeArray outside shaders)
   auto voidLike = [&]() -> llvm::Type * {
     if (functionBoundary) return llvm::Type::getVoidTy(actual);
     if (spirvKernel) return llvm::Type::getInt8Ty(actual);
@@ -179,8 +170,6 @@ llvm::Type *TargetedContext::resolveType(const AnyType &tpe, const Map<std::stri
       [&](const Type::Bool1 &) -> llvm::Type * { return llvm::Type::getIntNTy(actual, functionBoundary ? 8 : 1); }, //
 
       [&](const Type::Struct &x) -> llvm::Type * {
-        // At a function boundary, structs travel as opaque pointers (the kernel runtime passes a
-        // ptr to the encoded struct). Inside the function body, they're materialised on the stack.
         if (functionBoundary) return llvm::PointerType::get(actual, ptrAS(TypeSpace::Global()));
         return structs                   //
                ^ get_maybe(fqcn(x.name)) //
@@ -194,10 +183,8 @@ llvm::Type *TargetedContext::resolveType(const AnyType &tpe, const Map<std::stri
       },                                                                                                  //
       [&](const Type::Ptr &x) -> llvm::Type * { return llvm::PointerType::get(actual, ptrAS(x.space)); }, //
       [&](const Type::Arr &x) -> llvm::Type * {
-        // Sized arrays decay to a pointer at function boundaries (matching C) but keep their own space, as
-        // Type::Ptr does: demoting a workgroup array to the flat AS narrows a 32-bit LDS address into a
-        // 64-bit slot. Inside a struct body keep [N x T] for [0, idx] GEPs. SPIR-V Kernel forbids [0 x T]
-        // (see voidLike), so collapse to i8.
+        // sized arrays decay to a pointer at function boundaries but keep their own space: demoting a
+        // workgroup array to the flat AS narrows a 32-bit LDS address. SPIR-V Kernel forbids [0 x T], so collapse to i8.
         if (functionBoundary) return llvm::PointerType::get(actual, ptrAS(x.space));
         if (spirvKernel && x.length == 0) return llvm::Type::getInt8Ty(actual);
         if (spirvKernel && x.comp.is<Type::Bool1>()) return llvm::ArrayType::get(llvm::Type::getInt8Ty(actual), x.length);
@@ -210,34 +197,9 @@ llvm::Type *TargetedContext::resolveType(const AnyType &tpe, const Map<std::stri
       [&](const Type::FnRef &) -> llvm::Type * { return llvm::Type::getInt8Ty(actual); });
 }
 
-StructInfo TargetedContext::resolveStruct(const StructDef &def, const Map<std::string, StructInfo> &structs) {
-  const auto types = def.members ^ map([&](const auto &m) { return resolveType(m.tpe, structs); });
-  const auto table = def.members | map([](const auto &m) { return m.symbol; }) | zip_with_index<size_t>() | to<Map>();
-  auto *const tpe = llvm::StructType::create(actual, types, fqcn(def.name));
-  const auto *const structLayout = dataLayout.getStructLayout(tpe);
-  const StructLayout layout(/*name*/ fqcn(def.name),
-                            /*sizeInBytes*/ structLayout->getSizeInBytes(),
-                            /*alignment*/ static_cast<int64_t>(structLayout->getAlignment().value()),
-                            /*members*/ def.members | zip_with_index<size_t>() | map([&](const auto &named, const auto &i) {
-                              return StructLayoutMember(
-                                  /*name*/ named,                                                            //
-                                  /*offsetInBytes*/ static_cast<int64_t>(structLayout->getElementOffset(i)), //
-                                  /*sizeInBytes*/ dataLayout.getTypeAllocSize(tpe->getElementType(i))        //
-                              );
-                            }) | to_vector());
-  return {.def = def, .layout = layout, .tpe = tpe, .memberIndices = table};
-}
-
 Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<StructDef> &structs, const Set<std::string> &deAliasedUnions,
                                                              const std::function<bool(const std::string &)> &isDiscontinuityName) {
-  // Two-phase resolution to handle recursive defs (e.g., Node → Option[Node] → Node).
-  // Phase 1: create opaque struct types for every def so subsequent type resolution can refer
-  // to them by name without requiring the full body.
-  // Also create opaque types for any structs referenced (transitively through members) but not
-  // present in the defs list. The Scala frontend currently doesn't propagate field-type deps,
-  // so e.g. `Node.next: Option[Node]` lands here without an Option struct def. The kernel can't
-  // dereference these opaque structs, but type-only references (capturing Node by-value while
-  // only reading `node.elem`) work fine.
+  // Two-phase resolution to handle recursive defs (e.g., Node -> Option[Node] -> Node).
   std::function<Vector<std::string>(const Type::Any &)> referencedStructNames = [&](const Type::Any &t) -> Vector<std::string> {
     if (auto s = t.template get<Type::Struct>()) {
       return Vector<std::string>{fqcn(s->name)} ^ concat(s->args ^ flat_map(referencedStructNames));
@@ -259,9 +221,7 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
   const auto opaqueTypes = structNames                                                                                      //
                            | map([&](const auto &name) { return std::pair{name, llvm::StructType::create(actual, name)}; }) //
                            | to<Map>();
-  // Synthesise StructDefs for any types we created opaque shells for but weren't in the input.
-  // We give them a single i8 placeholder member so LLVM treats them as sized (size 1) — empty
-  // structs aren't well-supported by `DataLayout::getAlignment`.
+  // empty structs are not well-supported by `DataLayout::getAlignment`, so shells get a single i8 member
   const auto originalNames = structs | map([](const auto &d) { return fqcn(d.name); }) | to<Set>();
   const auto syntheticDefs = structNames ^ collect([&](const auto &name) -> Opt<StructDef> {
                                if (originalNames ^ contains(name)) return {};
@@ -269,7 +229,6 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
                              });
   const auto allDefs = structs ^ concat(syntheticDefs);
 
-  // Phase 2a: register stubs so resolveType can refer to any struct by name during body resolution.
   const auto resolved =
       allDefs | map([&](const auto &def) {
         const auto name = fqcn(def.name);
@@ -277,17 +236,9 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
                          StructInfo{.def = def, .layout = StructLayout(name, 0, 0, {}), .tpe = opaqueTypes.at(name), .memberIndices = {}}};
       }) //
       | to<Map>();
-  // Phase 2b: setBody on every struct so all types are sized (recursive defs can ask each other for size).
-  // Struct-typed fields are laid out inline (functionBoundary=false) so the layout matches what a
-  // host C++ compiler produces for a captured-by-value struct — the kernel receives a pointer to the
-  // outer struct and reads inline fields directly. The previous design used functionBoundary=true
-  // (8-byte pointer slots) to defend against empty-struct fields computing to 0 bytes; we keep that
-  // defence narrowly by giving empty structs a single placeholder byte.
   const auto typeReadyForUnionStorage = [&](const Type::Any &tpe) {
-    // a union's storage size needs getTypeAllocSize over its members, which asserts on any not-yet-sized member.
-    // require isSized() (transitive) rather than merely !isOpaque(): a non-union member struct can have had its
-    // body set yet still be unsized because it inlines a union sized later this pass. pointers stay sized so
-    // recursive defs (which cycle through Ptr) don't deadlock
+    // a union's storage size needs every member sized: require isSized() transitively rather than merely
+    // !isOpaque(), since a struct can inline a union sized later this pass. Pointers stay sized for recursion.
     std::function<bool(const Type::Any &)> sized = [&](const Type::Any &t) {
       if (auto s = t.template get<Type::Struct>()) return opaqueTypes.at(fqcn(s->name))->isSized();
       if (auto a = t.template get<Type::Arr>()) return sized(a->comp);
@@ -364,7 +315,6 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
       throw BackendException(fmt::format("Could not size union struct {}", fqcn(def.name)));
     }
   });
-  // Phase 2c: now that all bodies are set, compute layouts.
   return allDefs | map([&](const auto &def) {
            auto tpe = opaqueTypes.at(fqcn(def.name));
            const auto table = def.members | map([](const auto &m) { return m.symbol; }) | zip_with_index<size_t>() | to<Map>();
@@ -419,69 +369,99 @@ Map<std::string, StructInfo> TargetedContext::resolveLayouts(const std::vector<S
 }
 
 llvmc::TargetInfo LLVMBackend::Options::targetInfo() const {
-  using llvm::Triple;
-  const auto bindGpuArch = [&](const Triple::ArchType &archTpe, const Triple::VendorType &vendor, const Triple::OSType &os) {
-    const Triple triple(Triple::getArchTypeName(archTpe), Triple::getVendorTypeName(vendor), Triple::getOSTypeName(os));
-    if (archTpe == Triple::ArchType::UnknownArch) throw std::logic_error("Arch must be specified for " + triple.str());
-    return llvmc::TargetInfo{
-        .triple = triple,
-        .layout = {},
-        .target = llvmc::targetFromTriple(triple),
-        .cpu = {.uArch = arch, .features = {}},
+  if (targetInfoCache) return *targetInfoCache;
+  const auto build = [&]() -> llvmc::TargetInfo {
+    using llvm::Triple;
+    const auto bindGpuArch = [&](const Triple::ArchType &archTpe, const Triple::VendorType &vendor, const Triple::OSType &os) {
+      const Triple triple(Triple::getArchTypeName(archTpe), Triple::getVendorTypeName(vendor), Triple::getOSTypeName(os));
+      if (archTpe == Triple::ArchType::UnknownArch) throw std::logic_error("Arch must be specified for " + triple.str());
+      return llvmc::TargetInfo{
+          .triple = triple,
+          .layout = {},
+          .target = llvmc::targetFromTriple(triple),
+          .cpu = {.uArch = arch, .features = {}},
+      };
     };
-  };
 
-  // SPIRV execution model is picked from the triple OS: `spirv64-unknown-unknown` -> OpenCL
-  // Kernel (Physical/OpenCL); `spirv-unknown-vulkan-compute` -> Vulkan compute (Logical/GLCompute).
-  const auto bindSpirv = [&](const std::string &tripleStr) {
-    const Triple triple(tripleStr);
-    return llvmc::TargetInfo{
-        .triple = triple,
-        .layout = {},
-        .target = llvmc::targetFromTriple(triple),
-        .cpu = {.uArch = compiletime::SpirvKernelLevels ^ contains(std::string_view(arch)) ? std::string{} : arch, .features = {}},
+    // SPIRV execution model is picked from the triple OS: `spirv64-unknown-unknown` -> OpenCL
+    // Kernel (Physical/OpenCL); `spirv-unknown-vulkan-compute` -> Vulkan compute (Logical/GLCompute).
+    const auto bindSpirv = [&](const std::string &tripleStr) {
+      const Triple triple(tripleStr);
+      return llvmc::TargetInfo{
+          .triple = triple,
+          .layout = {},
+          .target = llvmc::targetFromTriple(triple),
+          .cpu = {.uArch = compiletime::SpirvKernelLevels ^ contains(std::string_view(arch)) ? std::string{} : arch, .features = {}},
+      };
     };
-  };
 
-  const auto bindCpuArch = [&](const Triple::ArchType &archTpe) {
-    const Triple defaultTriple = llvmc::defaultHostTriple();
-    const bool wantHost = arch.empty() || arch == "native";
-    if (wantHost && defaultTriple.getArch() != archTpe)
-      throw BackendException("Requested host CPU detection (`" + (arch.empty() ? std::string{"<empty>"} : arch) + "`) with "
-                             + Triple::getArchTypeName(archTpe).str() + " but the host arch is different ("
-                             + Triple::getArchTypeName(defaultTriple.getArch()).str() + ")");
+    const auto bindCpuArch = [&](const Triple::ArchType &archTpe) {
+      const Triple defaultTriple = llvmc::defaultHostTriple();
+      const bool wantHost = arch.empty() || arch == "native";
+      if (wantHost && defaultTriple.getArch() != archTpe)
+        throw BackendException("Requested host CPU detection (`" + (arch.empty() ? std::string{"<empty>"} : arch) + "`) with "
+                               + Triple::getArchTypeName(archTpe).str() + " but the host arch is different ("
+                               + Triple::getArchTypeName(defaultTriple.getArch()).str() + ")");
 
-    Triple triple = defaultTriple;
-    triple.setArch(archTpe);
-    return llvmc::TargetInfo{
-        .triple = triple,
-        .layout = {},
-        .target = llvmc::targetFromTriple(triple),
-        .cpu = wantHost ? llvmc::hostCpuInfo() : llvmc::CpuInfo{.uArch = arch, .features = {}},
+      const auto matchesArch = [&](const Triple &t) {
+        return t.getArch() == archTpe || (archTpe == Triple::ArchType::arm && t.getArch() == Triple::ArchType::thumb);
+      };
+      Triple resolved = defaultTriple;
+      if (triple.empty()) resolved.setArch(archTpe);
+      else {
+        resolved = Triple(triple);
+        if (!matchesArch(resolved))
+          throw BackendException("Triple `" + triple + "` does not match the " + Triple::getArchTypeName(archTpe).str() + " target");
+      }
+      return llvmc::TargetInfo{
+          .triple = resolved,
+          .layout = {},
+          .target = llvmc::targetFromTriple(resolved),
+          .cpu = wantHost ? llvmc::hostCpuInfo() : llvmc::CpuInfo{.uArch = arch, .features = {}},
+      };
     };
-  };
 
-  // OpenCL 2.1 accepts SPIR-V 1.2. Raise only programs that actually need core subgroup shuffles to 1.3;
-  // without an explicit suffix LLVM defaults to 1.4 and needlessly excludes older drivers.
-  const char *Spirv32KernelTriple = spirvVersion13 ? "spirv32v1.3-unknown-unknown" : "spirv32v1.2-unknown-unknown";
-  const char *Spirv64KernelTriple = spirvVersion13 ? "spirv64v1.3-unknown-unknown" : "spirv64v1.2-unknown-unknown";
-  constexpr const char *SpirvVulkanComputeTriple = "spirv-unknown-vulkan1.3-compute";
+    // OpenCL 2.1 accepts SPIR-V 1.2. Raise only programs that actually need core subgroup shuffles to 1.3;
+    // without an explicit suffix LLVM defaults to 1.4 and needlessly excludes older drivers.
+    const char *Spirv32KernelTriple = spirvVersion13 ? "spirv32v1.3-unknown-unknown" : "spirv32v1.2-unknown-unknown";
+    const char *Spirv64KernelTriple = spirvVersion13 ? "spirv64v1.3-unknown-unknown" : "spirv64v1.2-unknown-unknown";
+    constexpr const char *SpirvVulkanComputeTriple = "spirv-unknown-vulkan1.3-compute";
 
-  switch (target) {
-    case Target::x86_64: return bindCpuArch(Triple::ArchType::x86_64);
-    case Target::AArch64: return bindCpuArch(Triple::ArchType::aarch64);
-    case Target::ARM: return bindCpuArch(Triple::ArchType::arm);
-    case Target::RISCV64: return bindCpuArch(Triple::ArchType::riscv64);
-    case Target::PPC64LE: return bindCpuArch(Triple::ArchType::ppc64le);
-    case Target::NVPTX64: return bindGpuArch(Triple::ArchType::nvptx64, Triple::VendorType::NVIDIA, Triple::OSType::CUDA);
+    switch (target) {
+      case Target::Object_LLVM_HOST: {
+        const auto host = llvmc::defaultHostTriple();
+        switch (host.getArch()) {
+          case Triple::ArchType::x86_64: return bindCpuArch(Triple::ArchType::x86_64);
+          case Triple::ArchType::aarch64: return bindCpuArch(Triple::ArchType::aarch64);
+          case Triple::ArchType::arm: return bindCpuArch(Triple::ArchType::arm);
+          case Triple::ArchType::riscv64: return bindCpuArch(Triple::ArchType::riscv64);
+          case Triple::ArchType::ppc64le: return bindCpuArch(Triple::ArchType::ppc64le);
+          default: throw BackendException("Unsupported host architecture: " + host.str());
+        }
+      }
+      case Target::Object_LLVM_x86_64: return bindCpuArch(Triple::ArchType::x86_64);
+      case Target::Object_LLVM_AArch64: return bindCpuArch(Triple::ArchType::aarch64);
+      case Target::Object_LLVM_ARM: return bindCpuArch(Triple::ArchType::arm);
+      case Target::Object_LLVM_NVPTX64: return bindGpuArch(Triple::ArchType::nvptx64, Triple::VendorType::NVIDIA, Triple::OSType::CUDA);
 #if LLVM_VERSION_MAJOR >= 23
-    case Target::AMDGCN: return bindGpuArch(Triple::ArchType::amdgpu, Triple::VendorType::AMD, Triple::OSType::AMDHSA);
+      case Target::Object_LLVM_AMDGCN: return bindGpuArch(Triple::ArchType::amdgpu, Triple::VendorType::AMD, Triple::OSType::AMDHSA);
 #else
-    case Target::AMDGCN: return bindGpuArch(Triple::ArchType::amdgcn, Triple::VendorType::AMD, Triple::OSType::AMDHSA);
+      case Target::Object_LLVM_AMDGCN: return bindGpuArch(Triple::ArchType::amdgcn, Triple::VendorType::AMD, Triple::OSType::AMDHSA);
 #endif
-    case Target::SPIRV32_Kernel: return bindSpirv(Spirv32KernelTriple);
-    case Target::SPIRV64_Kernel: return bindSpirv(Spirv64KernelTriple);
-    case Target::SPIRV_GLCompute: return bindSpirv(SpirvVulkanComputeTriple);
-    default: throw BackendException(fmt::format("Unexpected target {}", magic_enum::enum_name(target)));
+      case Target::Object_LLVM_SPIRV32_Kernel: return bindSpirv(Spirv32KernelTriple);
+      case Target::Object_LLVM_SPIRV64_Kernel: return bindSpirv(Spirv64KernelTriple);
+      case Target::Object_LLVM_SPIRV_GLCompute: return bindSpirv(SpirvVulkanComputeTriple);
+      case Target::Source_C_OpenCL1_1:
+      case Target::Source_C_OpenCL2_0:
+      case Target::Source_C_Metal1_0:
+      case Target::Source_C_C11: throw BackendException("Source targets have no LLVM target info");
+    }
+  };
+  auto info = build();
+  if (!info.layout && info.target) {
+    const std::unique_ptr<llvm::TargetMachine> tm(info.target->createTargetMachine(info.triple, info.cpu.uArch, info.cpu.features, {}, {}));
+    info.layout = tm->createDataLayout();
   }
+  targetInfoCache = std::move(info);
+  return *targetInfoCache;
 }

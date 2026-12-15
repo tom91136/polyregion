@@ -1,7 +1,10 @@
 #include "llvm_spirv_cl.h"
 
+#include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,18 +23,17 @@ using namespace polyregion::backend;
 using namespace polyregion::backend::details;
 using namespace aspartame;
 
-void SPIRVOpenCLTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
+void SPIRVOpenCLTargetCodeGen::configureFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
   fn.addFnAttr(llvm::Attribute::Convergent);
   fn.addFnAttr(llvm::Attribute::NoRecurse);
   fn.addFnAttr(llvm::Attribute::NoUnwind);
-  // Block FunctionAttrs from inferring memory(none); SPIRV would emit FunctionControl::Pure and
-  // the optimizer folds Pure bodies to OpUnreachable. optnone+noinline keep this stable; the
-  // driver / SPIRV-Tools do their own opts.
+  // Block FunctionAttrs from inferring memory(none): SPIRV would emit FunctionControl::Pure and the optimiser
+  // folds Pure bodies to OpUnreachable. optnone+noinline keep this stable; the driver does its own opts.
   fn.setMemoryEffects(llvm::MemoryEffects::unknown());
   fn.addFnAttr(llvm::Attribute::OptimizeNone);
   fn.addFnAttr(llvm::Attribute::NoInline);
 
-  // SPIR_KERNEL requires void return, so internal helpers (lambdas etc.) get SPIR_FUNC instead.
+  // SPIR_KERNEL requires void return, so internal functions (lambdas etc.) get SPIR_FUNC instead.
   if (!source.convention.is<CallConvention::OffloadEntry>()) {
     fn.setCallingConv(llvm::CallingConv::SPIR_FUNC);
     return;
@@ -45,7 +47,7 @@ void SPIRVOpenCLTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn
   llvm::SmallVector<llvm::Metadata *, 8> argTypeQuals;     // MDNode for the kernel argument type qualifiers.
   llvm::SmallVector<llvm::Metadata *, 8> argNames;         // MDNode for the kernel argument names.
 
-  for (const auto &arg : source.decl.args) {
+  for (const auto &arg : polyregion::polyast::runtimeParams(source.decl)) {
     const llvm::Type *const ty = cg.resolveType(arg.named.tpe, true, /*kernelEntryArg*/ true);
     addressQuals.push_back(llvm::ConstantAsMetadata::get( //
         cg.B.getInt32(ty->isPointerTy() ? ty->getPointerAddressSpace() : 0)));
@@ -94,9 +96,8 @@ void SPIRVOpenCLTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn
   fn.setCallingConv(llvm::CallingConv::SPIR_KERNEL);
 }
 
-// OpenCL builtin signatures (OpenCL C 1.2/2.0). Itanium mangling encodes the concrete arg
-// types (j=uint, m=ulong, ...); the SPIRV backend asserts the call matches the declaration,
-// so we resolve the canonical signature and cast at the call site.
+// OpenCL builtin signatures (OpenCL C 1.2/2.0): Itanium mangling encodes the concrete arg types, and the
+// SPIRV backend asserts the call matches the declaration, so resolve the canonical signature and cast at the call site.
 namespace {
 struct OclBuiltin {
   const char *mangled;
@@ -116,10 +117,9 @@ const OclBuiltin GET_LOCAL_SIZE{.mangled = "_Z14get_local_sizej", .ret = i64, .a
 const OclBuiltin GET_SUB_GROUP_SIZE{.mangled = "_Z18get_sub_group_sizev", .ret = i32, .args = {}};
 const OclBuiltin GET_MAX_SUB_GROUP_SIZE{.mangled = "_Z22get_max_sub_group_sizev", .ret = i32, .args = {}};
 const OclBuiltin GET_SUB_GROUP_LOCAL_ID{.mangled = "_Z22get_sub_group_local_idv", .ret = i32, .args = {}};
-// XXX Use the `__spirv_*` form: OpenCL `barrier(flags)` routes through SPIRVBuiltins.cpp::
-// buildBarrierInst which ORs SequentiallyConsistent into the semantics; OpenCL drivers reject
-// that and silently drop the barrier. The __spirv_* path bypasses that and emits the op with
-// our chosen semantics.
+// XXX use the `__spirv_*` form: OpenCL `barrier(flags)` routes through SPIRVBuiltins.cpp::buildBarrierInst,
+// which ORs SequentiallyConsistent into the semantics that OpenCL drivers reject and silently drop. The
+// __spirv_* path emits the op with our chosen semantics.
 const OclBuiltin CONTROL_BARRIER{.mangled = "_Z22__spirv_ControlBarrierjjj", .ret = vd, .args = {i32, i32, i32}};
 const OclBuiltin MEMORY_BARRIER{.mangled = "_Z21__spirv_MemoryBarrierjj", .ret = vd, .args = {i32, i32}};
 
@@ -149,8 +149,7 @@ struct OclMangledMath {
     out += std::to_string(std::strlen(name));
     out += name;
     const char *tc = typeCode(tpe);
-    for (int i = 0; i < arity; ++i)
-      out += tc;
+    out += std::string(tc) ^ repeated(arity);
     return out;
   }
   ValPtr unary(const char *name, const AnyType &rtn, const AnyTerm &arg) { return cg.extFn1(mangle(name, rtn, 1), rtn, arg); }
@@ -190,10 +189,7 @@ static ValPtr callOcl(CodeGen &cg, const OclBuiltin &b, const AnyType &requested
 // call a mangled OpenCL builtin: SPIR_FUNC on both the declaration and the call site, and convergent so the
 // optimiser cannot sink a collective out of uniform control flow
 static llvm::CallInst *callSpirFunc(CodeGen &cg, const std::string &mangled, llvm::Type *rtn, llvm::ArrayRef<ValPtr> args) {
-  std::vector<llvm::Type *> argTys;
-  argTys.reserve(args.size());
-  for (const llvm::Value *a : args)
-    argTys.push_back(a->getType());
+  const auto argTys = args | map([](const auto *a) { return a->getType(); }) | to_vector();
   auto callee = cg.M.getOrInsertFunction(mangled, llvm::FunctionType::get(rtn, argTys, false));
   auto *fn = llvm::cast<llvm::Function>(callee.getCallee());
   fn->setCallingConv(llvm::CallingConv::SPIR_FUNC), fn->addFnAttr(llvm::Attribute::Convergent), fn->addFnAttr(llvm::Attribute::NoUnwind);
@@ -293,135 +289,80 @@ static ValPtr emitShuffleCall(CodeGen &cg, const std::string &base, const std::s
 }
 
 // permute an aggregate by shuffling each scalar leaf with the same lane index and reassembling
-static ValPtr emitShuffleAgg(CodeGen &cg, const std::string &base, ValPtr valV, ValPtr idxV) {
+template <typename Leaf> static ValPtr emitShuffleAgg(CodeGen &cg, const Leaf &leaf, ValPtr valV, ValPtr idxV) {
   auto *ty = valV->getType();
   if (ty->isStructTy() || ty->isArrayTy()) {
     const unsigned n = ty->isStructTy() ? ty->getStructNumElements() : static_cast<unsigned>(ty->getArrayNumElements());
     ValPtr agg = llvm::UndefValue::get(ty);
     for (unsigned i = 0; i < n; ++i)
-      agg = cg.B.CreateInsertValue(agg, emitShuffleAgg(cg, base, cg.B.CreateExtractValue(valV, {i}), idxV), {i});
+      agg = cg.B.CreateInsertValue(agg, emitShuffleAgg(cg, leaf, cg.B.CreateExtractValue(valV, {i}), idxV), {i});
     return agg;
   }
-  return emitShuffleCall(cg, base, leafShuffleMangle(ty), valV, idxV);
+  return leaf(ty, valV, idxV);
 }
 
-// shuffle an aggregate carried by pointer: walk the leaves via GEP, shuffling each scalar from src into dst. this
-// keeps only scalar loads/shuffles/stores in the IR - the SPIR-V backend selects an aggregate-SSA
-// ExtractValue/InsertValue chain poorly (it asserts in ISel), so never form a whole-aggregate value here
-static void emitShuffleAggPtr(CodeGen &cg, const std::string &base, llvm::Type *ty, ValPtr srcPtr, ValPtr dstPtr, ValPtr idxV) {
+// shuffle an aggregate carried by pointer: walk the leaves via GEP, shuffling each scalar from src into dst.
+// never form a whole-aggregate value here: the SPIR-V backend selects aggregate ExtractValue/InsertValue chains
+// poorly and asserts in ISel.
+template <typename Leaf>
+static void emitShuffleAggPtr(CodeGen &cg, const Leaf &leaf, llvm::Type *ty, ValPtr srcPtr, ValPtr dstPtr, ValPtr idxV) {
   auto *i32 = cg.C.i32Ty();
   if (ty->isStructTy() || ty->isArrayTy()) {
     const unsigned n = ty->isStructTy() ? ty->getStructNumElements() : static_cast<unsigned>(ty->getArrayNumElements());
     for (unsigned i = 0; i < n; ++i) {
       auto *elemTy = ty->isStructTy() ? ty->getStructElementType(i) : ty->getArrayElementType();
       llvm::Value *const idx[] = {llvm::ConstantInt::get(i32, 0), llvm::ConstantInt::get(i32, i)};
-      emitShuffleAggPtr(cg, base, elemTy, cg.B.CreateInBoundsGEP(ty, srcPtr, idx), cg.B.CreateInBoundsGEP(ty, dstPtr, idx), idxV);
+      emitShuffleAggPtr(cg, leaf, elemTy, cg.B.CreateInBoundsGEP(ty, srcPtr, idx), cg.B.CreateInBoundsGEP(ty, dstPtr, idx), idxV);
     }
   } else {
-    cg.B.CreateStore(emitShuffleCall(cg, base, leafShuffleMangle(ty), cg.B.CreateLoad(ty, srcPtr), idxV), dstPtr);
+    cg.B.CreateStore(leaf(ty, cg.B.CreateLoad(ty, srcPtr), idxV), dstPtr);
   }
 }
 
-// sub_group_shuffle{,_up,_down,_xor} lower to OpGroupNonUniformShuffle{,Up,Down,Xor} (subgroup scope); the SPIRV
-// backend infers the scope from the `sub_group` name prefix. a scalar element shuffles in one call; an aggregate
-// (by-segment scan carries a tuple<value,key> through the subgroup scan) permutes each scalar leaf the same way
+// sub_group_shuffle{,_up,_down,_xor} lower to OpGroupNonUniformShuffle{,Up,Down,Xor} (subgroup scope, inferred
+// from the `sub_group` name prefix). An aggregate (by-segment scan carries a tuple) permutes each scalar leaf.
 static ValPtr emitSubgroupShuffle(CodeGen &cg, const std::string &base, const Term::Any &value, ValPtr idxV, const Type::Any &rtn) {
   idxV = cg.B.CreateIntCast(idxV, cg.C.i32Ty(), /*isSigned*/ false);
   auto *valV = cg.mkTermVal(value);
+  const auto leaf = [&](llvm::Type *ty, ValPtr v, ValPtr idx) { return emitShuffleCall(cg, base, leafShuffleMangle(ty), v, idx); };
   if (const char *m = scalarShuffleMangle(rtn)) return emitShuffleCall(cg, base, m, valV, idxV);
-  if (valV->getType()->isStructTy() || valV->getType()->isArrayTy()) return emitShuffleAgg(cg, base, valV, idxV);
+  if (valV->getType()->isStructTy() || valV->getType()->isArrayTy()) return emitShuffleAgg(cg, leaf, valV, idxV);
   // structByPtr backends carry an aggregate (the by-segment scan's tuple<value,key>) by pointer; load it, shuffle
   // each scalar leaf, then hand back a fresh slot so the result stays in the by-pointer form the caller expects
   if (valV->getType()->isPointerTy() && (rtn.is<Type::Struct>() || rtn.is<Type::Arr>())) {
     auto *aggTy = cg.resolveType(rtn);
     auto *slot = cg.B.CreateAlloca(aggTy, cg.C.AllocaAS, nullptr, "sg_shuffle_agg");
-    emitShuffleAggPtr(cg, base, aggTy, valV, slot, idxV);
+    emitShuffleAggPtr(cg, leaf, aggTy, valV, slot, idxV);
     return slot;
   }
   throw BackendException("unsupported subgroup shuffle element type on SPIRV-CL");
 }
 
-// OpenCL subgroup shuffle builtins do not carry CUDA's clamp/member-mask operands. Compute a segment-relative
-// source lane, execute the collective convergently, then retain the caller's value for lanes excluded by the
-// clamp or mask. A clamp of 31 therefore describes independent 32-lane segments even on a 64-lane subgroup.
-static ValPtr emitClampedSubgroupShuffle(CodeGen &cg, const char kind, const Term::Any &value, const Term::Any &arg, const Term::Any &bound,
-                                         const Term::Any &mask, const Type::Any &rtn) {
+// OpenCL subgroup shuffles carry no CUDA clamp/member-mask operands: compute a segment-relative source lane,
+// run the collective convergently, then keep the caller's value for lanes excluded by the clamp or mask.
+static ValPtr emitClampedSubgroupShuffle(CodeGen &cg, const ShuffleKind kind, const Term::Any &value, const Term::Any &arg,
+                                         const Term::Any &bound, const Term::Any &mask, const Type::Any &rtn) {
   auto *i32 = cg.C.i32Ty();
   auto *lane = callOcl(cg, GET_SUB_GROUP_LOCAL_ID, Type::IntU32(), {});
   auto *subgroupSize = callOcl(cg, GET_SUB_GROUP_SIZE, Type::IntU32(), {});
   auto *a = cg.B.CreateIntCast(cg.mkTermVal(arg), i32, false);
   auto *clamp = cg.B.CreateIntCast(cg.mkTermVal(bound), i32, false);
-  auto *segmentBase = cg.B.CreateAnd(lane, cg.B.CreateNot(clamp));
-  auto *segmentLast = cg.B.CreateOr(segmentBase, clamp);
-  ValPtr srcLane;
-  ValPtr inRange;
-  switch (kind) {
-    case 'd':
-      srcLane = cg.B.CreateAdd(lane, a);
-      inRange = cg.B.CreateICmpULE(a, cg.B.CreateSub(segmentLast, lane));
-      break;
-    case 'u':
-      srcLane = cg.B.CreateSub(lane, a);
-      inRange = cg.B.CreateICmpULE(a, cg.B.CreateSub(lane, segmentBase));
-      break;
-    case 'x':
-      srcLane = cg.B.CreateXor(lane, a);
-      inRange = cg.B.CreateAnd(cg.B.CreateICmpUGE(srcLane, segmentBase), cg.B.CreateICmpULE(srcLane, segmentLast));
-      break;
-    default:
-      srcLane = cg.B.CreateOr(segmentBase, cg.B.CreateAnd(a, clamp));
-      inRange = cg.B.CreateICmpULE(srcLane, segmentLast);
-      break;
-  }
+  auto [srcLane, inRange] = segmentLaneRange(cg, kind, lane, a, clamp);
   inRange = cg.B.CreateAnd(inRange, cg.B.CreateICmpULT(srcLane, subgroupSize));
 
   auto *maskV = cg.B.CreateIntCast(cg.mkTermVal(mask), i32, false);
   // Match NVPTX's maskless convention: -1 means all currently active subgroup lanes; other values are
   // 32-bit masks relative to each aligned 32-lane segment on a wider subgroup.
-  auto *isAll = cg.B.CreateICmpEQ(maskV, llvm::ConstantInt::get(i32, 0xFFFFFFFFU));
-  const auto member = [&](ValPtr laneV) {
-    auto *bit = cg.B.CreateAnd(laneV, llvm::ConstantInt::get(i32, 31));
-    auto *set =
-        cg.B.CreateICmpNE(cg.B.CreateAnd(cg.B.CreateLShr(maskV, bit), llvm::ConstantInt::get(i32, 1)), llvm::ConstantInt::get(i32, 0));
-    return cg.B.CreateOr(isAll, set);
-  };
+  const auto member = [&](ValPtr laneV) { return maskMember(cg, maskV, llvm::ConstantInt::get(i32, 0xFFFFFFFFU), laneV); };
   inRange = cg.B.CreateAnd(inRange, cg.B.CreateAnd(member(lane), member(srcLane)));
-  // The collective still executes for every lane, so its operand itself must be valid; selecting the result
-  // afterwards is too late for an out-of-range subgroup source. Selecting the caller lane here also makes the
-  // shuffled result the original value when excluded, including aggregate values carried by pointer.
+  // the collective executes for every lane, so its operand must be valid; selecting the result afterwards is
+  // too late for an out-of-range source. Selecting the caller lane also makes the result the original value.
   auto *safeSrcLane = cg.B.CreateSelect(inRange, srcLane, lane);
   return emitSubgroupShuffle(cg, "sub_group_shuffle", value, safeSrcLane, rtn);
 }
 
-static ValPtr emitVulkanSubgroupShuffleValue(CodeGen &cg, ValPtr value, ValPtr srcLane) {
-  auto *ty = value->getType();
-  if (ty->isStructTy() || ty->isArrayTy()) {
-    const unsigned n = ty->isStructTy() ? ty->getStructNumElements() : static_cast<unsigned>(ty->getArrayNumElements());
-    ValPtr result = llvm::UndefValue::get(ty);
-    for (unsigned i = 0; i < n; ++i)
-      result = cg.B.CreateInsertValue(result, emitVulkanSubgroupShuffleValue(cg, cg.B.CreateExtractValue(value, {i}), srcLane), {i});
-    return result;
-  }
-  return cg.B.CreateIntrinsic(llvm::Intrinsic::spv_wave_readlane, {ty}, {value, srcLane});
-}
-
-static void emitVulkanSubgroupShufflePtr(CodeGen &cg, llvm::Type *ty, ValPtr srcPtr, ValPtr dstPtr, ValPtr srcLane) {
-  auto *i32 = cg.C.i32Ty();
-  if (ty->isStructTy() || ty->isArrayTy()) {
-    const unsigned n = ty->isStructTy() ? ty->getStructNumElements() : static_cast<unsigned>(ty->getArrayNumElements());
-    for (unsigned i = 0; i < n; ++i) {
-      auto *elemTy = ty->isStructTy() ? ty->getStructElementType(i) : ty->getArrayElementType();
-      llvm::Value *const idx[] = {llvm::ConstantInt::get(i32, 0), llvm::ConstantInt::get(i32, i)};
-      emitVulkanSubgroupShufflePtr(cg, elemTy, cg.B.CreateInBoundsGEP(ty, srcPtr, idx), cg.B.CreateInBoundsGEP(ty, dstPtr, idx), srcLane);
-    }
-  } else {
-    auto *value = cg.B.CreateLoad(ty, srcPtr);
-    cg.B.CreateStore(cg.B.CreateIntrinsic(llvm::Intrinsic::spv_wave_readlane, {ty}, {value, srcLane}), dstPtr);
-  }
-}
-
 // See https://github.com/KhronosGroup/SPIR-Tools/wiki/SPIR-1.2-built-in-functions
-ValPtr SPIRVOpenCLTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
+ValPtr SPIRVOpenCLTargetCodeGen::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
   auto &ctx = cg.C.actual;
   auto u32 = [&](uint32_t k) { return llvm::ConstantInt::get(i32(ctx), k); };
   auto barrier = [&](const AnyType &tpe, uint32_t memSem) -> ValPtr {
@@ -453,14 +394,16 @@ ValPtr SPIRVOpenCLTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::Spec
       [&](const Spec::GpuLaneIdx &) -> ValPtr { return callOcl(cg, GET_SUB_GROUP_LOCAL_ID, Type::IntU32(), {}); },
       [&](const Spec::GpuSubgroupSize &) -> ValPtr { return callOcl(cg, GET_MAX_SUB_GROUP_SIZE, Type::IntU32(), {}); },
       [&](const Spec::GpuShuffleDown &v) -> ValPtr {
-        return emitClampedSubgroupShuffle(cg, 'd', v.value, v.delta, v.width, v.mask, v.rtn);
+        return emitClampedSubgroupShuffle(cg, ShuffleKind::Down, v.value, v.delta, v.width, v.mask, v.rtn);
       },
-      [&](const Spec::GpuShuffleUp &v) -> ValPtr { return emitClampedSubgroupShuffle(cg, 'u', v.value, v.delta, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleUp &v) -> ValPtr {
+        return emitClampedSubgroupShuffle(cg, ShuffleKind::Up, v.value, v.delta, v.width, v.mask, v.rtn);
+      },
       [&](const Spec::GpuShuffleIdx &v) -> ValPtr {
-        return emitClampedSubgroupShuffle(cg, 'i', v.value, v.srcLane, v.width, v.mask, v.rtn);
+        return emitClampedSubgroupShuffle(cg, ShuffleKind::Index, v.value, v.srcLane, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuShuffleXor &v) -> ValPtr {
-        return emitClampedSubgroupShuffle(cg, 'x', v.value, v.laneMask, v.width, v.mask, v.rtn);
+        return emitClampedSubgroupShuffle(cg, ShuffleKind::Xor, v.value, v.laneMask, v.width, v.mask, v.rtn);
       },
       [&](const Spec::GpuSubgroupBarrier &v) -> ValPtr {
         const auto literal = v.mask.get<Term::IntU32Const>();
@@ -485,10 +428,11 @@ ValPtr SPIRVOpenCLTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::Spec
       [&](const Spec::RemoteFree &) -> ValPtr { throw BackendException("Spec::RemoteFree is a host-only operation"); },
       [&](const Spec::RemoteMemcpy &) -> ValPtr { throw BackendException("Spec::RemoteMemcpy is a host-only operation"); },
       [&](const Spec::RemoteSync &) -> ValPtr { throw BackendException("Spec::RemoteSync is a host-only operation"); },
+      [&](const Spec::RemoteExtent &) -> ValPtr { throw BackendException("Spec::RemoteExtent is a host-only operation"); },
       [&](const Spec::GpuVolatileLoad &v) -> ValPtr { return cg.mkVolatileLoad(v); },
       [&](const Spec::GpuVolatileStore &v) -> ValPtr { return cg.mkVolatileStore(v); });
 }
-ValPtr SPIRVOpenCLTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
+ValPtr SPIRVOpenCLTargetCodeGen::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
   OclMangledMath m{cg};
   const auto unary = [&](const char *name, const AnyType &rtn, const AnyTerm &arg) { return m.unary(name, rtn, arg); };
   const auto binary = [&](const char *name, const AnyType &rtn, const AnyTerm &lhs, const AnyTerm &rhs) {
@@ -497,7 +441,7 @@ ValPtr SPIRVOpenCLTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::Math
   return mkExternMathVal(cg, expr, unary, binary, [&](const AnyType &tpe, const AnyTerm &x) { return unary("fabs", tpe, x); });
 }
 
-void SPIRVVulkanTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
+void SPIRVVulkanTargetCodeGen::configureFn(CodeGen &cg, llvm::Function &fn, const Function &source) {
   fn.addFnAttr(llvm::Attribute::Convergent);
   fn.addFnAttr(llvm::Attribute::NoRecurse);
   fn.addFnAttr(llvm::Attribute::NoUnwind);
@@ -511,8 +455,7 @@ void SPIRVVulkanTargetSpecificHandler::witnessFn(CodeGen &cg, llvm::Function &fn
   } else fn.setCallingConv(llvm::CallingConv::SPIR_FUNC);
 }
 
-ValPtr SPIRVVulkanTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
-  const auto &ctx = cg.C.actual;
+ValPtr SPIRVVulkanTargetCodeGen::mkSpecVal(CodeGen &cg, const Expr::SpecOp &expr) {
   auto &B = cg.B;
   auto *i32t = cg.C.i32Ty();
   auto dimI32 = [&](const AnyTerm &dim) { return B.CreateIntCast(cg.mkTermVal(dim), i32t, /*isSigned*/ false); };
@@ -535,51 +478,29 @@ ValPtr SPIRVVulkanTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::Spec
   constexpr uint32_t globalStorage = SpvMemSem::UniformMemory;
   auto laneIdx = [&]() -> ValPtr { return B.CreateIntrinsic(i32t, llvm::Intrinsic::spv_subgroup_local_invocation_id, {}); };
   auto subgroupSize = [&]() -> ValPtr { return B.CreateIntrinsic(i32t, llvm::Intrinsic::spv_subgroup_size, {}); };
-  auto maskMember = [&](const AnyTerm &mask, ValPtr lane) -> ValPtr {
-    auto *maskV = B.CreateIntCast(cg.mkTermVal(mask), i32t, false);
-    auto *isAll = B.CreateICmpEQ(maskV, llvm::ConstantInt::get(i32t, 0xFFFFFFFFU));
-    auto *bit = B.CreateAnd(lane, llvm::ConstantInt::get(i32t, 31));
-    auto *set = B.CreateICmpNE(B.CreateAnd(B.CreateLShr(maskV, bit), llvm::ConstantInt::get(i32t, 1)), llvm::ConstantInt::get(i32t, 0));
-    return B.CreateOr(isAll, set);
+  auto member = [&](const AnyTerm &mask, ValPtr lane) -> ValPtr {
+    return maskMember(cg, B.CreateIntCast(cg.mkTermVal(mask), i32t, false), llvm::ConstantInt::get(i32t, 0xFFFFFFFFU), lane);
   };
-  auto shuffle = [&](const char kind, const AnyTerm &value, const AnyTerm &arg, const AnyTerm &bound, const AnyTerm &mask,
+  auto shuffle = [&](const ShuffleKind kind, const AnyTerm &value, const AnyTerm &arg, const AnyTerm &bound, const AnyTerm &mask,
                      const AnyType &rtn) -> ValPtr {
     auto *lane = laneIdx();
     auto *a = B.CreateIntCast(cg.mkTermVal(arg), i32t, false);
     auto *clamp = B.CreateIntCast(cg.mkTermVal(bound), i32t, false);
-    auto *segmentBase = B.CreateAnd(lane, B.CreateNot(clamp));
-    auto *segmentLast = B.CreateOr(segmentBase, clamp);
-    ValPtr srcLane;
-    ValPtr inRange;
-    switch (kind) {
-      case 'd':
-        srcLane = B.CreateAdd(lane, a);
-        inRange = B.CreateICmpULE(a, B.CreateSub(segmentLast, lane));
-        break;
-      case 'u':
-        srcLane = B.CreateSub(lane, a);
-        inRange = B.CreateICmpULE(a, B.CreateSub(lane, segmentBase));
-        break;
-      case 'x':
-        srcLane = B.CreateXor(lane, a);
-        inRange = B.CreateAnd(B.CreateICmpUGE(srcLane, segmentBase), B.CreateICmpULE(srcLane, segmentLast));
-        break;
-      default:
-        srcLane = B.CreateOr(segmentBase, B.CreateAnd(a, clamp));
-        inRange = B.CreateICmpULE(srcLane, segmentLast);
-        break;
-    }
+    auto [srcLane, inRange] = segmentLaneRange(cg, kind, lane, a, clamp);
     inRange = B.CreateAnd(inRange, B.CreateICmpULT(srcLane, subgroupSize()));
-    inRange = B.CreateAnd(inRange, B.CreateAnd(maskMember(mask, lane), maskMember(mask, srcLane)));
+    inRange = B.CreateAnd(inRange, B.CreateAnd(member(mask, lane), member(mask, srcLane)));
     auto *safeSrcLane = B.CreateSelect(inRange, srcLane, lane);
     auto *valueV = cg.mkTermVal(value);
+    const auto leaf = [&](llvm::Type *ty, ValPtr v, ValPtr srcLane) {
+      return cg.B.CreateIntrinsic(llvm::Intrinsic::spv_wave_readlane, {ty}, {v, srcLane});
+    };
     if (valueV->getType()->isPointerTy() && (rtn.is<Type::Struct>() || rtn.is<Type::Arr>())) {
       auto *aggTy = cg.resolveType(rtn);
       auto *slot = B.CreateAlloca(aggTy, cg.C.AllocaAS, nullptr, "sg_shuffle_agg");
-      emitVulkanSubgroupShufflePtr(cg, aggTy, valueV, slot, safeSrcLane);
+      emitShuffleAggPtr(cg, leaf, aggTy, valueV, slot, safeSrcLane);
       return slot;
     }
-    return emitVulkanSubgroupShuffleValue(cg, valueV, safeSrcLane);
+    return emitShuffleAgg(cg, leaf, valueV, safeSrcLane);
   };
   auto ballotWord = [&](ValPtr predicate) -> ValPtr {
 #if LLVM_VERSION_MAJOR >= 23
@@ -632,10 +553,10 @@ ValPtr SPIRVVulkanTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::Spec
       [&](const Spec::GpuFenceAll &) -> ValPtr { return groupBarrier(localStorage | globalStorage); }, //
       [&](const Spec::GpuLaneIdx &) -> ValPtr { return laneIdx(); },
       [&](const Spec::GpuSubgroupSize &) -> ValPtr { return subgroupSize(); },
-      [&](const Spec::GpuShuffleDown &v) -> ValPtr { return shuffle('d', v.value, v.delta, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleUp &v) -> ValPtr { return shuffle('u', v.value, v.delta, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleIdx &v) -> ValPtr { return shuffle('i', v.value, v.srcLane, v.width, v.mask, v.rtn); },
-      [&](const Spec::GpuShuffleXor &v) -> ValPtr { return shuffle('x', v.value, v.laneMask, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleDown &v) -> ValPtr { return shuffle(ShuffleKind::Down, v.value, v.delta, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleUp &v) -> ValPtr { return shuffle(ShuffleKind::Up, v.value, v.delta, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleIdx &v) -> ValPtr { return shuffle(ShuffleKind::Index, v.value, v.srcLane, v.width, v.mask, v.rtn); },
+      [&](const Spec::GpuShuffleXor &v) -> ValPtr { return shuffle(ShuffleKind::Xor, v.value, v.laneMask, v.width, v.mask, v.rtn); },
       [&](const Spec::GpuSubgroupBarrier &) -> ValPtr { return groupBarrier(localStorage); },
       [&](const Spec::GpuBallot &v) -> ValPtr {
         return B.CreateAnd(ballotWord(cg.mkTermVal(v.pred)), B.CreateIntCast(cg.mkTermVal(v.mask), i32t, false));
@@ -659,37 +580,209 @@ ValPtr SPIRVVulkanTargetSpecificHandler::mkSpecVal(CodeGen &cg, const Expr::Spec
       [&](const Spec::RemoteFree &) -> ValPtr { throw BackendException("Spec::RemoteFree is a host-only operation"); },
       [&](const Spec::RemoteMemcpy &) -> ValPtr { throw BackendException("Spec::RemoteMemcpy is a host-only operation"); },
       [&](const Spec::RemoteSync &) -> ValPtr { throw BackendException("Spec::RemoteSync is a host-only operation"); },
+      [&](const Spec::RemoteExtent &) -> ValPtr { throw BackendException("Spec::RemoteExtent is a host-only operation"); },
       [&](const Spec::GpuVolatileLoad &v) -> ValPtr { return cg.mkVolatileLoad(v); },
       [&](const Spec::GpuVolatileStore &v) -> ValPtr { return cg.mkVolatileStore(v); });
 }
 
 // XXX Vulkan float math uses LLVM intrinsics (GLSL.std.450), the OpenCL.std mangled libcalls crash the Intel driver
-ValPtr SPIRVVulkanTargetSpecificHandler::isNaN(CodeGen &cg, llvm::Value *from) {
+ValPtr SPIRVVulkanTargetCodeGen::isNaN(CodeGen &cg, llvm::Value *from) {
   return cg.B.CreateIntrinsic(llvm::Intrinsic::is_fpclass, {from->getType()}, {from, cg.B.getInt32(llvm::fcNan)});
 }
 
-ValPtr SPIRVVulkanTargetSpecificHandler::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
-  OclMangledMath m{cg};
-  const auto unary = [&](const char *name, const AnyType &rtn, const AnyTerm &arg) { return m.unary(name, rtn, arg); };
-  const auto binary = [&](const char *name, const AnyType &rtn, const AnyTerm &lhs, const AnyTerm &rhs) {
-    return m.binary(name, rtn, lhs, rhs);
+namespace {
+
+struct VulkanF32Math {
+  CodeGen &cg;
+  llvm::IRBuilder<> &B = cg.B;
+  llvm::Type *f32 = B.getFloatTy();
+  llvm::Type *i32 = B.getInt32Ty();
+
+  [[nodiscard]] llvm::Value *k(const float v) const { return llvm::ConstantFP::get(f32, v); }
+  [[nodiscard]] llvm::Value *u32(const uint32_t v) const { return B.getInt32(v); }
+  [[nodiscard]] llvm::Value *call(const llvm::Intrinsic::ID id, const llvm::ArrayRef<llvm::Value *> args) const {
+    return B.CreateIntrinsic(id, {f32}, args);
+  }
+  [[nodiscard]] llvm::Value *fma(llvm::Value *a, llvm::Value *b, llvm::Value *c) const { return call(llvm::Intrinsic::fma, {a, b, c}); }
+  [[nodiscard]] llvm::Value *fabs(llvm::Value *a) const { return call(llvm::Intrinsic::fabs, {a}); }
+  [[nodiscard]] llvm::Value *bits(llvm::Value *a) const { return B.CreateBitCast(a, i32); }
+  [[nodiscard]] llvm::Value *real(llvm::Value *a) const { return B.CreateBitCast(a, f32); }
+
+  [[nodiscard]] llvm::Value *isNaN(llvm::Value *a) const {
+    return B.CreateIntrinsic(llvm::Intrinsic::is_fpclass, {f32}, {a, B.getInt32(llvm::fcNan)});
+  }
+
+  [[nodiscard]] llvm::Value *cbrt(llvm::Value *x) const {
+    auto *a = fabs(x);
+    auto *subnormal = B.CreateFCmpOLT(a, k(0x1p-126f));
+    auto *scaled = B.CreateSelect(subnormal, B.CreateFMul(a, k(0x1p24f)), a);
+    auto *y = real(B.CreateAdd(B.CreateUDiv(bits(scaled), u32(3)), u32(709958130)));
+    for (int i = 0; i < 3; ++i)
+      y = fma(B.CreateFSub(B.CreateFDiv(scaled, B.CreateFMul(y, y)), y), k(1.f / 3.f), y);
+    y = B.CreateSelect(subnormal, B.CreateFMul(y, k(0x1p-8f)), y);
+    auto *signedY = real(B.CreateOr(bits(y), B.CreateAnd(bits(x), u32(0x80000000u))));
+    auto *finite = B.CreateAnd(B.CreateFCmpOGT(a, k(0.f)), B.CreateFCmpOLT(a, k(std::numeric_limits<float>::infinity())));
+    return B.CreateSelect(finite, signedY, x);
+  }
+
+  [[nodiscard]] llvm::Value *expm1(llvm::Value *x) const {
+    constexpr int terms = 12;
+    double factorial = 1;
+    std::array<float, terms> coefficient{};
+    for (int i = 0; i < terms; ++i)
+      coefficient[i] = static_cast<float>(1.0 / (factorial *= i + 2));
+    const auto series = [&](llvm::Value *v) {
+      llvm::Value *q = k(coefficient[terms - 1]);
+      for (int i = terms - 2; i >= 0; --i)
+        q = fma(q, v, k(coefficient[i]));
+      return B.CreateFMul(fma(q, v, k(1.f)), v);
+    };
+    auto *steps = call(llvm::Intrinsic::rint, {B.CreateFMul(x, k(1.44269504f))});
+    auto *reduced = fma(steps, k(-1.42860677e-6f), fma(steps, k(-0.693145751953125f), x));
+    auto *low = B.CreateSelect(B.CreateFCmpOLT(steps, k(-150.f)), k(-150.f), steps);
+    auto *n = B.CreateFPToSI(B.CreateSelect(B.CreateFCmpOGT(low, k(150.f)), k(150.f), low), i32);
+    auto *half = B.CreateAShr(n, u32(1));
+    const auto pow2 = [&](llvm::Value *e) { return real(B.CreateShl(B.CreateAdd(e, u32(127)), u32(23))); };
+    auto *scaled = B.CreateFMul(B.CreateFMul(B.CreateFAdd(series(reduced), k(1.f)), pow2(half)), pow2(B.CreateSub(n, half)));
+    llvm::Value *out = B.CreateFSub(scaled, k(1.f));
+    out = B.CreateSelect(B.CreateFCmpOLT(x, k(-17.5f)), k(-1.f), out);
+    out = B.CreateSelect(B.CreateFCmpOGT(x, k(89.f)), k(std::numeric_limits<float>::infinity()), out);
+    out = B.CreateSelect(B.CreateFCmpOLE(fabs(x), k(1.f)), series(x), out);
+    return B.CreateSelect(isNaN(x), x, out);
+  }
+
+  [[nodiscard]] llvm::Value *log1p(llvm::Value *x) const {
+    const auto inf = std::numeric_limits<float>::infinity();
+    auto *u = B.CreateFAdd(x, k(1.f));
+    auto *lo = B.CreateSelect(B.CreateFCmpOGT(fabs(x), k(1.f)), B.CreateFSub(k(1.f), B.CreateFSub(u, x)),
+                              B.CreateFSub(x, B.CreateFSub(u, k(1.f))));
+    auto *t = B.CreateAdd(bits(u), u32(0x3f800000u - 0x3f3504f3u));
+    auto *exponent = B.CreateSub(B.CreateLShr(t, u32(23)), u32(127));
+    auto *mantissa = real(B.CreateAdd(B.CreateAnd(t, u32(0x007fffffu)), u32(0x3f3504f3u)));
+    auto *direct = B.CreateAnd(B.CreateFCmpOGT(x, k(-0.29289322f)), B.CreateFCmpOLT(x, k(0.41421356f)));
+    auto *f = B.CreateSelect(direct, x, B.CreateFSub(mantissa, k(1.f)));
+    auto *n = B.CreateSIToFP(B.CreateSelect(direct, u32(0), exponent), f32);
+    auto *c = B.CreateSelect(direct, k(0.f), B.CreateFDiv(lo, u));
+    auto *s = B.CreateFDiv(f, B.CreateFAdd(f, k(2.f)));
+    auto *z = B.CreateFMul(s, s);
+    llvm::Value *r = k(0.24279078841f);
+    for (const float coefficient : {0.28498786688f, 0.40000972152f, 0.66666662693f})
+      r = fma(r, z, k(coefficient));
+    r = B.CreateFMul(r, z);
+    auto *hfsq = B.CreateFMul(B.CreateFMul(f, f), k(0.5f));
+    auto *tail = B.CreateFAdd(B.CreateFMul(s, B.CreateFAdd(hfsq, r)), fma(n, k(9.0580006145e-06f), c));
+    llvm::Value *out = B.CreateFSub(B.CreateFMul(n, k(6.9313812256e-01f)), B.CreateFSub(B.CreateFSub(hfsq, tail), f));
+    out = B.CreateSelect(B.CreateFCmpOEQ(x, k(0.f)), x, out);
+    out = B.CreateSelect(B.CreateFCmpOLT(x, k(-1.f)), k(std::numeric_limits<float>::quiet_NaN()), out);
+    out = B.CreateSelect(B.CreateFCmpOEQ(x, k(-1.f)), k(-inf), out);
+    out = B.CreateSelect(B.CreateFCmpOEQ(x, k(inf)), x, out);
+    return B.CreateSelect(isNaN(x), x, out);
+  }
+
+  [[nodiscard]] llvm::Value *atan2(llvm::Value *y, llvm::Value *x) const {
+    auto *sign = u32(0x80000000u);
+    auto *pi = real(B.CreateOr(u32(0x40490fdbu), B.CreateAnd(bits(y), sign)));
+    auto *bothZero = B.CreateAnd(B.CreateFCmpOEQ(x, k(0.f)), B.CreateFCmpOEQ(y, k(0.f)));
+    auto *xNegative = B.CreateICmpNE(B.CreateAnd(bits(x), sign), u32(0));
+    return B.CreateSelect(bothZero, B.CreateSelect(xNegative, pi, y), call(llvm::Intrinsic::atan2, {y, x}));
+  }
+
+  [[nodiscard]] llvm::Value *hypot(llvm::Value *x, llvm::Value *y) const {
+    const auto inf = std::numeric_limits<float>::infinity();
+    auto *ax = fabs(x), *ay = fabs(y);
+    auto *xBigger = B.CreateFCmpOGE(ax, ay);
+    auto *hi = B.CreateSelect(xBigger, ax, ay), *lo = B.CreateSelect(xBigger, ay, ax);
+    auto *large = B.CreateFCmpOGT(hi, k(0x1p60f)), *tiny = B.CreateFCmpOLT(hi, k(0x1p-60f));
+    auto *down = B.CreateSelect(large, k(0x1p-64f), B.CreateSelect(tiny, k(0x1p64f), k(1.f)));
+    auto *up = B.CreateSelect(large, k(0x1p64f), B.CreateSelect(tiny, k(0x1p-64f), k(1.f)));
+    auto *scaledHi = B.CreateFMul(hi, down);
+    auto *ratio = B.CreateFDiv(B.CreateFMul(lo, down), scaledHi);
+    llvm::Value *out = B.CreateFMul(B.CreateFMul(scaledHi, call(llvm::Intrinsic::sqrt, {fma(ratio, ratio, k(1.f))})), up);
+    out = B.CreateSelect(B.CreateFCmpOEQ(hi, k(0.f)), k(0.f), out);
+    return B.CreateSelect(B.CreateOr(B.CreateFCmpOEQ(ax, k(inf)), B.CreateFCmpOEQ(ay, k(inf))), k(inf), out);
+  }
+};
+
+} // namespace
+
+using VulkanUnary = llvm::Value *(VulkanF32Math::*)(llvm::Value *) const;
+using VulkanBinary = llvm::Value *(VulkanF32Math::*)(llvm::Value *, llvm::Value *) const;
+
+struct VulkanMathRoute {
+  const char *libm64Symbol = nullptr;
+  llvm::Intrinsic::ID intrinsic = llvm::Intrinsic::not_intrinsic;
+  VulkanUnary unary = nullptr;
+  VulkanBinary binary = nullptr;
+};
+
+static const auto &vulkanMathRoutes() {
+  static const std::map<std::pair<std::string_view, unsigned>, VulkanMathRoute> routes = [] {
+    std::map<std::pair<std::string_view, unsigned>, VulkanMathRoute> r;
+#define POLYREGION_LIBM_FN(N, A, K, F) r[{#N, A}].libm64Symbol = "__polyregion_" #N "_f64";
+#include "spirv_libm.def"
+#undef POLYREGION_LIBM_FN
+    const auto add = [&](const char *name, unsigned arity, llvm::Intrinsic::ID id) { r[{name, arity}].intrinsic = id; };
+    add("sin", 1, llvm::Intrinsic::sin);
+    add("cos", 1, llvm::Intrinsic::cos);
+    add("tan", 1, llvm::Intrinsic::tan);
+    add("asin", 1, llvm::Intrinsic::asin);
+    add("acos", 1, llvm::Intrinsic::acos);
+    add("atan", 1, llvm::Intrinsic::atan);
+    add("sinh", 1, llvm::Intrinsic::sinh);
+    add("cosh", 1, llvm::Intrinsic::cosh);
+    add("tanh", 1, llvm::Intrinsic::tanh);
+    add("sqrt", 1, llvm::Intrinsic::sqrt);
+    add("exp", 1, llvm::Intrinsic::exp);
+    add("exp2", 1, llvm::Intrinsic::exp2);
+    add("log", 1, llvm::Intrinsic::log);
+    add("log2", 1, llvm::Intrinsic::log2);
+    add("log10", 1, llvm::Intrinsic::log10);
+    add("floor", 1, llvm::Intrinsic::floor);
+    add("ceil", 1, llvm::Intrinsic::ceil);
+    add("round", 1, llvm::Intrinsic::round);
+    add("rint", 1, llvm::Intrinsic::rint);
+    add("fabs", 1, llvm::Intrinsic::fabs);
+    add("pow", 2, llvm::Intrinsic::pow);
+    r[{"cbrt", 1}].unary = &VulkanF32Math::cbrt;
+    r[{"expm1", 1}].unary = &VulkanF32Math::expm1;
+    r[{"log1p", 1}].unary = &VulkanF32Math::log1p;
+    r[{"hypot", 2}].binary = &VulkanF32Math::hypot;
+    r[{"atan2", 2}].binary = &VulkanF32Math::atan2;
+    return r;
+  }();
+  return routes;
+}
+
+ValPtr SPIRVVulkanTargetCodeGen::mkMathVal(CodeGen &cg, const Expr::MathOp &expr) {
+  const auto requireF32 = [](const char *name, const AnyType &rtn) {
+    if (!rtn.is<polyregion::polyast::Type::Float32>())
+      throw BackendException(std::string("Vulkan has no ") + (rtn.is<polyregion::polyast::Type::Float64>() ? "64" : "16")
+                             + "-bit float form of " + name);
   };
-  static const std::unordered_map<std::string_view, llvm::Intrinsic::ID> uIntr = {
-      {"sin", llvm::Intrinsic::sin},     {"cos", llvm::Intrinsic::cos},   {"tan", llvm::Intrinsic::tan},
-      {"asin", llvm::Intrinsic::asin},   {"acos", llvm::Intrinsic::acos}, {"atan", llvm::Intrinsic::atan},
-      {"sinh", llvm::Intrinsic::sinh},   {"cosh", llvm::Intrinsic::cosh}, {"tanh", llvm::Intrinsic::tanh},
-      {"sqrt", llvm::Intrinsic::sqrt},   {"exp", llvm::Intrinsic::exp},   {"exp2", llvm::Intrinsic::exp2},
-      {"log", llvm::Intrinsic::log},     {"log2", llvm::Intrinsic::log2}, {"log10", llvm::Intrinsic::log10},
-      {"floor", llvm::Intrinsic::floor}, {"ceil", llvm::Intrinsic::ceil}, {"round", llvm::Intrinsic::round},
-      {"rint", llvm::Intrinsic::rint},   {"fabs", llvm::Intrinsic::fabs}};
-  static const std::unordered_map<std::string_view, llvm::Intrinsic::ID> bIntr = {{"pow", llvm::Intrinsic::pow}};
+  const auto routeOf = [](std::string_view name, unsigned arity) -> const VulkanMathRoute * {
+    const auto &routes = vulkanMathRoutes();
+    const auto it = routes.find({name, arity});
+    return it == routes.end() ? nullptr : &it->second;
+  };
   const auto vkUnary = [&](const char *name, const AnyType &rtn, const AnyTerm &arg) -> ValPtr {
-    if (const auto id = uIntr ^ get_maybe(std::string_view(name))) return cg.intr1(*id, rtn, arg);
-    return unary(name, rtn, arg);
+    const auto *route = routeOf(name, 1);
+    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64Symbol) return cg.extFn1(route->libm64Symbol, rtn, arg);
+    if (route && route->intrinsic != llvm::Intrinsic::not_intrinsic) return cg.intr1(route->intrinsic, rtn, arg);
+    if (route && route->unary) {
+      requireF32(name, rtn);
+      return (VulkanF32Math{cg}.*(route->unary))(cg.mkTermVal(arg));
+    }
+    throw BackendException(std::string("Vulkan has no lowering for math function ") + name);
   };
   const auto vkBinary = [&](const char *name, const AnyType &rtn, const AnyTerm &lhs, const AnyTerm &rhs) -> ValPtr {
-    if (const auto id = bIntr ^ get_maybe(std::string_view(name))) return cg.intr2(*id, rtn, lhs, rhs);
-    return binary(name, rtn, lhs, rhs);
+    const auto *route = routeOf(name, 2);
+    if (rtn.is<polyregion::polyast::Type::Float64>() && route && route->libm64Symbol) return cg.extFn2(route->libm64Symbol, rtn, lhs, rhs);
+    if (route && route->intrinsic != llvm::Intrinsic::not_intrinsic) return cg.intr2(route->intrinsic, rtn, lhs, rhs);
+    if (route && route->binary) {
+      requireF32(name, rtn);
+      return (VulkanF32Math{cg}.*(route->binary))(cg.mkTermVal(lhs), cg.mkTermVal(rhs));
+    }
+    throw BackendException(std::string("Vulkan has no lowering for math function ") + name);
   };
   return mkExternMathVal(cg, expr, vkUnary, vkBinary, [&](const AnyType &tpe, const AnyTerm &x) { return vkUnary("fabs", tpe, x); });
 }

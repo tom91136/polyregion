@@ -4,8 +4,8 @@
 
 namespace polyregion::backend::details {
 
-class AMDGPUTargetSpecificHandler final : public TargetSpecificHandler {
-  void witnessFn(CodeGen &, llvm::Function &, const Function &source) override;
+class AMDGPUTargetCodeGen final : public TargetCodeGen {
+  void configureFn(CodeGen &, llvm::Function &, const Function &source) override;
   ValPtr mkSpecVal(CodeGen &, const Expr::SpecOp &) override;
   ValPtr mkMathVal(CodeGen &, const Expr::MathOp &) override;
 };

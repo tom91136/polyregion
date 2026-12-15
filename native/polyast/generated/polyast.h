@@ -55,6 +55,108 @@ template <typename F> struct arg1 {
 };
 template <typename T> using arg1_t = typename arg1<T>::type;
 
+template <typename Base, typename Self, typename All> class AnyOf {
+protected:
+  std::shared_ptr<Base> _v;
+
+public:
+  AnyOf(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
+  AnyOf(const AnyOf &other) : _v(other._v) {}
+  AnyOf(AnyOf &&other) noexcept : _v(std::move(other._v)) {}
+  AnyOf &operator=(const AnyOf &other) { return *this = AnyOf(other); }
+  AnyOf &operator=(AnyOf &&other) noexcept {
+    std::swap(_v, other._v);
+    return *this;
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const AnyOf &rhs) const { return _v->operator==(*rhs._v); }
+  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const AnyOf &rhs) const { return !_v->operator==(*rhs._v); }
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const { return _v->id(); }
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const { return _v->hash_code(); }
+
+  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const {
+    static_assert((All::template contains<T>), "type not part of the variant");
+    return T::variant_id == _v->id();
+  }
+  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const {
+    static_assert((All::template contains<T>), "type not part of the variant");
+    if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
+    else return {};
+  }
+  template <typename... Fs> constexpr POLYREGION_EXPORT auto match_total(Fs &&...fs) const {
+    using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
+    using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
+    using R0 = typename Rs::template at<0>;
+    static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
+    static_assert((All::template contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
+    static_assert((Rs::template all<R0>), "all cases must return the same type");
+    static_assert(Ts::all_unique, "one or more cases overlap");
+    uint32_t id = _v->id();
+    if constexpr (std::is_void_v<R0>) {
+      ([&]() -> bool {
+        using T = std::decay_t<arg1_t<Fs>>;
+        if (T::variant_id == id) {
+          fs(*std::static_pointer_cast<T>(_v));
+          return true;
+        }
+        return false;
+      }() || ...);
+      return;
+    } else {
+      std::optional<R0> r;
+      ([&]() -> bool {
+        using T = std::decay_t<arg1_t<Fs>>;
+        if (T::variant_id == id) {
+          r = fs(*std::static_pointer_cast<T>(_v));
+          return true;
+        }
+        return false;
+      }() || ...);
+      return *r;
+    }
+  }
+
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Self>) {
+      if (auto x_ = f(_v)) {
+        results_.emplace_back(*x_);
+      }
+      return;
+    }
+    All::applyOr([&, id = _v->id()]<typename V>() -> bool {
+      if (V::variant_id != id) return false;
+      auto _x = std::static_pointer_cast<V>(_v);
+      _x->template collect_where<T, U>(results_, f);
+      return true;
+    });
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Self modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Self>) {
+      return f(static_cast<const Self &>(*this));
+    }
+    std::optional<Self> result_;
+    All::applyOr([&, id = _v->id()]<typename V>() -> bool {
+      if (V::variant_id != id) return false;
+      auto _x = std::static_pointer_cast<V>(_v);
+      result_ = _x->template modify_all<T>(f).widen();
+      return true;
+    });
+    if (!result_) {
+      std::abort();
+    }
+    return *result_;
+  }
+};
+
 #ifndef _MSC_VER
   #pragma clang diagnostic push
   #pragma ide diagnostic ignored "google-explicit-constructor"
@@ -68,238 +170,148 @@ struct Named;
 namespace TypeKind {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct None;
+struct Ref;
+struct Integral;
+struct Fractional;
+using All = alternatives<None, Ref, Integral, Fractional>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace TypeKind
 namespace TypeSpace {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Global;
+struct Local;
+struct Private;
+struct Constant;
+using All = alternatives<Global, Local, Private, Constant>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace TypeSpace
 namespace Type {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Float16;
+struct Float32;
+struct Float64;
+struct IntU8;
+struct IntU16;
+struct IntU32;
+struct IntU64;
+struct IntS8;
+struct IntS16;
+struct IntS32;
+struct IntS64;
+struct Nothing;
+struct Unit0;
+struct Bool1;
+struct Struct;
+struct Ptr;
+struct Arr;
+struct Var;
+struct Exec;
+struct FnRef;
+using All = alternatives<Float16, Float32, Float64, IntU8, IntU16, IntU32, IntU64, IntS8, IntS16, IntS32, IntS64, Nothing, Unit0, Bool1,
+                         Struct, Ptr, Arr, Var, Exec, FnRef>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   TypeKind::Any kind() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Type
 namespace PathStep {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Field;
+struct Deref;
+struct Index;
+struct IndexDyn;
+using All = alternatives<Field, Deref, Index, IndexDyn>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace PathStep
 namespace Region {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Rooted;
+struct Opaque;
+using All = alternatives<Rooted, Opaque>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Region
 namespace Term {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Float16Const;
+struct Float32Const;
+struct Float64Const;
+struct IntU8Const;
+struct IntU16Const;
+struct IntU32Const;
+struct IntU64Const;
+struct IntS8Const;
+struct IntS16Const;
+struct IntS32Const;
+struct IntS64Const;
+struct Unit0Const;
+struct Bool1Const;
+struct NullPtrConst;
+struct StringConst;
+struct Poison;
+struct Defer;
+struct Select;
+using All = alternatives<Float16Const, Float32Const, Float64Const, IntU8Const, IntU16Const, IntU32Const, IntU64Const, IntS8Const,
+                         IntS16Const, IntS32Const, IntS64Const, Unit0Const, Bool1Const, NullPtrConst, StringConst, Poison, Defer, Select>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   Type::Any tpe() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Term
 namespace Expr {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Alias;
+struct SpecOp;
+struct MathOp;
+struct IntrOp;
+struct Cast;
+struct BitCast;
+struct Index;
+struct RefTo;
+struct Alloc;
+struct Invoke;
+struct ForeignCall;
+struct OffsetOf;
+struct SizeOf;
+using All = alternatives<Alias, SpecOp, MathOp, IntrOp, Cast, BitCast, Index, RefTo, Alloc, Invoke, ForeignCall, OffsetOf, SizeOf>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   Type::Any tpe() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Expr
@@ -309,244 +321,202 @@ struct Overload;
 namespace AtomicOp {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Xchg;
+struct Add;
+struct Sub;
+struct And;
+struct Or;
+struct Xor;
+struct Min;
+struct Max;
+using All = alternatives<Xchg, Add, Sub, And, Or, Xor, Min, Max>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace AtomicOp
 namespace MemScope {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Subgroup;
+struct Workgroup;
+struct Device;
+struct System;
+using All = alternatives<Subgroup, Workgroup, Device, System>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace MemScope
 namespace MemOrder {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Relaxed;
+struct Acquire;
+struct Release;
+struct AcqRel;
+struct SeqCst;
+using All = alternatives<Relaxed, Acquire, Release, AcqRel, SeqCst>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace MemOrder
 namespace Direction {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct LocalToRemote;
+struct RemoteToLocal;
+struct RemoteToRemote;
+using All = alternatives<LocalToRemote, RemoteToLocal, RemoteToRemote>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Direction
 namespace Spec {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Assert;
+struct GpuBarrierGlobal;
+struct GpuBarrierLocal;
+struct GpuBarrierAll;
+struct GpuFenceGlobal;
+struct GpuFenceLocal;
+struct GpuFenceAll;
+struct GpuGlobalIdx;
+struct GpuGlobalSize;
+struct GpuGroupIdx;
+struct GpuGroupSize;
+struct GpuLocalIdx;
+struct GpuLocalSize;
+struct GpuLaneIdx;
+struct GpuSubgroupSize;
+struct GpuShuffleDown;
+struct GpuShuffleUp;
+struct GpuShuffleIdx;
+struct GpuShuffleXor;
+struct GpuSubgroupBarrier;
+struct GpuBallot;
+struct GpuVoteAny;
+struct GpuVoteAll;
+struct GpuAtomicRMW;
+struct GpuAtomicCAS;
+struct GpuGroupReduce;
+struct GpuGroupInclusiveScan;
+struct GpuGroupExclusiveScan;
+struct GpuVolatileLoad;
+struct GpuVolatileStore;
+struct RemoteLaunch;
+struct RemoteAlloc;
+struct RemoteTempAlloc;
+struct RemoteFree;
+struct RemoteMemcpy;
+struct RemoteSync;
+struct RemoteExtent;
+using All = alternatives<Assert, GpuBarrierGlobal, GpuBarrierLocal, GpuBarrierAll, GpuFenceGlobal, GpuFenceLocal, GpuFenceAll, GpuGlobalIdx,
+                         GpuGlobalSize, GpuGroupIdx, GpuGroupSize, GpuLocalIdx, GpuLocalSize, GpuLaneIdx, GpuSubgroupSize, GpuShuffleDown,
+                         GpuShuffleUp, GpuShuffleIdx, GpuShuffleXor, GpuSubgroupBarrier, GpuBallot, GpuVoteAny, GpuVoteAll, GpuAtomicRMW,
+                         GpuAtomicCAS, GpuGroupReduce, GpuGroupInclusiveScan, GpuGroupExclusiveScan, GpuVolatileLoad, GpuVolatileStore,
+                         RemoteLaunch, RemoteAlloc, RemoteTempAlloc, RemoteFree, RemoteMemcpy, RemoteSync, RemoteExtent>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   std::vector<Overload> overloads() const;
   std::vector<Term::Any> terms() const;
   Type::Any tpe() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Spec
 namespace Intr {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct BNot;
+struct LogicNot;
+struct Pos;
+struct Neg;
+struct Add;
+struct Sub;
+struct Mul;
+struct Div;
+struct Rem;
+struct Min;
+struct Max;
+struct BAnd;
+struct BOr;
+struct BXor;
+struct BSL;
+struct BSR;
+struct BZSR;
+struct PopCount;
+struct LogicAnd;
+struct LogicOr;
+struct LogicEq;
+struct LogicNeq;
+struct LogicLte;
+struct LogicGte;
+struct LogicLt;
+struct LogicGt;
+using All = alternatives<BNot, LogicNot, Pos, Neg, Add, Sub, Mul, Div, Rem, Min, Max, BAnd, BOr, BXor, BSL, BSR, BZSR, PopCount, LogicAnd,
+                         LogicOr, LogicEq, LogicNeq, LogicLte, LogicGte, LogicLt, LogicGt>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   std::vector<Overload> overloads() const;
   std::vector<Term::Any> terms() const;
   Type::Any tpe() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Intr
 namespace Math {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Abs;
+struct Sin;
+struct Cos;
+struct Tan;
+struct Asin;
+struct Acos;
+struct Atan;
+struct Sinh;
+struct Cosh;
+struct Tanh;
+struct Signum;
+struct Round;
+struct Ceil;
+struct Floor;
+struct Rint;
+struct Sqrt;
+struct Cbrt;
+struct Exp;
+struct Expm1;
+struct Log;
+struct Log1p;
+struct Log10;
+struct Pow;
+struct Atan2;
+struct Hypot;
+struct Fma;
+using All = alternatives<Abs, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Signum, Round, Ceil, Floor, Rint, Sqrt, Cbrt, Exp, Expm1,
+                         Log, Log1p, Log10, Pow, Atan2, Hypot, Fma>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  using AnyOf::AnyOf;
   std::vector<Overload> overloads() const;
   std::vector<Term::Any> terms() const;
   Type::Any tpe() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Math
@@ -557,34 +527,25 @@ struct Handler;
 namespace Stmt {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Var;
+struct Mut;
+struct Update;
+struct While;
+struct ForRange;
+struct Break;
+struct Cont;
+struct Cond;
+struct Return;
+struct Annotated;
+struct Try;
+struct Raise;
+struct Rethrow;
+using All = alternatives<Var, Mut, Update, While, ForRange, Break, Cont, Cond, Return, Annotated, Try, Raise, Rethrow>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace Stmt
@@ -594,204 +555,89 @@ struct Signature;
 namespace FunctionVisibility {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Internal;
+struct Exported;
+using All = alternatives<Internal, Exported>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace FunctionVisibility
 namespace FunctionFpMode {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Relaxed;
+struct Strict;
+using All = alternatives<Relaxed, Strict>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace FunctionFpMode
 namespace FunctionAffinity {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Offload;
+struct Host;
+using All = alternatives<Offload, Host>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace FunctionAffinity
 namespace ArgAccess {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Read;
+struct Write;
+struct ReadWrite;
+using All = alternatives<Read, Write, ReadWrite>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace ArgAccess
 namespace ArgSizeExpr {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Param;
+struct Const;
+struct Add;
+struct Mul;
+struct Min;
+struct Result;
+using All = alternatives<Param, Const, Add, Mul, Min, Result>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace ArgSizeExpr
 namespace ArgExtent {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Elements;
+struct Bytes;
+using All = alternatives<Elements, Bytes>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace ArgExtent
@@ -803,73 +649,52 @@ struct FunctionDecl;
 namespace CallConvention {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct RegularCall;
+struct OffloadEntry;
+using All = alternatives<RegularCall, OffloadEntry>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace CallConvention
 
 struct Function;
+
+namespace UnionTagTest {
+
+struct POLYREGION_EXPORT Base;
+struct Eq;
+struct Ne;
+struct Lt;
+struct Ge;
+using All = alternatives<Eq, Ne, Lt, Ge>;
+class Any : public AnyOf<Base, Any, All> {
+public:
+  using AnyOf::AnyOf;
+
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
+};
+
+} // namespace UnionTagTest
+
+struct UnionTag;
 struct StructDef;
 struct Mirror;
 
 namespace PassPhase {
 
 struct POLYREGION_EXPORT Base;
-class Any {
-  std::shared_ptr<Base> _v;
-
+struct Initial;
+struct PostMono;
+using All = alternatives<Initial, PostMono>;
+class Any : public AnyOf<Base, Any, All> {
 public:
-  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-  Any(const Any &other) : _v(other._v) {}
-  Any(Any &&other) noexcept : _v(std::move(other._v)) {}
-  Any &operator=(const Any &other) { return *this = Any(other); }
-  Any &operator=(Any &&other) noexcept {
-    std::swap(_v, other._v);
-    return *this;
-  }
-  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
+  using AnyOf::AnyOf;
+
   [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;
-  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-  template <typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-
-  template <typename T, typename U>
-  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T, typename U>
-  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-  template <typename T> [[nodiscard]] POLYREGION_EXPORT Any modify_all(const std::function<T(const T &)> &f) const;
 };
 
 } // namespace PassPhase
@@ -5933,6 +5758,49 @@ struct POLYREGION_EXPORT RemoteSync : Spec::Base {
   POLYREGION_EXPORT operator Any() const;
   [[nodiscard]] POLYREGION_EXPORT Any widen() const;
 };
+
+struct POLYREGION_EXPORT RemoteExtent : Spec::Base {
+  Term::Any context;
+  Term::Any ptr;
+  Term::Any bytes;
+  constexpr static uint32_t variant_id = 36;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  [[nodiscard]] POLYREGION_EXPORT Spec::RemoteExtent withContext(const Term::Any &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT Spec::RemoteExtent withPtr(const Term::Any &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT Spec::RemoteExtent withBytes(const Term::Any &v_) const;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, RemoteExtent>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+    context.collect_where<T, U>(results_, f);
+    ptr.collect_where<T, U>(results_, f);
+    bytes.collect_where<T, U>(results_, f);
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT RemoteExtent modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, RemoteExtent>) {
+      return f(*this);
+    }
+    return Spec::RemoteExtent(context.modify_all<T>(f), ptr.modify_all<T>(f), bytes.modify_all<T>(f));
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Spec::RemoteExtent &) const;
+  RemoteExtent(Term::Any context, Term::Any ptr, Term::Any bytes) noexcept;
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
 } // namespace Spec
 namespace Intr {
 
@@ -8046,6 +7914,52 @@ struct POLYREGION_EXPORT Hypot : Math::Base {
   POLYREGION_EXPORT operator Any() const;
   [[nodiscard]] POLYREGION_EXPORT Any widen() const;
 };
+
+struct POLYREGION_EXPORT Fma : Math::Base {
+  Term::Any x;
+  Term::Any y;
+  Term::Any z;
+  Type::Any rtn;
+  constexpr static uint32_t variant_id = 25;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  [[nodiscard]] POLYREGION_EXPORT Math::Fma withX(const Term::Any &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT Math::Fma withY(const Term::Any &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT Math::Fma withZ(const Term::Any &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT Math::Fma withRtn(const Type::Any &v_) const;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Fma>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+    x.collect_where<T, U>(results_, f);
+    y.collect_where<T, U>(results_, f);
+    z.collect_where<T, U>(results_, f);
+    rtn.collect_where<T, U>(results_, f);
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Fma modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Fma>) {
+      return f(*this);
+    }
+    return Math::Fma(x.modify_all<T>(f), y.modify_all<T>(f), z.modify_all<T>(f), rtn.modify_all<T>(f));
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Math::Fma &) const;
+  Fma(Term::Any x, Term::Any y, Term::Any z, Type::Any rtn) noexcept;
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
 } // namespace Math
 
 struct POLYREGION_EXPORT ExceptionKind {
@@ -9883,18 +9797,220 @@ struct POLYREGION_EXPORT Function {
            CallConvention::Any convention, std::optional<Sym> implements = {}, std::vector<std::string> requiredCapabilities = {}) noexcept;
 };
 
+namespace UnionTagTest {
+
+struct POLYREGION_EXPORT Base {
+  [[nodiscard]] POLYREGION_EXPORT virtual uint32_t id() const = 0;
+  [[nodiscard]] POLYREGION_EXPORT virtual size_t hash_code() const = 0;
+  [[nodiscard]] POLYREGION_EXPORT virtual bool operator==(const UnionTagTest::Base &) const = 0;
+  [[nodiscard]] POLYREGION_EXPORT virtual bool operator<(const UnionTagTest::Base &) const = 0;
+
+protected:
+  Base();
+};
+
+struct POLYREGION_EXPORT Eq : UnionTagTest::Base {
+  constexpr static uint32_t variant_id = 0;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Eq>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Eq modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Eq>) {
+      return f(*this);
+    }
+    return UnionTagTest::Eq();
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const UnionTagTest::Eq &) const;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const UnionTagTest::Eq &) const;
+  Eq();
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
+
+struct POLYREGION_EXPORT Ne : UnionTagTest::Base {
+  constexpr static uint32_t variant_id = 1;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Ne>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Ne modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Ne>) {
+      return f(*this);
+    }
+    return UnionTagTest::Ne();
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const UnionTagTest::Ne &) const;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const UnionTagTest::Ne &) const;
+  Ne();
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
+
+struct POLYREGION_EXPORT Lt : UnionTagTest::Base {
+  constexpr static uint32_t variant_id = 2;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Lt>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Lt modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Lt>) {
+      return f(*this);
+    }
+    return UnionTagTest::Lt();
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const UnionTagTest::Lt &) const;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const UnionTagTest::Lt &) const;
+  Lt();
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
+
+struct POLYREGION_EXPORT Ge : UnionTagTest::Base {
+  constexpr static uint32_t variant_id = 3;
+  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Ge>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT Ge modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, Ge>) {
+      return f(*this);
+    }
+    return UnionTagTest::Ge();
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const UnionTagTest::Ge &) const;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;
+  [[nodiscard]] POLYREGION_EXPORT bool operator<(const UnionTagTest::Ge &) const;
+  Ge();
+  POLYREGION_EXPORT operator Any() const;
+  [[nodiscard]] POLYREGION_EXPORT Any widen() const;
+};
+} // namespace UnionTagTest
+
+struct POLYREGION_EXPORT UnionTag {
+  int32_t offsetInBytes;
+  int32_t widthInBytes;
+  int64_t mask;
+  int64_t value;
+  UnionTagTest::Any test;
+  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
+  [[nodiscard]] POLYREGION_EXPORT UnionTag withOffsetInBytes(const int32_t &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT UnionTag withWidthInBytes(const int32_t &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT UnionTag withMask(const int64_t &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT UnionTag withValue(const int64_t &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT UnionTag withTest(const UnionTagTest::Any &v_) const;
+  template <typename T, typename U>
+  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, UnionTag>) {
+      if (auto x_ = f(*this)) {
+        results_.emplace_back(*x_);
+      }
+    }
+    test.collect_where<T, U>(results_, f);
+  }
+  template <typename T, typename U>
+  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+    std::vector<U> results_;
+    collect_where<T, U>(results_, f);
+    return results_;
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+  }
+  template <typename T> [[nodiscard]] POLYREGION_EXPORT UnionTag modify_all(const std::function<T(const T &)> &f) const {
+    if constexpr (std::is_same_v<T, UnionTag>) {
+      return f(*this);
+    }
+    return UnionTag(offsetInBytes, widthInBytes, mask, value, test.modify_all<T>(f));
+  }
+  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const UnionTag &) const;
+  [[nodiscard]] POLYREGION_EXPORT bool operator==(const UnionTag &) const;
+  UnionTag(int32_t offsetInBytes, int32_t widthInBytes, int64_t mask, int64_t value, UnionTagTest::Any test) noexcept;
+};
+
 struct POLYREGION_EXPORT StructDef {
   Sym name;
   std::vector<Type::Var> tpeVars;
   std::vector<Named> members;
   std::vector<Type::Struct> parents;
   bool isUnion;
+  std::optional<UnionTag> unionTag;
+  std::vector<std::string> readOnlyMembers;
   [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withName(const Sym &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withTpeVars(const std::vector<Type::Var> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withMembers(const std::vector<Named> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withParents(const std::vector<Type::Struct> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT StructDef withIsUnion(const bool &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT StructDef withUnionTag(const std::optional<UnionTag> &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT StructDef withReadOnlyMembers(const std::vector<std::string> &v_) const;
   template <typename T, typename U>
   POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
     if constexpr (std::is_same_v<T, StructDef>) {
@@ -9911,6 +10027,9 @@ struct POLYREGION_EXPORT StructDef {
     }
     for (auto it = parents.begin(); it != parents.end(); ++it) {
       (*it).collect_where<T, U>(results_, f);
+    }
+    if (unionTag) {
+      (*unionTag).collect_where<T, U>(results_, f);
     }
   }
   template <typename T, typename U>
@@ -9938,11 +10057,16 @@ struct POLYREGION_EXPORT StructDef {
     for (auto it = parents.begin(); it != parents.end(); ++it) {
       parents__.emplace_back((*it).modify_all<T>(f));
     }
-    return StructDef(name.modify_all<T>(f), tpeVars__, members__, parents__, isUnion);
+    std::optional<UnionTag> unionTag__;
+    if (unionTag) {
+      unionTag__ = (*unionTag).modify_all<T>(f);
+    }
+    return StructDef(name.modify_all<T>(f), tpeVars__, members__, parents__, isUnion, unionTag__, readOnlyMembers);
   }
   [[nodiscard]] POLYREGION_EXPORT bool operator!=(const StructDef &) const;
   [[nodiscard]] POLYREGION_EXPORT bool operator==(const StructDef &) const;
-  StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents, bool isUnion) noexcept;
+  StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents, bool isUnion,
+            std::optional<UnionTag> unionTag = {}, std::vector<std::string> readOnlyMembers = {}) noexcept;
 };
 
 struct POLYREGION_EXPORT Mirror {
@@ -10485,6 +10609,7 @@ struct POLYREGION_EXPORT CompileResult {
   std::vector<StructLayout> layouts;
   std::string messages;
   std::vector<Named> entryArgs;
+  std::vector<std::string> scratch;
   [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withBinary(const std::optional<std::vector<int8_t>> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withFeatures(const std::vector<std::string> &v_) const;
@@ -10492,6 +10617,7 @@ struct POLYREGION_EXPORT CompileResult {
   [[nodiscard]] POLYREGION_EXPORT CompileResult withLayouts(const std::vector<StructLayout> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withMessages(const std::string &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileResult withEntryArgs(const std::vector<Named> &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT CompileResult withScratch(const std::vector<std::string> &v_) const;
   template <typename T, typename U>
   POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
     if constexpr (std::is_same_v<T, CompileResult>) {
@@ -10534,12 +10660,13 @@ struct POLYREGION_EXPORT CompileResult {
     for (auto it = entryArgs.begin(); it != entryArgs.end(); ++it) {
       entryArgs__.emplace_back((*it).modify_all<T>(f));
     }
-    return CompileResult(binary, features, events__, layouts__, messages, entryArgs__);
+    return CompileResult(binary, features, events__, layouts__, messages, entryArgs__, scratch);
   }
   [[nodiscard]] POLYREGION_EXPORT bool operator!=(const CompileResult &) const;
   [[nodiscard]] POLYREGION_EXPORT bool operator==(const CompileResult &) const;
   CompileResult(std::optional<std::vector<int8_t>> binary, std::vector<std::string> features, std::vector<CompileEvent> events,
-                std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs = {}) noexcept;
+                std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs = {},
+                std::vector<std::string> scratch = {}) noexcept;
 };
 
 struct POLYREGION_EXPORT Interface {
@@ -10808,12 +10935,14 @@ struct POLYREGION_EXPORT CompileModule {
   std::string moduleName;
   int32_t format;
   int32_t kind;
+  int32_t target;
   std::vector<std::string> features;
   std::vector<int8_t> image;
   [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
   [[nodiscard]] POLYREGION_EXPORT CompileModule withModuleName(const std::string &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileModule withFormat(const int32_t &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileModule withKind(const int32_t &v_) const;
+  [[nodiscard]] POLYREGION_EXPORT CompileModule withTarget(const int32_t &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileModule withFeatures(const std::vector<std::string> &v_) const;
   [[nodiscard]] POLYREGION_EXPORT CompileModule withImage(const std::vector<int8_t> &v_) const;
   template <typename T, typename U>
@@ -10837,11 +10966,11 @@ struct POLYREGION_EXPORT CompileModule {
     if constexpr (std::is_same_v<T, CompileModule>) {
       return f(*this);
     }
-    return CompileModule(moduleName, format, kind, features, image);
+    return CompileModule(moduleName, format, kind, target, features, image);
   }
   [[nodiscard]] POLYREGION_EXPORT bool operator!=(const CompileModule &) const;
   [[nodiscard]] POLYREGION_EXPORT bool operator==(const CompileModule &) const;
-  CompileModule(std::string moduleName, int32_t format, int32_t kind, std::vector<std::string> features = {},
+  CompileModule(std::string moduleName, int32_t format, int32_t kind, int32_t target, std::vector<std::string> features = {},
                 std::vector<int8_t> image = {}) noexcept;
 };
 
@@ -10944,2026 +11073,6 @@ struct POLYREGION_EXPORT CompileBundle {
 #ifndef _MSC_VER
   #pragma clang diagnostic pop // ide google-explicit-constructor
 #endif
-namespace polyregion::polyast::TypeKind {
-using All = alternatives<None, Ref, Integral, Fractional>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::TypeKind::Any::is() const {
-  static_assert((polyregion::polyast::TypeKind::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::TypeKind::Any::get() const {
-  static_assert((polyregion::polyast::TypeKind::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::TypeKind::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::TypeKind::Any::collect_where(std::vector<U> &results_,
-                                                                         const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::TypeKind::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::TypeKind::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::TypeKind::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::TypeKind::Any
-polyregion::polyast::TypeKind::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::TypeKind::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::TypeKind::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::TypeSpace {
-using All = alternatives<Global, Local, Private, Constant>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::TypeSpace::Any::is() const {
-  static_assert((polyregion::polyast::TypeSpace::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::TypeSpace::Any::get() const {
-  static_assert((polyregion::polyast::TypeSpace::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::TypeSpace::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::TypeSpace::Any::collect_where(std::vector<U> &results_,
-                                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::TypeSpace::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::TypeSpace::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::TypeSpace::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::TypeSpace::Any
-polyregion::polyast::TypeSpace::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::TypeSpace::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::TypeSpace::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Type {
-using All = alternatives<Float16, Float32, Float64, IntU8, IntU16, IntU32, IntU64, IntS8, IntS16, IntS32, IntS64, Nothing, Unit0, Bool1,
-                         Struct, Ptr, Arr, Var, Exec, FnRef>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Type::Any::is() const {
-  static_assert((polyregion::polyast::Type::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Type::Any::get() const {
-  static_assert((polyregion::polyast::Type::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Type::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Type::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Type::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Type::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Type::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Type::Any polyregion::polyast::Type::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Type::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Type::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::PathStep {
-using All = alternatives<Field, Deref, Index, IndexDyn>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::PathStep::Any::is() const {
-  static_assert((polyregion::polyast::PathStep::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::PathStep::Any::get() const {
-  static_assert((polyregion::polyast::PathStep::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::PathStep::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::PathStep::Any::collect_where(std::vector<U> &results_,
-                                                                         const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::PathStep::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::PathStep::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::PathStep::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::PathStep::Any
-polyregion::polyast::PathStep::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::PathStep::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::PathStep::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Region {
-using All = alternatives<Rooted, Opaque>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Region::Any::is() const {
-  static_assert((polyregion::polyast::Region::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Region::Any::get() const {
-  static_assert((polyregion::polyast::Region::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Region::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Region::Any::collect_where(std::vector<U> &results_,
-                                                                       const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Region::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::Region::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Region::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Region::Any
-polyregion::polyast::Region::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Region::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Region::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Term {
-using All = alternatives<Float16Const, Float32Const, Float64Const, IntU8Const, IntU16Const, IntU32Const, IntU64Const, IntS8Const,
-                         IntS16Const, IntS32Const, IntS64Const, Unit0Const, Bool1Const, NullPtrConst, StringConst, Poison, Defer, Select>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Term::Any::is() const {
-  static_assert((polyregion::polyast::Term::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Term::Any::get() const {
-  static_assert((polyregion::polyast::Term::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Term::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Term::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Term::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Term::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Term::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Term::Any polyregion::polyast::Term::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Term::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Term::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Expr {
-using All = alternatives<Alias, SpecOp, MathOp, IntrOp, Cast, BitCast, Index, RefTo, Alloc, Invoke, ForeignCall, OffsetOf, SizeOf>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Expr::Any::is() const {
-  static_assert((polyregion::polyast::Expr::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Expr::Any::get() const {
-  static_assert((polyregion::polyast::Expr::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Expr::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Expr::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Expr::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Expr::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Expr::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Expr::Any polyregion::polyast::Expr::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Expr::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Expr::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::AtomicOp {
-using All = alternatives<Xchg, Add, Sub, And, Or, Xor, Min, Max>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::AtomicOp::Any::is() const {
-  static_assert((polyregion::polyast::AtomicOp::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::AtomicOp::Any::get() const {
-  static_assert((polyregion::polyast::AtomicOp::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::AtomicOp::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::AtomicOp::Any::collect_where(std::vector<U> &results_,
-                                                                         const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::AtomicOp::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::AtomicOp::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::AtomicOp::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::AtomicOp::Any
-polyregion::polyast::AtomicOp::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::AtomicOp::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::AtomicOp::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::MemScope {
-using All = alternatives<Subgroup, Workgroup, Device, System>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::MemScope::Any::is() const {
-  static_assert((polyregion::polyast::MemScope::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::MemScope::Any::get() const {
-  static_assert((polyregion::polyast::MemScope::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::MemScope::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::MemScope::Any::collect_where(std::vector<U> &results_,
-                                                                         const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::MemScope::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::MemScope::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::MemScope::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::MemScope::Any
-polyregion::polyast::MemScope::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::MemScope::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::MemScope::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::MemOrder {
-using All = alternatives<Relaxed, Acquire, Release, AcqRel, SeqCst>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::MemOrder::Any::is() const {
-  static_assert((polyregion::polyast::MemOrder::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::MemOrder::Any::get() const {
-  static_assert((polyregion::polyast::MemOrder::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::MemOrder::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::MemOrder::Any::collect_where(std::vector<U> &results_,
-                                                                         const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::MemOrder::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::MemOrder::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::MemOrder::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::MemOrder::Any
-polyregion::polyast::MemOrder::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::MemOrder::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::MemOrder::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Direction {
-using All = alternatives<LocalToRemote, RemoteToLocal, RemoteToRemote>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Direction::Any::is() const {
-  static_assert((polyregion::polyast::Direction::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Direction::Any::get() const {
-  static_assert((polyregion::polyast::Direction::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Direction::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Direction::Any::collect_where(std::vector<U> &results_,
-                                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Direction::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::Direction::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Direction::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Direction::Any
-polyregion::polyast::Direction::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Direction::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Direction::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Spec {
-using All = alternatives<Assert, GpuBarrierGlobal, GpuBarrierLocal, GpuBarrierAll, GpuFenceGlobal, GpuFenceLocal, GpuFenceAll, GpuGlobalIdx,
-                         GpuGlobalSize, GpuGroupIdx, GpuGroupSize, GpuLocalIdx, GpuLocalSize, GpuLaneIdx, GpuSubgroupSize, GpuShuffleDown,
-                         GpuShuffleUp, GpuShuffleIdx, GpuShuffleXor, GpuSubgroupBarrier, GpuBallot, GpuVoteAny, GpuVoteAll, GpuAtomicRMW,
-                         GpuAtomicCAS, GpuGroupReduce, GpuGroupInclusiveScan, GpuGroupExclusiveScan, GpuVolatileLoad, GpuVolatileStore,
-                         RemoteLaunch, RemoteAlloc, RemoteTempAlloc, RemoteFree, RemoteMemcpy, RemoteSync>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Spec::Any::is() const {
-  static_assert((polyregion::polyast::Spec::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Spec::Any::get() const {
-  static_assert((polyregion::polyast::Spec::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Spec::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Spec::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Spec::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Spec::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Spec::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Spec::Any polyregion::polyast::Spec::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Spec::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Spec::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Intr {
-using All = alternatives<BNot, LogicNot, Pos, Neg, Add, Sub, Mul, Div, Rem, Min, Max, BAnd, BOr, BXor, BSL, BSR, BZSR, PopCount, LogicAnd,
-                         LogicOr, LogicEq, LogicNeq, LogicLte, LogicGte, LogicLt, LogicGt>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Intr::Any::is() const {
-  static_assert((polyregion::polyast::Intr::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Intr::Any::get() const {
-  static_assert((polyregion::polyast::Intr::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Intr::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Intr::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Intr::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Intr::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Intr::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Intr::Any polyregion::polyast::Intr::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Intr::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Intr::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Math {
-using All = alternatives<Abs, Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh, Signum, Round, Ceil, Floor, Rint, Sqrt, Cbrt, Exp, Expm1,
-                         Log, Log1p, Log10, Pow, Atan2, Hypot>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Math::Any::is() const {
-  static_assert((polyregion::polyast::Math::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Math::Any::get() const {
-  static_assert((polyregion::polyast::Math::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Math::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Math::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Math::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Math::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Math::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Math::Any polyregion::polyast::Math::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Math::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Math::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::Stmt {
-using All = alternatives<Var, Mut, Update, While, ForRange, Break, Cont, Cond, Return, Annotated, Try, Raise, Rethrow>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::Stmt::Any::is() const {
-  static_assert((polyregion::polyast::Stmt::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::Stmt::Any::get() const {
-  static_assert((polyregion::polyast::Stmt::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::Stmt::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::Stmt::Any::collect_where(std::vector<U> &results_,
-                                                                     const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Stmt::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U> polyregion::polyast::Stmt::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::Stmt::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::Stmt::Any polyregion::polyast::Stmt::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::Stmt::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::Stmt::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::FunctionVisibility {
-using All = alternatives<Internal, Exported>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::FunctionVisibility::Any::is() const {
-  static_assert((polyregion::polyast::FunctionVisibility::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::FunctionVisibility::Any::get() const {
-  static_assert((polyregion::polyast::FunctionVisibility::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::FunctionVisibility::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void
-polyregion::polyast::FunctionVisibility::Any::collect_where(std::vector<U> &results_,
-                                                            const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionVisibility::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::FunctionVisibility::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::FunctionVisibility::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::FunctionVisibility::Any
-polyregion::polyast::FunctionVisibility::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionVisibility::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::FunctionVisibility::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::FunctionFpMode {
-using All = alternatives<Relaxed, Strict>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::FunctionFpMode::Any::is() const {
-  static_assert((polyregion::polyast::FunctionFpMode::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::FunctionFpMode::Any::get() const {
-  static_assert((polyregion::polyast::FunctionFpMode::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::FunctionFpMode::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::FunctionFpMode::Any::collect_where(std::vector<U> &results_,
-                                                                               const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionFpMode::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::FunctionFpMode::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::FunctionFpMode::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::FunctionFpMode::Any
-polyregion::polyast::FunctionFpMode::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionFpMode::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::FunctionFpMode::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::FunctionAffinity {
-using All = alternatives<Offload, Host>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::FunctionAffinity::Any::is() const {
-  static_assert((polyregion::polyast::FunctionAffinity::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::FunctionAffinity::Any::get() const {
-  static_assert((polyregion::polyast::FunctionAffinity::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::FunctionAffinity::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void
-polyregion::polyast::FunctionAffinity::Any::collect_where(std::vector<U> &results_,
-                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionAffinity::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::FunctionAffinity::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::FunctionAffinity::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::FunctionAffinity::Any
-polyregion::polyast::FunctionAffinity::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::FunctionAffinity::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::FunctionAffinity::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::ArgAccess {
-using All = alternatives<Read, Write, ReadWrite>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::ArgAccess::Any::is() const {
-  static_assert((polyregion::polyast::ArgAccess::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::ArgAccess::Any::get() const {
-  static_assert((polyregion::polyast::ArgAccess::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::ArgAccess::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::ArgAccess::Any::collect_where(std::vector<U> &results_,
-                                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgAccess::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::ArgAccess::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::ArgAccess::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::ArgAccess::Any
-polyregion::polyast::ArgAccess::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgAccess::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::ArgAccess::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::ArgSizeExpr {
-using All = alternatives<Param, Const, Add, Mul, Min, Result>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::ArgSizeExpr::Any::is() const {
-  static_assert((polyregion::polyast::ArgSizeExpr::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::ArgSizeExpr::Any::get() const {
-  static_assert((polyregion::polyast::ArgSizeExpr::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::ArgSizeExpr::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::ArgSizeExpr::Any::collect_where(std::vector<U> &results_,
-                                                                            const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgSizeExpr::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::ArgSizeExpr::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::ArgSizeExpr::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::ArgSizeExpr::Any
-polyregion::polyast::ArgSizeExpr::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgSizeExpr::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::ArgSizeExpr::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::ArgExtent {
-using All = alternatives<Elements, Bytes>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::ArgExtent::Any::is() const {
-  static_assert((polyregion::polyast::ArgExtent::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::ArgExtent::Any::get() const {
-  static_assert((polyregion::polyast::ArgExtent::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::ArgExtent::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::ArgExtent::Any::collect_where(std::vector<U> &results_,
-                                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgExtent::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::ArgExtent::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::ArgExtent::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::ArgExtent::Any
-polyregion::polyast::ArgExtent::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::ArgExtent::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::ArgExtent::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::CallConvention {
-using All = alternatives<RegularCall, OffloadEntry>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::CallConvention::Any::is() const {
-  static_assert((polyregion::polyast::CallConvention::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::CallConvention::Any::get() const {
-  static_assert((polyregion::polyast::CallConvention::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::CallConvention::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::CallConvention::Any::collect_where(std::vector<U> &results_,
-                                                                               const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::CallConvention::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::CallConvention::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::CallConvention::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::CallConvention::Any
-polyregion::polyast::CallConvention::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::CallConvention::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::CallConvention::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
-namespace polyregion::polyast::PassPhase {
-using All = alternatives<Initial, PostMono>;
-}
-template <typename T> constexpr POLYREGION_EXPORT bool polyregion::polyast::PassPhase::Any::is() const {
-  static_assert((polyregion::polyast::PassPhase::All::contains<T>), "type not part of the variant");
-  return T::variant_id == _v->id();
-}
-template <typename T> constexpr POLYREGION_EXPORT std::optional<T> polyregion::polyast::PassPhase::Any::get() const {
-  static_assert((polyregion::polyast::PassPhase::All::contains<T>), "type not part of the variant");
-  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-  else return {};
-}
-template <typename... Fs> constexpr POLYREGION_EXPORT auto polyregion::polyast::PassPhase::Any::match_total(Fs &&...fs) const {
-  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-  using R0 = typename Rs::template at<0>;
-  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-  static_assert((Rs::template all<R0>), "all cases must return the same type");
-  static_assert(Ts::all_unique, "one or more cases overlap");
-  uint32_t id = _v->id();
-  if constexpr (std::is_void_v<R0>) {
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return;
-  } else {
-    std::optional<R0> r;
-    ([&]() -> bool {
-      using T = std::decay_t<arg1_t<Fs>>;
-      if (T::variant_id == id) {
-        r = fs(*std::static_pointer_cast<T>(_v));
-        return true;
-      }
-      return false;
-    }() || ...);
-    return *r;
-  }
-}
-template <typename T, typename U>
-POLYREGION_EXPORT void polyregion::polyast::PassPhase::Any::collect_where(std::vector<U> &results_,
-                                                                          const std::function<std::optional<U>(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::PassPhase::Any>) {
-    if (auto x_ = f(_v)) {
-      results_.emplace_back(*x_);
-    }
-    return;
-  }
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    _x->template collect_where<T, U>(results_, f);
-    return true;
-  });
-}
-template <typename T, typename U>
-POLYREGION_EXPORT std::vector<U>
-polyregion::polyast::PassPhase::Any::collect_where(const std::function<std::optional<U>(const T &)> &f) const {
-  std::vector<U> results_;
-  collect_where<T, U>(results_, f);
-  return results_;
-}
-template <typename T> POLYREGION_EXPORT std::vector<T> polyregion::polyast::PassPhase::Any::collect_all() const {
-  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-}
-template <typename T>
-POLYREGION_EXPORT polyregion::polyast::PassPhase::Any
-polyregion::polyast::PassPhase::Any::modify_all(const std::function<T(const T &)> &f) const {
-  if constexpr (std::is_same_v<T, polyregion::polyast::PassPhase::Any>) {
-    return f(*this);
-  }
-  std::optional<polyregion::polyast::PassPhase::Any> result_;
-  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-    if (V::variant_id != id) return false;
-    auto _x = std::static_pointer_cast<V>(_v);
-    result_ = _x->template modify_all<T>(f).widen();
-    return true;
-  });
-  if (!result_) {
-    std::abort();
-  }
-  return *result_;
-}
 namespace std {
 
 template <typename T> struct hash<std::vector<T>> {
@@ -13400,6 +11509,9 @@ template <> struct hash<polyregion::polyast::Spec::RemoteMemcpy> {
 template <> struct hash<polyregion::polyast::Spec::RemoteSync> {
   std::size_t operator()(const polyregion::polyast::Spec::RemoteSync &) const noexcept;
 };
+template <> struct hash<polyregion::polyast::Spec::RemoteExtent> {
+  std::size_t operator()(const polyregion::polyast::Spec::RemoteExtent &) const noexcept;
+};
 template <> struct hash<polyregion::polyast::Intr::Any> {
   std::size_t operator()(const polyregion::polyast::Intr::Any &) const noexcept;
 };
@@ -13559,6 +11671,9 @@ template <> struct hash<polyregion::polyast::Math::Atan2> {
 template <> struct hash<polyregion::polyast::Math::Hypot> {
   std::size_t operator()(const polyregion::polyast::Math::Hypot &) const noexcept;
 };
+template <> struct hash<polyregion::polyast::Math::Fma> {
+  std::size_t operator()(const polyregion::polyast::Math::Fma &) const noexcept;
+};
 template <> struct hash<polyregion::polyast::ExceptionKind> {
   std::size_t operator()(const polyregion::polyast::ExceptionKind &) const noexcept;
 };
@@ -13699,6 +11814,24 @@ template <> struct hash<polyregion::polyast::CallConvention::OffloadEntry> {
 };
 template <> struct hash<polyregion::polyast::Function> {
   std::size_t operator()(const polyregion::polyast::Function &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTagTest::Any> {
+  std::size_t operator()(const polyregion::polyast::UnionTagTest::Any &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTagTest::Eq> {
+  std::size_t operator()(const polyregion::polyast::UnionTagTest::Eq &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTagTest::Ne> {
+  std::size_t operator()(const polyregion::polyast::UnionTagTest::Ne &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTagTest::Lt> {
+  std::size_t operator()(const polyregion::polyast::UnionTagTest::Lt &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTagTest::Ge> {
+  std::size_t operator()(const polyregion::polyast::UnionTagTest::Ge &) const noexcept;
+};
+template <> struct hash<polyregion::polyast::UnionTag> {
+  std::size_t operator()(const polyregion::polyast::UnionTag &) const noexcept;
 };
 template <> struct hash<polyregion::polyast::StructDef> {
   std::size_t operator()(const polyregion::polyast::StructDef &) const noexcept;

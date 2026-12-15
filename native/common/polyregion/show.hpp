@@ -17,6 +17,7 @@ inline void showPtr(std::FILE *file, const size_t width, const char *data) {
   if (width != sizeof(void *)) {
     std::fprintf(file, "(unsupported pointer width %zu) ", width);
     showHex(file, width, data);
+    return;
   }
   void *p;
   std::memcpy(&p, data, sizeof(void *));

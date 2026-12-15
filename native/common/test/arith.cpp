@@ -1,10 +1,13 @@
 #include <cmath>
 
+#include "aspartame/all.hpp"
 #include "catch2/catch_template_test_macros.hpp"
 #include "catch2/generators/catch_generators_all.hpp"
 #include "catch2/matchers/catch_matchers_floating_point.hpp"
 
 #include "polyregion/concurrency_utils.hpp"
+
+using namespace aspartame;
 
 TEMPLATE_TEST_CASE("split-static", "[template]", uint32_t, uint64_t, int32_t, int64_t) {
   using T = TestType;
@@ -23,10 +26,9 @@ TEMPLATE_TEST_CASE("split-static", "[template]", uint32_t, uint64_t, int32_t, in
     REQUIRE(expected.size() == actualTripCount);
 
     {
-      std::vector<T> actual;
-      for (size_t i = 0; i < actualTripCount; ++i) {
-        actual.emplace_back(polyregion::concurrency_utils::zeroOffset<T>(i, lowerBound, step));
-      }
+      const auto actual = iota(size_t{0}, actualTripCount)
+                          | map([&](const size_t i) { return polyregion::concurrency_utils::zeroOffset<T>(i, lowerBound, step); })
+                          | to_vector();
       CHECK(expected == actual);
     }
 

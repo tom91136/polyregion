@@ -7,15 +7,16 @@
 #include "fmt/format.h"
 
 #include "polyinvoke/runtime.h"
+#include "polyregion/env.h"
 #include "polyregion/env_keys.h"
 #include "polyregion/group_native.h"
 
 #include "ast.h"
 #include "compiler.h"
 #include "generated/polyast.h"
-#include "scoped_env.h"
 
 using namespace aspartame;
+using polyregion::env::ScopedEnv;
 using namespace polyregion::polyast;
 using namespace polyregion::compiletime;
 using namespace Stmt;

@@ -17,6 +17,7 @@ set(LIB_SOURCES
         backend/c_source.cpp
         backend/lld_lite.cpp
         backend/memoryfs.cpp
+        js_runner.cpp
         ${POLYC_JS_RUNNER_SRC}
         dso_runner.cpp
         polypass_locate.cpp
@@ -29,7 +30,7 @@ add_library(polyc ${LIB_SOURCES})
 add_library(polyc-driver driver_package.cpp driver_polyc.cpp)
 
 add_executable(polyc-tests test/ast_codegen.cpp test/backend.cpp test/ast.cpp test/jit.cpp test/js_runner.cpp test/vendor_bitcode.cpp
-        test/treeshake.cpp test/c11_host.cpp)
+        test/treeshake.cpp test/c11_host.cpp test/package_object.cpp test/plugin_threads.cpp)
 add_executable(polyc-benchmarks benchmark/babelstream.cpp)
 add_executable(polyc-bin driver_main.cpp)
 
@@ -145,6 +146,7 @@ polyregion_apply_common_options(polyc-benchmarks EXTRA_LINK ${POLYC_LINK_HERMES_
 polyregion_apply_common_options(polyc-driver)
 polyregion_apply_common_options(polyc-bin RPMALLOC EXTRA_LINK ${POLYC_LINK_HERMES_OPTS})
 polyregion_apply_common_options(polyc EXTRA_LINK ${POLYC_LINK_HERMES_OPTS})
+polyregion_strip_asan_on_darwin(polyc) # embedded in the dlopen'd polycpp plugin
 
 # JIT compiler DSO; reuse shared LLVM to avoid multiple LLVM instances.
 add_library(polyc-shared SHARED polyc_shared_stub.cpp)

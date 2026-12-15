@@ -33,14 +33,21 @@ inline void unset(const char *name) {
 #endif
 }
 
+inline std::optional<const char *> get(const char *name) {
+  if (const char *value = std::getenv(name); value && *value) return value;
+  return {};
+}
+
 class ScopedEnv {
   std::string name;
   std::optional<std::string> previous;
 
 public:
-  ScopedEnv(std::string name, const char *value) : name(std::move(name)) {
+  ScopedEnv(std::string name, const char *value) : ScopedEnv(std::move(name), std::optional<std::string>(value)) {}
+  ScopedEnv(std::string name, const std::optional<std::string> &value) : name(std::move(name)) {
     if (const char *old = getenv(this->name.c_str())) previous = old;
-    put(this->name.c_str(), value, true);
+    if (value) put(this->name.c_str(), value->c_str(), true);
+    else unset(this->name.c_str());
   }
   ScopedEnv(const ScopedEnv &) = delete;
   ScopedEnv &operator=(const ScopedEnv &) = delete;

@@ -58,10 +58,6 @@ POLYREGION_EXPORT bool Named::operator==(const Named &rhs) const {
 }
 
 TypeKind::Base::Base() = default;
-uint32_t TypeKind::Any::id() const { return _v->id(); }
-size_t TypeKind::Any::hash_code() const { return _v->hash_code(); }
-bool TypeKind::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool TypeKind::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool TypeKind::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 TypeKind::None::None() = default;
@@ -117,10 +113,6 @@ TypeKind::Fractional::operator TypeKind::Any() const { return std::static_pointe
 TypeKind::Any TypeKind::Fractional::widen() const { return Any(*this); };
 
 TypeSpace::Base::Base() = default;
-uint32_t TypeSpace::Any::id() const { return _v->id(); }
-size_t TypeSpace::Any::hash_code() const { return _v->hash_code(); }
-bool TypeSpace::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool TypeSpace::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool TypeSpace::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 TypeSpace::Global::Global() = default;
@@ -176,11 +168,7 @@ TypeSpace::Constant::operator TypeSpace::Any() const { return std::static_pointe
 TypeSpace::Any TypeSpace::Constant::widen() const { return Any(*this); };
 
 Type::Base::Base(TypeKind::Any kind) noexcept : kind(std::move(kind)) {}
-uint32_t Type::Any::id() const { return _v->id(); }
-size_t Type::Any::hash_code() const { return _v->hash_code(); }
 TypeKind::Any Type::Any::kind() const { return _v->kind; }
-bool Type::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Type::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Type::Float16::Float16() noexcept : Type::Base(TypeKind::Fractional()) {}
 uint32_t Type::Float16::id() const { return variant_id; };
@@ -464,10 +452,6 @@ Type::FnRef::operator Type::Any() const { return std::static_pointer_cast<Base>(
 Type::Any Type::FnRef::widen() const { return Any(*this); };
 
 PathStep::Base::Base() = default;
-uint32_t PathStep::Any::id() const { return _v->id(); }
-size_t PathStep::Any::hash_code() const { return _v->hash_code(); }
-bool PathStep::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool PathStep::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool PathStep::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 PathStep::Field::Field(std::string name) noexcept : name(std::move(name)) {}
@@ -541,10 +525,6 @@ PathStep::IndexDyn::operator PathStep::Any() const { return std::static_pointer_
 PathStep::Any PathStep::IndexDyn::widen() const { return Any(*this); };
 
 Region::Base::Base() = default;
-uint32_t Region::Any::id() const { return _v->id(); }
-size_t Region::Any::hash_code() const { return _v->hash_code(); }
-bool Region::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Region::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool Region::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 Region::Rooted::Rooted(Named root) noexcept : root(std::move(root)) {}
@@ -580,11 +560,7 @@ Region::Opaque::operator Region::Any() const { return std::static_pointer_cast<B
 Region::Any Region::Opaque::widen() const { return Any(*this); };
 
 Term::Base::Base(Type::Any tpe) noexcept : tpe(std::move(tpe)) {}
-uint32_t Term::Any::id() const { return _v->id(); }
-size_t Term::Any::hash_code() const { return _v->hash_code(); }
 Type::Any Term::Any::tpe() const { return _v->tpe; }
-bool Term::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Term::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Term::Float16Const::Float16Const(float value) noexcept : Term::Base(Type::Float16()), value(value) {}
 uint32_t Term::Float16Const::id() const { return variant_id; };
@@ -903,11 +879,7 @@ Term::Select::operator Term::Any() const { return std::static_pointer_cast<Base>
 Term::Any Term::Select::widen() const { return Any(*this); };
 
 Expr::Base::Base(Type::Any tpe) noexcept : tpe(std::move(tpe)) {}
-uint32_t Expr::Any::id() const { return _v->id(); }
-size_t Expr::Any::hash_code() const { return _v->hash_code(); }
 Type::Any Expr::Any::tpe() const { return _v->tpe; }
-bool Expr::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Expr::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Expr::Alias::Alias(Term::Any ref) noexcept : Expr::Base(ref.tpe()), ref(std::move(ref)) {}
 uint32_t Expr::Alias::id() const { return variant_id; };
@@ -1206,10 +1178,6 @@ POLYREGION_EXPORT bool Overload::operator==(const Overload &rhs) const {
 }
 
 AtomicOp::Base::Base() = default;
-uint32_t AtomicOp::Any::id() const { return _v->id(); }
-size_t AtomicOp::Any::hash_code() const { return _v->hash_code(); }
-bool AtomicOp::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool AtomicOp::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool AtomicOp::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 AtomicOp::Xchg::Xchg() = default;
@@ -1317,10 +1285,6 @@ AtomicOp::Max::operator AtomicOp::Any() const { return std::static_pointer_cast<
 AtomicOp::Any AtomicOp::Max::widen() const { return Any(*this); };
 
 MemScope::Base::Base() = default;
-uint32_t MemScope::Any::id() const { return _v->id(); }
-size_t MemScope::Any::hash_code() const { return _v->hash_code(); }
-bool MemScope::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool MemScope::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool MemScope::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 MemScope::Subgroup::Subgroup() = default;
@@ -1376,10 +1340,6 @@ MemScope::System::operator MemScope::Any() const { return std::static_pointer_ca
 MemScope::Any MemScope::System::widen() const { return Any(*this); };
 
 MemOrder::Base::Base() = default;
-uint32_t MemOrder::Any::id() const { return _v->id(); }
-size_t MemOrder::Any::hash_code() const { return _v->hash_code(); }
-bool MemOrder::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool MemOrder::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool MemOrder::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 MemOrder::Relaxed::Relaxed() = default;
@@ -1448,10 +1408,6 @@ MemOrder::SeqCst::operator MemOrder::Any() const { return std::static_pointer_ca
 MemOrder::Any MemOrder::SeqCst::widen() const { return Any(*this); };
 
 Direction::Base::Base() = default;
-uint32_t Direction::Any::id() const { return _v->id(); }
-size_t Direction::Any::hash_code() const { return _v->hash_code(); }
-bool Direction::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Direction::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool Direction::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 Direction::LocalToRemote::LocalToRemote() = default;
@@ -1497,13 +1453,9 @@ Direction::Any Direction::RemoteToRemote::widen() const { return Any(*this); };
 
 Spec::Base::Base(std::vector<Overload> overloads, std::vector<Term::Any> terms, Type::Any tpe) noexcept
     : overloads(std::move(overloads)), terms(std::move(terms)), tpe(std::move(tpe)) {}
-uint32_t Spec::Any::id() const { return _v->id(); }
-size_t Spec::Any::hash_code() const { return _v->hash_code(); }
 std::vector<Overload> Spec::Any::overloads() const { return _v->overloads; }
 std::vector<Term::Any> Spec::Any::terms() const { return _v->terms; }
 Type::Any Spec::Any::tpe() const { return _v->tpe; }
-bool Spec::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Spec::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Spec::Assert::Assert(Term::Any code, Term::Any message) noexcept
     : Spec::Base({Overload({Type::IntU32(), Type::Ptr(Type::IntS8(), TypeSpace::Constant())}, Type::Unit0())}, {code, message},
@@ -2342,15 +2294,34 @@ POLYREGION_EXPORT bool Spec::RemoteSync::operator==(const Base &rhs_) const {
 Spec::RemoteSync::operator Spec::Any() const { return std::static_pointer_cast<Base>(std::make_shared<RemoteSync>(*this)); }
 Spec::Any Spec::RemoteSync::widen() const { return Any(*this); };
 
+Spec::RemoteExtent::RemoteExtent(Term::Any context, Term::Any ptr, Term::Any bytes) noexcept
+    : Spec::Base({}, {context, ptr, bytes}, Type::Unit0()), context(std::move(context)), ptr(std::move(ptr)), bytes(std::move(bytes)) {}
+uint32_t Spec::RemoteExtent::id() const { return variant_id; };
+size_t Spec::RemoteExtent::hash_code() const {
+  size_t seed = variant_id;
+  seed ^= std::hash<decltype(context)>()(context) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(ptr)>()(ptr) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(bytes)>()(bytes) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  return seed;
+}
+Spec::RemoteExtent Spec::RemoteExtent::withContext(const Term::Any &v_) const { return Spec::RemoteExtent(v_, ptr, bytes); }
+Spec::RemoteExtent Spec::RemoteExtent::withPtr(const Term::Any &v_) const { return Spec::RemoteExtent(context, v_, bytes); }
+Spec::RemoteExtent Spec::RemoteExtent::withBytes(const Term::Any &v_) const { return Spec::RemoteExtent(context, ptr, v_); }
+POLYREGION_EXPORT bool Spec::RemoteExtent::operator==(const Spec::RemoteExtent &rhs) const {
+  return (this->context == rhs.context) && (this->ptr == rhs.ptr) && (this->bytes == rhs.bytes);
+}
+POLYREGION_EXPORT bool Spec::RemoteExtent::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return this->operator==(static_cast<const Spec::RemoteExtent &>(rhs_)); // NOLINT(*-pro-type-static-cast-downcast)
+}
+Spec::RemoteExtent::operator Spec::Any() const { return std::static_pointer_cast<Base>(std::make_shared<RemoteExtent>(*this)); }
+Spec::Any Spec::RemoteExtent::widen() const { return Any(*this); };
+
 Intr::Base::Base(std::vector<Overload> overloads, std::vector<Term::Any> terms, Type::Any tpe) noexcept
     : overloads(std::move(overloads)), terms(std::move(terms)), tpe(std::move(tpe)) {}
-uint32_t Intr::Any::id() const { return _v->id(); }
-size_t Intr::Any::hash_code() const { return _v->hash_code(); }
 std::vector<Overload> Intr::Any::overloads() const { return _v->overloads; }
 std::vector<Term::Any> Intr::Any::terms() const { return _v->terms; }
 Type::Any Intr::Any::tpe() const { return _v->tpe; }
-bool Intr::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Intr::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Intr::BNot::BNot(Term::Any x, Type::Any rtn) noexcept
     : Intr::Base({Overload({Type::IntU8()}, Type::IntU8()), Overload({Type::IntU16()}, Type::IntU16()),
@@ -3053,13 +3024,9 @@ Intr::Any Intr::LogicGt::widen() const { return Any(*this); };
 
 Math::Base::Base(std::vector<Overload> overloads, std::vector<Term::Any> terms, Type::Any tpe) noexcept
     : overloads(std::move(overloads)), terms(std::move(terms)), tpe(std::move(tpe)) {}
-uint32_t Math::Any::id() const { return _v->id(); }
-size_t Math::Any::hash_code() const { return _v->hash_code(); }
 std::vector<Overload> Math::Any::overloads() const { return _v->overloads; }
 std::vector<Term::Any> Math::Any::terms() const { return _v->terms; }
 Type::Any Math::Any::tpe() const { return _v->tpe; }
-bool Math::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Math::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 
 Math::Abs::Abs(Term::Any x, Type::Any rtn) noexcept
     : Math::Base({Overload({Type::Float16(), Type::Float16()}, Type::Float16()),
@@ -3631,6 +3598,35 @@ POLYREGION_EXPORT bool Math::Hypot::operator==(const Base &rhs_) const {
 Math::Hypot::operator Math::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Hypot>(*this)); }
 Math::Any Math::Hypot::widen() const { return Any(*this); };
 
+Math::Fma::Fma(Term::Any x, Term::Any y, Term::Any z, Type::Any rtn) noexcept
+    : Math::Base({Overload({Type::Float16(), Type::Float16(), Type::Float16()}, Type::Float16()),
+                  Overload({Type::Float32(), Type::Float32(), Type::Float32()}, Type::Float32()),
+                  Overload({Type::Float64(), Type::Float64(), Type::Float64()}, Type::Float64())},
+                 {x, y, z}, rtn),
+      x(std::move(x)), y(std::move(y)), z(std::move(z)), rtn(std::move(rtn)) {}
+uint32_t Math::Fma::id() const { return variant_id; };
+size_t Math::Fma::hash_code() const {
+  size_t seed = variant_id;
+  seed ^= std::hash<decltype(x)>()(x) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(y)>()(y) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(z)>()(z) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(rtn)>()(rtn) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  return seed;
+}
+Math::Fma Math::Fma::withX(const Term::Any &v_) const { return Math::Fma(v_, y, z, rtn); }
+Math::Fma Math::Fma::withY(const Term::Any &v_) const { return Math::Fma(x, v_, z, rtn); }
+Math::Fma Math::Fma::withZ(const Term::Any &v_) const { return Math::Fma(x, y, v_, rtn); }
+Math::Fma Math::Fma::withRtn(const Type::Any &v_) const { return Math::Fma(x, y, z, v_); }
+POLYREGION_EXPORT bool Math::Fma::operator==(const Math::Fma &rhs) const {
+  return (this->x == rhs.x) && (this->y == rhs.y) && (this->z == rhs.z) && (this->rtn == rhs.rtn);
+}
+POLYREGION_EXPORT bool Math::Fma::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return this->operator==(static_cast<const Math::Fma &>(rhs_)); // NOLINT(*-pro-type-static-cast-downcast)
+}
+Math::Fma::operator Math::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Fma>(*this)); }
+Math::Any Math::Fma::widen() const { return Any(*this); };
+
 ExceptionKind::ExceptionKind(Type::Any tpe, std::string sourceName) noexcept : tpe(std::move(tpe)), sourceName(std::move(sourceName)) {}
 size_t ExceptionKind::hash_code() const {
   size_t seed = 0;
@@ -3664,10 +3660,6 @@ POLYREGION_EXPORT bool Handler::operator==(const Handler &rhs) const {
 }
 
 Stmt::Base::Base() = default;
-uint32_t Stmt::Any::id() const { return _v->id(); }
-size_t Stmt::Any::hash_code() const { return _v->hash_code(); }
-bool Stmt::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool Stmt::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool Stmt::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 Stmt::Var::Var(Named name, std::optional<Expr::Any> expr, bool isMutable) noexcept
@@ -4009,10 +4001,6 @@ POLYREGION_EXPORT bool Signature::operator==(const Signature &rhs) const {
 }
 
 FunctionVisibility::Base::Base() = default;
-uint32_t FunctionVisibility::Any::id() const { return _v->id(); }
-size_t FunctionVisibility::Any::hash_code() const { return _v->hash_code(); }
-bool FunctionVisibility::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool FunctionVisibility::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool FunctionVisibility::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 FunctionVisibility::Internal::Internal() = default;
@@ -4046,10 +4034,6 @@ FunctionVisibility::Exported::operator FunctionVisibility::Any() const {
 FunctionVisibility::Any FunctionVisibility::Exported::widen() const { return Any(*this); };
 
 FunctionFpMode::Base::Base() = default;
-uint32_t FunctionFpMode::Any::id() const { return _v->id(); }
-size_t FunctionFpMode::Any::hash_code() const { return _v->hash_code(); }
-bool FunctionFpMode::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool FunctionFpMode::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool FunctionFpMode::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 FunctionFpMode::Relaxed::Relaxed() = default;
@@ -4079,10 +4063,6 @@ FunctionFpMode::Strict::operator FunctionFpMode::Any() const { return std::stati
 FunctionFpMode::Any FunctionFpMode::Strict::widen() const { return Any(*this); };
 
 FunctionAffinity::Base::Base() = default;
-uint32_t FunctionAffinity::Any::id() const { return _v->id(); }
-size_t FunctionAffinity::Any::hash_code() const { return _v->hash_code(); }
-bool FunctionAffinity::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool FunctionAffinity::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool FunctionAffinity::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 FunctionAffinity::Offload::Offload() = default;
@@ -4114,10 +4094,6 @@ FunctionAffinity::Host::operator FunctionAffinity::Any() const { return std::sta
 FunctionAffinity::Any FunctionAffinity::Host::widen() const { return Any(*this); };
 
 ArgAccess::Base::Base() = default;
-uint32_t ArgAccess::Any::id() const { return _v->id(); }
-size_t ArgAccess::Any::hash_code() const { return _v->hash_code(); }
-bool ArgAccess::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool ArgAccess::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool ArgAccess::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 ArgAccess::Read::Read() = default;
@@ -4160,10 +4136,6 @@ ArgAccess::ReadWrite::operator ArgAccess::Any() const { return std::static_point
 ArgAccess::Any ArgAccess::ReadWrite::widen() const { return Any(*this); };
 
 ArgSizeExpr::Base::Base() = default;
-uint32_t ArgSizeExpr::Any::id() const { return _v->id(); }
-size_t ArgSizeExpr::Any::hash_code() const { return _v->hash_code(); }
-bool ArgSizeExpr::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool ArgSizeExpr::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool ArgSizeExpr::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 ArgSizeExpr::Param::Param(int32_t index) noexcept : index(index) {}
@@ -4290,10 +4262,6 @@ ArgSizeExpr::Result::operator ArgSizeExpr::Any() const { return std::static_poin
 ArgSizeExpr::Any ArgSizeExpr::Result::widen() const { return Any(*this); };
 
 ArgExtent::Base::Base() = default;
-uint32_t ArgExtent::Any::id() const { return _v->id(); }
-size_t ArgExtent::Any::hash_code() const { return _v->hash_code(); }
-bool ArgExtent::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool ArgExtent::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool ArgExtent::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 ArgExtent::Elements::Elements(ArgSizeExpr::Any size) noexcept : size(std::move(size)) {}
@@ -4412,10 +4380,6 @@ POLYREGION_EXPORT bool FunctionDecl::operator==(const FunctionDecl &rhs) const {
 }
 
 CallConvention::Base::Base() = default;
-uint32_t CallConvention::Any::id() const { return _v->id(); }
-size_t CallConvention::Any::hash_code() const { return _v->hash_code(); }
-bool CallConvention::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool CallConvention::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool CallConvention::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 CallConvention::RegularCall::RegularCall() = default;
@@ -4492,9 +4456,87 @@ POLYREGION_EXPORT bool Function::operator==(const Function &rhs) const {
          && (requiredCapabilities == rhs.requiredCapabilities);
 }
 
-StructDef::StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents,
-                     bool isUnion) noexcept
-    : name(std::move(name)), tpeVars(std::move(tpeVars)), members(std::move(members)), parents(std::move(parents)), isUnion(isUnion) {}
+UnionTagTest::Base::Base() = default;
+bool UnionTagTest::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
+
+UnionTagTest::Eq::Eq() = default;
+uint32_t UnionTagTest::Eq::id() const { return variant_id; };
+size_t UnionTagTest::Eq::hash_code() const { return variant_id; }
+POLYREGION_EXPORT bool UnionTagTest::Eq::operator==(const UnionTagTest::Eq &rhs) const { return true; }
+POLYREGION_EXPORT bool UnionTagTest::Eq::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return true;
+}
+POLYREGION_EXPORT bool UnionTagTest::Eq::operator<(const UnionTagTest::Eq &rhs) const { return false; }
+POLYREGION_EXPORT bool UnionTagTest::Eq::operator<(const Base &rhs_) const { return variant_id < rhs_.id(); }
+UnionTagTest::Eq::operator UnionTagTest::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Eq>(*this)); }
+UnionTagTest::Any UnionTagTest::Eq::widen() const { return Any(*this); };
+
+UnionTagTest::Ne::Ne() = default;
+uint32_t UnionTagTest::Ne::id() const { return variant_id; };
+size_t UnionTagTest::Ne::hash_code() const { return variant_id; }
+POLYREGION_EXPORT bool UnionTagTest::Ne::operator==(const UnionTagTest::Ne &rhs) const { return true; }
+POLYREGION_EXPORT bool UnionTagTest::Ne::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return true;
+}
+POLYREGION_EXPORT bool UnionTagTest::Ne::operator<(const UnionTagTest::Ne &rhs) const { return false; }
+POLYREGION_EXPORT bool UnionTagTest::Ne::operator<(const Base &rhs_) const { return variant_id < rhs_.id(); }
+UnionTagTest::Ne::operator UnionTagTest::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Ne>(*this)); }
+UnionTagTest::Any UnionTagTest::Ne::widen() const { return Any(*this); };
+
+UnionTagTest::Lt::Lt() = default;
+uint32_t UnionTagTest::Lt::id() const { return variant_id; };
+size_t UnionTagTest::Lt::hash_code() const { return variant_id; }
+POLYREGION_EXPORT bool UnionTagTest::Lt::operator==(const UnionTagTest::Lt &rhs) const { return true; }
+POLYREGION_EXPORT bool UnionTagTest::Lt::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return true;
+}
+POLYREGION_EXPORT bool UnionTagTest::Lt::operator<(const UnionTagTest::Lt &rhs) const { return false; }
+POLYREGION_EXPORT bool UnionTagTest::Lt::operator<(const Base &rhs_) const { return variant_id < rhs_.id(); }
+UnionTagTest::Lt::operator UnionTagTest::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Lt>(*this)); }
+UnionTagTest::Any UnionTagTest::Lt::widen() const { return Any(*this); };
+
+UnionTagTest::Ge::Ge() = default;
+uint32_t UnionTagTest::Ge::id() const { return variant_id; };
+size_t UnionTagTest::Ge::hash_code() const { return variant_id; }
+POLYREGION_EXPORT bool UnionTagTest::Ge::operator==(const UnionTagTest::Ge &rhs) const { return true; }
+POLYREGION_EXPORT bool UnionTagTest::Ge::operator==(const Base &rhs_) const {
+  if (rhs_.id() != variant_id) return false;
+  return true;
+}
+POLYREGION_EXPORT bool UnionTagTest::Ge::operator<(const UnionTagTest::Ge &rhs) const { return false; }
+POLYREGION_EXPORT bool UnionTagTest::Ge::operator<(const Base &rhs_) const { return variant_id < rhs_.id(); }
+UnionTagTest::Ge::operator UnionTagTest::Any() const { return std::static_pointer_cast<Base>(std::make_shared<Ge>(*this)); }
+UnionTagTest::Any UnionTagTest::Ge::widen() const { return Any(*this); };
+
+UnionTag::UnionTag(int32_t offsetInBytes, int32_t widthInBytes, int64_t mask, int64_t value, UnionTagTest::Any test) noexcept
+    : offsetInBytes(offsetInBytes), widthInBytes(widthInBytes), mask(mask), value(value), test(std::move(test)) {}
+size_t UnionTag::hash_code() const {
+  size_t seed = 0;
+  seed ^= std::hash<decltype(offsetInBytes)>()(offsetInBytes) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(widthInBytes)>()(widthInBytes) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(mask)>()(mask) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(value)>()(value) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(test)>()(test) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  return seed;
+}
+UnionTag UnionTag::withOffsetInBytes(const int32_t &v_) const { return UnionTag(v_, widthInBytes, mask, value, test); }
+UnionTag UnionTag::withWidthInBytes(const int32_t &v_) const { return UnionTag(offsetInBytes, v_, mask, value, test); }
+UnionTag UnionTag::withMask(const int64_t &v_) const { return UnionTag(offsetInBytes, widthInBytes, v_, value, test); }
+UnionTag UnionTag::withValue(const int64_t &v_) const { return UnionTag(offsetInBytes, widthInBytes, mask, v_, test); }
+UnionTag UnionTag::withTest(const UnionTagTest::Any &v_) const { return UnionTag(offsetInBytes, widthInBytes, mask, value, v_); }
+POLYREGION_EXPORT bool UnionTag::operator!=(const UnionTag &rhs) const { return !(*this == rhs); }
+POLYREGION_EXPORT bool UnionTag::operator==(const UnionTag &rhs) const {
+  return (offsetInBytes == rhs.offsetInBytes) && (widthInBytes == rhs.widthInBytes) && (mask == rhs.mask) && (value == rhs.value)
+         && (test == rhs.test);
+}
+
+StructDef::StructDef(Sym name, std::vector<Type::Var> tpeVars, std::vector<Named> members, std::vector<Type::Struct> parents, bool isUnion,
+                     std::optional<UnionTag> unionTag, std::vector<std::string> readOnlyMembers) noexcept
+    : name(std::move(name)), tpeVars(std::move(tpeVars)), members(std::move(members)), parents(std::move(parents)), isUnion(isUnion),
+      unionTag(std::move(unionTag)), readOnlyMembers(std::move(readOnlyMembers)) {}
 size_t StructDef::hash_code() const {
   size_t seed = 0;
   seed ^= std::hash<decltype(name)>()(name) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -4502,16 +4544,31 @@ size_t StructDef::hash_code() const {
   seed ^= std::hash<decltype(members)>()(members) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(parents)>()(parents) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(isUnion)>()(isUnion) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(unionTag)>()(unionTag) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(readOnlyMembers)>()(readOnlyMembers) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   return seed;
 }
-StructDef StructDef::withName(const Sym &v_) const { return StructDef(v_, tpeVars, members, parents, isUnion); }
-StructDef StructDef::withTpeVars(const std::vector<Type::Var> &v_) const { return StructDef(name, v_, members, parents, isUnion); }
-StructDef StructDef::withMembers(const std::vector<Named> &v_) const { return StructDef(name, tpeVars, v_, parents, isUnion); }
-StructDef StructDef::withParents(const std::vector<Type::Struct> &v_) const { return StructDef(name, tpeVars, members, v_, isUnion); }
-StructDef StructDef::withIsUnion(const bool &v_) const { return StructDef(name, tpeVars, members, parents, v_); }
+StructDef StructDef::withName(const Sym &v_) const { return StructDef(v_, tpeVars, members, parents, isUnion, unionTag, readOnlyMembers); }
+StructDef StructDef::withTpeVars(const std::vector<Type::Var> &v_) const {
+  return StructDef(name, v_, members, parents, isUnion, unionTag, readOnlyMembers);
+}
+StructDef StructDef::withMembers(const std::vector<Named> &v_) const {
+  return StructDef(name, tpeVars, v_, parents, isUnion, unionTag, readOnlyMembers);
+}
+StructDef StructDef::withParents(const std::vector<Type::Struct> &v_) const {
+  return StructDef(name, tpeVars, members, v_, isUnion, unionTag, readOnlyMembers);
+}
+StructDef StructDef::withIsUnion(const bool &v_) const { return StructDef(name, tpeVars, members, parents, v_, unionTag, readOnlyMembers); }
+StructDef StructDef::withUnionTag(const std::optional<UnionTag> &v_) const {
+  return StructDef(name, tpeVars, members, parents, isUnion, v_, readOnlyMembers);
+}
+StructDef StructDef::withReadOnlyMembers(const std::vector<std::string> &v_) const {
+  return StructDef(name, tpeVars, members, parents, isUnion, unionTag, v_);
+}
 POLYREGION_EXPORT bool StructDef::operator!=(const StructDef &rhs) const { return !(*this == rhs); }
 POLYREGION_EXPORT bool StructDef::operator==(const StructDef &rhs) const {
-  return (name == rhs.name) && (tpeVars == rhs.tpeVars) && (members == rhs.members) && (parents == rhs.parents) && (isUnion == rhs.isUnion);
+  return (name == rhs.name) && (tpeVars == rhs.tpeVars) && (members == rhs.members) && (parents == rhs.parents) && (isUnion == rhs.isUnion)
+         && (unionTag == rhs.unionTag) && (readOnlyMembers == rhs.readOnlyMembers);
 }
 
 Mirror::Mirror(Sym source, std::vector<Sym> sourceParents, StructDef structDef, std::vector<Function> functions,
@@ -4539,10 +4596,6 @@ POLYREGION_EXPORT bool Mirror::operator==(const Mirror &rhs) const {
 }
 
 PassPhase::Base::Base() = default;
-uint32_t PassPhase::Any::id() const { return _v->id(); }
-size_t PassPhase::Any::hash_code() const { return _v->hash_code(); }
-bool PassPhase::Any::operator==(const Any &rhs) const { return _v->operator==(*rhs._v); }
-bool PassPhase::Any::operator!=(const Any &rhs) const { return !_v->operator==(*rhs._v); }
 bool PassPhase::Any::operator<(const Any &rhs) const { return _v->operator<(*rhs._v); };
 
 PassPhase::Initial::Initial() = default;
@@ -4719,9 +4772,10 @@ POLYREGION_EXPORT bool PassRunResult::operator==(const PassRunResult &rhs) const
 }
 
 CompileResult::CompileResult(std::optional<std::vector<int8_t>> binary, std::vector<std::string> features, std::vector<CompileEvent> events,
-                             std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs) noexcept
+                             std::vector<StructLayout> layouts, std::string messages, std::vector<Named> entryArgs,
+                             std::vector<std::string> scratch) noexcept
     : binary(std::move(binary)), features(std::move(features)), events(std::move(events)), layouts(std::move(layouts)),
-      messages(std::move(messages)), entryArgs(std::move(entryArgs)) {}
+      messages(std::move(messages)), entryArgs(std::move(entryArgs)), scratch(std::move(scratch)) {}
 size_t CompileResult::hash_code() const {
   size_t seed = 0;
   seed ^= std::hash<decltype(binary)>()(binary) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
@@ -4730,30 +4784,34 @@ size_t CompileResult::hash_code() const {
   seed ^= std::hash<decltype(layouts)>()(layouts) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(messages)>()(messages) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(entryArgs)>()(entryArgs) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(scratch)>()(scratch) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   return seed;
 }
 CompileResult CompileResult::withBinary(const std::optional<std::vector<int8_t>> &v_) const {
-  return CompileResult(v_, features, events, layouts, messages, entryArgs);
+  return CompileResult(v_, features, events, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withFeatures(const std::vector<std::string> &v_) const {
-  return CompileResult(binary, v_, events, layouts, messages, entryArgs);
+  return CompileResult(binary, v_, events, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withEvents(const std::vector<CompileEvent> &v_) const {
-  return CompileResult(binary, features, v_, layouts, messages, entryArgs);
+  return CompileResult(binary, features, v_, layouts, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withLayouts(const std::vector<StructLayout> &v_) const {
-  return CompileResult(binary, features, events, v_, messages, entryArgs);
+  return CompileResult(binary, features, events, v_, messages, entryArgs, scratch);
 }
 CompileResult CompileResult::withMessages(const std::string &v_) const {
-  return CompileResult(binary, features, events, layouts, v_, entryArgs);
+  return CompileResult(binary, features, events, layouts, v_, entryArgs, scratch);
 }
 CompileResult CompileResult::withEntryArgs(const std::vector<Named> &v_) const {
-  return CompileResult(binary, features, events, layouts, messages, v_);
+  return CompileResult(binary, features, events, layouts, messages, v_, scratch);
+}
+CompileResult CompileResult::withScratch(const std::vector<std::string> &v_) const {
+  return CompileResult(binary, features, events, layouts, messages, entryArgs, v_);
 }
 POLYREGION_EXPORT bool CompileResult::operator!=(const CompileResult &rhs) const { return !(*this == rhs); }
 POLYREGION_EXPORT bool CompileResult::operator==(const CompileResult &rhs) const {
   return (binary == rhs.binary) && (features == rhs.features) && (events == rhs.events) && (layouts == rhs.layouts)
-         && (messages == rhs.messages) && (entryArgs == rhs.entryArgs);
+         && (messages == rhs.messages) && (entryArgs == rhs.entryArgs) && (scratch == rhs.scratch);
 }
 
 Interface::Interface(Sym name, std::vector<FunctionDecl> declarations, std::vector<MetaEntry> metadata) noexcept
@@ -4883,31 +4941,36 @@ POLYREGION_EXPORT bool PackageLinkRequest::operator==(const PackageLinkRequest &
          && (pruneUnimplementedDeclarations == rhs.pruneUnimplementedDeclarations);
 }
 
-CompileModule::CompileModule(std::string moduleName, int32_t format, int32_t kind, std::vector<std::string> features,
+CompileModule::CompileModule(std::string moduleName, int32_t format, int32_t kind, int32_t target, std::vector<std::string> features,
                              std::vector<int8_t> image) noexcept
-    : moduleName(std::move(moduleName)), format(format), kind(kind), features(std::move(features)), image(std::move(image)) {}
+    : moduleName(std::move(moduleName)), format(format), kind(kind), target(target), features(std::move(features)),
+      image(std::move(image)) {}
 size_t CompileModule::hash_code() const {
   size_t seed = 0;
   seed ^= std::hash<decltype(moduleName)>()(moduleName) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(format)>()(format) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(kind)>()(kind) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
+  seed ^= std::hash<decltype(target)>()(target) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(features)>()(features) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   seed ^= std::hash<decltype(image)>()(image) + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);
   return seed;
 }
-CompileModule CompileModule::withModuleName(const std::string &v_) const { return CompileModule(v_, format, kind, features, image); }
-CompileModule CompileModule::withFormat(const int32_t &v_) const { return CompileModule(moduleName, v_, kind, features, image); }
-CompileModule CompileModule::withKind(const int32_t &v_) const { return CompileModule(moduleName, format, v_, features, image); }
+CompileModule CompileModule::withModuleName(const std::string &v_) const {
+  return CompileModule(v_, format, kind, target, features, image);
+}
+CompileModule CompileModule::withFormat(const int32_t &v_) const { return CompileModule(moduleName, v_, kind, target, features, image); }
+CompileModule CompileModule::withKind(const int32_t &v_) const { return CompileModule(moduleName, format, v_, target, features, image); }
+CompileModule CompileModule::withTarget(const int32_t &v_) const { return CompileModule(moduleName, format, kind, v_, features, image); }
 CompileModule CompileModule::withFeatures(const std::vector<std::string> &v_) const {
-  return CompileModule(moduleName, format, kind, v_, image);
+  return CompileModule(moduleName, format, kind, target, v_, image);
 }
 CompileModule CompileModule::withImage(const std::vector<int8_t> &v_) const {
-  return CompileModule(moduleName, format, kind, features, v_);
+  return CompileModule(moduleName, format, kind, target, features, v_);
 }
 POLYREGION_EXPORT bool CompileModule::operator!=(const CompileModule &rhs) const { return !(*this == rhs); }
 POLYREGION_EXPORT bool CompileModule::operator==(const CompileModule &rhs) const {
-  return (moduleName == rhs.moduleName) && (format == rhs.format) && (kind == rhs.kind) && (features == rhs.features)
-         && (image == rhs.image);
+  return (moduleName == rhs.moduleName) && (format == rhs.format) && (kind == rhs.kind) && (target == rhs.target)
+         && (features == rhs.features) && (image == rhs.image);
 }
 
 CompileRoot::CompileRoot(std::string name, std::vector<std::string> modules, std::vector<std::string> implementations,
@@ -5416,6 +5479,10 @@ std::hash<polyregion::polyast::Spec::RemoteMemcpy>::operator()(const polyregion:
 std::size_t std::hash<polyregion::polyast::Spec::RemoteSync>::operator()(const polyregion::polyast::Spec::RemoteSync &x) const noexcept {
   return x.hash_code();
 }
+std::size_t
+std::hash<polyregion::polyast::Spec::RemoteExtent>::operator()(const polyregion::polyast::Spec::RemoteExtent &x) const noexcept {
+  return x.hash_code();
+}
 std::size_t std::hash<polyregion::polyast::Intr::Any>::operator()(const polyregion::polyast::Intr::Any &x) const noexcept {
   return x.hash_code();
 }
@@ -5575,6 +5642,9 @@ std::size_t std::hash<polyregion::polyast::Math::Atan2>::operator()(const polyre
 std::size_t std::hash<polyregion::polyast::Math::Hypot>::operator()(const polyregion::polyast::Math::Hypot &x) const noexcept {
   return x.hash_code();
 }
+std::size_t std::hash<polyregion::polyast::Math::Fma>::operator()(const polyregion::polyast::Math::Fma &x) const noexcept {
+  return x.hash_code();
+}
 std::size_t std::hash<polyregion::polyast::ExceptionKind>::operator()(const polyregion::polyast::ExceptionKind &x) const noexcept {
   return x.hash_code();
 }
@@ -5729,6 +5799,24 @@ std::size_t std::hash<polyregion::polyast::CallConvention::OffloadEntry>::operat
   return x.hash_code();
 }
 std::size_t std::hash<polyregion::polyast::Function>::operator()(const polyregion::polyast::Function &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTagTest::Any>::operator()(const polyregion::polyast::UnionTagTest::Any &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTagTest::Eq>::operator()(const polyregion::polyast::UnionTagTest::Eq &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTagTest::Ne>::operator()(const polyregion::polyast::UnionTagTest::Ne &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTagTest::Lt>::operator()(const polyregion::polyast::UnionTagTest::Lt &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTagTest::Ge>::operator()(const polyregion::polyast::UnionTagTest::Ge &x) const noexcept {
+  return x.hash_code();
+}
+std::size_t std::hash<polyregion::polyast::UnionTag>::operator()(const polyregion::polyast::UnionTag &x) const noexcept {
   return x.hash_code();
 }
 std::size_t std::hash<polyregion::polyast::StructDef>::operator()(const polyregion::polyast::StructDef &x) const noexcept {

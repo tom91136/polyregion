@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <functional>
 #include <variant>
 
@@ -26,6 +27,12 @@ std::string offloadEntrySymbol(const Sym &);
 std::string canonicalName(const TypeSpace::Any &);
 std::string canonicalName(const Type::Any &);
 std::string signatureKey(const Signature &);
+
+Vector<Arg> flatParams(const FunctionDecl &decl);
+// Unit0 and Nothing lower to void, which is not a valid parameter type
+Vector<Arg> runtimeParams(const FunctionDecl &decl);
+Vector<Term::Any> callArgs(const Expr::Invoke &invoke);
+Vector<Term::Any> runtimeCallArgs(const Expr::Invoke &invoke);
 
 const static auto show_repr = [](auto &x) { return repr(x); };
 
@@ -54,6 +61,9 @@ Opt<Sym> calleeSym(const Expr::Invoke &ivk);
 Sym calleeName(const Expr::Invoke &ivk);
 
 std::pair<size_t, Opt<size_t>> countIndirectionsAndComponentSize(const Type::Any &t, const Map<Type::Struct, StructLayout> &table);
+
+// TypeLayout's trailing tag words: width, offset, mask, value, test (zero width = untagged)
+std::array<size_t, 5> unionTagWords(const Opt<UnionTag> &tag);
 
 bool isSelfOpaque(const Type::Any &tpe);
 
@@ -101,7 +111,6 @@ struct IndexBuilder {
   Index index;
   explicit IndexBuilder(Index index);
   operator Expr::Any() const; // NOLINT(google-explicit-constructor)
-  // Update lhs requires a Term::Select; convert from the held lhs term if possible.
   Update operator=(const Term::Any &that) const;
 };
 
@@ -157,12 +166,7 @@ Stmt::Any let(const std::string &name, const Type::Any &tpe);
 AssignmentBuilder let(const std::string &name);
 AssignmentBuilder var(const std::string &name);
 
-// DSL shim mirroring the old `Select(init, last)` shape. With the new IR, Select is a Term with a
-// root Named + a list of PathStep::Field; preserve the ergonomic `Select({roots...}, last)` form.
 Term::Select Select(const Vector<Named> &init, const Named &last);
-// Disambiguated NamedBuilder overload: name it differently to avoid ambiguity with the Named
-// overload via implicit conversions from braced-init `{NamedBuilder}` lists.
-Term::Select selectFromBuilders(const Vector<NamedBuilder> &init, const Named &last);
 IntrOp call(const Intr::Any &);
 MathOp call(const Math::Any &);
 SpecOp call(const Spec::Any &);

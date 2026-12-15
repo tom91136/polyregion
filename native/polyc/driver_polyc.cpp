@@ -53,8 +53,7 @@ static std::string targetDescription = [] {
   const std::string targets =
       compiletime::TargetSpec::registry() ^ mk_string("\n\t", "\n\t", "", [](const compiletime::TargetSpec &s) {
         std::string names(s.canonical);
-        for (const auto &a : s.aliases)
-          names += std::string("|") + std::string(a);
+        names += s.aliases ^ mk_string("", [](const auto &a) { return "|" + std::string(a); });
         return names + ": \t" + std::string(magic_enum::enum_name(s.codegen)) + " via " + std::string(magic_enum::enum_name(s.runtime));
       });
   const std::string env = std::string("\n\nEnvironment:\n  ") + polypass::abi::EnvPlugins

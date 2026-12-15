@@ -1,5 +1,6 @@
 #include "ast.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -25,6 +26,27 @@ using namespace polyregion;
 using std::string;
 
 using namespace aspartame;
+
+Vector<Arg> polyast::flatParams(const FunctionDecl &decl) {
+  auto params = decl.receiver ? Vector<Arg>{*decl.receiver} : Vector<Arg>{};
+  params ^= concat(decl.moduleCaptures);
+  params ^= concat(decl.termCaptures);
+  params ^= concat(decl.args);
+  std::stable_partition(params.begin(), params.end(), [](const Arg &arg) { return arg.named.symbol == conventions::ErrorArg; });
+  return params;
+}
+
+Vector<Arg> polyast::runtimeParams(const FunctionDecl &decl) {
+  return flatParams(decl) ^ filter([](const Arg &arg) { return !arg.named.tpe.is<Type::Unit0>() && !arg.named.tpe.is<Type::Nothing>(); });
+}
+
+Vector<Term::Any> polyast::callArgs(const Expr::Invoke &invoke) {
+  return invoke.receiver ? invoke.args ^ prepend(*invoke.receiver) : invoke.args;
+}
+
+Vector<Term::Any> polyast::runtimeCallArgs(const Expr::Invoke &invoke) {
+  return callArgs(invoke) ^ filter([](const Term::Any &arg) { return !arg.tpe().is<Type::Unit0>() && !arg.tpe().is<Type::Nothing>(); });
+}
 
 Stmt::Any polyast::elementBoundary(const Vector<Stmt::Any> &body) {
   return Stmt::Try(body, {Handler(ExceptionKind(Type::Nothing(), conventions::ElementBoundary), {}, {})}, {});
@@ -116,8 +138,9 @@ static void renderCompileEvent(std::string &out, const CompileEvent &e, size_t d
   } else {
     out += ":\n";
     const auto lines = e.data ^ aspartame::lines();
-    for (size_t i = 0; i < lines.size(); ++i)
-      fmt::format_to(std::back_inserter(out), "{}{:>3}│{}\n", prefix, i + 1, lines[i]);
+    lines | zip_with_index<size_t>(1) | for_each([&](const auto &line, const auto index) {
+      fmt::format_to(std::back_inserter(out), "{}{:>3}│{}\n", prefix, index, line);
+    });
     fmt::format_to(std::back_inserter(out), "{}   ╰───\n", prefix);
   }
   for (const auto &child : e.items)
@@ -237,16 +260,17 @@ bool polyast::isSelfOpaque(const StructLayout &sl) {
   return sl.members ^ forall([](const auto &m) { return isSelfOpaque(m.name.tpe); });
 }
 
+namespace {
+bool isOpaqueType(const polyast::Type::Any &tpe, const std::unordered_map<polyast::Type::Struct, polyast::StructLayout> &table) {
+  if (const auto a = tpe.get<polyast::Type::Arr>()) return isOpaqueType(a->comp, table);
+  if (const auto s = tpe.get<polyast::Type::Struct>())
+    return table ^ get_maybe(*s) | map([&](const auto &x) { return polyast::isOpaque(x, table); }) | get_or_else(false);
+  return true;
+}
+} // namespace
+
 bool polyast::isOpaque(const StructLayout &sl, const std::unordered_map<Type::Struct, StructLayout> &table) {
-  return isSelfOpaque(sl)
-         && sl.members ^ forall([&](const auto &m) {
-              return m.name.tpe.template get<Type::Struct>() //
-                     ^ fold(
-                         [&](const auto &s) {
-                           return table ^ get_maybe(s) | map([&](const auto &x) { return isOpaque(x, table); }) | get_or_else(false);
-                         },
-                         [] { return true; });
-            });
+  return isSelfOpaque(sl) && sl.members ^ forall([&](const auto &m) { return isOpaqueType(m.name.tpe, table); });
 }
 
 // ====================
@@ -267,42 +291,13 @@ Type::Arr dsl::Arr(const Type::Any &t, int32_t length, const TypeSpace::Any &s) 
 Type::Struct dsl::Struct(std::string name, Vector<Type::Any> args) { return Type::Struct(Sym({std::move(name)}), std::move(args)); }
 
 Term::Any dsl::integral(const Type::Any &tpe, unsigned long long int x) {
-  auto unsupported = [](const auto &t, const auto &v) -> Term::Any {
-    throw std::logic_error("Cannot create integral constant of type " + to_string(t) + " for value " + std::to_string(v));
-  };
-  return tpe.match_total(                                                        //
-      [&](const Type::Float16 &) -> Term::Any { return Term::Float16Const(x); }, //
-      [&](const Type::Float32 &) -> Term::Any { return Term::Float32Const(x); }, //
-      [&](const Type::Float64 &) -> Term::Any { return Term::Float64Const(x); }, //
-
-      [&](const Type::IntU8 &) -> Term::Any { return Term::IntU8Const(x); },   //
-      [&](const Type::IntU16 &) -> Term::Any { return Term::IntU16Const(x); }, //
-      [&](const Type::IntU32 &) -> Term::Any { return Term::IntU32Const(x); }, //
-      [&](const Type::IntU64 &) -> Term::Any { return Term::IntU64Const(x); }, //
-
-      [&](const Type::IntS8 &) -> Term::Any { return Term::IntS8Const(x); },   //
-      [&](const Type::IntS16 &) -> Term::Any { return Term::IntS16Const(x); }, //
-      [&](const Type::IntS32 &) -> Term::Any { return Term::IntS32Const(x); }, //
-      [&](const Type::IntS64 &) -> Term::Any { return Term::IntS64Const(x); }, //
-
-      [&](const Type::Nothing &t) -> Term::Any { return unsupported(t, x); }, //
-      [&](const Type::Unit0 &t) -> Term::Any { return unsupported(t, x); },   //
-      [&](const Type::Bool1 &) -> Term::Any { return Term::Bool1Const(x); },  //
-
-      [&](const Type::Struct &t) -> Term::Any { return unsupported(t, x); }, //
-      [&](const Type::Ptr &t) -> Term::Any { return unsupported(t, x); },    //
-      [&](const Type::Arr &t) -> Term::Any { return unsupported(t, x); },    //
-      [&](const Type::Var &t) -> Term::Any { return unsupported(t, x); },    //
-      [&](const Type::Exec &t) -> Term::Any { return unsupported(t, x); },   //
-      [&](const Type::FnRef &t) -> Term::Any { return unsupported(t, x); }   //
-  );
+  return numeric(tpe, [x](auto v) { return static_cast<decltype(v)>(x); });
 }
 
 Term::Any dsl::fractional(const Type::Any &tpe, long double x) {
-  if (tpe.is<Type::Float64>()) return Term::Float64Const(static_cast<double>(x));
-  if (tpe.is<Type::Float32>()) return Term::Float32Const(static_cast<float>(x));
-  if (tpe.is<Type::Float16>()) return Term::Float16Const(static_cast<float>(x));
-  throw std::logic_error("Cannot create fractional constant of type " + to_string(tpe) + " for value " + std::to_string(x));
+  if (!(tpe.is<Type::Float16>() || tpe.is<Type::Float32>() || tpe.is<Type::Float64>()))
+    throw std::logic_error("Cannot create fractional constant of type " + to_string(tpe) + " for value " + std::to_string(x));
+  return numeric(tpe, [x](auto v) { return static_cast<decltype(v)>(x); });
 }
 
 std::function<Term::Any(Type::Any)> dsl::operator""_(unsigned long long int x) {
@@ -325,10 +320,6 @@ Term::Select dsl::Select(const Vector<Named> &init, const Named &last) {
   auto steps = init | drop(1) | map([](const auto &n) -> PathStep::Any { return PathStep::Field(n.symbol); }) | to_vector();
   steps.push_back(PathStep::Field(last.symbol));
   return Term::Select(init.front(), steps, last.tpe);
-}
-
-Term::Select dsl::selectFromBuilders(const Vector<NamedBuilder> &init, const Named &last) {
-  return dsl::Select(init ^ map([](const auto &nb) { return nb.named; }), last);
 }
 
 Expr::IntrOp dsl::call(const Intr::Any &intr) { return Expr::IntrOp(intr); }
@@ -357,7 +348,6 @@ Program dsl::program(const Function &function) { return Program(function, {}, {}
 dsl::IndexBuilder::IndexBuilder(Index index) : index(std::move(index)) {}
 dsl::IndexBuilder::operator Expr::Any() const { return index; }
 Stmt::Update dsl::IndexBuilder::operator=(const Term::Any &that) const {
-  // The new shape demands lhs be a Term::Select; carry whatever the Index wraps.
   auto sel = index.lhs.get<Term::Select>();
   if (!sel) throw std::logic_error("IndexBuilder requires a Term::Select lhs to materialise an Update");
   return Stmt::Update(*sel, index.idx, that);
@@ -385,3 +375,12 @@ dsl::AssignmentBuilder::AssignmentBuilder(string name, bool isMutable) : name(st
 Stmt::Any dsl::AssignmentBuilder::operator=(Term::Any t) const { return Stmt::Var(Named(name, t.tpe()), Expr::Alias(t), isMutable); }
 Stmt::Any dsl::AssignmentBuilder::operator=(Type::Any tpe) const { return Stmt::Var(Named(name, tpe), {}, isMutable); }
 Stmt::Any dsl::AssignmentBuilder::operator=(const Expr::Any &e) const { return Stmt::Var(Named(name, e.tpe()), e, isMutable); }
+
+std::array<size_t, 5> polyregion::polyast::unionTagWords(const Opt<UnionTag> &tag) {
+  if (!tag) return {};
+  const auto test =
+      tag->test.match_total([](const UnionTagTest::Eq &) { return size_t{0}; }, [](const UnionTagTest::Ne &) { return size_t{1}; },
+                            [](const UnionTagTest::Lt &) { return size_t{2}; }, [](const UnionTagTest::Ge &) { return size_t{3}; });
+  return {static_cast<size_t>(tag->widthInBytes), static_cast<size_t>(tag->offsetInBytes), static_cast<size_t>(tag->mask),
+          static_cast<size_t>(tag->value), test};
+}

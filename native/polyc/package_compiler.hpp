@@ -24,9 +24,12 @@ struct Selection {
 
 [[nodiscard]] Result<polyast::Package> link(const polyast::PackageLinkRequest &request);
 [[nodiscard]] Result<std::vector<Selection>> select(const polyast::ProgramLinkRequest &request);
-[[nodiscard]] Result<polyast::CompileBundle> compile(polyast::ProgramLinkRequest request, compiletime::Target hostTarget,
+[[nodiscard]] Result<polyast::CompileBundle> compile(polyast::ProgramLinkRequest request, compiletime::TargetSpec hostTarget,
                                                      const std::string &hostArch,
-                                                     const std::vector<std::pair<compiletime::Target, std::string>> &deviceTargets,
+                                                     const std::vector<std::pair<compiletime::TargetSpec, std::string>> &deviceTargets,
                                                      std::optional<int> stackDepth = {});
+
+[[nodiscard]] std::vector<int8_t> bitcodeToObject(const std::vector<int8_t> &bitcode, compiletime::Target target, const std::string &arch,
+                                                  compiletime::OptLevel opt);
 
 } // namespace polyregion::compiler::package

@@ -1,11 +1,16 @@
 #include "dso_runner.h"
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -44,53 +49,94 @@ struct DsoPassRunner::Impl {
   Vector<String> names;
   std::unordered_map<String, String> descrs;
   bool loaded = false;
+
+  std::thread anchor;
+  std::mutex anchorMutex;
+  std::condition_variable anchorChanged;
+  bool anchorReleased = false;
+  std::mutex callMutex;
+
+  // XXX the plugin's collector registers its loading thread for good, so load and first call run on a thread that outlives every caller
+  String initialiseOnAnchor(const std::function<String()> &first) {
+    std::promise<String> initialised;
+    auto result = initialised.get_future();
+    anchor = std::thread([&] {
+      const auto failure = first();
+      initialised.set_value(failure);
+      if (!failure.empty()) return;
+      std::unique_lock lock(anchorMutex);
+      anchorChanged.wait(lock, [&] { return anchorReleased; });
+    });
+    auto failure = result.get();
+    if (!failure.empty()) anchor.join();
+    return failure;
+  }
 };
 
 DsoPassRunner::DsoPassRunner(std::string path) : impl(std::make_unique<Impl>()) {
   impl->path = std::move(path);
   impl->tag = "PolyPass[" + impl->path + "]";
 }
-DsoPassRunner::~DsoPassRunner() = default;
+DsoPassRunner::~DsoPassRunner() {
+  {
+    const std::scoped_lock lock(impl->anchorMutex);
+    impl->anchorReleased = true;
+  }
+  impl->anchorChanged.notify_all();
+  if (impl->anchor.joinable()) impl->anchor.join();
+}
 
 String DsoPassRunner::load() {
   if (impl->loaded) return {};
   // XXX set before dlopen: Boehm's GC_INIT runs from the DSO's .init_array.
   env::put("GC_INITIAL_HEAP_SIZE", "512M", false);
   env::put("GC_FREE_SPACE_DIVISOR", "4", false);
-  impl->dso = polyregion_dl_open(impl->path.c_str());
-  if (!impl->dso) {
-    const char *e = polyregion_dl_error();
-    return fmt::format("dlopen({}): {}", impl->path, e ? e : "<no error>");
-  }
-  impl->abi = reinterpret_cast<abi::AbiVersionFn>(polyregion_dl_find(impl->dso, abi::AbiVersion));
-  impl->count = reinterpret_cast<abi::PassCountFn>(polyregion_dl_find(impl->dso, abi::PassCount));
-  impl->name = reinterpret_cast<abi::PassNameFn>(polyregion_dl_find(impl->dso, abi::PassName));
-  impl->descr = reinterpret_cast<abi::PassDescrFn>(polyregion_dl_find(impl->dso, abi::PassDescr));
-  impl->run = reinterpret_cast<abi::RunPassesFn>(polyregion_dl_find(impl->dso, abi::RunPasses));
-  impl->err = reinterpret_cast<abi::LastErrorFn>(polyregion_dl_find(impl->dso, abi::LastError));
-  impl->free = reinterpret_cast<abi::FreeFn>(polyregion_dl_find(impl->dso, abi::Free));
-  namespace packageAbi = polypackage::abi;
-  impl->packageAbi = reinterpret_cast<packageAbi::AbiVersionFn>(polyregion_dl_find(impl->dso, packageAbi::AbiVersion));
-  impl->linkPackage = reinterpret_cast<packageAbi::LinkPackageFn>(polyregion_dl_find(impl->dso, packageAbi::LinkPackage));
-  impl->linkProgram = reinterpret_cast<packageAbi::LinkProgramFn>(polyregion_dl_find(impl->dso, packageAbi::LinkProgram));
-  impl->selectImplementations =
-      reinterpret_cast<packageAbi::SelectImplementationsFn>(polyregion_dl_find(impl->dso, packageAbi::SelectImplementations));
-  impl->packageErr = reinterpret_cast<packageAbi::LastErrorFn>(polyregion_dl_find(impl->dso, packageAbi::LastError));
-  impl->packageFree = reinterpret_cast<packageAbi::FreeFn>(polyregion_dl_find(impl->dso, packageAbi::Free));
+  bool completePass = false;
+  uint32_t abiVersion = 0;
+  const auto open = [&]() -> String {
+    impl->dso = polyregion_dl_open(impl->path.c_str());
+    if (!impl->dso) {
+      const char *e = polyregion_dl_error();
+      return fmt::format("dlopen({}): {}", impl->path, e ? e : "<no error>");
+    }
+    const auto bind = [&](auto &slot, const char *symbol) {
+      slot = reinterpret_cast<std::decay_t<decltype(slot)>>(polyregion_dl_find(impl->dso, symbol));
+    };
+    const auto anyOf = [](const auto &...slots) { return ((slots != nullptr) || ...); };
+    const auto allOf = [](const auto &...slots) { return ((slots != nullptr) && ...); };
+    bind(impl->abi, abi::AbiVersion);
+    bind(impl->count, abi::PassCount);
+    bind(impl->name, abi::PassName);
+    bind(impl->descr, abi::PassDescr);
+    bind(impl->run, abi::RunPasses);
+    bind(impl->err, abi::LastError);
+    bind(impl->free, abi::Free);
+    namespace packageAbi = polypackage::abi;
+    bind(impl->packageAbi, packageAbi::AbiVersion);
+    bind(impl->linkPackage, packageAbi::LinkPackage);
+    bind(impl->linkProgram, packageAbi::LinkProgram);
+    bind(impl->selectImplementations, packageAbi::SelectImplementations);
+    bind(impl->packageErr, packageAbi::LastError);
+    bind(impl->packageFree, packageAbi::Free);
 
-  const bool anyPass = impl->abi || impl->count || impl->name || impl->descr || impl->run || impl->err || impl->free;
-  const bool completePass = impl->abi && impl->count && impl->name && impl->run && impl->err && impl->free;
-  if (anyPass && !completePass) return fmt::format("dlsym polypass_*: incomplete pass capability in {}", impl->path);
-  const bool anyPackage =
-      impl->packageAbi || impl->linkPackage || impl->linkProgram || impl->selectImplementations || impl->packageErr || impl->packageFree;
-  const bool completePackage =
-      impl->packageAbi && impl->linkPackage && impl->linkProgram && impl->selectImplementations && impl->packageErr && impl->packageFree;
-  if (anyPackage && !completePackage) return fmt::format("dlsym polypackage_*: incomplete package capability in {}", impl->path);
-  if (!completePass && !completePackage) return fmt::format("{} exposes neither polypass_* nor polypackage_*", impl->path);
+    const bool anyPass = anyOf(impl->abi, impl->count, impl->name, impl->descr, impl->run, impl->err, impl->free);
+    completePass = allOf(impl->abi, impl->count, impl->name, impl->run, impl->err, impl->free);
+    if (anyPass && !completePass) return fmt::format("dlsym polypass_*: incomplete pass capability in {}", impl->path);
+    const bool anyPackage =
+        anyOf(impl->packageAbi, impl->linkPackage, impl->linkProgram, impl->selectImplementations, impl->packageErr, impl->packageFree);
+    const bool completePackage =
+        allOf(impl->packageAbi, impl->linkPackage, impl->linkProgram, impl->selectImplementations, impl->packageErr, impl->packageFree);
+    if (anyPackage && !completePackage) return fmt::format("dlsym polypackage_*: incomplete package capability in {}", impl->path);
+    if (!completePass && !completePackage) return fmt::format("{} exposes neither polypass_* nor polypackage_*", impl->path);
+
+    abiVersion = completePass ? impl->abi() : impl->packageAbi();
+    return {};
+  };
+  if (const auto failure = impl->initialiseOnAnchor(open); !failure.empty()) return failure;
 
   if (completePass) {
-    if (const uint32_t v = impl->abi(); v != POLYPASS_ABI_VERSION)
-      return fmt::format("PolyPass ABI mismatch in {}: plugin={} polyc={}", impl->path, v, POLYPASS_ABI_VERSION);
+    if (abiVersion != POLYPASS_ABI_VERSION)
+      return fmt::format("PolyPass ABI mismatch in {}: plugin={} polyc={}", impl->path, abiVersion, POLYPASS_ABI_VERSION);
     const size_t n = impl->count();
     impl->names.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -114,6 +160,7 @@ std::optional<String> DsoPassRunner::passDescr(std::string_view name) const {
 }
 
 Vector<uint8_t> DsoPassRunner::runPasses(const Vector<String> &steps, const Vector<uint8_t> &programBytes, String &error) {
+  const std::scoped_lock lock(impl->callMutex);
   if (!impl->loaded) {
     error = "DSO not loaded; call load() first";
     return {};
@@ -141,6 +188,7 @@ std::optional<uint32_t> DsoPassRunner::packageAbiVersion() const {
 }
 
 Vector<uint8_t> DsoPassRunner::runPackage(const std::string_view operation, const Vector<uint8_t> &request, String &error) {
+  const std::scoped_lock lock(impl->callMutex);
   if (!impl->loaded) {
     error = "DSO not loaded; call load() first";
     return {};
