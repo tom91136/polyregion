@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.sys.process.{Process, ProcessLogger}
 
 import upickle.default.*
@@ -24,13 +25,12 @@ object Clang {
       qualType: String,
       span: SourceSpan,
       signature: String,
-      docComment: String,
-      versionTag: Option[String]
+      docComment: String
   )
 
   case class TypeDecl(sourceFile: String, span: SourceSpan)
   case class MacroDef(name: String, raw: String)
-  case class Probe(
+  case class Declarations(
       functions: Vector[FunctionDecl],
       typeSlices: Vector[String],
       macros: Vector[MacroDef]
@@ -54,11 +54,11 @@ object Clang {
       inner: Option[Vector[Node]] = None
   ) derives ReadWriter
 
-  private case class SourceView(text: String, lines: Vector[String])
+  private case class SourceView(text: String) {
+    val lines: Vector[String] = text.linesIterator.toVector
+  }
 
-  private val DefineRe = """^#define\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$""".r
-  private val OpenClSuffixRe =
-    """(?s)\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*?\)\s+CL_(?:API|EXT)_SUFFIX__VERSION_([0-9])_([0-9])(?:_DEPRECATED)?\s*;""".r
+  private val DefineRe      = """^#define\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$""".r
   private val LeafDeclKinds = Set("TypedefDecl", "EnumDecl", "RecordDecl", "FunctionDecl")
 
   private def withTempFile[A](prefix: String)(use: Path => A): A = {
@@ -68,20 +68,19 @@ object Clang {
   }
 
   private def runProc(command: Vector[String]): String = {
-    val out  = new StringBuilder
-    val err  = new StringBuilder
+    val out  = mutable.StringBuilder()
+    val err  = mutable.StringBuilder()
     val code = Process(command) ! ProcessLogger(out.append(_).append('\n'), err.append(_).append('\n'))
     if (code != 0) sys.error(s"${command.head} failed (rc=$code): $err")
     out.toString
   }
 
-  def probe(group: Config.Group, sourceRoot: Path): Probe = {
+  def declarationsOf(group: Config.Group, sourceRoot: Path): Declarations = {
     val headerPaths = group.headers.map(h => sourceRoot.resolve(Path.of(h)).toString)
     val flags = Vector("-x", "c") ++
       group.includes.map(p => s"-I${sourceRoot.resolve(Path.of(p)).toString}") ++
       group.defines.map(d => s"-D$d")
-    val macros   = dumpMacros(headerPaths, flags, sourceRoot)
-    val versions = functionVersionTags(group, sourceRoot)
+    val macros = dumpMacros(headerPaths, flags, sourceRoot)
 
     println(s"  [clang -E -C] preprocessing ${headerPaths.mkString(", ")}")
     val rawPreproc = runPreprocessor(headerPaths, flags, Vector("-C"))
@@ -92,12 +91,11 @@ object Clang {
     withTempFile("ewgen-ast-blob-") { astBlob =>
       Files.writeString(astBlob, stripCommentsPreserveLines(sourceText), StandardCharsets.UTF_8)
       val (rawFns, tys) = dumpAst(astBlob, flags, group.symPrefixes)
-      val view          = SourceView(sourceText, sourceText.linesIterator.toVector)
+      val view          = SourceView(sourceText)
       val fns = rawFns.map(fn =>
         fn.copy(
           signature = sliceDeclaration(view, fn.span),
-          docComment = leadingComment(view, fn.span.beginLine),
-          versionTag = versions.get(fn.name)
+          docComment = leadingComment(view, fn.span.beginLine)
         )
       )
       val slices = tys.map { td =>
@@ -105,7 +103,7 @@ object Clang {
         val decl    = sliceDeclaration(view, td.span)
         if (comment.isEmpty) decl else s"$comment\n$decl"
       }
-      Probe(fns, slices, macros)
+      Declarations(fns, slices, macros)
     }
   }
 
@@ -188,19 +186,6 @@ object Clang {
     kept
   }
 
-  private def functionVersionTags(group: Config.Group, sourceRoot: Path): Map[String, String] = group.versioning match {
-    case None => Map.empty
-    case Some(Config.VersioningStrategy.opencl) =>
-      val tags = group.headers.iterator
-        .map(h => sourceRoot.resolve(Path.of(h)))
-        .filter(Files.exists(_))
-        .flatMap(h => OpenClSuffixRe.findAllMatchIn(Files.readString(h, StandardCharsets.UTF_8)))
-        .map(hit => hit.group(1) -> s"${hit.group(2)}${hit.group(3)}")
-        .toMap
-      println(s"  [versions] opencl: ${tags.size} tagged functions")
-      tags
-  }
-
   private def dumpMacros(headers: Vector[String], flags: Vector[String], sourceRoot: Path): Vector[MacroDef] = {
     println(s"  [clang -E -dD] ${headers.mkString(", ")}")
     val out = runPreprocessor(headers, flags, Vector("-dD"))
@@ -229,8 +214,8 @@ object Clang {
       case (Some(b), Some(e), tok) => (d.sourceFile, b, e, tok)
       case _                       => (d.sourceFile, d.span.beginLine, d.span.endLine)
     }
-    val distinct = types.distinctBy(key)
-    val ranges   = distinct.flatMap(rangeOf)
+    val distinct = types.distinctBy(key(_))
+    val ranges   = distinct.flatMap(rangeOf(_))
     distinct.filterNot { d =>
       rangeOf(d).exists { case (b, e) =>
         ranges.exists { case (cb, ce) => cb <= b && e <= ce && (cb < b || e < ce) }
@@ -264,7 +249,7 @@ object Clang {
 
       val kind        = node.kind.getOrElse("")
       val name        = node.name.getOrElse("")
-      val matched     = prefixes.exists(name.startsWith)
+      val matched     = prefixes.exists(name.startsWith(_))
       val inSourceSet = newFile.nonEmpty && newFile.startsWith(sourceRoot)
       val span = SourceSpan(
         begin,
@@ -276,7 +261,7 @@ object Clang {
       val collected = kind match {
         case "FunctionDecl" if matched && inSourceSet && !node.isImplicit.getOrElse(false) =>
           val qt = node.`type`.fold("")(_.qualType)
-          next.copy(fns = next.fns :+ FunctionDecl(name, qt, span, "", "", None))
+          next.copy(fns = next.fns :+ FunctionDecl(name, qt, span, "", ""))
         case "TypedefDecl" | "EnumDecl" | "RecordDecl" if inSourceSet && begin > 0 && end >= begin =>
           next.copy(tys = next.tys :+ TypeDecl(newFile, span))
         case _ => next

@@ -5,42 +5,8 @@ import polyregion.ast.PolyAST.Type
 import polyregion.ast.Traversal.*
 
 import scala.annotation.{tailrec, targetName}
-import scala.util.Success
 
-given Traversal[p.Term, p.Type] = Traversal.derived
-given Traversal[p.Expr, p.Type] = Traversal.derived
-given Traversal[p.Stmt, p.Type] = Traversal.derived
-given Traversal[p.Type, p.Type] = Traversal.derived
-
-given Traversal[p.Type, p.Term] = Traversal.derived
-given Traversal[p.Term, p.Term] = Traversal.derived
-given Traversal[p.Expr, p.Term] = Traversal.derived
-given Traversal[p.Stmt, p.Term] = Traversal.derived
-
-given Traversal[p.Type, p.Expr] = Traversal.derived
-given Traversal[p.Term, p.Expr] = Traversal.derived
-given Traversal[p.Expr, p.Expr] = Traversal.derived
-given Traversal[p.Stmt, p.Expr] = Traversal.derived
-
-given Traversal[p.Type, p.Stmt] = Traversal.derived
-given Traversal[p.Term, p.Stmt] = Traversal.derived
-given Traversal[p.Expr, p.Stmt] = Traversal.derived
-given Traversal[p.Stmt, p.Stmt] = Traversal.derived
-
-given Traversal[p.Signature, p.Type]    = Traversal.derived
-given Traversal[p.Arg.Boundary, p.Type] = Traversal.empty
-given Traversal[p.FunctionDecl, p.Type] = Traversal.derived
-given Traversal[p.FunctionDecl, p.Term] = Traversal.empty
-given Traversal[p.FunctionDecl, p.Expr] = Traversal.empty
-given Traversal[p.FunctionDecl, p.Stmt] = Traversal.empty
-
-given Traversal[p.Function, p.Type] = Traversal.derived
-given Traversal[p.Function, p.Term] = Traversal.derived
-given Traversal[p.Function, p.Expr] = Traversal.derived
-given Traversal[p.Function, p.Stmt] = Traversal.derived
-
-given Traversal[p.StructDef, p.Type] = Traversal.derived
-
+@SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type", "scalafix:FilenameConventions.top-level-filename"))
 inline def doUntilNotEq[A](x: A, n: Int = 0, limit: Int = Int.MaxValue)(inline f: (Int, A) => A): (Int, A) = {
   @tailrec def go(x: A, n: Int): (Int, A) = {
     val y = f(n, x)
@@ -50,22 +16,20 @@ inline def doUntilNotEq[A](x: A, n: Int = 0, limit: Int = Int.MaxValue)(inline f
   go(x, n)
 }
 
-final class CompilerException(m: String, e: Throwable) extends Exception(m, e) {
+@SuppressWarnings(Array("scalafix:DisableSyntax.null", "scalafix:FilenameConventions.top-level-filename"))
+class CompilerException(m: String, e: Throwable) extends Exception(m, e) {
   def this(s: String) = this(s, null)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 type Result[A] = Either[Throwable, A]
-
-extension [A](a: Result[A]) {
-  def withFilter(p: A => Boolean) = a.flatMap(x => if (p(x)) Right(x) else Left(MatchError(x)))
-}
 
 extension [A](a: A) {
   def success: Result[A] = Right(a)
 }
 extension (message: => String) {
-  def fail[A]: Result[A] = Left(CompilerException(message))
-  def indent_(n: Int)    = message.linesIterator.map(x => " " * n + x).mkString("\n")
+  def fail[A]: Result[A]      = Left(CompilerException(message))
+  def indent_(n: Int): String = message.linesIterator.map(x => " " * n + x).mkString("\n")
 }
 extension [A](m: Option[A]) {
   def failIfEmpty(message: => String): Result[A] = m.fold(message.fail[A])(Right(_))
@@ -73,7 +37,7 @@ extension [A](m: Option[A]) {
 extension [A](m: List[A]) {
   def failIfNotSingleton(message: => String): Result[A] = m match {
     case x :: Nil => Right(x)
-    case xs       => message.fail[A]
+    case _        => message.fail[A]
   }
 }
 extension (e: => Throwable) {
@@ -131,6 +95,31 @@ extension (e: p.Type) {
     case x                                    => x
   }
 
+  def isPtr: Boolean = e match {
+    case p.Type.Ptr(_, _) => true
+    case _                => false
+  }
+
+  def isArr: Boolean = e match {
+    case p.Type.Arr(_, _, _) => true
+    case _                   => false
+  }
+
+  def isStruct: Boolean = e match {
+    case p.Type.Struct(_, _) => true
+    case _                   => false
+  }
+
+  def isFnRef: Boolean = e match {
+    case p.Type.FnRef(_) => true
+    case _               => false
+  }
+
+  def isExec: Boolean = e match {
+    case p.Type.Exec(_, _, _) => true
+    case _                    => false
+  }
+
   def isNumeric: Boolean = e.kind match {
     case Type.Kind.Integral | Type.Kind.Fractional => true
     case _                                         => false
@@ -143,7 +132,6 @@ extension (e: p.Type) {
     case _                                                            => false
   }
 
-  // TODO remove
   def monomorphicName: String = e match {
     case p.Type.Struct(sym, args) =>
       sym.fqn.mkString("_") + args.map(_.monomorphicName).mkString("_", "_", "_")
@@ -165,10 +153,11 @@ extension (e: p.Type) {
     case p.Type.Nothing                  => "Nothing"
     case p.Type.Var(name, size)          => size.fold(s"#$name")(n => s"#$name:size=$n")
     case p.Type.FnRef(name)              => s"&${name.fqn.mkString("_")}"
-    case p.Type.Exec(tpeArgs, args, rtn) => ???
+    case p.Type.Exec(_, _, _)            => ???
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 private def scopedTypeVarErrors(tpe: p.Type, path: String, scope: Map[String, p.Type.Var])(
     check: (p.Type.Var, String, Map[String, p.Type.Var]) => List[String]
 ): List[String] = tpe match {
@@ -187,7 +176,8 @@ private def scopedTypeVarErrors(tpe: p.Type, path: String, scope: Map[String, p.
   case _ => Nil
 }
 
-private[polyregion] def validateCallableBinders(tpe: p.Type, path: String): List[String] =
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private def validateCallableBinders(tpe: p.Type, path: String): List[String] =
   scopedTypeVarErrors(tpe, path, Map.empty) { (variable, site, local) =>
     local
       .get(variable.name)
@@ -198,46 +188,52 @@ private[polyregion] def validateCallableBinders(tpe: p.Type, path: String): List
       .toList
   }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 private def duplicateTypeVars(tpeVars: List[p.Type.Var]): List[String] =
   tpeVars.groupMapReduce(_.name)(_ => 1)(_ + _).collect { case (name, n) if n > 1 => name }.toList.sorted
 
-private def typeVarErrors(tpeVars: List[p.Type.Var]): List[String] = {
-  val errors = List.newBuilder[String]
-  duplicateTypeVars(tpeVars).foreach(name => errors += s"duplicate type variable `$name`")
-  tpeVars.zipWithIndex.foreach { case (variable, index) =>
-    if (variable.name.trim.isEmpty) errors += s"type variable $index is empty"
-    variable.exactSizeInBytes
-      .filter(_ <= 0)
-      .foreach(_ => errors += s"type variable `${variable.name}` exact size must be positive")
-  }
-  errors.result()
-}
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private def typeVarErrors(tpeVars: List[p.Type.Var]): List[String] =
+  duplicateTypeVars(tpeVars).map(name => s"duplicate type variable `$name`") :::
+    tpeVars.zipWithIndex.flatMap { case (variable, index) =>
+      Option.when(variable.name.trim.isEmpty)(s"type variable $index is empty").toList :::
+        variable.exactSizeInBytes
+          .filter(_ <= 0)
+          .map(_ => s"type variable `${variable.name}` exact size must be positive")
+          .toList
+    }
 
-private def callableTypeVarErrors(path: String, tpeVars: List[p.Type.Var]): List[String] = {
-  val errors = List.newBuilder[String]
-  duplicateTypeVars(tpeVars).foreach(name => errors += s"$path has duplicate callable type variable `$name`")
-  tpeVars.zipWithIndex.foreach { case (variable, index) =>
-    if (variable.name.trim.isEmpty) errors += s"$path callable type variable $index is empty"
-    if (variable.exactSizeInBytes.nonEmpty)
-      errors += s"$path callable type variable `${variable.name}` cannot have an exact-size constraint"
-  }
-  errors.result()
-}
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+private def callableTypeVarErrors(path: String, tpeVars: List[p.Type.Var]): List[String] =
+  duplicateTypeVars(tpeVars).map(name => s"$path has duplicate callable type variable `$name`") :::
+    tpeVars.zipWithIndex.flatMap { case (variable, index) =>
+      Option.when(variable.name.trim.isEmpty)(s"$path callable type variable $index is empty").toList :::
+        Option
+          .when(variable.exactSizeInBytes.nonEmpty)(
+            s"$path callable type variable `${variable.name}` cannot have an exact-size constraint"
+          )
+          .toList
+    }
 
 extension (decl: p.FunctionDecl) {
-  def validate: List[String] = {
-    val errors = List.newBuilder[String]
+  def callParams: List[p.Arg] =
+    (decl.moduleCaptures ::: decl.termCaptures ::: decl.args).filterNot(_.named.symbol == p.Conventions.ErrorArg)
 
-    errors ++= typeVarErrors(decl.tpeVars)
+  def invokeParams: List[p.Arg] = decl.receiver.toList ::: callParams
 
-    (decl.receiver.toList ::: decl.args ::: decl.moduleCaptures ::: decl.termCaptures)
-      .map(_.named.symbol)
-      .groupMapReduce(identity)(_ => 1)(_ + _)
-      .collect { case (name, n) if n > 1 => name }
+  def flatParams: List[p.Arg] = {
+    val error =
+      (decl.moduleCaptures ::: decl.termCaptures ::: decl.args).filter(_.named.symbol == p.Conventions.ErrorArg)
+    error ::: invokeParams
+  }
+
+  def runtimeParams(subst: p.Type => p.Type = identity): List[p.Arg] =
+    flatParams.view
+      .map(arg => arg.copy(named = arg.named.copy(tpe = subst(arg.named.tpe))))
+      .filterNot(arg => arg.named.tpe == p.Type.Unit0 || arg.named.tpe == p.Type.Nothing)
       .toList
-      .sorted
-      .foreach(name => errors += s"duplicate parameter `$name`")
 
+  def validate: List[String] = {
     def freeVars(tpe: p.Type, bound: Set[String] = Set.empty): List[p.Type.Var] = tpe match {
       case variable @ p.Type.Var(name, _) if !bound(name) => List(variable)
       case p.Type.Struct(_, args)                         => args.flatMap(freeVars(_, bound))
@@ -250,93 +246,91 @@ extension (decl: p.FunctionDecl) {
     }
 
     val declared = decl.tpeVars.map(v => v.name -> v).toMap
-    val allTypes = decl.receiver.toList.map(_.named.tpe) :::
-      decl.args.map(_.named.tpe) :::
-      decl.moduleCaptures.map(_.named.tpe) :::
-      decl.termCaptures.map(_.named.tpe) :::
-      List(decl.rtn)
-    allTypes.flatMap(freeVars(_)).distinct.sortBy(_.name).foreach { variable =>
+    val allTypes = flatParams.map(_.named.tpe) ::: List(decl.rtn)
+
+    val duplicateParams = flatParams
+      .map(_.named.symbol)
+      .groupMapReduce(identity)(_ => 1)(_ + _)
+      .collect { case (name, n) if n > 1 => name }
+      .toList
+      .sorted
+      .map(name => s"duplicate parameter `$name`")
+
+    val freeVarErrors = allTypes.flatMap(freeVars(_)).distinct.sortBy(_.name).flatMap { variable =>
       declared.get(variable.name) match {
-        case None => errors += s"undeclared type variable `${variable.name}`"
+        case None => List(s"undeclared type variable `${variable.name}`")
         case Some(binder) if binder != variable =>
-          errors += s"type variable `${variable.name}` differs from its binder: expected $binder, got $variable"
-        case _ => ()
+          List(s"type variable `${variable.name}` differs from its binder: expected $binder, got $variable")
+        case _ => Nil
       }
     }
 
-    decl.receiver.foreach(arg => errors ++= validateCallableBinders(arg.named.tpe, "receiver"))
-    decl.args.zipWithIndex.foreach((arg, index) =>
-      errors ++= validateCallableBinders(arg.named.tpe, s"argument $index")
-    )
-    decl.moduleCaptures.zipWithIndex.foreach((arg, index) =>
-      errors ++= validateCallableBinders(arg.named.tpe, s"module capture $index")
-    )
-    decl.termCaptures.zipWithIndex.foreach((arg, index) =>
-      errors ++= validateCallableBinders(arg.named.tpe, s"term capture $index")
-    )
-    errors ++= validateCallableBinders(decl.rtn, "return")
+    val binderErrors =
+      decl.receiver.toList.flatMap(arg => validateCallableBinders(arg.named.tpe, "receiver")) :::
+        decl.args.zipWithIndex.flatMap((arg, index) => validateCallableBinders(arg.named.tpe, s"argument $index")) :::
+        decl.moduleCaptures.zipWithIndex.flatMap((arg, index) =>
+          validateCallableBinders(arg.named.tpe, s"module capture $index")
+        ) :::
+        decl.termCaptures.zipWithIndex.flatMap((arg, index) =>
+          validateCallableBinders(arg.named.tpe, s"term capture $index")
+        ) :::
+        validateCallableBinders(decl.rtn, "return")
 
-    def validateSize(expr: p.Arg.SizeExpr, owner: String, top: Boolean = false): Unit = expr match {
+    def validateSize(expr: p.Arg.SizeExpr, owner: String, top: Boolean = false): List[String] = expr match {
       case p.Arg.SizeExpr.Param(index) if index < 0 || index >= decl.args.size =>
-        errors += s"$owner extent parameter $index is out of range for ${decl.args.size} arguments"
+        List(s"$owner extent parameter $index is out of range for ${decl.args.size} arguments")
       case p.Arg.SizeExpr.Param(index) =>
         val tpe = decl.args(index).named.tpe
-        if (tpe.kind != p.Type.Kind.Integral || tpe == p.Type.Bool1)
-          errors += s"$owner extent parameter $index `${decl.args(index).named.symbol}` is not an integral scalar"
+        Option
+          .when(tpe.kind != p.Type.Kind.Integral || tpe == p.Type.Bool1)(
+            s"$owner extent parameter $index `${decl.args(index).named.symbol}` is not an integral scalar"
+          )
+          .toList
       case p.Arg.SizeExpr.Const(value) if value < 0 =>
-        errors += s"$owner extent constant is negative: $value"
-      case p.Arg.SizeExpr.Const(_) => ()
-      case p.Arg.SizeExpr.Add(lhs, rhs) =>
-        validateSize(lhs, owner)
-        validateSize(rhs, owner)
-      case p.Arg.SizeExpr.Mul(lhs, rhs) =>
-        validateSize(lhs, owner)
-        validateSize(rhs, owner)
-      case p.Arg.SizeExpr.Min(lhs, rhs) =>
-        validateSize(lhs, owner)
-        validateSize(rhs, owner)
+        List(s"$owner extent constant is negative: $value")
+      case p.Arg.SizeExpr.Const(_)      => Nil
+      case p.Arg.SizeExpr.Add(lhs, rhs) => validateSize(lhs, owner) ::: validateSize(rhs, owner)
+      case p.Arg.SizeExpr.Mul(lhs, rhs) => validateSize(lhs, owner) ::: validateSize(rhs, owner)
+      case p.Arg.SizeExpr.Min(lhs, rhs) => validateSize(lhs, owner) ::: validateSize(rhs, owner)
       case p.Arg.SizeExpr.Result(bound) =>
-        if (!top) errors += s"$owner result-bounded extent is not the outermost size expression"
-        if (decl.rtn.kind != p.Type.Kind.Integral || decl.rtn == p.Type.Bool1)
-          errors += s"$owner result-bounded extent needs an integral return type, got ${decl.rtn.repr}"
-        validateSize(bound, owner)
+        Option.when(!top)(s"$owner result-bounded extent is not the outermost size expression").toList :::
+          Option
+            .when(decl.rtn.kind != p.Type.Kind.Integral || decl.rtn == p.Type.Bool1)(
+              s"$owner result-bounded extent needs an integral return type, got ${decl.rtn.repr}"
+            )
+            .toList :::
+          validateSize(bound, owner)
     }
 
-    def validateBoundary(arg: p.Arg): Unit = arg.boundary.foreach { boundary =>
-      arg.named.tpe match {
+    def validateBoundary(arg: p.Arg): List[String] = arg.boundary.toList.flatMap { boundary =>
+      val accessErrors = arg.named.tpe match {
         case p.Type.Ptr(_, p.Type.Space.Constant) if boundary.access != p.Arg.Access.Read =>
-          errors += s"argument `${arg.named.symbol}` writes through a constant pointer"
-        case p.Type.Ptr(_, _) => ()
-        case other            => errors += s"argument `${arg.named.symbol}` has a boundary but is not a pointer: $other"
+          List(s"argument `${arg.named.symbol}` writes through a constant pointer")
+        case p.Type.Ptr(_, _) => Nil
+        case other            => List(s"argument `${arg.named.symbol}` has a boundary but is not a pointer: $other")
       }
       val size = boundary.extent match {
         case p.Arg.Extent.Elements(size) => size
         case p.Arg.Extent.Bytes(size)    => size
       }
-      validateSize(size, s"argument `${arg.named.symbol}`", top = true)
-      if (size.isInstanceOf[p.Arg.SizeExpr.Result] && boundary.access != p.Arg.Access.Write)
-        errors += s"argument `${arg.named.symbol}` has a result-bounded extent but is not write-only"
+      accessErrors ::: validateSize(size, s"argument `${arg.named.symbol}`", top = true) :::
+        (size match {
+          case p.Arg.SizeExpr.Result(_) if boundary.access != p.Arg.Access.Write =>
+            List(s"argument `${arg.named.symbol}` has a result-bounded extent but is not write-only")
+          case _ => Nil
+        })
     }
 
-    decl.receiver.foreach(validateBoundary)
-    decl.args.foreach(validateBoundary)
-    decl.moduleCaptures.foreach(validateBoundary)
-    decl.termCaptures.foreach(validateBoundary)
-    errors.result().distinct
+    (typeVarErrors(decl.tpeVars) ::: duplicateParams ::: freeVarErrors ::: binderErrors :::
+      (decl.receiver.toList ::: decl.args ::: decl.moduleCaptures ::: decl.termCaptures)
+        .flatMap(validateBoundary(_))).distinct
   }
 
-  def validateInterfaceDeclaration: List[String] = {
-    val errors = List.newBuilder[String]
-    errors ++= decl.validate
-    decl.args.foreach { arg =>
-      arg.named.tpe match {
-        case p.Type.Ptr(_, _) if arg.boundary.isEmpty =>
-          errors += s"pointer argument `${arg.named.symbol}` has no boundary"
-        case _ => ()
-      }
-    }
-    errors.result().distinct
-  }
+  def validateInterfaceDeclaration: List[String] =
+    (decl.validate ::: decl.args.collect {
+      case arg if arg.named.tpe.isPtr && arg.boundary.isEmpty =>
+        s"pointer argument `${arg.named.symbol}` has no boundary"
+    }).distinct
 
   def signature: p.Signature = p.Signature(
     decl.name,
@@ -376,10 +370,10 @@ extension (decl: p.FunctionDecl) {
     })
 
     decl.copy(
-      receiver = decl.receiver.map(remapArg),
-      args = args.map(remapArg),
-      moduleCaptures = decl.moduleCaptures.map(remapArg),
-      termCaptures = decl.termCaptures.map(remapArg)
+      receiver = decl.receiver.map(remapArg(_)),
+      args = args.map(remapArg(_)),
+      moduleCaptures = decl.moduleCaptures.map(remapArg(_)),
+      termCaptures = decl.termCaptures.map(remapArg(_))
     )
   }
 }
@@ -404,13 +398,27 @@ extension (definition: p.StructDef) {
   }
 }
 
+extension (program: p.Program) {
+
+  def polymorphicUses: List[String] = {
+    val fns = program.entry.toList ::: program.functions
+    val typeUses = fns.flatMap { f =>
+      f.collectWhere[p.Type] {
+        case t @ p.Type.Var(_, _)     => s"${f.name.repr} contains Type.Var ${t.repr}"
+        case t @ p.Type.Exec(_, _, _) => s"${f.name.repr} contains Type.Exec ${t.repr}"
+      }
+    }
+    val tpeVarUses = fns.collect {
+      case f if f.tpeVars.nonEmpty => s"${f.name.repr} still has tpeVars ${f.tpeVars.mkString(",")}"
+    }
+    typeUses ::: tpeVarUses
+  }
+}
+
 extension (fn: p.Function) {
 
   def modifyDecl(f: p.FunctionDecl => p.FunctionDecl): p.Function =
     fn.copy(decl = f(fn.decl))
-
-  def mangledName = fn.receiver.fold("")(_.named.tpe.monomorphicName) + "!" + fn.name.fqn
-    .mkString("_") + "!" + fn.args.map(_.named.tpe.monomorphicName).mkString("_") + "!" + fn.rtn.monomorphicName
 
   def signature: p.Signature = fn.decl.signature
 
@@ -427,6 +435,8 @@ extension (ivk: p.Expr.Invoke) {
 }
 
 extension (signature: p.Signature) {
+  def callParams: List[p.Type] = signature.moduleCaptures ::: signature.termCaptures ::: signature.args
+
   def signatureKey: String = {
     def types(xs: List[p.Type]): String = xs.map(_.canonicalName).mkString(",")
     val receiver                        = signature.receiver.fold("")(_.canonicalName + ".")
@@ -436,42 +446,39 @@ extension (signature: p.Signature) {
   }
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def selectTerm(prefix: List[p.Named], last: p.Named): p.Term.Select = prefix match {
   case Nil    => p.Term.Select(last, Nil, last.tpe)
   case h :: t => p.Term.Select(h, t.map(n => p.PathStep.Field(n.symbol)) :+ p.PathStep.Field(last.symbol), last.tpe)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def selectExpr(prefix: List[p.Named], last: p.Named): p.Expr = p.Expr.Alias(selectTerm(prefix, last))
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def asTerm(e: p.Expr): p.Term = e match {
   case p.Expr.Alias(t) => t
   case other =>
     throw IllegalStateException(s"asTerm called on non-atomic Expr: ${other.repr}")
 }
 
-object Builder {
-
-  def bind(stmts: scala.collection.mutable.ListBuffer[p.Stmt], hint: String, e: p.Expr): p.Term = e match {
-    case p.Expr.Alias(t) => t
-    case other =>
-      val n = p.Named(s"_${hint}_${stmts.size}", other.tpe)
-      stmts += p.Stmt.Var(n, Some(other))
-      p.Term.Select(n, Nil, n.tpe)
-  }
-
-  def lift(t: p.Term): p.Expr = p.Expr.Alias(t)
-}
-
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 val BytePtr: p.Type.Ptr = p.Type.Ptr(p.Type.IntS8, p.Type.Space.Global)
-val U64: p.Type         = p.Type.IntU64
-val I64: p.Type         = p.Type.IntS64
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+val U64: p.Type = p.Type.IntU64
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+val I64: p.Type = p.Type.IntS64
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def call(name: String, args: List[p.Term], rtn: p.Type): p.Expr = p.Expr.ForeignCall(name, args, rtn)
-def sel(n: p.Named): p.Term.Select                              = selectTerm(Nil, n)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
+def sel(n: p.Named): p.Term.Select = selectTerm(Nil, n)
+@SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type", "scalafix:FilenameConventions.top-level-filename"))
 def vlet(name: String, tpe: p.Type, e: p.Expr): (p.Named, p.Stmt) = {
   val n = p.Named(name, tpe); (n, p.Stmt.Var(n, Some(e)))
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def defaultTerm(t: p.Type): p.Term = t match {
   case Type.Float16     => p.Term.Float16Const(0f)
   case Type.Float32     => p.Term.Float32Const(0f)
@@ -490,10 +497,13 @@ def defaultTerm(t: p.Type): p.Term = t match {
   case other            => p.Term.Poison(other)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def defaultExpr(t: p.Type): p.Expr = p.Expr.Alias(defaultTerm(t))
 
+@SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type", "scalafix:FilenameConventions.top-level-filename"))
 def typedCapture(capture: p.Named, ptr: p.Type): (p.Named, p.Stmt) = vlet("typed", ptr, p.Expr.Cast(sel(capture), ptr))
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def mapStmtsRec(stmts: List[p.Stmt])(leaf: p.Stmt => List[p.Stmt]): List[p.Stmt] = stmts.flatMap {
   case p.Stmt.While(c, b)                => List(p.Stmt.While(c, mapStmtsRec(b)(leaf)))
   case p.Stmt.Cond(c, t, e)              => List(p.Stmt.Cond(c, mapStmtsRec(t)(leaf), mapStmtsRec(e)(leaf)))
@@ -505,6 +515,7 @@ def mapStmtsRec(stmts: List[p.Stmt])(leaf: p.Stmt => List[p.Stmt]): List[p.Stmt]
   case s                               => leaf(s)
 }
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def dropAliasDecls(stmts: List[p.Stmt], aliases: Set[String]): List[p.Stmt] = mapStmtsRec(stmts) {
   case p.Stmt.Var(n, _, _) if aliases(n.symbol) => Nil
   case s                                        => List(s)
@@ -512,9 +523,11 @@ def dropAliasDecls(stmts: List[p.Stmt], aliases: Set[String]): List[p.Stmt] = ma
 
 // every variable a tree reads as the root of a Select (the liveness / referenced-names seed used by
 // dead-binding and dead-argument elimination)
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def selectRoots[A](a: A)(using Traversal[A, p.Term]): Set[p.Named] =
   a.collectWhere[p.Term] { case p.Term.Select(root, _, _) => root }.toSet
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def constIntValue(t: p.Term): Option[Long] = t match {
   case p.Term.IntS64Const(v) => Some(v)
   case p.Term.IntU64Const(v) => Some(v)
@@ -522,6 +535,7 @@ def constIntValue(t: p.Term): Option[Long] = t match {
   case p.Term.IntU32Const(v) => Some(v.toLong)
   case _                     => None
 }
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def isZeroConst(t: p.Term): Boolean = constIntValue(t).contains(0L)
 
 def scalarBytes(t: p.Type): Option[Long] = t match {
@@ -533,6 +547,7 @@ def scalarBytes(t: p.Type): Option[Long] = t match {
 }
 def scalarBytesOr8(t: p.Type): Int = scalarBytes(t).getOrElse(8L).toInt
 
+@SuppressWarnings(Array("scalafix:FilenameConventions.top-level-filename"))
 def captureRoot(entry: p.Function): Option[(p.Named, p.Type.Struct)] =
   (entry.receiver.toList ::: entry.args).map(_.named).collectFirst {
     case n @ p.Named(p.Conventions.ThisReceiver | p.Conventions.CaptureArg, p.Type.Ptr(s: p.Type.Struct, _), _) =>

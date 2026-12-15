@@ -2,6 +2,11 @@
 
 import org.scalajs.linker.interface.{ESVersion, ModuleKind => SJSModuleKind, OutputPatterns}
 
+lazy val minJdk = 17
+// the runtime ships into applications that may still run Java 8
+lazy val minRuntimeJdk = 8
+lazy val buildJdk      = sys.props.getOrElse("java.specification.version", "0").split('.').last.toInt
+
 Global / concurrentRestrictions := Seq(
   Tags.limit(Tags.CPU, java.lang.Runtime.getRuntime.availableProcessors),
   Tags.limit(Tags.Network, java.lang.Runtime.getRuntime.availableProcessors),
@@ -11,6 +16,11 @@ Global / concurrentRestrictions := Seq(
 ThisBuild / javafmtFormatterCompatibleJavaVersion := 17
 
 Global / excludeLintKeys += assembly / artifact
+
+Global / localCacheDirectory := (file("target") / "sbt-cache").getAbsoluteFile
+
+// 0.x artefacts: a minor bump may break, a patch bump may not
+ThisBuild / versionScheme := Some("early-semver")
 
 lazy val nativeDir   = (file(".") / ".." / "native").getAbsoluteFile
 lazy val bindingsDir = (nativeDir / "bindings" / "jvm").getAbsoluteFile
@@ -24,6 +34,73 @@ lazy val exportPassDso    = taskKey[File]("Build the SN pass DSO (nativeLink) an
 lazy val exportMavenRepo  = taskKey[File]("Publish the JVM SDK artefacts as a Maven repository in the native tree.")
 lazy val genCodegen       = taskKey[Unit]("Run polyregion.ast.CodeGen to (re)generate native C++/JNI sources.")
 lazy val genEw            = taskKey[Unit]("Run ewgen.Main to (re)generate the polyinvoke wrangler sources.")
+lazy val jarLoweringFull  = taskKey[Unit]("Lower every method of whole jars rather than the default sample.")
+lazy val javaRelease      = settingKey[Int]("JDK release javac compiles against.")
+
+lazy val polyregionTargets = settingKey[Seq[String]]("Offload targets as <target>@<arch>, handed to the Scala macros.")
+lazy val polyregionOpt     = settingKey[String]("Optimisation level of offloaded code (O0, O1, O2, O3, Ofast).")
+lazy val polyregionJit     = settingKey[Boolean]("Compile offloaded regions at run time instead of ahead of time.")
+lazy val polyregionLibraryPath = settingKey[String]("Package roots the launch macros resolve interfaces against.")
+lazy val polyregionCapabilities =
+  settingKey[Seq[String]]("Package capabilities, optionally qualified as <capability>@<target>.")
+
+def envValue(name: String): Option[String] = sys.env.get(name).map(_.trim).filter(_.nonEmpty)
+
+def envList(name: String): Option[Seq[String]] =
+  envValue(name).map(_.split(',').toSeq.map(_.trim).filter(_.nonEmpty)).filter(_.nonEmpty)
+
+def defaultDist: File = {
+  val os = sys.props("os.name").toLowerCase
+  val arch = envValue("POLYREGION_ARCH").orElse(envValue("ARCH")).getOrElse {
+    normaliseArch(sys.props("os.arch")) match {
+      case "arm64" if !os.contains("mac") => "aarch64"
+      case other                          => other
+    }
+  }
+  val kind = if (os.contains("windows") || envValue("POLYREGION_LLVM_DYLIB").contains("OFF")) "static" else "dylib"
+  nativeDir / "out" / s"polyregion-${envValue("BUILD_TYPE").getOrElse("Release")}-$arch-$kind-dist"
+}
+
+def normaliseArch(value: String): String = value.toLowerCase match {
+  case "amd64" | "x86_64"  => "x86_64"
+  case "aarch64" | "arm64" => "arm64"
+  case other               => other
+}
+
+def distPackageRoots: Option[String] = {
+  val nativeLibDirs = envValue("POLYREGION_NATIVE_LIB_DIR").toSeq.flatMap(_.split(java.io.File.pathSeparator))
+  (nativeLibDirs.map(dir => file(dir.trim)) :+ (defaultDist / "lib"))
+    .map(_ / "polyregion" / "packages")
+    .find(_.isDirectory)
+    .map(_.getAbsolutePath)
+}
+
+def packageCapabilities(roots: String): Seq[String] =
+  Option(file(roots).listFiles()).toSeq.flatten.sortBy(_.getName).map(_ / "capabilities").filter(_.isFile).flatMap {
+    manifest =>
+      IO.read(manifest).split(',').toSeq.map(_.trim).filter(_.nonEmpty)
+  }
+
+lazy val polyregionLibrarySettings = Seq(
+  polyregionLibraryPath := envValue("POLYFRONT_LIBRARY_PATH").orElse(distPackageRoots).getOrElse(""),
+  polyregionCapabilities := envList("POLYFRONT_LIBRARY_CAPABILITIES").getOrElse(
+    packageCapabilities(polyregionLibraryPath.value)
+  )
+)
+
+lazy val polyregionEntries = Def.setting {
+  polyregionTargets.value.map(target => s"polyregion.targets=$target") ++
+    Seq(s"polyregion.opt=${polyregionOpt.value}", s"polyregion.jit=${polyregionJit.value}") ++
+    Some(polyregionLibraryPath.value).filter(_.nonEmpty).map(path => s"polyregion.library.path=$path") ++
+    polyregionCapabilities.value.map(capability => s"polyregion.library.capabilities=$capability")
+}
+
+def polyregionSettings(defaultTargets: Seq[String] = Seq("host@native")) = polyregionLibrarySettings ++ Seq(
+  polyregionTargets := envList("POLYREGION_TARGETS").getOrElse(defaultTargets),
+  polyregionOpt     := envValue("POLYREGION_OPT").getOrElse("O2"),
+  polyregionJit     := envValue("POLYREGION_JIT").exists(_.toBooleanOption.contains(true)),
+  scalacOptions += s"-Xmacro-settings:${polyregionEntries.value.mkString(",")}"
+)
 
 def findBdwgcPrefix: File = {
   val nativeDir = (file(".") / ".." / "native").getAbsoluteFile
@@ -48,6 +125,7 @@ lazy val munitVersion  = "1.3.4"
 
 lazy val commonSettings = Seq(
   scalaVersion     := scala3Version,
+  javaRelease      := minJdk,
   version          := "0.0.1-SNAPSHOT",
   organization     := "uk.ac.bristol.uob-hpc",
   organizationName := "University of Bristol",
@@ -58,7 +136,7 @@ lazy val commonSettings = Seq(
       "-Xlint:all",
       "-XprintProcessorInfo",
       "-XprintRounds"
-    ) ++ Seq("--release", "17"),
+    ) ++ Seq("--release", javaRelease.value.toString),
 //  scalacOptions ~= { options: Seq[String] =>
 //    options.filterNot(
 //      Set("-explain-types", "-explain")
@@ -102,6 +180,35 @@ def nativeCompilerInputFiles: Seq[File] =
 def nativeCompilerInputs(converter: xsbti.FileConverter): Seq[Attributed[xsbti.HashedVirtualFileRef]] =
   nativeCompilerInputFiles.map(file => Attributed.blank(converter.toVirtualFile(file.toPath)))
 
+lazy val processorDigest = taskKey[String]("Digest of what the annotation processor runs on")
+
+// kernels read JDK class files from the JVM that compiles them, so another JDK is another compilation
+lazy val jdkIdentity: String =
+  java.security.MessageDigest
+    .getInstance("SHA-256")
+    .digest(
+      Seq("java.vm.vendor", "java.vm.version", "java.runtime.version", "java.home")
+        .map(sys.props(_))
+        .mkString("|")
+        .getBytes
+    )
+    .map("%02x".format(_))
+    .mkString
+
+// regions lower while javac runs, so a rebuilt processor or native library must recompile the sources holding them
+lazy val processorTracking = Seq(
+  processorDigest := Def.uncached {
+    val md = java.security.MessageDigest.getInstance("SHA-256")
+    md.update(jdkIdentity.getBytes)
+    (compiler / Compile / fullClasspath).value.foreach(a => md.update(a.data.contentHashStr.getBytes))
+    nativeCompilerInputFiles
+      .sortBy(_.getName)
+      .foreach(f => md.update(s"${f.getName}:${f.length}:${f.lastModified}".getBytes))
+    md.digest().map("%02x".format(_)).mkString
+  },
+  javacOptions += s"-Apolyregion.processorDigest=${processorDigest.value}"
+)
+
 lazy val nativeCompilerInputsTask =
   taskKey[Seq[Attributed[xsbti.HashedVirtualFileRef]]]("Native compiler libraries that participate in compile caching")
 
@@ -112,6 +219,9 @@ lazy val sdkPublishSettings = Seq(
 
 lazy val `binding-jvm` = project.settings(
   commonSettings,
+  sdkPublishSettings,
+  javaRelease := minRuntimeJdk,
+  javacOptions += "-Xlint:-options",
   name             := "binding-jvm",
   autoScalaLibrary := false
 )
@@ -119,6 +229,9 @@ lazy val `binding-jvm` = project.settings(
 lazy val `runtime-java` = project
   .settings(
     commonSettings,
+    sdkPublishSettings,
+    javaRelease := minRuntimeJdk,
+    javacOptions += "-Xlint:-options",
     name := "runtime-java",
     javacOptions ++= Seq("-proc:none"),
     autoScalaLibrary    := false,
@@ -129,14 +242,22 @@ lazy val `runtime-java` = project
 lazy val `runtime-scala` = project
   .settings(
     commonSettings,
+    sdkPublishSettings,
+    polyregionSettings(),
     name := "runtime-scala",
+    Test / unmanagedSources / excludeFilter := {
+      val base = (Test / unmanagedSources / excludeFilter).value
+      if (polyregionLibraryPath.value.isEmpty) base || "OffloadCompileTest.scala" else base
+    },
     javacOptions ++= Seq("-proc:none"),
+    Test / fork              := true,
+    Test / parallelExecution := false,
     libraryDependencies ++= Seq(
       "org.scalameta" %% "munit" % munitVersion % Test
     ),
     assembly / artifact := (assembly / artifact).value.withClassifier(Some("assembly"))
   )
-  .dependsOn(`binding-jvm`, compiler % Compile, codegen % Compile)
+  .dependsOn(`binding-jvm`, compiler % Compile, codegen % Compile, `runtime-java`)
 
 lazy val ast = (projectMatrix in file("ast"))
   .settings(
@@ -193,6 +314,7 @@ lazy val codegen = project
   .in(file("codegen"))
   .settings(
     commonSettings,
+    sdkPublishSettings,
     name                := "codegen",
     assembly / artifact := (assembly / artifact).value.withClassifier(Some("assembly")),
     scalacOptions ++=
@@ -212,6 +334,7 @@ lazy val codegen = project
 lazy val pass = (projectMatrix in file("pass"))
   .settings(
     commonSettings,
+    sdkPublishSettings,
     name := "pass",
     scalacOptions ++=
       Seq("-Yretain-trees") ++
@@ -314,7 +437,10 @@ lazy val pass = (projectMatrix in file("pass"))
     scalaVersions = Seq(scala3Version),
     settings = Seq(
       nativeConfig := Def.uncached {
-        val cfg      = nativeConfig.value
+        // XXX the plugin default is cached across checkouts without LLVM_BIN in its key, so resolve clang here
+        val cfg = nativeConfig.value
+          .withClang(scala.scalanative.build.Discover.clang())
+          .withClangPP(scala.scalanative.build.Discover.clangpp())
         val gcPrefix = findBdwgcPrefix
         val isMac    = scala.util.Properties.isMac
         val isWin    = scala.util.Properties.isWin
@@ -377,15 +503,10 @@ lazy val pass = (projectMatrix in file("pass"))
 
         val polyregionArch = Option(System.getenv("POLYREGION_ARCH")).map(_.trim).filter(_.nonEmpty)
         val hostArch       = System.getProperty("os.arch")
-        def norm(a: String) = a.toLowerCase match {
-          case "amd64" | "x86_64"  => "x86_64"
-          case "arm64" | "aarch64" => "arm64"
-          case other               => other
-        }
         val targetTriple: Option[String] = polyregionArch
-          .filter(a => norm(a) != norm(hostArch))
+          .filter(a => normaliseArch(a) != normaliseArch(hostArch))
           .flatMap { a =>
-            val n = norm(a)
+            val n = normaliseArch(a)
             if (isMac) Some(s"$n-apple-darwin")
             else if (isWin) Some(if (n == "x86_64") "x86_64-pc-windows-msvc" else "aarch64-pc-windows-msvc")
             else Some(if (n == "x86_64") "x86_64-unknown-linux-gnu" else "aarch64-unknown-linux-gnu")
@@ -434,68 +555,267 @@ lazy val pass = (projectMatrix in file("pass"))
 lazy val compiler = project
   .settings(
     commonSettings,
-    name                := "compiler",
+    sdkPublishSettings,
+    polyregionLibrarySettings,
+    name        := "compiler",
+    Test / fork := true,
+    Test / javaOptions += s"-Dpolyregion.library.path=${polyregionLibraryPath.value}",
     assembly / artifact := (assembly / artifact).value.withClassifier(Some("assembly")),
     javacOptions ++= Seq("-proc:none"),
+    scalacOptions ~= (_.filterNot(_.startsWith("-release:"))),
     scalacOptions ++=
-      Seq("-Yretain-trees") ++
+      Seq("-Xunchecked-java-output-version", "17") ++
+        Seq("-Wconf:cat=deprecation&origin=sun\\.misc\\.Unsafe.*:silent") ++
+        Seq("-Yretain-trees") ++
         Seq("-Xmax-inlines", "80"),
     libraryDependencies ++= Seq(
       "net.bytebuddy"  % "byte-buddy" % "1.18.11",
       "com.lihaoyi"   %% "pprint"     % "0.9.6",
-      "org.scalameta" %% "munit"      % munitVersion % Test
-    )
+      "org.scalameta" %% "munit"      % munitVersion % Test,
+      // the IR tier reads class files through Vineflower's Statement/Exprent tree, which is no stable API
+      ("org.vineflower"  % "vineflower"      % "1.12.0").classifier("slim"),
+      "org.scala-lang"  %% "scala3-compiler" % scala3Version % Test,
+      "com.google.guava" % "guava"           % "33.5.0-jre"  % Test
+    ),
+    jarLoweringFull := Def.uncached {
+      Def.taskDyn {
+        System.setProperty("polyregion.bytecode.jarLowering", "full")
+        (Test / testOnly).toTask(" polyregion.bytecode.JarLoweringSuite")
+      }.value
+    }
   )
-  .dependsOn(ast.jvm(scala3Version), pass.jvm(scala3Version), `binding-jvm`)
+  .dependsOn(ast.jvm(scala3Version), pass.jvm(scala3Version), `binding-jvm`, codegen, `runtime-java`)
+
+lazy val jitShaded = "polyregion.shaded"
+
+lazy val `runtime-java-jit` = project
+  .settings(
+    commonSettings,
+    sdkPublishSettings,
+    name                                   := "runtime-java-jit",
+    autoScalaLibrary                       := false,
+    Compile / packageSrc / publishArtifact := false,
+    exportJars                             := false,
+    assembly / fullClasspath               := (compiler / Runtime / fullClasspath).value,
+    assembly / assemblyExcludedJars := (assembly / fullClasspath).value.filter { entry =>
+      val jar = entry.data.name
+      jar.startsWith("runtime-java_") || jar.startsWith("binding-jvm_")
+    },
+    assembly / assemblyJarName := s"${name.value}_3-${version.value}.jar",
+    assembly / assemblyShadeRules :=
+      Seq(
+        "scala",
+        "cats",
+        "pprint",
+        "fansi",
+        "sourcecode",
+        "geny",
+        "org.jetbrains",
+        "net.bytebuddy",
+        "net.fabricmc",
+        "org.vineflower"
+      ).map(pkg => ShadeRule.rename(s"$pkg.**" -> s"$jitShaded.$pkg.@1").inAll),
+    assembly / assemblyMergeStrategy := {
+      case PathList("META-INF", "services", _*)       => MergeStrategy.concat
+      case PathList("META-INF", _*)                   => MergeStrategy.discard
+      case path if path.endsWith("module-info.class") => MergeStrategy.discard
+      case _                                          => MergeStrategy.first
+    },
+    Compile / packageBin := assembly.value,
+    pomPostProcess := { node =>
+      import scala.xml.*
+      import scala.xml.transform.*
+      new RuleTransformer(new RewriteRule {
+        override def transform(n: Node): Seq[Node] = n match {
+          case e: Elem if e.label == "dependency" && (e \ "artifactId").text.startsWith("compiler") => Seq.empty
+          case other                                                                                => other
+        }
+      }).transform(node).head
+    }
+  )
+  .dependsOn(`runtime-java`, compiler)
+
+lazy val testsuiteDir =
+  (file(".") / "compiler-testsuite-scala" / "src" / "test" / "scala" / "polyregion").getAbsoluteFile
+lazy val supportDir        = testsuiteDir / "support"
+lazy val spectraSupportDir = supportDir / "spectra"
+lazy val deviceDir         = testsuiteDir / "device"
+
+def sourceNames(dir: File): Set[String] =
+  Option(dir.listFiles()).toSeq.flatten.filter(_.isFile).map(_.getName).toSet
+
+lazy val supportSources = sourceNames(supportDir) ++ sourceNames(spectraSupportDir)
+def deviceSources(devices: String*): Set[String] =
+  supportSources ++ devices.flatMap(device => sourceNames(deviceDir / device))
+
+lazy val cudaSuites    = deviceSources("cuda", "shared")
+lazy val hipSuites     = deviceSources("hip")
+lazy val spectraSuites = deviceSources("shared")
+
+lazy val packageOnlySuites =
+  Set(
+    "SpectraLaunchBase.scala",
+    "SpectraRaw.scala",
+    "LaunchPoint.scala",
+    "SpectraLaunchSuite.scala",
+    "SpectraHipLaunchSuite.scala"
+  )
+
+def compilerTestsuiteSettings(projectName: String) = Seq(
+  fork                      := true,
+  Test / parallelExecution  := false,
+  Test / testForkedParallel := false,
+  Test / javaOptions += Def.uncached(s"-XX:ErrorFile=${target.value}/hs_err_pid%p.log"),
+  nativeCompilerInputsTask := Def.uncached {
+    nativeCompilerInputs(fileConverter.value)
+  },
+  Test / unmanagedJars ++= nativeCompilerInputsTask.value,
+  javacOptions ++= Seq("-proc:none"),
+  commands += Command.command("testUntilFailed") { state =>
+    s"$projectName/testFull" :: "testUntilFailed" :: state
+  },
+  name := projectName,
+  scalacOptions ++= Seq(
+    "-Yretain-trees", // XXX for the test kernels
+    s"-Xmacro-settings:polyregion.jdk=$jdkIdentity"
+  ),
+  libraryDependencies ++= Seq(
+    "org.scalameta" %% "munit" % munitVersion % Test
+  )
+)
+
+lazy val `compiler-testsuite-precompiled` = project
+  .settings(
+    commonSettings,
+    javaRelease := minRuntimeJdk,
+    javacOptions ++= Seq("-Xlint:-options", "-g"),
+    name             := "compiler-testsuite-precompiled",
+    autoScalaLibrary := false,
+    exportJars       := true
+  )
 
 lazy val `compiler-testsuite-scala` = project
   .settings(
     commonSettings,
-    fork                      := true,
-    Test / parallelExecution  := false,
-    Test / testForkedParallel := false,
-    Test / javaOptions += Def.uncached(s"-XX:ErrorFile=${target.value}/hs_err_pid%p.log"),
-    nativeCompilerInputsTask := Def.uncached {
-      nativeCompilerInputs(fileConverter.value)
-    },
-    Test / unmanagedJars ++= nativeCompilerInputsTask.value,
-    javacOptions ++= Seq("-proc:none"),
-    commands += Command.command("testUntilFailed") { state =>
-      "testFull" :: "testUntilFailed" :: state
-    },
-    name := "compiler-testsuite-scala",
-    scalacOptions ++= Seq(
-      "-Yretain-trees" // XXX for the test kernels
-    ),
-    libraryDependencies ++= Seq(
-      "org.scalameta" %% "munit" % munitVersion % Test
-    )
+    polyregionSettings(),
+    compilerTestsuiteSettings("compiler-testsuite-scala"),
+    Test / unmanagedSources / excludeFilter ~= (_ || new SimpleFileFilter(file =>
+      file.toPath.normalize.startsWith(deviceDir.toPath.normalize) ||
+        file.toPath.normalize.startsWith(spectraSupportDir.toPath.normalize)
+    ))
   )
-  .dependsOn(`runtime-scala`)
+  .dependsOn(`runtime-scala`, `compiler-testsuite-precompiled` % Test)
+
+def deviceSuiteProject(projectName: String, targets: Seq[String], sources: Set[String]) =
+  Project(projectName, file(projectName))
+    .settings(
+      commonSettings,
+      polyregionSettings(targets),
+      compilerTestsuiteSettings(projectName),
+      Test / javaOptions ++= Seq(
+        s"-Dpolyregion.targets=${polyregionTargets.value.mkString(",")}",
+        s"-Dpolyregion.library.path=${polyregionLibraryPath.value}",
+        s"-Dpolyregion.library.capabilities=${polyregionCapabilities.value.mkString(",")}"
+      ),
+      Test / unmanagedSourceDirectories := Seq(
+        (ThisBuild / baseDirectory).value / "compiler-testsuite-scala" / "src" / "test" / "scala"
+      ),
+      Test / unmanagedSources / includeFilter := new SimpleFileFilter(file => sources(file.getName)),
+      Test / unmanagedSources ++= {
+        if (polyregionLibraryPath.value.isEmpty) Nil
+        else
+          Seq(
+            (ThisBuild / baseDirectory).value / ".." / "spectra" / "generated" / "scala" / "polyregion" / "spectra.scala"
+          )
+      },
+      Test / unmanagedSources / excludeFilter := {
+        val base = (Test / unmanagedSources / excludeFilter).value
+        if (polyregionLibraryPath.value.isEmpty) base || new SimpleFileFilter(file => packageOnlySuites(file.getName))
+        else base
+      }
+    )
+    .dependsOn(`runtime-scala`, `compiler-testsuite-precompiled` % Test)
+
+lazy val `compiler-testsuite-cuda` =
+  deviceSuiteProject("compiler-testsuite-cuda", Seq("host@native", "cuda@sm_80"), cudaSuites)
+lazy val `compiler-testsuite-cuda-host` =
+  deviceSuiteProject("compiler-testsuite-cuda-host", Seq("host@native"), cudaSuites)
+lazy val `compiler-testsuite-spectra` =
+  deviceSuiteProject("compiler-testsuite-spectra", Seq("host@native"), spectraSuites)
+lazy val `compiler-testsuite-hip` =
+  deviceSuiteProject("compiler-testsuite-hip", Seq("host@native", "hip@gfx1036"), hipSuites)
+
+def processorOptions(entries: Seq[String]): Seq[String] =
+  entries
+    .filterNot(_.startsWith("polyregion.jit="))
+    .map(entry => entry.takeWhile(_ != '=') -> entry.dropWhile(_ != '=').drop(1))
+    .foldLeft(Vector.empty[(String, Vector[String])]) { case (acc, (key, value)) =>
+      val at = acc.indexWhere(_._1 == key)
+      if (at < 0) acc :+ (key -> Vector(value)) else acc.updated(at, key -> (acc(at)._2 :+ value))
+    }
+    .map { case (key, values) => s"-A$key=${values.mkString(",")}" }
+
+lazy val javaSuiteSettings = processorTracking ++ polyregionSettings() ++ Seq(
+  autoScalaLibrary := false,
+  javacOptions ++= (if (buildJdk >= 21) Seq("-proc:full") else Nil),
+  javacOptions += "-Apolyregion.deferErrors=true",
+  javacOptions ++= processorOptions(polyregionEntries.value),
+  (Test / javaHome)                      := Some(file(sys.props("java.home"))),
+  libraryDependencies += "com.github.sbt" % "junit-interface" % "0.13.3" % Test,
+  fork                                   := true,
+  Test / javaOptions += "-ea",
+  Test / javaOptions += s"-Dpolyregion.processorOptions=${processorOptions(polyregionEntries.value).mkString(" ")}",
+  Test / javaOptions += s"-Dpolyregion.platform=${envValue("POLYRT_PLATFORM").getOrElse("")}",
+  Test / parallelExecution := false
+)
 
 lazy val `compiler-testsuite-java` = project
   .settings(
     commonSettings,
-    autoScalaLibrary := false,
-    javacOptions ++= Seq("-XprintProcessorInfo", "-XprintRounds"),
+    javaSuiteSettings,
     name := "compiler-testsuite-java",
-    (Test / javaHome) := {
-      // make sure we get the JDK dir and not the JRE
-      val javaHome = file(sys.props("java.home"))
-      if (!(javaHome.getParentFile / "lib" / "tools.jar").exists()) Some(javaHome)
-      else Some(javaHome.getParentFile)
+    Test / unmanagedSources / excludeFilter := {
+      val base = (Test / unmanagedSources / excludeFilter).value
+      if (polyregionLibraryPath.value.isEmpty) base || "SpectraLaunchTest.java" else base
     },
-    libraryDependencies ++= Seq(
-      "com.github.sbt" % "junit-interface" % "0.13.3" % Test
-    )
+    Test / javaOptions += {
+      val artefacts =
+        Seq((`runtime-java` / Compile / classDirectory).value, (`binding-jvm` / Compile / classDirectory).value)
+      s"-Dpolyregion.runtimeArtefacts=${artefacts.mkString(java.io.File.pathSeparator)}"
+    },
+    Test / javaOptions += {
+      val converter = fileConverter.value
+      val classpath = (Test / fullClasspath).value.map(a => converter.toPath(a.data).toString)
+      s"-Dpolyregion.hostClasspath=${classpath.mkString(java.io.File.pathSeparator)}"
+    }
   )
-  .dependsOn(`runtime-java`)
+  .dependsOn(`runtime-java`, compiler % Test, `compiler-testsuite-precompiled` % Test)
+
+lazy val forwardSuiteJdk = 21
+
+lazy val `compiler-testsuite-java21` = project
+  .settings(
+    commonSettings,
+    javaSuiteSettings,
+    name        := "compiler-testsuite-java21",
+    javaRelease := forwardSuiteJdk,
+    Test / unmanagedSourceDirectories := {
+      val root = (Test / sourceDirectory).value
+      if (buildJdk >= forwardSuiteJdk) Seq(root / "java")
+      else {
+        sLog.value.info(s"compiler-testsuite-java21 needs JDK $forwardSuiteJdk, found $buildJdk: skipping")
+        Nil
+      }
+    }
+  )
+  .dependsOn(`runtime-java`, compiler % Test, `compiler-testsuite-java` % "test->test")
 
 lazy val mainCls = Some("polyregion.examples.CheckApi")
 
 lazy val `examples-scala` = project
   .settings(
     commonSettings,
+    polyregionSettings(),
     name := "examples-scala",
     fork := true,
     nativeCompilerInputsTask := Def.uncached {
@@ -516,6 +836,7 @@ lazy val `benchmarks-scala` = project
   .enablePlugins(JmhPlugin)
   .settings(
     commonSettings,
+    polyregionSettings(),
     name := "benchmarks-scala",
     fork := true,
     nativeCompilerInputsTask := Def.uncached {
@@ -524,6 +845,7 @@ lazy val `benchmarks-scala` = project
     Compile / unmanagedJars ++= nativeCompilerInputsTask.value,
     Compile / mainClass  := Some("polyregion.benchmarks.Main"),
     assembly / mainClass := Some("polyregion.benchmarks.Main"),
+    javacOptions ++= Seq("-proc:none"),
     scalacOptions ++= Seq("-Yretain-trees"),
     libraryDependencies ++= Seq(
       "net.openhft" % "affinity" % "2026.2"
@@ -539,7 +861,18 @@ lazy val root = project
     exportMavenRepo := Def.uncached {
       Def.taskDyn {
         IO.delete(mavenDir)
-        Def.sequential(ast.jvm(scala3Version) / publish, bindgen / publish, Def.task(mavenDir))
+        Def.sequential(
+          ast.jvm(scala3Version) / publish,
+          pass.jvm(scala3Version) / publish,
+          bindgen / publish,
+          `binding-jvm` / publish,
+          codegen / publish,
+          compiler / publish,
+          `runtime-java` / publish,
+          `runtime-scala` / publish,
+          `runtime-java-jit` / publish,
+          Def.task(mavenDir)
+        )
       }.value
     }
   )
@@ -550,9 +883,16 @@ lazy val root = project
     ewgen,
     `runtime-scala`,
     `runtime-java`,
+    `runtime-java-jit`,
     compiler,
+    `compiler-testsuite-precompiled`,
     `compiler-testsuite-scala`,
+    `compiler-testsuite-cuda`,
+    `compiler-testsuite-cuda-host`,
+    `compiler-testsuite-spectra`,
+    `compiler-testsuite-hip`,
     `compiler-testsuite-java`,
+    `compiler-testsuite-java21`,
     `examples-scala`,
     `benchmarks-scala`
   )

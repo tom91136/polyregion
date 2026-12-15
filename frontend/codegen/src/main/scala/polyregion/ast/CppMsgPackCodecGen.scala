@@ -5,44 +5,53 @@ import polyregion.ast.CppStructGen.*
 
 import scala.annotation.tailrec
 
-private[polyregion] case class CppMsgPackCodecGen(
-    namespace: List[String],
-    forwardDecls: List[String],
-    impls: List[String]
-)
-
-private[polyregion] object CppMsgPackCodecGen {
+private object CppMsgPackCodecGen {
 
   enum Schema {
-    case Program, Package, PackageWire, CompileWire
+    case Program, Package, Interface, PackageWire, CompileWire
+
+    def hash: String = this match {
+      case Program             => "ProgramHash"
+      case Package | Interface => "PackageHash"
+      case PackageWire         => "PackageWireHash"
+      case CompileWire         => "CompileWireHash"
+    }
+
+    def label: String = this match {
+      case Program     => "Program"
+      case Package     => "Package"
+      case Interface   => "Interface"
+      case PackageWire => "package-service wire"
+      case CompileWire => "native compile wire"
+    }
   }
 
-  enum Envelope {
+  enum WireFormat {
     case Raw
-    case Versioned(schema: Schema, payloadLabel: String, hashLabel: String)
+    case Versioned(schema: Schema, payloadLabel: String)
   }
 
-  case class Root(stem: String, tpe: CppType, envelope: Envelope)
   object Root {
-    inline def raw[T: ToCppType: MsgPack.Codec](stem: String): Root =
-      Root(stem, summon[ToCppType[T]](), Envelope.Raw)
+    inline def raw[T: {ToCppType, MsgPack.Codec}](stem: String): Root =
+      Root(stem, summon[ToCppType[T]](), WireFormat.Raw)
 
-    inline def versioned[T: ToCppType: MsgPack.Codec](
+    inline def versioned[T: {ToCppType, MsgPack.Codec}](
         stem: String,
         schema: Schema,
-        payloadLabel: String,
-        hashLabel: String
+        payloadLabel: String
     ): Root =
-      Root(stem, summon[ToCppType[T]](), Envelope.Versioned(schema, payloadLabel, hashLabel))
+      Root(stem, summon[ToCppType[T]](), WireFormat.Versioned(schema, payloadLabel))
   }
+
+  case class Root(stem: String, tpe: CppType, format: WireFormat)
 
   case class Reachable(standalone: Set[String], fields: Set[String])
 
   def reachable(structs: List[StructNode], roots: List[Root]): Reachable = {
-    def flatten(s: StructNode): List[StructNode] = s :: s.variants.flatMap(flatten)
+    def flatten(s: StructNode): List[StructNode] = s :: s.variants.flatMap(flatten(_))
     def refs(t: CppType): List[String] =
-      if (t.kind == CppType.Kind.StdLib) t.ctors.flatMap(refs) else t.ref() :: Nil
-    val nodes = structs.flatMap(flatten).map(n => n.tpe.ref() -> n).toMap
+      if (t.kind == CppType.Kind.StdLib) t.ctors.flatMap(refs(_)) else t.ref() :: Nil
+    val nodes = structs.flatMap(s => flatten(s).map(n => n.tpe.ref() -> n)).toMap
     @tailrec def go(pending: List[String], acc: Reachable): Reachable = pending match {
       case Nil                                         => acc
       case key :: rest if acc.standalone.contains(key) => go(rest, acc)
@@ -74,7 +83,7 @@ private[polyregion] object CppMsgPackCodecGen {
         (tpe.namespace ::: tpe.name :: Nil, tpe.ctors) match {
           case ("std" :: "optional" :: Nil, x :: Nil) =>
             s"${tpe.ref()} $name;" ::
-              s"if(!r_.tryReadNil()) {" ::
+              "if(!r_.tryReadNil()) {" ::
               readValue(x, s"${name}_value").map("  " + _) :::
               s"  $name = ${consume(x, s"${name}_value")};" ::
               "}" :: Nil
@@ -161,18 +170,16 @@ private[polyregion] object CppMsgPackCodecGen {
     val impls =
       if (s.tpe.kind == CppType.Kind.Base && !standalone) Nil
       else if (s.tpe.kind == CppType.Kind.Base) {
-        val fromCases = s.variants.zipWithIndex.map { case (c, i) =>
-          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, n_ - 1);"
-        }
+        def returnCase(c: StructNode, i: Int, count: String) =
+          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, $count);"
+        val fromCases = s.variants.zipWithIndex.map { case (c, i) => returnCase(c, i, "n_ - 1") }
         val (nullaryVariants, payloadVariants) = s.variants.zipWithIndex.partition { case (c, _) => c.members.isEmpty }
         val payloadCases =
           if (payloadVariants.isEmpty) Nil
           else
             payloadVariants.map { case (_, i) => s"case $i:" } :::
               "  throw std::runtime_error(\"Expected array payload for non-nullary sum ordinal\");" :: Nil
-        val fromNullaryCases = payloadCases ::: nullaryVariants.map { case (c, i) =>
-          s"case $i: return ${c.tpe.ns(fromMsgpackFieldsFn(c.tpe))}(r_, 0);"
-        }
+        val fromNullaryCases = payloadCases ::: nullaryVariants.map { case (c, i) => returnCase(c, i, "0") }
         val toCases = s.variants.zipWithIndex
           .map { case (c, i) =>
             val body =
@@ -234,7 +241,7 @@ private[polyregion] object CppMsgPackCodecGen {
           (if (standalone) standaloneImpls else Nil)
       }
 
-    s.variants.flatMap(emit(reachable)) :+ CppMsgPackCodecGen(s.tpe.namespace, forwardDecls, impls)
+    s.variants.flatMap(emit(reachable)(_)) :+ CppMsgPackCodecGen(s.tpe.namespace, forwardDecls, impls)
   }
 
   def rootDecls(root: Root): List[String] = {
@@ -244,25 +251,19 @@ private[polyregion] object CppMsgPackCodecGen {
       s"[[nodiscard]] POLYREGION_EXPORT $tpe ${root.stem}_from_msgpack(const std::vector<uint8_t>&);" :: Nil
   }
 
-  private def schemaHash(schema: Schema): String = schema match {
-    case Schema.Program     => "ProgramHash"
-    case Schema.Package     => "PackageHash"
-    case Schema.PackageWire => "PackageWireHash"
-    case Schema.CompileWire => "CompileWireHash"
-  }
-
   def rootImpl(root: Root): List[String] = {
     val tpe = root.tpe.ref()
-    val envelopeWrite = root.envelope match {
-      case Envelope.Raw => Nil
-      case Envelope.Versioned(schema, _, _) =>
-        "w_.writeArrayHeader(2);" :: s"w_.writeString(std::string(${schemaHash(schema)}));" :: Nil
+    val formatWrite = root.format match {
+      case WireFormat.Raw => Nil
+      case WireFormat.Versioned(schema, _) =>
+        "w_.writeArrayHeader(2);" :: s"w_.writeString(std::string(${schema.hash}));" :: Nil
     }
-    val envelopeRead = root.envelope match {
-      case Envelope.Raw => Nil
-      case Envelope.Versioned(schema, payloadLabel, hashLabel) =>
-        val hash = schemaHash(schema)
-        s"const auto n_ = r_.readArrayHeader();" ::
+    val formatRead = root.format match {
+      case WireFormat.Raw => Nil
+      case WireFormat.Versioned(schema, payloadLabel) =>
+        val hash      = schema.hash
+        val hashLabel = schema.label
+        "const auto n_ = r_.readArrayHeader();" ::
           s"if(n_ != 2) throw std::runtime_error(\"Expected versioned $payloadLabel array of size 2\");" ::
           "const auto hash_ = r_.readString();" ::
           s"if(hash_ != $hash) throw std::runtime_error(\"Expecting $hashLabel hash to be \" + std::string($hash) + \", but was \" + hash_);" :: Nil
@@ -270,13 +271,13 @@ private[polyregion] object CppMsgPackCodecGen {
     "" ::
       s"std::vector<uint8_t> ${root.stem}_to_msgpack(const $tpe& x_) {" ::
       "  return encodeInterned([&](MsgpackWriter& w_) {" ::
-      (envelopeWrite ::: writeValue(root.tpe, "x_")).map("    " + _) :::
+      (formatWrite ::: writeValue(root.tpe, "x_")).map("    " + _) :::
       "  });" ::
       "}" ::
       "" ::
       s"$tpe ${root.stem}_from_msgpack(const uint8_t* begin_, const uint8_t* end_) {" ::
       "  return decodeMaybeInterned(begin_, end_, [](MsgpackReader& r_) {" ::
-      (envelopeRead ::: readValue(root.tpe, "value_") ::: "return value_;" :: Nil).map("    " + _) :::
+      (formatRead ::: readValue(root.tpe, "value_") ::: "return value_;" :: Nil).map("    " + _) :::
       "  });" ::
       "}" ::
       "" ::
@@ -285,3 +286,9 @@ private[polyregion] object CppMsgPackCodecGen {
       "}" :: Nil
   }
 }
+
+private case class CppMsgPackCodecGen(
+    namespace: List[String],
+    forwardDecls: List[String],
+    impls: List[String]
+)

@@ -63,19 +63,4 @@ class SplitFnTypeSuite extends munit.FunSuite {
       )
     )
   }
-
-  test("typedef from source signature can use a versioned public name") {
-    val td = Generator.typedefFromSignature(
-      "clew_cl",
-      "clCreateBufferWithProperties",
-      "clCreateBufferWithProperties_30",
-      "cl_mem clCreateBufferWithProperties(cl_context context, const cl_mem_properties* properties);"
-    )
-    assertEquals(
-      td,
-      Some(
-        "typedef cl_mem clew_cl_clCreateBufferWithProperties_30(cl_context context, const cl_mem_properties* properties);"
-      )
-    )
-  }
 }

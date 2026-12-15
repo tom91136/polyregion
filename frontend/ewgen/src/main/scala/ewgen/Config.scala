@@ -15,11 +15,8 @@ object Config {
       headers: Vector[String],
       includes: Vector[String],
       defines: Vector[String] = Vector.empty,
-      symPrefixes: Vector[String],
-      versioning: Option[VersioningStrategy] = None
+      symPrefixes: Vector[String]
   )
-
-  enum VersioningStrategy { case opencl }
 
   case class Wrangler(name: String, groups: Vector[Group])
 }

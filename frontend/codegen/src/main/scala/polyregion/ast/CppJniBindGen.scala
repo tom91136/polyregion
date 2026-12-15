@@ -1,10 +1,7 @@
 package polyregion.ast
 
 import java.lang.reflect.{Constructor, Field, Method, Modifier}
-import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path, Paths, StandardOpenOption}
 import scala.collection.immutable.Set
-import scala.util.{Failure, Success, Try}
 
 object CppJniBindGen {
 
@@ -15,17 +12,9 @@ object CppJniBindGen {
   private def isVoid(c: Class[?]): Boolean = c == java.lang.Void.TYPE
 
   private def descriptor(m: Class[?]): String = m match {
-    case x if x.equals(java.lang.Double.TYPE)    => "D"
-    case x if x.equals(java.lang.Float.TYPE)     => "F"
-    case x if x.equals(java.lang.Long.TYPE)      => "J"
-    case x if x.equals(java.lang.Integer.TYPE)   => "I"
-    case x if x.equals(java.lang.Short.TYPE)     => "S"
-    case x if x.equals(java.lang.Character.TYPE) => "C"
-    case x if x.equals(java.lang.Boolean.TYPE)   => "Z"
-    case x if x.equals(java.lang.Byte.TYPE)      => "B"
-    case x if x.equals(java.lang.Void.TYPE)      => "V"
-    case x if x.isArray                          => x.getName.replace('.', '/')
-    case x                                       => s"L${x.getName.replace('.', '/')};"
+    case x if x.isPrimitive => ScalarTypes.jvmPrimOfName(x.getName).fold("V")(_.code.toString)
+    case x if x.isArray     => x.getName.replace('.', '/')
+    case x                  => s"L${x.getName.replace('.', '/')};"
   }
 
   private def descriptor(c: Constructor[?]): String = s"(${c.getParameterTypes.map(descriptor(_)).mkString})"
@@ -40,32 +29,16 @@ object CppJniBindGen {
       .replace('$', '_')
 
   private def jniTypeName(t: Class[?]): String = t match {
-    case x if x.equals(java.lang.Double.TYPE)                        => "jdouble"
-    case x if x.equals(java.lang.Float.TYPE)                         => "jfloat"
-    case x if x.equals(java.lang.Long.TYPE)                          => "jlong"
-    case x if x.equals(java.lang.Integer.TYPE)                       => "jint"
-    case x if x.equals(java.lang.Short.TYPE)                         => "jshort"
-    case x if x.equals(java.lang.Character.TYPE)                     => "jcharacter"
-    case x if x.equals(java.lang.Boolean.TYPE)                       => "jboolean"
-    case x if x.equals(java.lang.Byte.TYPE)                          => "jbyte"
-    case x if x.equals(java.lang.Void.TYPE)                          => "void"
-    case x if x.isArray && x.getComponentType.getName == StringClass => s"jobjectArray" // jstringArray is not a thing
-    case x if x.isArray                                              => s"${jniTypeName(x.getComponentType)}Array"
-    case x if x.getName == StringClass                               => "jstring"
-    case _                                                           => "jobject"
+    case x if x.isPrimitive                                => ScalarTypes.jniOfPrimitive(x.getName).getOrElse("void")
+    case x if x.isArray && !x.getComponentType.isPrimitive => "jobjectArray" // jstringArray is not a thing
+    case x if x.isArray                                    => s"${jniTypeName(x.getComponentType)}Array"
+    case x if x.getName == StringClass                     => "jstring"
+    case _                                                 => "jobject"
   }
 
   private def jniTypedFunctionName(t: Class[?]): String = t match {
-    case x if x.equals(java.lang.Double.TYPE)    => "Double"
-    case x if x.equals(java.lang.Float.TYPE)     => "Float"
-    case x if x.equals(java.lang.Long.TYPE)      => "Long"
-    case x if x.equals(java.lang.Integer.TYPE)   => "Int"
-    case x if x.equals(java.lang.Short.TYPE)     => "Short"
-    case x if x.equals(java.lang.Character.TYPE) => "Char"
-    case x if x.equals(java.lang.Boolean.TYPE)   => "Boolean"
-    case x if x.equals(java.lang.Byte.TYPE)      => "Byte"
-    case x if x.equals(java.lang.Void.TYPE)      => "Void"
-    case _                                       => "Object" // even string needs a upcast
+    case x if x.isPrimitive => x.getName.capitalize
+    case _                  => "Object" // even string needs a upcast
   }
 
   private def castJniGetter(t: Class[?], tpeName: String, getter: String): String = t match {
@@ -74,16 +47,78 @@ object CppJniBindGen {
     case _                             => getter
   }
 
-  def safeCppNames(name: String): String = name match {
+  private def safeCppNames(name: String): String = name match {
     case x @ ("delete" | "new") => s"${x}_" // TODO add more as they show up
     case x                      => x
   }
 
-  def jniClassName(c: Class[?]): String = c.getName.replace('.', '/')
+  private def jniClassName(c: Class[?]): String = c.getName.replace('.', '/')
 
   private final val StringClass                  = classOf[String].getName
   private final val ObjectClassMethodsSignatures = classOf[AnyRef].getDeclaredMethods.map(m => signature(m)).toSet
 
+  private val JniBase = "JniClass"
+
+  def baseHeader: String =
+    s"""template <typename T> struct $JniBase {
+       |  struct Instance {
+       |    const T &meta;
+       |    jobject instance;
+       |    Instance(const T &meta, jobject instance) : meta(meta), instance(instance) {}
+       |    template <typename U, typename F> std::optional<U> map(F &&f) {
+       |      return instance ? std::make_optional(f(static_cast<typename T::Instance &>(*this))) : std::nullopt;
+       |    }
+       |  };
+       |  static T &of(JNIEnv *env);
+       |  static void drop(JNIEnv *env);
+       |  auto wrap(JNIEnv *env, jobject instance) {
+       |    using Wrapped = typename T::Instance;
+       |    return Wrapped{static_cast<T &>(*this), instance};
+       |  }
+       |
+       |private:
+       |  static thread_local std::vector<std::unique_ptr<T>> cached;
+       |};""".stripMargin
+
+  def baseImpl(classes: List[String]): String =
+    s"""namespace polyregion::generated {
+       |template <typename T> thread_local std::vector<std::unique_ptr<T>> $JniBase<T>::cached = {};
+       |
+       |template <typename T> T &$JniBase<T>::of(JNIEnv *env) {
+       |  jclass found = env->FindClass(T::Name);
+       |  if (!found) {
+       |    env->ExceptionClear();
+       |    throw std::runtime_error(std::string("Cannot find class ") + T::Name);
+       |  }
+       |  for (auto &entry : cached) {
+       |    if (env->IsSameObject(entry->clazz, found)) {
+       |      env->DeleteLocalRef(found);
+       |      return *entry;
+       |    }
+       |  }
+       |  auto &entry = cached.emplace_back(new T(env, found));
+       |  env->DeleteLocalRef(found);
+       |  return *entry;
+       |}
+       |
+       |template <typename T> void $JniBase<T>::drop(JNIEnv *env) {
+       |  jclass found = env->FindClass(T::Name);
+       |  if (!found) {
+       |    env->ExceptionClear();
+       |    return;
+       |  }
+       |  std::erase_if(cached, [&](auto &entry) {
+       |    if (!env->IsSameObject(entry->clazz, found)) return false;
+       |    env->DeleteGlobalRef(entry->clazz);
+       |    return true;
+       |  });
+       |  env->DeleteLocalRef(found);
+       |}
+       |
+       |${classes.map(c => s"template struct $JniBase<$c>;").mkString("\n")}
+       |}""".stripMargin
+
+  @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
   def reflectJniSource(
       knownClasses: Set[String],
       cls: Class[?],
@@ -104,21 +139,16 @@ object CppJniBindGen {
         .toList
 
     val publicMethods = cls.getDeclaredMethods
-      .filterNot { m =>
+      .filter { m =>
         val mod = m.getModifiers
-        Modifier.isPrivate(mod) || Modifier.isProtected(mod) || Modifier.isNative(mod) || m.isSynthetic
+        !(Modifier.isPrivate(mod) || Modifier.isProtected(mod) || Modifier.isNative(mod) || m.isSynthetic) &&
+        !ObjectClassMethodsSignatures.contains(signature(m)) && mp(m)
       }
-      .filterNot(m => ObjectClassMethodsSignatures.contains(signature(m)))
-      .filter(mp)
       .sortBy(m => descriptorSafe(m))
       .toList
 
     val ctors = cls.getDeclaredConstructors
-      .filter { m =>
-        //        val mod = m.getModifiers
-        !m.isSynthetic
-      }
-      .filter(cp)
+      .filter(m => !m.isSynthetic && cp(m))
       .sortBy(_.getParameterCount)
       .toList
 
@@ -127,12 +157,12 @@ object CppJniBindGen {
 
     val metaStructMembers =
       "jclass" -> "clazz"
-        :: publicFields.map { case (name, _) => s"jfieldID" -> s"${name}Field" }
-        ::: ctors.zipWithIndex.map { case (_, i) => s"jmethodID" -> s"ctor${i}Method" }
-        ::: publicMethods.map(f => s"jmethodID" -> s"${descriptorSafe(f)}Method")
+        :: publicFields.map { case (name, _) => "jfieldID" -> s"${name}Field" }
+        ::: ctors.zipWithIndex.map { case (_, i) => "jmethodID" -> s"ctor${i}Method" }
+        ::: publicMethods.map(f => "jmethodID" -> s"${descriptorSafe(f)}Method")
 
     val metaStructMemberInits =
-      ("clazz", s"""reinterpret_cast<jclass>(env->NewGlobalRef(env->FindClass("$jniName")))""", cls.getName)
+      ("clazz", "reinterpret_cast<jclass>(env->NewGlobalRef(found))", cls.getName)
         :: publicFields.map { case (name, tpe) =>
           (s"${name}Field", s"""env->GetFieldID(clazz, "$name", "${descriptor(tpe)}")""", tpe.getName)
         }
@@ -190,10 +220,7 @@ object CppJniBindGen {
       else {
         val ref = tpe
         if (knownClasses.contains(ref.getName)) Some(tpe.getSimpleName)
-        else {
-          Console.err.println(ref)
-          None
-        }
+        else { Console.err.println(ref); None }
       }
 
     val (instStructFieldGetterFns, instStructFieldGetterFnImpls) =
@@ -202,9 +229,9 @@ object CppJniBindGen {
         val getter  = s"env->Get${jniTypedFunctionName(tpe)}Field(instance, meta.${field}Field)"
 
         delegatedName(tpe) match {
-          case Some(cls) =>
-            s"$cls::Instance $field(JNIEnv *env, const $cls& clazz) const;" ->
-              s"$cls::Instance $clsName::Instance::$field(JNIEnv *env, const $cls& clazz_) const { return {clazz_, $getter}; }"
+          case Some(returnCls) =>
+            s"$returnCls::Instance $field(JNIEnv *env, const $returnCls& clazz) const;" ->
+              s"$returnCls::Instance $clsName::Instance::$field(JNIEnv *env, const $returnCls& clazz_) const { return {clazz_, $getter}; }"
           case None =>
             val value = castJniGetter(tpe, tpeName, getter)
 
@@ -228,10 +255,10 @@ object CppJniBindGen {
           val getter = s"env->Call${rtnMod}Method(instance, meta.${descriptorSafe(m)}Method)"
 
           delegatedName(tpe) match {
-            case Some(cls) =>
-              val argAndCls = (args :+ s"const $cls& clazz_").mkString(", ")
-              s"$cls::Instance $name($argAndCls) const;" ->
-                s"$cls::Instance $clsName::Instance::$name($argAndCls) const { return {clazz_, $getter}; }"
+            case Some(returnCls) =>
+              val argAndCls = (args :+ s"const $returnCls& clazz_").mkString(", ")
+              s"$returnCls::Instance $name($argAndCls) const;" ->
+                s"$returnCls::Instance $clsName::Instance::$name($argAndCls) const { return {clazz_, $getter}; }"
             case None =>
               val tpeName = jniTypeName(tpe)
 
@@ -245,51 +272,41 @@ object CppJniBindGen {
         }
         .unzip
 
+    val base            = s"$JniBase<$clsName>"
+    val instanceMethods = instStructFieldGetterFns ++ instStructMethodFns
+    val instancePrototype =
+      if (instanceMethods.isEmpty) ""
+      else
+        s"""  struct Instance : $base::Instance {
+           |    using $base::Instance::Instance;
+           |    ${instanceMethods.mkString("\n    ")}
+           |  };""".stripMargin
+
     val structPrototype = //
-      s"""struct $clsName {
-         |  struct Instance {
-         |    const $clsName &meta;
-         |    jobject instance;
-         |    Instance(const $clsName &meta, jobject instance);
-         |    template <typename T, typename F> std::optional<T> map(F && f) { return instance ? std::make_optional(f(*this)) : std::nullopt; };
-         |    ${(instStructFieldGetterFns ++ instStructMethodFns).mkString("\n    ")}
-         |  };
+      s"""struct $clsName : $base {
+         |  static constexpr auto Name = "$jniName";
+         |$instancePrototype
          |${metaStructMembers.map((t, n) => s"  $t $n;").mkString("\n")}
          |private:
-         |  explicit $clsName(JNIEnv *env);
-         |  static thread_local std::unique_ptr<$clsName> cached;
+         |  friend struct $base;
+         |  $clsName(JNIEnv *env, jclass found);
          |public:
-         |  static $clsName& of(JNIEnv *env);
-         |  static void drop(JNIEnv *env);
-         |  Instance wrap (JNIEnv *env, jobject instance);
          |  ${(metaStructStaticMethodFns ++ instStructCtorFactoryFns).mkString("\n  ")}
          |};""".stripMargin
 
     val structImpl =
-      s"""$clsName::Instance::Instance(const $clsName &meta, jobject instance) : meta(meta), instance(instance) {}
-         |${(instStructFieldGetterFnImpls ++ instStructMethodFnImpls).mkString("\n")}
-         |$clsName::$clsName(JNIEnv *env)
+      s"""$clsName::$clsName(JNIEnv *env, jclass found)
          |    : ${metaStructMemberInits
-          .map { case (m, v, comment) => s"$m($v)" }
-          .mkString(s",\n      ")} { };
-         |thread_local std::unique_ptr<$clsName> $clsName::cached = {};
-         |$clsName& $clsName::of(JNIEnv *env) {
-         |  if(!cached) cached = std::unique_ptr<$clsName>(new $clsName(env));
-         |  return *cached;
-         |}
-         |void $clsName::drop(JNIEnv *env){
-         |  if(cached) {
-         |    env->DeleteGlobalRef(cached->clazz);
-         |    cached.reset();
-         |  }
-         |}
-         |$clsName::Instance $clsName::wrap(JNIEnv *env, jobject instance) { return {*this, instance}; }
+          .map { case (m, v, _) => s"$m($v)" }
+          .mkString(",\n      ")} { };
+         |${(instStructFieldGetterFnImpls ++ instStructMethodFnImpls).mkString("\n")}
          |${(metaStructStaticMethodFnImpls ++ instStructCtorFactoryFnImpls).mkString("\n")}
          |""".stripMargin
     structPrototype -> structImpl
   }
 
-  def generateRegisterNative(cls: Class[?]) = {
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null", "scalafix:PublicSignatures.tuple-type"))
+  def generateRegisterNative(cls: Class[?]): (String, String) = {
 
     val nativeMethods = cls.getDeclaredMethods
       .filter(m => Modifier.isNative(m.getModifiers))
@@ -302,27 +319,24 @@ object CppJniBindGen {
       s"{.name = $name, .signature = $signature, .fnPtr = $fnPtr}"
     }
 
-    val constantDecls = List.newBuilder[String]
-    cls.getDeclaredFields
-      .filter(f => Modifier.isStatic(f.getModifiers) && Modifier.isFinal(f.getModifiers))
-      .filter(_.getType.isPrimitive)
+    val constantFields = cls.getDeclaredFields
+      .filter(f => Modifier.isStatic(f.getModifiers) && Modifier.isFinal(f.getModifiers) && f.getType.isPrimitive)
       .sortBy(_.getName)
-      .foreach { f =>
-        f.setAccessible(true)
-        val rhs = f.getType match {
-          case x if x.equals(java.lang.Double.TYPE)    => s"${f.getDouble(null)}"
-          case x if x.equals(java.lang.Float.TYPE)     => s"${f.getFloat(null)}"
-          case x if x.equals(java.lang.Long.TYPE)      => s"${f.getLong(null)}"
-          case x if x.equals(java.lang.Integer.TYPE)   => s"${f.getInt(null)}"
-          case x if x.equals(java.lang.Short.TYPE)     => s"${f.getShort(null)}"
-          case x if x.equals(java.lang.Character.TYPE) => s"'${f.getChar(null)}'"
-          case x if x.equals(java.lang.Boolean.TYPE)   => if (f.getBoolean(null)) "true" else "false"
-          case x if x.equals(java.lang.Byte.TYPE)      => s"${f.getByte(null)}"
-          case _                                       => ???
-        }
-        constantDecls += s"static constexpr ${jniTypeName(f.getType)} ${safeCppNames(f.getName)} = $rhs"
+    constantFields.foreach(_.setAccessible(true))
+    val constants = constantFields.map { f =>
+      val rhs = f.getType match {
+        case x if x.equals(java.lang.Double.TYPE)    => s"${f.getDouble(null)}"
+        case x if x.equals(java.lang.Float.TYPE)     => s"${f.getFloat(null)}"
+        case x if x.equals(java.lang.Long.TYPE)      => s"${f.getLong(null)}"
+        case x if x.equals(java.lang.Integer.TYPE)   => s"${f.getInt(null)}"
+        case x if x.equals(java.lang.Short.TYPE)     => s"${f.getShort(null)}"
+        case x if x.equals(java.lang.Character.TYPE) => s"'${f.getChar(null)}'"
+        case x if x.equals(java.lang.Boolean.TYPE)   => if (f.getBoolean(null)) "true" else "false"
+        case x if x.equals(java.lang.Byte.TYPE)      => s"${f.getByte(null)}"
+        case _                                       => ???
       }
-    val constants = constantDecls.result()
+      s"static constexpr ${jniTypeName(f.getType)} ${safeCppNames(f.getName)} = $rhs"
+    }.toList
 
     val prototypes = nativeMethods.map { m =>
       val self = if (Modifier.isStatic(m.getModifiers)) "jclass" else "jobject"
@@ -336,30 +350,28 @@ object CppJniBindGen {
     val header =
       s"""#pragma once
          |#include <jni.h>
-         |#include <stdexcept>
          |namespace polyregion::generated::registry::$clsName {
          |${constants.map(c => s"$c;").mkString("\n")}
          |${prototypes.map(p => s"[[maybe_unused]] $p;").mkString("\n")}
          |
-         |thread_local jclass clazz = nullptr;
-         |
          |static void unregisterMethods(JNIEnv *env) {
-         |  if (!clazz) return;
-         |  if(env->UnregisterNatives(clazz) != 0){
-         |    throw std::logic_error("UnregisterNatives returned non-zero for $jniName");
+         |  jclass found = env->FindClass("$jniName");
+         |  if (!found) {
+         |    env->ExceptionClear();
+         |    return;
          |  }
-         |  env->DeleteGlobalRef(clazz);
-         |  clazz = nullptr;
+         |  if (env->UnregisterNatives(found) != 0) env->ExceptionClear();
+         |  env->DeleteLocalRef(found);
          |}
          |
-         |static void registerMethods(JNIEnv *env) {
-         |  if (clazz) return;
-         |  clazz = reinterpret_cast<jclass>(env->NewGlobalRef(env->FindClass("$jniName")));
+         |[[nodiscard]] static bool registerMethods(JNIEnv *env) {
+         |  jclass found = env->FindClass("$jniName");
+         |  if (!found) return false;
          |  const static JNINativeMethod methods[${registerEntries.length}] = {
          |${registerEntries.map("      " + _).mkString(",\n")}};
-         |  if(env->RegisterNatives(clazz, methods, ${registerEntries.length}) != 0){
-         |    throw std::logic_error("RegisterNatives returned non-zero for $jniName");
-         |  }
+         |  const jint result = env->RegisterNatives(found, methods, ${registerEntries.length});
+         |  env->DeleteLocalRef(found);
+         |  return result == 0;
          |}
          |
          |} // namespace polyregion::generated::registry::$clsName""".stripMargin

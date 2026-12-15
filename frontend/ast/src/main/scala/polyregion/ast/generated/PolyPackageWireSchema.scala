@@ -4,6 +4,6 @@ import javax.annotation.processing.Generated
 
 @Generated(Array("polyregion.ast.CodeGen"))
 private[polyregion] object PolyPackageWireSchema {
-  inline val Hash        = "51add37508362a9652dd5fee3f607e4e"
-  inline val PackageHash = "cea6ab38193bdb45ffe1d89f3bb37215"
+  inline val Hash        = "2f80f57e561c5aa755a21f1345959f50"
+  inline val PackageHash = "004b155c308f62acfb3744786fa8c489"
 }

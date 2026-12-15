@@ -5,7 +5,6 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
-import java.util.HexFormat
 
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
@@ -22,7 +21,7 @@ object Download {
   def fetch(cacheDir: Path, url: String): Path = {
     val md = MessageDigest.getInstance("SHA-1")
     md.update(url.getBytes("UTF-8"))
-    val hash = HexFormat.of().formatHex(md.digest()).take(16)
+    val hash = java.util.HexFormat.of().formatHex(md.digest()).take(16)
     val out  = cacheDir.resolve(s"$hash-${url.split('/').last}")
     if (Files.exists(out)) {
       println(s"  [cache] $url -> $out")
@@ -50,6 +49,7 @@ object Download {
     out
   }
 
+  @SuppressWarnings(Array("scalafix:DisableSyntax.null"))
   private def entries[A](next: => A | Null): Iterator[A] =
     Iterator.continually(next).takeWhile(_ != null).map(_.nn)
 
@@ -66,7 +66,7 @@ object Download {
               Files.createSymbolicLink(out, Path.of(entry.getLinkName))
             } else if (entry.isFile) {
               Files.createDirectories(out.getParent)
-              Using.resource(Files.newOutputStream(out))(tar.transferTo)
+              Using.resource(Files.newOutputStream(out))(tar.transferTo(_))
             }
           }
         }
@@ -89,12 +89,9 @@ object Download {
   private def deleteTree(path: Path): Unit =
     if (Files.exists(path))
       Using.resource(Files.walk(path)) { paths =>
-        paths
-          .iterator()
-          .asScala
-          .toVector
+        paths.toList.asScala
           .sortBy(_.getNameCount)(using Ordering.Int.reverse)
-          .foreach(Files.deleteIfExists)
+          .foreach(Files.deleteIfExists(_))
       }
 
   def extract(archive: Path, destDir: Path, stripComponents: Int): Unit = {

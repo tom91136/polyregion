@@ -13,7 +13,7 @@ object Main {
 
   private inline val RocmVersion = "5.0.0"
 
-  val All: Vector[Wrangler] = Vector(
+  private val All: Vector[Wrangler] = Vector(
     Wrangler(
       "hsaew",
       Vector(
@@ -125,14 +125,15 @@ object Main {
     )
   )
 
-  given TokensReader.Simple[Path] with {
-    def shortName = "path"
-    def read(s: Seq[String]) = s.lastOption.toRight("missing value").map { v =>
+  private given TokensReader.Simple[Path] with {
+    def shortName: String = "path"
+    def read(s: Seq[String]): Either[String, Path] = s.lastOption.toRight("missing value").map { v =>
       val p = Path.of(v)
       (if (p.isAbsolute) p else Paths.get("").toAbsolutePath.resolve(p)).normalize()
     }
   }
 
+  @SuppressWarnings(Array("bonsai:effectful-transform"))
   @main(doc = "Regenerate the polyinvoke wrangler sources from pinned upstream headers.")
   def run(
       @arg(doc = "Output root: wranglers land under <out>/<name>/{include,src}/")
@@ -142,44 +143,37 @@ object Main {
       @arg(doc = "Working tree for extracted archives, one subdir per group")
       work: Path = Paths.get("").toAbsolutePath.resolve("work").normalize(),
       @arg(doc = "Comma-separated wrangler names to build (default: all)")
-      only: Option[String] = None
+      only: String = All.map(_.name).mkString(",")
   ): Unit = {
-    val selected = only.fold(All)(names => All.filter(w => names.split(',').toSet(w.name)))
+    val selected = All.filter(w => only.split(',').toSet(w.name))
     if (selected.isEmpty) println("No wranglers selected.")
     else {
       Vector(out, cache, work).foreach(Files.createDirectories(_))
       selected.foreach { w =>
         println(s"==> ${w.name}")
-        try {
-          val groupResults = Vector.newBuilder[Generator.GroupResult]
-          w.groups.foreach { g =>
-            val archive      = Download.fetch(cache, g.source.url)
-            val groupWorkDir = work.resolve(w.name).resolve(g.name)
-            Download.extract(archive, groupWorkDir, g.source.stripComponents)
-            val sourceRoot = g.source.rootSubdir.fold(groupWorkDir)(sub => groupWorkDir.resolve(Path.of(sub)))
-            val probe      = Clang.probe(g, sourceRoot)
-            println(
-              s"  [probed] ${g.name}: ${probe.functions.size} fns, ${probe.typeSlices.size} types, ${probe.macros.size} macros"
-            )
-            groupResults += Generator.GroupResult(g, probe)
-          }
-          val output  = Generator.emit(w, groupResults.result())
-          val outRoot = out.resolve(w.name)
-          val incDir  = outRoot.resolve("include")
-          val srcDir  = outRoot.resolve("src")
-          Files.createDirectories(incDir)
-          Files.createDirectories(srcDir)
-          val hPath = incDir.resolve(s"${w.name}.h")
-          val cPath = srcDir.resolve(s"${w.name}.c")
-          Files.writeString(hPath, output.headerText, StandardCharsets.UTF_8)
-          Files.writeString(cPath, output.sourceText, StandardCharsets.UTF_8)
-          println(s"  [wrote] $hPath")
-          println(s"  [wrote] $cPath")
-        } catch {
-          case e: Throwable =>
-            println(s"  FAILED: ${e.getMessage}")
-            e.printStackTrace()
+        val groupResults = w.groups.map { g =>
+          val archive      = Download.fetch(cache, g.source.url)
+          val groupWorkDir = work.resolve(w.name).resolve(g.name)
+          Download.extract(archive, groupWorkDir, g.source.stripComponents)
+          val sourceRoot   = g.source.rootSubdir.fold(groupWorkDir)(sub => groupWorkDir.resolve(Path.of(sub)))
+          val declarations = Clang.declarationsOf(g, sourceRoot)
+          println(
+            s"  [parsed] ${g.name}: ${declarations.functions.size} fns, ${declarations.typeSlices.size} types, ${declarations.macros.size} macros"
+          )
+          Generator.GroupResult(g, declarations)
         }
+        val output  = Generator.emit(w, groupResults)
+        val outRoot = out.resolve(w.name)
+        val incDir  = outRoot.resolve("include")
+        val srcDir  = outRoot.resolve("src")
+        Files.createDirectories(incDir)
+        Files.createDirectories(srcDir)
+        val hPath = incDir.resolve(s"${w.name}.h")
+        val cPath = srcDir.resolve(s"${w.name}.c")
+        Files.writeString(hPath, output.headerText, StandardCharsets.UTF_8)
+        Files.writeString(cPath, output.sourceText, StandardCharsets.UTF_8)
+        println(s"  [wrote] $hPath")
+        println(s"  [wrote] $cPath")
       }
     }
   }

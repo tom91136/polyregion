@@ -17,7 +17,7 @@ object EnumCodeGen {
     val exportTag  = if (head.cppExport) "POLYREGION_EXPORT " else ""
     val underlying = if (variants.exists(v => v.value < 0 || v.value > 0xff)) "uint32_t" else "uint8_t"
     val body       = variants.map(v => s"  ${v.name} = ${v.value},").mkString("\n")
-    s"""enum class ${exportTag}${head.cppName} : ${underlying} {
+    s"""enum class $exportTag${head.cppName} : $underlying {
        |$body
        |};""".stripMargin
   }
@@ -26,7 +26,7 @@ object EnumCodeGen {
     val namespaces  = Enums.All.map(_.namespace).distinct
     val byNamespace = byEnum.groupBy(_.head.namespace)
     val blocks = namespaces.map { ns =>
-      val enums = byNamespace.getOrElse(ns, Nil).map(cppEnum).mkString("\n\n")
+      val enums = byNamespace.getOrElse(ns, Nil).map(cppEnum(_)).mkString("\n\n")
       s"""namespace polyregion::$ns {
          |
          |$enums
@@ -47,7 +47,7 @@ object EnumCodeGen {
   private def javaEnum(variants: List[Variant]): (String, String) = {
     val m       = variants.head.javaMirror.get
     val members = variants.filter(_.java.isDefined)
-    val sized   = members.exists(_.javaSize.isDefined)
+    val sized   = members.exists(v => ScalarTypes.runtimeSize(v.name).isDefined)
     val (ctorArgs, fields, ctorAssign, sizeAccessor) =
       if (sized)
         (
@@ -60,7 +60,7 @@ object EnumCodeGen {
         ("byte value", "  final byte value;", "    this.value = value;", "")
     val body = members
       .map { v =>
-        val args = if (sized) s"(byte) ${v.value}, ${v.javaSize.get}" else s"(byte) ${v.value}"
+        val args = if (sized) s"(byte) ${v.value}, ${ScalarTypes.runtimeSize(v.name).get}" else s"(byte) ${v.value}"
         s"  ${v.java.get}($args)"
       }
       .mkString(",\n") + ";"
@@ -86,10 +86,15 @@ object EnumCodeGen {
          |  public byte value() {
          |    return value;
          |  }$sizeAccessor
+         |
+         |  public static ${m.name} of(byte value) {
+         |    for (${m.name} v : VALUES) if (v.value == value) return v;
+         |    throw new IllegalArgumentException("Unknown ${m.name} value " + value);
+         |  }
          |}
          |""".stripMargin
     (s"${m.pkg}/${m.name}.java", source)
   }
 
-  def javaMirrors: List[(String, String)] = byEnum.filter(_.head.javaMirror.isDefined).map(javaEnum)
+  def javaMirrors: List[(String, String)] = byEnum.filter(_.head.javaMirror.isDefined).map(javaEnum(_))
 }

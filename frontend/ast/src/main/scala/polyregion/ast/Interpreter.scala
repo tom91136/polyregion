@@ -15,11 +15,15 @@ object Interpreter {
     def asD: Double = this match { case D(d) => d; case I(x) => x.toDouble; case U => 0 }
   }
 
-  private final class Ret(val v: V) extends scala.util.control.ControlThrowable
-  private object Brk                extends scala.util.control.ControlThrowable
-  private object Cnt                extends scala.util.control.ControlThrowable
-  private object Rth                extends scala.util.control.ControlThrowable
-  private final class Rse(
+  case class AssertionRaised(code: Long, message: String) extends RuntimeException(message)
+
+  class StepsExhausted extends Error("step budget exhausted")
+
+  private class Ret(val v: V) extends scala.util.control.ControlThrowable
+  private object Brk          extends scala.util.control.ControlThrowable
+  private object Cnt          extends scala.util.control.ControlThrowable
+  private object Rth          extends scala.util.control.ControlThrowable
+  private class Rse(
       val v: V,
       val address: Option[Long],
       val exceptionKind: p.ExceptionKind,
@@ -32,9 +36,22 @@ object Interpreter {
     val noForeign: Foreign = (n, _, _) => sys.error(s"ForeignCall $n not supported (phase 1)")
   }
 
-  final class Vm(val program: p.Program, val globalId: Long = 0, val globalSize: Long = 1) {
+  class Vm(
+      val program: p.Program,
+      val globalId: Long = 0,
+      val globalSize: Long = 1,
+      steps: Long = Long.MaxValue
+  ) {
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     var foreign: Foreign = Vm.noForeign
+
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var stepsLeft = steps
+    private val budgeted  = steps != Long.MaxValue
+
+    private def countStep(): Unit =
+      if (budgeted) { if (stepsLeft == 0) throw StepsExhausted(); stepsLeft -= 1 }
 
     private val defs        = program.defs.map(d => d.name -> d).toMap
     private val baseByField = program.defs.map(d => s"${p.Conventions.BaseFieldPrefix}_${d.name.fqcn}" -> d).toMap
@@ -43,16 +60,24 @@ object Interpreter {
     // device allocations live in a disjoint range so the kernel cannot reach host memory by accident;
     // an unmirrored or unpatched pointer surviving into the kernel trips the deviceMode guard below
     private val DeviceBase = 1L << 40
-    private var hbuf       = new Array[Byte](1 << 16)
-    private var dbuf       = new Array[Byte](1 << 16)
-    private var htop       = 8L
-    private var dtop       = DeviceBase + 8L
-    private val allocs     = mutable.TreeMap.empty[Long, Long]
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var hbuf = Array.ofDim[Byte](1 << 16)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var dbuf = Array.ofDim[Byte](1 << 16)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var htop = 8L
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var dtop   = DeviceBase + 8L
+    private val allocs = mutable.TreeMap.empty[Long, Long]
 
-    var deviceMode   = false
-    var barrierCount = 0L
-    var localSize    = 1L
-    var groupIdx     = 0L
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    var deviceMode: Boolean = false
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    var barrierCount: Long = 0L
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    var localSize: Long = 1L
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    var groupIdx: Long = 0L
 
     def alloc(n: Long): Long = if (deviceMode) allocDevice(n)
     else {
@@ -71,12 +96,14 @@ object Interpreter {
     }
     def allocOf(t: p.Type, count: Long = 1): Long = alloc(sizeOf(t) * count)
 
+    @SuppressWarnings(Array("scalafix:PublicSignatures.tuple-type"))
     def findAlloc(addr: Long): (Long, Long) = allocs.maxBefore(addr + 1) match {
       case Some((b, sz)) if addr < b + sz => (b, sz)
       case _                              => sys.error(s"no allocation for $addr")
     }
     private def bufFor(addr: Long): (Array[Byte], Int) =
       if (addr >= DeviceBase) (dbuf, (addr - DeviceBase).toInt) else (hbuf, addr.toInt)
+    @SuppressWarnings(Array("scalafix:PublicSignatures.primitive-run"))
     def copy(dst: Long, src: Long, n: Long): Unit = {
       val (sa, so)  = bufFor(src)
       val (da, dof) = bufFor(dst)
@@ -86,15 +113,10 @@ object Interpreter {
     def storePtr(addr: Long, v: Long): Unit = storeBits(addr, 8, v)
 
     def sizeOf(t: p.Type): Long = t match {
-      case p.Type.Bool1 | p.Type.IntU8 | p.Type.IntS8     => 1
-      case p.Type.IntU16 | p.Type.IntS16 | p.Type.Float16 => 2
-      case p.Type.IntU32 | p.Type.IntS32 | p.Type.Float32 => 4
-      case p.Type.IntU64 | p.Type.IntS64 | p.Type.Float64 => 8
-      case p.Type.Unit0                                   => 0
-      case p.Type.Ptr(_, _)                               => 8
-      case p.Type.Arr(c, n, _)                            => stride(c) * n
-      case p.Type.Struct(s, _)                            => layout(s)._2
-      case _                                              => sys.error(s"no size for $t")
+      case p.Type.Unit0        => 0
+      case p.Type.Arr(c, n, _) => stride(c) * n
+      case p.Type.Struct(s, _) => layout(s)._2
+      case t                   => ScalarTypes.bytesOf(t).getOrElse(sys.error(s"no size for $t"))
     }
 
     def alignOf(t: p.Type): Long = t match {
@@ -108,7 +130,9 @@ object Interpreter {
     private def alignUp(x: Long, a: Long): Long = if (a <= 1) x else (x + a - 1) / a * a
 
     private val layoutMemo = mutable.Map.empty[p.Sym, (Map[String, Long], Long)]
-    private var callDepth  = 0
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
+    private var callDepth = 0
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def layout(s: p.Sym): (Map[String, Long], Long) = layoutMemo.getOrElseUpdate(
       s, {
         var off  = 0L
@@ -133,6 +157,7 @@ object Interpreter {
       case _                                  => sys.error(s"not a struct $t")
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def storeBits(addr: Long, n: Int, bits: Long): Unit = {
       if (deviceMode && addr < DeviceBase) sys.error(s"device kernel wrote host address $addr (unmirrored pointer)")
       val (buf, off) = bufFor(addr)
@@ -140,6 +165,7 @@ object Interpreter {
       var x          = bits
       while (i < n) { buf(off + i) = (x & 0xff).toByte; x >>>= 8; i += 1 }
     }
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def loadBits(addr: Long, n: Int): Long = {
       if (deviceMode && addr < DeviceBase) sys.error(s"device kernel read host address $addr (unmirrored pointer)")
       val (buf, off) = bufFor(addr)
@@ -154,14 +180,9 @@ object Interpreter {
       case p.Type.Struct(_, _) | p.Type.Arr(_, _, _) => sys.error(s"cannot load aggregate $t as a value")
       case _                                         => decode(loadBits(addr, sizeOf(t).toInt), t)
     }
-    def decodeBits(bits: Long, t: p.Type): V = decode(bits, t)
 
-    private def isFloat(t: p.Type) = t match {
-      case p.Type.Float16 | p.Type.Float32 | p.Type.Float64 => true; case _ => false
-    }
-    private def isSigned(t: p.Type) = t match {
-      case p.Type.IntS8 | p.Type.IntS16 | p.Type.IntS32 | p.Type.IntS64 => true; case _ => false
-    }
+    private def isFloat(t: p.Type)  = t.kind == p.Type.Kind.Fractional
+    private def isSigned(t: p.Type) = t.isSigned || isFloat(t)
     private def cmpI(t: p.Type)(a: Long, b: Long): Int =
       if (isSigned(t)) java.lang.Long.compare(a, b) else java.lang.Long.compareUnsigned(a, b)
 
@@ -183,12 +204,15 @@ object Interpreter {
       else x & ((1L << (n * 8)) - 1)
     }
 
-    private final class Frame { val slots = mutable.Map.empty[String, Long] }
+    private class Frame {
+      val slots: mutable.Map[String, Long] = mutable.Map.empty[String, Long]
+    }
 
     def call(name: p.Sym, args: List[(p.Type, V)]): V = {
+      countStep()
       val f      = fns.getOrElse(name, sys.error(s"no function $name"))
-      val fr     = new Frame
-      val params = f.receiver.toList ::: f.args ::: f.moduleCaptures ::: f.termCaptures
+      val fr     = Frame()
+      val params = f.decl.flatParams
       params.zip(args).foreach { case (a, (_, v)) =>
         val slot = allocOf(a.named.tpe)
         fr.slots(a.named.symbol) = slot
@@ -205,6 +229,7 @@ object Interpreter {
     }
     def call(name: String, args: List[(p.Type, V)]): V = call(p.Sym(List(name)), args)
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def exec(s: p.Stmt, fr: Frame): Unit = s match {
       case p.Stmt.Var(n, e, _) =>
         val slot = allocOf(n.tpe)
@@ -223,9 +248,11 @@ object Interpreter {
         store(b + evalT(idx, fr).asI * sizeOf(c), evalT(value, fr), c)
       case p.Stmt.While(cond, body) =>
         try
-          while (evalT(cond, fr).asI != 0)
+          while (evalT(cond, fr).asI != 0) {
+            countStep()
             try body.foreach(exec(_, fr))
             catch { case Cnt => () }
+          }
         catch { case Brk => () }
       case p.Stmt.ForRange(ind, lb, ub, step, body) =>
         val slot = allocOf(ind.tpe)
@@ -235,13 +262,14 @@ object Interpreter {
         val st = evalT(step, fr).asI
         try
           while (i < u) {
+            countStep()
             store(slot, V.I(i), ind.tpe);
             try body.foreach(exec(_, fr))
             catch { case Cnt => () }; i += st
           }
         catch { case Brk => () }
       case p.Stmt.Cond(c, t, e) => if (evalT(c, fr).asI != 0) t.foreach(exec(_, fr)) else e.foreach(exec(_, fr))
-      case p.Stmt.Return(e)     => throw new Ret(eval(e, fr))
+      case p.Stmt.Return(e)     => throw Ret(eval(e, fr))
       case p.Stmt.Break         => throw Brk
       case p.Stmt.Cont          => throw Cnt
       case p.Stmt.Annotated(inner, _, _) => exec(inner, fr)
@@ -249,8 +277,8 @@ object Interpreter {
         if (isAggregate(value.tpe)) {
           val slot = allocOf(value.tpe)
           copy(slot, addressOf(value, fr), sizeOf(value.tpe))
-          throw new Rse(V.U, Some(slot), exceptionKind, cleanup)
-        } else throw new Rse(evalT(value, fr), None, exceptionKind, cleanup)
+          throw Rse(V.U, Some(slot), exceptionKind, cleanup)
+        } else throw Rse(evalT(value, fr), None, exceptionKind, cleanup)
       case p.Stmt.Rethrow => throw Rth
       case p.Stmt.Try(body, handlers, fin) =>
         var pending = Option.empty[Rse]
@@ -296,32 +324,23 @@ object Interpreter {
           case (s: p.Type.Struct, target: p.Type.Struct) =>
             defs
               .get(s.name)
-              .toList
+              .view
               .flatMap(_.members)
               .collect {
                 case p.Named(name, parent: p.Type.Struct, _) if name.startsWith(p.Conventions.BaseFieldPrefix) =>
                   name -> parent
               }
-              .iterator
               .flatMap { (name, parent) =>
                 val direct = baseByField.get(name)
                 if (direct.exists(d => d.name == target.name || (d.name != parent.name && d.parents.contains(target))))
                   Some(List(name))
                 else projection(parent, to).map(name :: _)
               }
-              .nextOption()
+              .headOption
           case _ => None
         }
 
-    private def convertible(raised: p.Type, caught: p.Type): Boolean = (raised, caught) match {
-      case (s: p.Type.Struct, p.Type.Struct(_, _)) =>
-        defs.get(s.name).exists(_.parents.contains(caught)) && projection(raised, caught).isDefined
-      case (p.Type.Ptr(p.Type.Nothing, p.Type.Space.Constant), p.Type.Ptr(_, _))        => true
-      case (p.Type.Ptr(from, _), p.Type.Ptr(p.Type.Unit0, _)) if from != p.Type.Nothing => true
-      case (p.Type.Ptr(from: p.Type.Struct, _), p.Type.Ptr(to: p.Type.Struct, _)) =>
-        defs.get(from.name).exists(_.parents.contains(to)) && projection(from, to).isDefined
-      case _ => false
-    }
+    private val convertible = p.Handler.convertible(defs, projection(_, _).isDefined)
 
     private def catches(r: Rse, handler: p.Handler): Boolean =
       handler.caught.forall(_.catches(r.exceptionKind)(convertible))
@@ -346,11 +365,12 @@ object Interpreter {
       try r.cleanup.foreach(exec(_, fr))
       finally
         previous match {
-          case Some(slot) => fr.slots(symbol) = slot
-          case None       => fr.slots.remove(symbol)
+          case Some(shadowed) => fr.slots(symbol) = shadowed
+          case None           => fr.slots.remove(symbol)
         }
     }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def dispatch(r: Rse, handlers: List[p.Handler], fr: Frame): Unit =
       handlers.find(catches(r, _)) match {
         case None => throw r
@@ -364,7 +384,7 @@ object Interpreter {
                 val adjusted = (from.comp, to.comp) match {
                   case (p.Type.Nothing, _) if from.space == p.Type.Space.Constant => 0L
                   case (_, p.Type.Unit0)                                          => source
-                  case (a: p.Type.Struct, z: p.Type.Struct) if source == 0        => 0L
+                  case (p.Type.Struct(_, _), p.Type.Struct(_, _)) if source == 0  => 0L
                   case (a: p.Type.Struct, z: p.Type.Struct)                       => project(source, a, z)
                   case _ => sys.error(s"invalid pointer catch $from -> $to")
                 }
@@ -398,7 +418,7 @@ object Interpreter {
       case p.Expr.Alias(t)              => evalT(t, fr)
       case p.Expr.IntrOp(op)            => intr(op, fr)
       case p.Expr.MathOp(op)            => mathOp(op, fr)
-      case p.Expr.SpecOp(op)            => spec(op)
+      case p.Expr.SpecOp(op)            => spec(op, fr)
       case p.Expr.Cast(from, as)        => cast(evalT(from, fr), from.tpe, as)
       case p.Expr.BitCast(from, as)     => decode(encode(evalT(from, fr), from.tpe), as)
       case p.Expr.Index(lhs, idx, comp) => load(base(lhs, fr) + evalT(idx, fr).asI * sizeOf(comp), comp)
@@ -456,6 +476,7 @@ object Interpreter {
     private def resolve(root: p.Named, steps: List[p.PathStep], fr: Frame): (Long, p.Type) =
       steps.foldLeft((fr.slots(root.symbol), root.tpe)) { case ((addr, t), s) => step(addr, t, s, fr) }
     private def step(addr: Long, t: p.Type, s: p.PathStep, fr: Frame): (Long, p.Type) = s match {
+      case CellPointer.Marker => (addr, t)
       case p.PathStep.Field(name) =>
         t match {
           case p.Type.Ptr(p.Type.Struct(sn, _), _) => (loadBits(addr, 8) + offsetOf(sn, name), memberTpe(sn, name))
@@ -531,34 +552,38 @@ object Interpreter {
       op match {
         case p.Math.Abs(x, r) =>
           if (isFloat(r)) V.D(math.abs(evalT(x, fr).asD)) else V.I(narrow(math.abs(evalT(x, fr).asI), r))
-        case p.Math.Sin(x, _)      => u(x)(math.sin)
-        case p.Math.Cos(x, _)      => u(x)(math.cos)
-        case p.Math.Tan(x, _)      => u(x)(math.tan)
-        case p.Math.Asin(x, _)     => u(x)(math.asin)
-        case p.Math.Acos(x, _)     => u(x)(math.acos)
-        case p.Math.Atan(x, _)     => u(x)(math.atan)
-        case p.Math.Sinh(x, _)     => u(x)(math.sinh)
-        case p.Math.Cosh(x, _)     => u(x)(math.cosh)
-        case p.Math.Tanh(x, _)     => u(x)(math.tanh)
-        case p.Math.Signum(x, _)   => u(x)(math.signum)
+        case p.Math.Sin(x, _)      => u(x)(math.sin(_))
+        case p.Math.Cos(x, _)      => u(x)(math.cos(_))
+        case p.Math.Tan(x, _)      => u(x)(math.tan(_))
+        case p.Math.Asin(x, _)     => u(x)(math.asin(_))
+        case p.Math.Acos(x, _)     => u(x)(math.acos(_))
+        case p.Math.Atan(x, _)     => u(x)(math.atan(_))
+        case p.Math.Sinh(x, _)     => u(x)(math.sinh(_))
+        case p.Math.Cosh(x, _)     => u(x)(math.cosh(_))
+        case p.Math.Tanh(x, _)     => u(x)(math.tanh(_))
+        case p.Math.Signum(x, _)   => u(x)(math.signum(_))
         case p.Math.Round(x, _)    => u(x)(d => math.round(d).toDouble)
-        case p.Math.Ceil(x, _)     => u(x)(math.ceil)
-        case p.Math.Floor(x, _)    => u(x)(math.floor)
-        case p.Math.Rint(x, _)     => u(x)(math.rint)
-        case p.Math.Sqrt(x, _)     => u(x)(math.sqrt)
-        case p.Math.Cbrt(x, _)     => u(x)(math.cbrt)
-        case p.Math.Exp(x, _)      => u(x)(math.exp)
-        case p.Math.Expm1(x, _)    => u(x)(math.expm1)
-        case p.Math.Log(x, _)      => u(x)(math.log)
-        case p.Math.Log1p(x, _)    => u(x)(math.log1p)
-        case p.Math.Log10(x, _)    => u(x)(math.log10)
+        case p.Math.Ceil(x, _)     => u(x)(math.ceil(_))
+        case p.Math.Floor(x, _)    => u(x)(math.floor(_))
+        case p.Math.Rint(x, _)     => u(x)(math.rint(_))
+        case p.Math.Sqrt(x, _)     => u(x)(math.sqrt(_))
+        case p.Math.Cbrt(x, _)     => u(x)(math.cbrt(_))
+        case p.Math.Exp(x, _)      => u(x)(math.exp(_))
+        case p.Math.Expm1(x, _)    => u(x)(math.expm1(_))
+        case p.Math.Log(x, _)      => u(x)(math.log(_))
+        case p.Math.Log1p(x, _)    => u(x)(math.log1p(_))
+        case p.Math.Log10(x, _)    => u(x)(math.log10(_))
         case p.Math.Pow(x, y, _)   => V.D(math.pow(evalT(x, fr).asD, evalT(y, fr).asD))
         case p.Math.Atan2(x, y, _) => V.D(math.atan2(evalT(x, fr).asD, evalT(y, fr).asD))
         case p.Math.Hypot(x, y, _) => V.D(math.hypot(evalT(x, fr).asD, evalT(y, fr).asD))
+        case p.Math.Fma(x, y, z, r) =>
+          val (a, b, c) = (evalT(x, fr).asD, evalT(y, fr).asD, evalT(z, fr).asD)
+          if (r == p.Type.Float32) V.D(java.lang.Math.fma(a.toFloat, b.toFloat, c.toFloat).toDouble)
+          else V.D(java.lang.Math.fma(a, b, c))
       }
     }
 
-    private def spec(op: p.Spec): V = op match {
+    private def spec(op: p.Spec, fr: Frame): V = op match {
       case p.Spec.GpuGlobalIdx(_)  => V.I(globalId)
       case p.Spec.GpuGlobalSize(_) => V.I(globalSize)
       case p.Spec.GpuGroupIdx(_)   => V.I(groupIdx)
@@ -568,17 +593,19 @@ object Interpreter {
       case p.Spec.GpuBarrierGlobal | p.Spec.GpuBarrierLocal | p.Spec.GpuBarrierAll =>
         barrierCount += 1
         V.U
+      case p.Spec.Assert(code, message) =>
+        throw AssertionRaised(evalT(code, fr).asI, message match { case p.Term.StringConst(m) => m; case _ => "" })
       case _ => V.U
     }
 
     private def cast(v: V, from: p.Type, to: p.Type): V =
       if (isFloat(to) && !isFloat(from)) V.D(v.asI.toDouble)
-      else if (!isFloat(to) && isFloat(from)) V.I(narrow(v.asD.toLong, to))
+      else if (!isFloat(to) && isFloat(from)) V.I(narrow(if (sizeOf(to) >= 8) v.asD.toLong else v.asD.toInt.toLong, to))
       else if (isFloat(to)) V.D(v.asD)
       else V.I(narrow(v.asI, to))
   }
 
-  final class Sma(vm: Vm) {
+  class Sma(vm: Vm) {
     private val table   = mutable.Map.empty[Long, (Long, Long)]
     private val visited = mutable.Set.empty[Long]
 
@@ -598,6 +625,7 @@ object Interpreter {
 
     // mirror `depth` levels of pointer indirection, patching each device copy's pointer slots to point
     // at the mirrored child buffers (a single-heap model would leave host pointers and never fault)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def ensureDeep(local: Long, depth: Long): Long = {
       val (b, sz) = vm.findAlloc(local)
       val dev     = ensure(local, 0)
@@ -615,8 +643,22 @@ object Interpreter {
       val (b, sz) = vm.findAlloc(local)
       if (!visited(b)) { visited += b; table.get(b).foreach { case (d, _) => vm.copy(b, d, sz) } }
     }
+    private def readSlot(slot: Long): Unit = {
+      val (b, _) = vm.findAlloc(slot)
+      table.get(b).foreach { case (d, _) =>
+        val dev = vm.loadPtr(d + (slot - b))
+        val host =
+          if (dev == 0) 0L
+          else
+            table
+              .collectFirst { case (hb, (db, ds)) if dev >= db && dev < db + ds => hb + (dev - db) }
+              .getOrElse(vm.loadPtr(slot))
+        vm.storePtr(slot, host)
+      }
+    }
     // mirror of ensureDeep: read leaf data back, recursing through host pointers (never copy the device
     // pointer slots back - they hold device addresses)
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private def readDeep(local: Long, depth: Long): Unit =
       if (depth == 0) readAlloc(local)
       else {
@@ -629,13 +671,15 @@ object Interpreter {
         }
       }
 
+    @SuppressWarnings(Array("scalafix:DisableSyntax.var"))
     private var graphNodes = Vector.empty[Long]
     private def discover(root: Long): Vector[Long] = {
-      val nodes = mutable.ArrayBuffer.empty[Long]
-      val seen  = mutable.HashSet.empty[Long]
-      def go(n: Long): Unit =
-        if (n != 0 && seen.add(n)) { nodes += n; poolOffsets.foreach(off => go(vm.loadPtr(n + off))) }
-      go(root); nodes.toVector
+      def go(n: Long, state: (Set[Long], List[Long])): (Set[Long], List[Long]) = {
+        val (seen, nodes) = state
+        if (n == 0 || seen(n)) state
+        else poolOffsets.foldLeft((seen + n, n :: nodes)) { case (advanced, off) => go(vm.loadPtr(n + off), advanced) }
+      }
+      go(root, (Set.empty, Nil))._2.reverse.toVector
     }
 
     private def mirrorGraph(root: Long): Long = if (root == 0) 0L
@@ -679,6 +723,7 @@ object Interpreter {
         case RuntimeAbi.SmaPatch       => vm.storePtr(a(0) + a(1), a(2)); V.U
         case RuntimeAbi.SmaReadAlloc   => readAlloc(a(0)); V.U
         case RuntimeAbi.SmaReadDeep    => readDeep(a(0), a(1)); V.U
+        case RuntimeAbi.SmaReadSlot    => readSlot(a(0)); V.U
         case RuntimeAbi.SmaVisitClear  => visited.clear(); V.U
         case RuntimeAbi.SmaMirrorGraph => V.I(mirrorGraph(a(0)))
         case RuntimeAbi.SmaReadGraph   => readGraph(); V.U

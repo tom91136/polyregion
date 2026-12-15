@@ -1,6 +1,6 @@
 package polyregion.ast
 
-private[polyregion] object CppCodecGen {
+private object CppCodecGen {
 
   private def namespaced(lines: List[(List[String], List[String])], anonymous: Boolean = false): String =
     lines
@@ -18,7 +18,7 @@ private[polyregion] object CppCodecGen {
       roots: List[CppMsgPackCodecGen.Root]
   ): String = {
     val jsonDecls    = namespaced(json.map(x => x.namespace -> x.decls))
-    val msgpackDecls = roots.flatMap(CppMsgPackCodecGen.rootDecls).mkString("\n")
+    val msgpackDecls = roots.flatMap(CppMsgPackCodecGen.rootDecls(_)).mkString("\n")
     s"""|#pragma once
         |
         |#include <cstdint>
@@ -54,7 +54,7 @@ private[polyregion] object CppCodecGen {
   ): String = {
     val msgpackForwardDecls = namespaced(msgpack.map(x => x.namespace -> x.forwardDecls), anonymous = true)
     val msgpackImpls        = namespaced(msgpack.map(x => x.namespace -> x.impls), anonymous = true)
-    val msgpackRoots        = roots.flatMap(CppMsgPackCodecGen.rootImpl).mkString("\n")
+    val msgpackRoots        = roots.flatMap(CppMsgPackCodecGen.rootImpl(_)).mkString("\n")
     s"""|#include "$headerName.h"
         |#include "msgpack.hpp"
         |

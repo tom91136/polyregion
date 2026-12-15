@@ -1,23 +1,18 @@
 package polyregion.ast
 
-import cats.conversions.variance
-import cats.syntax.all.*
-import fansi.Str
-import polyregion.ast.CppStructGen.{StructSource, ToCppType}
 import polyregion.ast.compiletime
 
 import polyregion.ast.CppStructGen.ToCppTerm.Value
 
-import java.nio.file.{Files, Paths, StandardOpenOption}
-import scala.annotation.{tailrec, targetName}
-import scala.collection.immutable.LazyList.cons
+import scala.annotation.targetName
+import scala.collection.Set
 import scala.compiletime.{constValue, erasedValue, error, summonFrom, summonInline}
 import scala.deriving.*
 import polyregion.ast.CppStructGen.CppType.Kind
 
-private[polyregion] object CppStructGen {
+private object CppStructGen {
 
-  def hashCombine(value: String): String = s"seed ^= $value + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);"
+  private def hashCombine(value: String): String = s"seed ^= $value + 0x9e3779b9U + (seed << 6U) + (seed >> 2U);"
 
   def declare(tpe: CppType, name: String, init: String): String =
     s"${if (tpe.movable) "auto" else "const auto"} $name = $init;"
@@ -25,37 +20,22 @@ private[polyregion] object CppStructGen {
   def consume(tpe: CppType, name: String): String = if (tpe.movable) s"std::move($name)" else name
 
   extension (xs: Seq[String]) {
-    def csv: String = xs.mkString(", ")
+    private def csv: String = xs.mkString(", ")
     def sym(prefix: String = "", delim: String = "", suffix: String): String =
       if (xs.isEmpty) "" else xs.mkString(prefix, delim, suffix)
   }
 
-  enum CppAttrs(val spelling: String) {
-    case Constexpr extends CppAttrs("constexpr")
-    case Explicit  extends CppAttrs("explicit")
-    case Const     extends CppAttrs("const")
-    def cond(p: Boolean) = if (p) Some(this) else None
+  private enum CppAttrs(val spelling: String) {
+    case Explicit extends CppAttrs("explicit")
+    case Const    extends CppAttrs("const")
+    def cond(p: Boolean): Option[CppAttrs] = if (p) Some(this) else None
   }
-
-  case class StructSource(
-      namespaces: List[String],
-      name: String,
-      parent: Option[String],
-      stmts: List[String],
-      implStmts: List[String],
-      includes: List[String],
-      forwardDeclStmts: List[String],
-      nsDeclStmts: List[String],
-      stdSpecialisationsDeclStmts: List[String => List[String]],
-      stdSpecialisationsStmts: List[String => List[String]],
-      headerImplStmts: String => List[String]
-  )
 
   object StructSource {
 
-    val RequiredIncludes =
+    private val RequiredIncludes =
       List("memory", "variant", "iterator", "optional", "algorithm", "functional", "set", "vector", "cstdlib")
-    def emitHeader(namespace: String, xs: List[StructSource]) = {
+    def emitHeader(namespace: String, xs: List[StructSource]): String = {
 
       def nsStart(n: String) = if (n.isEmpty) "" else s"namespace $n { "
       def nsEnd(n: String)   = if (n.isEmpty) "" else s"} // namespace $n"
@@ -65,8 +45,7 @@ private[polyregion] object CppStructGen {
           val moreImplStmts = "" ::
             s"struct POLYREGION_EXPORT ${cls.parent.fold(cls.name)(s"${cls.name} : " + _)} {" //
             :: cls.stmts.map("  " + _) :::                                                    //
-            "};" ::                                                                           //
-            cls.nsDeclStmts                                                                   //
+            "};" :: Nil
           val nsName = cls.namespaces.mkString("::")
           ns match {
             case None =>
@@ -118,7 +97,7 @@ private[polyregion] object CppStructGen {
             |""".stripMargin
 
       val shared = //
-        s"""|
+        """|
             |
             |template <typename... Ts> class alternatives {
             |  template <class T> struct id { using type = T; };
@@ -153,6 +132,108 @@ private[polyregion] object CppStructGen {
             |template <typename F> struct arg1 { using type = decltype(arg1_(&F::operator())); };
             |template <typename T> using arg1_t = typename arg1<T>::type;
             |
+            |template <typename Base, typename Self, typename All> class AnyOf {
+            |protected:
+            |  std::shared_ptr<Base> _v;
+            |
+            |public:
+            |  AnyOf(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
+            |  AnyOf(const AnyOf &other) : _v(other._v) {}
+            |  AnyOf(AnyOf &&other) noexcept : _v(std::move(other._v)) {}
+            |  AnyOf &operator=(const AnyOf &other) { return *this = AnyOf(other); }
+            |  AnyOf &operator=(AnyOf &&other) noexcept {
+            |    std::swap(_v, other._v);
+            |    return *this;
+            |  }
+            |  [[nodiscard]] POLYREGION_EXPORT bool operator==(const AnyOf &rhs) const { return _v->operator==(*rhs._v); }
+            |  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const AnyOf &rhs) const { return !_v->operator==(*rhs._v); }
+            |  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const { return _v->id(); }
+            |  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const { return _v->hash_code(); }
+            |
+            |  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const {
+            |    static_assert((All::template contains<T>), "type not part of the variant");
+            |    return T::variant_id == _v->id();
+            |  }
+            |  template <typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const {
+            |    static_assert((All::template contains<T>), "type not part of the variant");
+            |    if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
+            |    else return {};
+            |  }
+            |  template <typename... Fs> constexpr POLYREGION_EXPORT auto match_total(Fs &&...fs) const {
+            |    using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
+            |    using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
+            |    using R0 = typename Rs::template at<0>;
+            |    static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
+            |    static_assert((All::template contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
+            |    static_assert((Rs::template all<R0>), "all cases must return the same type");
+            |    static_assert(Ts::all_unique, "one or more cases overlap");
+            |    uint32_t id = _v->id();
+            |    if constexpr (std::is_void_v<R0>) {
+            |      ([&]() -> bool {
+            |        using T = std::decay_t<arg1_t<Fs>>;
+            |        if (T::variant_id == id) {
+            |          fs(*std::static_pointer_cast<T>(_v));
+            |          return true;
+            |        }
+            |        return false;
+            |      }() || ...);
+            |      return;
+            |    } else {
+            |      std::optional<R0> r;
+            |      ([&]() -> bool {
+            |        using T = std::decay_t<arg1_t<Fs>>;
+            |        if (T::variant_id == id) {
+            |          r = fs(*std::static_pointer_cast<T>(_v));
+            |          return true;
+            |        }
+            |        return false;
+            |      }() || ...);
+            |      return *r;
+            |    }
+            |  }
+            |
+            |  template <typename T, typename U>
+            |  POLYREGION_EXPORT void collect_where(std::vector<U> &results_, const std::function<std::optional<U>(const T &)> &f) const {
+            |    if constexpr (std::is_same_v<T, Self>) {
+            |      if (auto x_ = f(_v)) {
+            |        results_.emplace_back(*x_);
+            |      }
+            |      return;
+            |    }
+            |    All::applyOr([&, id = _v->id()]<typename V>() -> bool {
+            |      if (V::variant_id != id) return false;
+            |      auto _x = std::static_pointer_cast<V>(_v);
+            |      _x->template collect_where<T, U>(results_, f);
+            |      return true;
+            |    });
+            |  }
+            |  template <typename T, typename U>
+            |  [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(const std::function<std::optional<U>(const T &)> &f) const {
+            |    std::vector<U> results_;
+            |    collect_where<T, U>(results_, f);
+            |    return results_;
+            |  }
+            |  template <typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {
+            |    return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
+            |  }
+            |  template <typename T> [[nodiscard]] POLYREGION_EXPORT Self modify_all(const std::function<T(const T &)> &f) const {
+            |    if constexpr (std::is_same_v<T, Self>) {
+            |      return f(static_cast<const Self &>(*this));
+            |    }
+            |    std::optional<Self> result_;
+            |    All::applyOr([&, id = _v->id()]<typename V>() -> bool {
+            |      if (V::variant_id != id) return false;
+            |      auto _x = std::static_pointer_cast<V>(_v);
+            |      result_ = _x->template modify_all<T>(f).widen();
+            |      return true;
+            |    });
+            |    if (!result_) {
+            |      std::abort();
+            |    }
+            |    return *result_;
+            |  }
+            |};
+            |
             |""".stripMargin
 
       s"""|#ifndef _MSC_VER
@@ -177,27 +258,25 @@ private[polyregion] object CppStructGen {
           |#ifndef _MSC_VER
           |  #pragma clang diagnostic pop // ide google-explicit-constructor
           |#endif
-          |${xs.flatMap(_.headerImplStmts(namespace)).mkString("\n")}
           |$stdSpecialisationDecl
           |#ifndef _MSC_VER
           |  #pragma clang diagnostic pop // -Wunknown-pragmas
           |#endif
           |""".stripMargin
     }
-    def emitImpl(namespace: String, headerName: String, xs: List[StructSource]) =
-      s"""|#include "$headerName.h"
-          |
-          |namespace $namespace {
-          |
-          |${xs.map(_.implStmts.mkString("\n")).mkString("\n\n")}
-          |
-          |} // namespace $namespace
-          |
-          |${xs.flatMap(_.stdSpecialisationsStmts.flatMap(_(namespace))).sym("\n", "\n", "\n")}
-          |
-          |""".stripMargin
-
   }
+
+  case class StructSource(
+      namespaces: List[String],
+      name: String,
+      parent: Option[String],
+      stmts: List[String],
+      implStmts: List[String],
+      includes: List[String],
+      forwardDeclStmts: List[String],
+      stdSpecialisationsDeclStmts: List[String => List[String]],
+      stdSpecialisationsStmts: List[String => List[String]]
+  )
 
   case class StructNode(
       tpe: CppType,
@@ -206,7 +285,7 @@ private[polyregion] object CppStructGen {
       variants: List[StructNode] = Nil
   ) {
 
-    def clsName(qualified: Boolean) = {
+    private def clsName(qualified: Boolean) = {
       val name = if (tpe.kind == CppType.Kind.Base) "Base" else tpe.name
       if (qualified) tpe.namespace.sym("", "::", "::") + name else name
     }
@@ -237,13 +316,7 @@ private[polyregion] object CppStructGen {
       }
 
       import CppAttrs.*
-      // TODO re-enable constexpr later
-      val ctorAttrs = List(Constexpr.cond(tpe.constexpr && false), Explicit.cond(ctorArgs.sizeIs == 1)).flatten
-
-      val ctorChainExpr = ctorChain match {
-        case Nil => " = default;"
-        case xs  => s" noexcept : ${xs.csv} {}"
-      }
+      val ctorAttrs = List(Explicit.cond(ctorArgs.sizeIs == 1)).flatten
 
       def ctorArg(n: String, t: CppType, default: Boolean) =
         s"${t.ref()} $n${if (default) " = {}" else ""}"
@@ -279,8 +352,8 @@ private[polyregion] object CppStructGen {
             if (members.sizeIs == 1) "// NOLINTNEXTLINE(readability-convert-member-functions-to-static)" :: Nil
             else Nil
           val stmts = members.flatMap((n, tpe) =>
-            nolint ::: s"$qualifiedName ${qualifiedName}::with${capitalCase(n)}(const ${tpe.ref()} &v_) const {" ::
-              s"  return ${qualifiedName}(${memberNames
+            nolint ::: s"$qualifiedName $qualifiedName::with${capitalCase(n)}(const ${tpe.ref()} &v_) const {" ::
+              s"  return $qualifiedName(${memberNames
                   .map(v => if (v == n) "v_" else v)
                   .mkString(", ")});" ::
               "}" :: Nil
@@ -301,7 +374,7 @@ private[polyregion] object CppStructGen {
         val stdSpecialisationsDeclStmts = (ns: String) =>
           s"template <> struct hash<$ns::$name> {" ::
             s"  std::size_t operator()(const $ns::$name &) const noexcept;" ::
-            s"};" :: Nil
+            "};" :: Nil
 
         val stdSpecialisationsStmts = (ns: String) =>
           s"std::size_t std::hash<$ns::$name>::operator()(const $ns::$name &x) const noexcept { return x.hash_code(); }"
@@ -338,11 +411,11 @@ private[polyregion] object CppStructGen {
             )
           case CppType.Kind.Variant =>
             (
-              s"[[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;" ::
+              "[[nodiscard]] POLYREGION_EXPORT bool operator==(const Base &) const override;" ::
                 s"[[nodiscard]] POLYREGION_EXPORT bool operator==(const $name &) const;" :: //
                 (if (!pureEnum) Nil
                  else
-                   s"[[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;" ::
+                   "[[nodiscard]] POLYREGION_EXPORT bool operator<(const Base &) const override;" ::
                      s"[[nodiscard]] POLYREGION_EXPORT bool operator<(const $name &) const;" :: Nil),
               s"POLYREGION_EXPORT bool $name::operator==(const $name& rhs) const {" ::
                 (members match {
@@ -352,10 +425,10 @@ private[polyregion] object CppStructGen {
                 }) ::: "}"
                 ::
                 s"POLYREGION_EXPORT bool $name::operator==(const Base& rhs_) const {" ::
-                s"  if(rhs_.id() != variant_id) return false;" ::
+                "  if(rhs_.id() != variant_id) return false;" ::
                 (members match {
                   case Nil => "  return true;" :: Nil
-                  case xs =>
+                  case _ =>
                     s"  return this->operator==(static_cast<const $name&>(rhs_)); // NOLINT(*-pro-type-static-cast-downcast)" :: Nil
                 }) ::: "}" :: //
                 (if (!pureEnum) Nil
@@ -381,109 +454,77 @@ private[polyregion] object CppStructGen {
       val (idSig, idImpl) = (tpe.kind, parent) match {
         case (CppType.Kind.Variant, Some(p)) =>
           val idxValue = p.variants.indexWhere(_.tpe eq tpe) match {
-            case -1 => s"#error \"assert failed: invalid parent for variant ${tpe}\""
+            case -1 => s"#error \"assert failed: invalid parent for variant $tpe\""
             case n  => s"$n"
           }
           (
             s"constexpr static uint32_t variant_id = $idxValue;" ::
-              s"[[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;" :: Nil,
+              "[[nodiscard]] POLYREGION_EXPORT uint32_t id() const override;" :: Nil,
             s"uint32_t ${clsName(qualified = true)}::id() const { return variant_id; };" :: Nil
           )
         case (CppType.Kind.Base, _) =>
           (
-            s"[[nodiscard]] POLYREGION_EXPORT virtual uint32_t id() const = 0;" :: Nil,
+            "[[nodiscard]] POLYREGION_EXPORT virtual uint32_t id() const = 0;" :: Nil,
             Nil
           )
         case (_, _) => (Nil, Nil)
       }
+
+      def hashUpdates = members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+      def hashImpl(seed: String, updates: List[String]) =
+        s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
+          (if (updates.isEmpty) s"  return $seed;" :: Nil
+           else s"  size_t seed = $seed;" :: updates ::: "  return seed;" :: Nil) :::
+          "}" :: Nil
 
       val (hashCodeSig, hashCodeImpl) = (tpe.kind, parent) match {
 
-        case (CppType.Kind.Variant, Some(p)) =>
-          val updates = members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+        case (CppType.Kind.Variant, Some(_)) =>
           (
-            s"[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;" :: Nil,
-            s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
-              (if (updates.isEmpty) "  return variant_id;" :: Nil
-               else "  size_t seed = variant_id;" :: updates ::: "  return seed;" :: Nil) :::
-              "}" :: Nil
+            "[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const override;" :: Nil,
+            hashImpl("variant_id", hashUpdates)
           )
         case (CppType.Kind.Base, _) =>
           (
-            s"[[nodiscard]] POLYREGION_EXPORT virtual size_t hash_code() const = 0;" :: Nil,
+            "[[nodiscard]] POLYREGION_EXPORT virtual size_t hash_code() const = 0;" :: Nil,
             Nil
           )
         case (CppType.Kind.Data, _) =>
-          val updates =
-            if (tpe.noIdentity) Nil
-            else members.map((n, _) => s"  ${hashCombine(s"std::hash<decltype($n)>()($n)")}")
+          val updates = if (tpe.noIdentity) Nil else hashUpdates
           (
-            s"[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;" :: Nil,
+            "[[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;" :: Nil,
             (if (updates.isEmpty) "// NOLINTNEXTLINE(readability-convert-member-functions-to-static)" :: Nil
              else Nil) :::
-              s"size_t ${clsName(qualified = true)}::hash_code() const { " ::
-              (if (updates.isEmpty) "  return 0;" :: Nil
-               else "  size_t seed = 0;" :: updates ::: "  return seed;" :: Nil) :::
-              "}" :: Nil
+              hashImpl("0", updates)
           )
         case (_, _) => (Nil, Nil)
       }
 
-      def foldVariants(xs: List[StructNode]): List[String] = xs.flatMap(s =>
-        if (s.tpe.kind == CppType.Kind.Variant) s.tpe.name :: foldVariants(s.variants) else foldVariants(s.variants)
-      )
-
       val (conversionSig, conversionImpl) = if (tpe.kind == CppType.Kind.Variant) {
         (
-          s"POLYREGION_EXPORT operator Any() const;" :: Nil,
+          "POLYREGION_EXPORT operator Any() const;" :: Nil,
           s"${clsName(qualified = true)}::operator ${ns("Any()")} const { return std::static_pointer_cast<Base>(std::make_shared<${tpe.name}>(*this)); }" :: Nil
         )
       } else (Nil, Nil)
 
       val (widenSig, widenImpl) = if (tpe.kind == CppType.Kind.Variant) {
         (
-          s"[[nodiscard]] POLYREGION_EXPORT Any widen() const;" :: Nil,
+          "[[nodiscard]] POLYREGION_EXPORT Any widen() const;" :: Nil,
           s"${ns("Any")} ${clsName(qualified = true)}::widen() const { return Any(*this); };" :: Nil
         )
       } else (Nil, Nil)
 
       val variantStmt =
         if (tpe.kind == CppType.Kind.Base) {
-          val allVariants = foldVariants(variants)
-          // val memberGetters = members.map((n, t) => s"std::shared_ptr<${t.ref(qualified = true)}> $n(const Any &x);")
-          // allVariants.map(v => s"struct $v;") ::: //
-          //   s"using Any = Alternative<${allVariants.csv}>;" :: Nil
-
           s"""
              |struct POLYREGION_EXPORT Base;
-             |class Any {
-             |  std::shared_ptr<Base> _v;
+             |${variants.map(v => s"struct ${v.tpe.name};").mkString("\n")}
+             |using All = alternatives<${variants.map(_.tpe.applied(true)).mkString(", ")}>;
+             |class Any : public AnyOf<Base, Any, All> {
              |public:
-             |  Any(std::shared_ptr<Base> _v) : _v(std::move(_v)) {}
-             |  Any(const Any& other) : _v(other._v) {}
-             |  Any(Any&& other) noexcept : _v(std::move(other._v)) {}
-             |  Any& operator=(const Any& other) { return *this = Any(other); }
-             |  Any& operator=(Any&& other) noexcept {
-             |    std::swap(_v, other._v);
-             |    return *this;
-             |  }
-             |  [[nodiscard]] POLYREGION_EXPORT bool operator==(const Any &rhs) const;
-             |  [[nodiscard]] POLYREGION_EXPORT bool operator!=(const Any &rhs) const;
-             |${if (!pureEnum) "" else "[[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;"}
-             |  [[nodiscard]] POLYREGION_EXPORT uint32_t id() const;
-             |  [[nodiscard]] POLYREGION_EXPORT size_t hash_code() const;
-             |${members.map((name, tpe) => s"  ${tpe.ref()} ${name}() const;").mkString("\n")}
-             |  template<typename T> [[nodiscard]] constexpr POLYREGION_EXPORT bool is() const;
-             |  template<typename T> [[nodiscard]] constexpr POLYREGION_EXPORT std::optional<T> get() const;
-             |  template<typename... F> constexpr POLYREGION_EXPORT auto match_total(F &&...fs) const;
-             |
-             |  template<typename T, typename U> POLYREGION_EXPORT void collect_where(std::vector<U> &results_,
-             |    const std::function<std::optional<U>(const T&)> &f) const; 
-             |  template<typename T, typename U> [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(
-             |    const std::function<std::optional<U>(const T&)> &f) const; 
-             |  template<typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const;
-             |  template<typename T> [[nodiscard]] POLYREGION_EXPORT ${tpe.ref(false)} modify_all(
-             |    const std::function<T(const T&)> &f) const;
+             |  using AnyOf::AnyOf;
+             |${members.map((name, tpe) => s"  ${tpe.ref()} $name() const;").mkString("\n")}
+             |${if (!pureEnum) "" else "  [[nodiscard]] POLYREGION_EXPORT bool operator<(const Any &rhs) const;"}
              |};
             """.stripMargin :: Nil
         } else if (tpe.kind == CppType.Kind.Data) {
@@ -493,187 +534,62 @@ private[polyregion] object CppStructGen {
 
       val variantImpl = if (tpe.kind == CppType.Kind.Base) {
 
-        s"uint32_t ${tpe.ref()}::id() const { return _v->id(); }" ::
-          s"size_t ${tpe.ref()}::hash_code() const { return _v->hash_code(); }" ::
-          members.map((name, t) => s"${t.ref()} ${tpe.ref()}::${name}() const { return _v->${name}; }") :::
-          s"bool ${tpe.ref()}::operator==(const ${tpe.ref(false)} &rhs) const { return _v->operator==(*rhs._v); }" ::
-          s"bool ${tpe.ref()}::operator!=(const ${tpe.ref(false)} &rhs) const { return !_v->operator==(*rhs._v); }" ::
+        members.map((name, t) => s"${t.ref()} ${tpe.ref()}::$name() const { return _v->$name; }") :::
           (if (!pureEnum) Nil
            else
              s"bool ${tpe.ref()}::operator<(const ${tpe.ref(false)} &rhs) const { return _v->operator<(*rhs._v); };" :: Nil)
       } else Nil
 
-      val (nsDecl, nsImpl) = if (tpe.kind == CppType.Kind.Base && !hasMoreSumTypes && false) {
-        members.map { (n, t) =>
-          val arg = tpe.ref()
-          val rtn = t.ref()
-          (
-            s"POLYREGION_EXPORT $rtn $n(const $arg&);",
-            s"$rtn ${ns(n)}(const $arg& x){ return select<&${clsName(qualified = true)}::$n>(x); }"
-          )
-        }.unzip
-      } else (Nil, Nil)
-
-      val headerImpl = { (ns: String) =>
-
-        def selectChain(xs: List[(String, String)], catchAll: String): List[String] = {
-          def fmtOne(cond: String, stmt: String) = s"if($cond) { $stmt }"
-          xs match {
-            case (cond, stmt) :: Nil => fmtOne(cond, stmt) :: Nil
-            case (cond, stmt) :: xs =>
-              (fmtOne(cond, stmt) :: xs.map("else " + fmtOne(_, _))) ::: s"else { $catchAll }" :: Nil
-            case Nil => catchAll :: Nil
-          }
-        }
-
-        val sel = selectChain(variants.map(s => s.tpe.applied(true) -> "/*?*/"), "/*???*/")
-
-        if (tpe.kind == CppType.Kind.Base) {
-          val qualifiedNs = (ns :: tpe.namespace).mkString("::")
-          s"namespace $qualifiedNs{ using All = alternatives<${variants.map(_.tpe.applied(true)).mkString(", ")}>; }" ::
-            s"""|template<typename T> constexpr POLYREGION_EXPORT bool $ns::${tpe.ref()}::is() const { 
-                |  static_assert(($qualifiedNs::All::contains<T>), "type not part of the variant");
-                |  return T::variant_id == _v->id();
-              |}""".stripMargin ::
-            s"""|template<typename T> 
-                |constexpr POLYREGION_EXPORT std::optional<T> $ns::${tpe.ref()}::get() const { 
-                |  static_assert(($qualifiedNs::All::contains<T>), "type not part of the variant");
-                |  if (T::variant_id == _v->id()) return {*std::static_pointer_cast<T>(_v)};
-                |  else return {};
-                |}""".stripMargin ::
-            s"""|template<typename ...Fs> 
-                |constexpr POLYREGION_EXPORT auto $ns::${tpe.ref()}::match_total(Fs &&...fs) const { 
-                |  using Ts = alternatives<std::decay_t<arg1_t<Fs>>...>;
-                |  using Rs = alternatives<std::invoke_result_t<Fs, std::decay_t<arg1_t<Fs>>>...>;
-                |  using R0 = typename Rs::template at<0>;
-                |  static_assert(All::size == sizeof...(Fs), "match is not total as case count is not equal to variant's size");
-                |  static_assert((All::contains<std::decay_t<arg1_t<Fs>>> && ...), "one or more cases not part of the variant");
-                |  static_assert((Rs::template all<R0>), "all cases must return the same type");
-                |  static_assert(Ts::all_unique, "one or more cases overlap");
-                |  uint32_t id = _v->id();
-                |  if constexpr (std::is_void_v<R0>) {
-                |    ([&]() -> bool {
-                |      using T = std::decay_t<arg1_t<Fs>>;
-                |      if (T::variant_id == id) {
-                |        fs(*std::static_pointer_cast<T>(_v));
-                |        return true;
-                |      }
-                |      return false;
-                |    }() || ...);
-                |    return;
-                |  } else {
-                |    std::optional<R0> r;
-                |    ([&]() -> bool {
-                |      using T = std::decay_t<arg1_t<Fs>>;
-                |      if (T::variant_id == id) {
-                |        r = fs(*std::static_pointer_cast<T>(_v));
-                |        return true;
-                |      }
-                |      return false;
-                |    }() || ...);
-                |    return *r;
-                |  }
-                |}""".stripMargin ::
-            s"""|template<typename T, typename U>
-                |POLYREGION_EXPORT void $ns::${tpe.ref()}::collect_where(std::vector<U> &results_, 
-                |    const std::function<std::optional<U>(const T&)> &f) const { 
-                |  if constexpr (std::is_same_v<T, $ns::${tpe.ref()}>) {
-                |    if(auto x_ = f(_v)) { results_.emplace_back(*x_); }
-                |    return; 
-                |  }
-                |  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-                |    if (V::variant_id != id) return false;
-                |    auto _x = std::static_pointer_cast<V>(_v);
-                |    _x->template collect_where<T, U>(results_, f);
-                |    return true;
-                |  }); 
-                |}""".stripMargin ::
-            s"""|template<typename T, typename U>
-                |POLYREGION_EXPORT std::vector<U> $ns::${tpe.ref()}::collect_where(
-                |    const std::function<std::optional<U>(const T&)> &f) const { 
-                |  std::vector<U> results_;
-                |  collect_where<T, U>(results_, f);
-                |  return results_;
-                |}""".stripMargin ::
-            s"""|template<typename T>
-                |POLYREGION_EXPORT std::vector<T> $ns::${tpe.ref()}::collect_all() const { 
-                |  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });
-                |}""".stripMargin ::
-            s"""|template<typename T>
-                |POLYREGION_EXPORT $ns::${tpe.ref()} $ns::${tpe.ref()}::modify_all(
-                |    const std::function<T(const T&)> &f) const { 
-                |  if constexpr (std::is_same_v<T, $ns::${tpe.ref()}>) {
-                |    return f(*this); 
-                |  }
-                |  std::optional<$ns::${tpe.ref()}> result_;
-                |  All::applyOr([&, id = _v->id()]<typename V>() -> bool {
-                |    if (V::variant_id != id) return false;
-                |    auto _x = std::static_pointer_cast<V>(_v);
-                |    result_ = _x->template modify_all<T>(f).widen();
-                |    return true;
-                |  }); 
-                |  if(!result_) { std::abort();  }
-                |  return *result_;
-                |}""".stripMargin ::
-            Nil
-        } else Nil
-      }
-
-      // m
-      val (traverseSigs, traverseImpls) = if (tpe.kind == CppType.Kind.Variant || tpe.kind == CppType.Kind.Data) {
+      val traverseSigs = if (tpe.kind == CppType.Kind.Variant || tpe.kind == CppType.Kind.Data) {
 
         val modifyAllCtorExprs = members.map {
-          case (name, tpe) if tpe.kind != CppType.Kind.StdLib => s"${name}.modify_all<T>(f)"
-          case (name, tpe) if tpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
-            tpe.mapOp match {
-              case Some(op) => op(name, s"${name}__", x => s"${x}.modify_all<T>(f)") -> s"${name}__"
+          case (name, memberTpe) if memberTpe.kind != CppType.Kind.StdLib => s"$name.modify_all<T>(f)"
+          case (name, memberTpe) if memberTpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
+            memberTpe.mapOp match {
+              case Some(op) => op(name, s"${name}__", x => s"$x.modify_all<T>(f)") -> s"${name}__"
               case None     => name
             }
-          case (name, tpe) => name
+          case (name, _) => name
         }
 
-        (
-          s"template<typename T, typename U> POLYREGION_EXPORT void collect_where(std::vector<U> &results_, " ::
-            s"    const std::function<std::optional<U>(const T&)> &f) const {" ::
-            s"  if constexpr (std::is_same_v<T, ${tpe.ref(false)}>) {" ::
-            s"    if(auto x_ = f(*this)) { results_.emplace_back(*x_); }" ::
-            s"  }" ::
-            (members.flatMap {
-              case (name, tpe) if tpe.kind != CppType.Kind.StdLib =>
-                s"  ${name}.collect_where<T, U>(results_, f);" :: Nil
-              case (name, tpe) if tpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
-                tpe.eachOp.toList
-                  .flatMap(_(name, x => s"${x}.collect_where<T, U>(results_, f);" :: Nil))
-                  .map(x => s"  $x")
-              case _ => Nil
-            }) :::
-            s"}" ::
-            s"template<typename T, typename U> [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(" ::
-            s"    const std::function<std::optional<U>(const T&)> &f) const {" ::
-            s"  std::vector<U> results_;" ::
-            s"  collect_where<T, U>(results_, f);" ::
-            s"  return results_;" ::
-            s"}" ::
-            s"template<typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {" ::
-            s"  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });" ::
-            s"}" ::
-            s"template<typename T> [[nodiscard]] POLYREGION_EXPORT ${tpe.ref(false)} modify_all(" ::
-            s"    const std::function<T(const T&)> &f) const {" ::
-            s"  if constexpr (std::is_same_v<T, ${tpe.ref(false)}>) {" ::
-            s"    return f(*this);" ::
-            s"  }" ::
-            (modifyAllCtorExprs.collect { case (xs, _) => xs }.flatten.map(s => s"  $s")) :::
-            s"  return ${clsName(qualified = true)}(${modifyAllCtorExprs
-                .map {
-                  case (_, name) => name
-                  case name      => name
-                }
-                .mkString(", ")});" ::
-            s"}" ::
-            Nil,
+        "template<typename T, typename U> POLYREGION_EXPORT void collect_where(std::vector<U> &results_, " ::
+          "    const std::function<std::optional<U>(const T&)> &f) const {" ::
+          s"  if constexpr (std::is_same_v<T, ${tpe.ref(false)}>) {" ::
+          "    if(auto x_ = f(*this)) { results_.emplace_back(*x_); }" ::
+          "  }" ::
+          (members.flatMap {
+            case (name, memberTpe) if memberTpe.kind != CppType.Kind.StdLib =>
+              s"  $name.collect_where<T, U>(results_, f);" :: Nil
+            case (name, memberTpe) if memberTpe.ctors.forall(_.kind != CppType.Kind.StdLib) =>
+              memberTpe.eachOp.toList
+                .flatMap(_(name, x => s"$x.collect_where<T, U>(results_, f);" :: Nil).map(x => s"  $x"))
+            case _ => Nil
+          }) :::
+          "}" ::
+          "template<typename T, typename U> [[nodiscard]] POLYREGION_EXPORT std::vector<U> collect_where(" ::
+          "    const std::function<std::optional<U>(const T&)> &f) const {" ::
+          "  std::vector<U> results_;" ::
+          "  collect_where<T, U>(results_, f);" ::
+          "  return results_;" ::
+          "}" ::
+          "template<typename T> [[nodiscard]] POLYREGION_EXPORT std::vector<T> collect_all() const {" ::
+          "  return collect_where<T, T>([](auto &x) { return std::optional<T>{x}; });" ::
+          "}" ::
+          s"template<typename T> [[nodiscard]] POLYREGION_EXPORT ${tpe.ref(false)} modify_all(" ::
+          "    const std::function<T(const T&)> &f) const {" ::
+          s"  if constexpr (std::is_same_v<T, ${tpe.ref(false)}>) {" ::
+          "    return f(*this);" ::
+          "  }" ::
+          (modifyAllCtorExprs.collect { case (xs, _) => xs }.flatten.map(s => s"  $s")) :::
+          s"  return ${clsName(qualified = true)}(${modifyAllCtorExprs
+              .map {
+                case (_, name) => name
+                case name      => name
+              }
+              .mkString(", ")});" ::
+          "}" ::
           Nil
-        )
-      } else (Nil, Nil)
+      } else Nil
 
       StructSource(
         namespaces = tpe.namespace,
@@ -691,38 +607,34 @@ private[polyregion] object CppStructGen {
           :: idImpl
           ::: hashCodeImpl
           ::: memberImpls
-          ::: traverseImpls
           ::: equalityImpl
           ::: conversionImpl
           ::: widenImpl
-          ::: nsImpl
           ::: variantImpl,
         includes = members.flatMap(_._2.include),
         variantStmt,
-        nsDecl,
         stdSpecialisationsDeclStmts :: Nil,
-        stdSpecialisationsStmts :: Nil,
-        headerImpl
+        stdSpecialisationsStmts :: Nil
       ) :: variants.flatMap(_.emit(Some(this)))
     }
   }
 
   object CppType {
-    enum Kind { case StdLib, Data, Base, Variant }
     object Kind {
-      def apply(c: compiletime.MirrorKind) = c match {
+      def apply(c: compiletime.MirrorKind): Kind = c match {
         case compiletime.MirrorKind.CaseClass   => Data
         case compiletime.MirrorKind.CaseProduct => Variant
         case compiletime.MirrorKind.CaseSum     => Base
       }
     }
+
+    enum Kind { case StdLib, Data, Base, Variant }
   }
   case class CppType(
       namespace: List[String] = Nil,
       name: String,
       kind: CppType.Kind = CppType.Kind.StdLib,
       movable: Boolean = false,
-      constexpr: Boolean = true,
       initialiser: Boolean = false,
       streamOp: (String, String) => List[String] = (s, v) => List(s"$s << $v;"),
       eachOp: Option[(String, String => List[String]) => List[String]] = None,
@@ -732,15 +644,14 @@ private[polyregion] object CppStructGen {
       noIdentity: Boolean = false,
       defaultable: Boolean = false
   ) {
-    def ns(name: String) = s"${namespace.sym("", "::", "::")}${name}"
-    def isOptional       = namespace == List("std") && name == "optional"
+    def ns(name: String): String = s"${namespace.sym("", "::", "::")}$name"
+    def isOptional: Boolean      = namespace == List("std") && name == "optional"
     // both carry an empty value and neither contributes to identity, so a trailing run of them can default
-    def isDefaultable = isOptional || noIdentity || defaultable
-    // def qualified        = ns(name)
+    def isDefaultable: Boolean = isOptional || noIdentity || defaultable
 
     def applied(qualified: Boolean): String = ctors match {
       case Nil => name
-      case xs  => s"${name}<${ctors.map(_.ref(qualified)).csv}>"
+      case _   => s"$name<${ctors.map(_.ref(qualified)).csv}>"
     }
 
     def ref(qualified: Boolean = true): String = kind match {
@@ -751,18 +662,16 @@ private[polyregion] object CppStructGen {
     }
   }
 
-  trait ToCppTerm[A] extends (Option[A] => ToCppTerm.Value)
   object ToCppTerm {
 
     type Value = compiletime.Value[CppType]
-    // given ToCppTerm[String] = x => compiletime.Value.Const(s"\"${x.getOrElse("")}\"")
     given ToCppTerm[Value] = { x => x.getOrElse(compiletime.Value.Const("")) }
 
     class ToCppTermImpl[A](f: Option[A] => ToCppTerm.Value) extends ToCppTerm[A] {
-      def apply(x: Option[A]) = f(x)
+      def apply(x: Option[A]): ToCppTerm.Value = f(x)
     }
 
-    inline given derived[T](using m: Mirror.Of[T]): ToCppTerm[T] = ToCppTermImpl(x =>
+    inline given derived[T](using m: Mirror.Of[T]): ToCppTerm[T] = ToCppTermImpl(_ =>
       inline m match {
         case s: Mirror.SumOf[T]     => compiletime.Value.CtorAp(summonInline[ToCppType[s.MirroredMonoType]](), Nil)
         case p: Mirror.ProductOf[T] => compiletime.Value.CtorAp(summonInline[ToCppType[p.MirroredMonoType]](), Nil)
@@ -771,22 +680,23 @@ private[polyregion] object CppStructGen {
     )
   }
 
-  trait ToCppType[A] extends (() => CppType)
+  trait ToCppTerm[A] extends (Option[A] => ToCppTerm.Value)
+
   object ToCppType {
-    given ToCppType[Int]     = () => CppType(Nil, "int32_t", include = List("cstdint"))
-    given ToCppType[Long]    = () => CppType(Nil, "int64_t", include = List("cstdint"))
-    given ToCppType[Short]   = () => CppType(Nil, "int16_t", include = List("cstdint"))
-    given ToCppType[Char]    = () => CppType(Nil, "uint16_t", include = List("cstdint"))
-    given ToCppType[Byte]    = () => CppType(Nil, "int8_t", include = List("cstdint"))
-    given ToCppType[Boolean] = () => CppType(Nil, "bool")
-    given ToCppType[Float]   = () => CppType(Nil, "float")
-    given ToCppType[Double]  = () => CppType(Nil, "double")
+    private val Cstdint: List[String] = List("cstdint")
+    given ToCppType[Int]              = () => CppType(Nil, "int32_t", include = Cstdint)
+    given ToCppType[Long]             = () => CppType(Nil, "int64_t", include = Cstdint)
+    given ToCppType[Short]            = () => CppType(Nil, "int16_t", include = Cstdint)
+    given ToCppType[Char]             = () => CppType(Nil, "uint16_t", include = Cstdint)
+    given ToCppType[Byte]             = () => CppType(Nil, "int8_t", include = Cstdint)
+    given ToCppType[Boolean]          = () => CppType(Nil, "bool")
+    given ToCppType[Float]            = () => CppType(Nil, "float")
+    given ToCppType[Double]           = () => CppType(Nil, "double")
     given ToCppType[String] = () =>
       CppType(
         "std" :: Nil,
         "string",
         movable = true,
-        constexpr = false,
         streamOp = (s, v) => s"""$s << '"' << $v << '"';""" :: Nil,
         include = List("string")
       )
@@ -797,15 +707,14 @@ private[polyregion] object CppStructGen {
         "std" :: Nil,
         name,
         movable = true,
-        constexpr = false,
         initialiser = true,
         streamOp = { (s, v) =>
           List(
             s"$s << '{';",
             s"for (auto it = $v.begin(); it != $v.end(); ++it) {",
-            s"  ${tpe.streamOp(s, s"*it").mkString(";")}",
+            s"  ${tpe.streamOp(s, "*it").mkString(";")}",
             s"  ${strTpe.streamOp(s, s"(std::next(it) != $v.end() ? \",\" : \"\")").mkString(";")}",
-            s"}",
+            "}",
             s"$s << '}';"
           )
         },
@@ -829,7 +738,7 @@ private[polyregion] object CppStructGen {
       collectionType("vector", summon[ToCppType[A]](), "emplace_back", defaultable = true)
     }
 
-    @targetName("set") given [A: ToCppType, C[_] <: scala.collection.Set[?]]: ToCppType[C[A]] = { () =>
+    @targetName("set") given [A: ToCppType, C[_] <: Set[?]]: ToCppType[C[A]] = { () =>
       collectionType("set", summon[ToCppType[A]](), "emplace")
     }
 
@@ -837,15 +746,14 @@ private[polyregion] object CppStructGen {
       val tpe = summon[ToCppType[A]]()
       CppType(
         "std" :: Nil,
-        s"optional",
+        "optional",
         movable = tpe.movable,
-        constexpr = false,
         streamOp = { (s, v) =>
           List(
             s"$s << '{';",
             s"if ($v) {",
             s"${tpe.streamOp(s, s"(*$v)").map("  " + _).mkString("\n")}",
-            s"}",
+            "}",
             s"$s << '}';"
           )
         },
@@ -861,18 +769,17 @@ private[polyregion] object CppStructGen {
     given ToCppType[None.type] = { () =>
       CppType(
         "std" :: Nil,
-        s"optional",
+        "optional",
         movable = true,
-        constexpr = false,
         initialiser = true,
-        streamOp = { (s, v) => List(s"$s << '{}';") },
-        eachOp = Some((v, f) => Nil),
+        streamOp = { (s, _) => List(s"$s << '{}';") },
+        eachOp = Some((_, _) => Nil),
         include = List("optional")
       )
     }
 
     class ToCppTypeImpl[A](f: () => CppType) extends ToCppType[A] {
-      def apply() = f()
+      def apply(): CppType = f()
     }
 
     inline given derived[T](using m: Mirror.Of[T]): ToCppType[T] = ToCppTypeImpl { () =>
@@ -889,7 +796,6 @@ private[polyregion] object CppStructGen {
         ns,
         name,
         movable = true,
-        constexpr = false, // forAll[m.MirroredElemTypes](_.constexpr),
         kind = CppType.Kind(kind),
         noIdentity = noId
       )
@@ -900,6 +806,8 @@ private[polyregion] object CppStructGen {
       }
     }
   }
+
+  trait ToCppType[A] extends (() => CppType)
 
   inline def deriveSum[N <: Tuple, T <: Tuple](parent: Option[(CppType, List[String])]): List[StructNode] =
     inline (erasedValue[N], erasedValue[T]) match {
@@ -918,19 +826,19 @@ private[polyregion] object CppStructGen {
       case (_: EmptyTuple, _: EmptyTuple) => Nil
       case (_: (l *: ls), _: (t *: ts)) => (s"${constValue[l]}", summonInline[ToCppType[t]]()) :: deriveProduct[ls, ts]
     }
-  inline def deriveStruct[T: ToCppType: ToCppTerm](parent: Option[(CppType, List[String])] = None)(using
+  inline def deriveStruct[T: {ToCppType, ToCppTerm}](parent: Option[(CppType, List[String])] = None)(using
       m: Mirror.Of[T]
   ): StructNode = {
 
     def write(x: ToCppTerm.Value): String =
       x match {
-        case compiletime.Value.Const(value)            => value
-        case compiletime.Value.TermSelect((x, _), Nil) => x
-        case compiletime.Value.TermSelect((x, xt), (y, yt) :: Nil) =>
-          if (xt.kind == CppType.Kind.Base) s"$x.${y}()"
-          else s"$x.$y"
-        case compiletime.Value.TermSelect(x, xs) =>
-          throw RuntimeException(s"multiple path ${x :: xs} is not supported")
+        case compiletime.Value.Const(value)               => value
+        case compiletime.Value.TermSelect((root, _), Nil) => root
+        case compiletime.Value.TermSelect((root, xt), (y, _) :: Nil) =>
+          if (xt.kind == CppType.Kind.Base) s"$root.$y()"
+          else s"$root.$y"
+        case compiletime.Value.TermSelect(root, xs) =>
+          throw RuntimeException(s"multiple path ${root :: xs} is not supported")
         case compiletime.Value.CtorAp(tpe, args) =>
           if (!tpe.initialiser) tpe.ref() + s"(${args.map(write(_)).mkString(",")})"
           else s"{${args.map(write(_)).mkString(",")}}"
@@ -942,7 +850,7 @@ private[polyregion] object CppStructGen {
               case tail                                  => prefix.reverse -> tail
             }
           val (prefix, tail) = parts(x, Nil)
-          s"([&] { auto _xs = ${write(tail)}; _xs.insert(_xs.begin(), {${prefix.map(write).mkString(", ")}}); return _xs; }())"
+          s"([&] { auto _xs = ${write(tail)}; _xs.insert(_xs.begin(), {${prefix.map(write(_)).mkString(", ")}}); return _xs; }())"
       }
 
     val ctorTerms =
