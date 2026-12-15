@@ -1214,7 +1214,7 @@ ValPtr CodeGen::mkExprVal(const Expr::Any &expr, const std::string &key) {
       [&](const Expr::Alloc &x) -> ValPtr { //
         auto *const componentTpe = resolveType(x.tpe);
         auto *const size = mkTermVal(x.size);
-        auto *const elemSize = C.sizeOf(B, componentTpe);
+        auto *const elemSize = C.sizeOf(B, resolveType(x.comp));
         auto *const ptr = invokeMalloc(B.CreateMul(B.CreateIntCast(size, resolveType(Type::IntS64()), true), elemSize));
         return ptr->getType() == componentTpe ? ptr : B.CreateAddrSpaceCast(ptr, componentTpe);
       });
