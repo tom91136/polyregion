@@ -40,12 +40,14 @@ class LaunchRuntimeSuite extends munit.FunSuite {
         () => false,
         () => {
           started.countDown()
-          assert(release.await(60, TimeUnit.SECONDS))
+          if (!release.await(60, TimeUnit.SECONDS))
+            throw new IllegalStateException("the load was not released")
         }
       )
     )
     loader.start()
-    assert(started.await(60, TimeUnit.SECONDS))
+    val startedInTime = started.await(60, TimeUnit.SECONDS)
+    assert(startedInTime, "the load did not start")
     val waiter =
       Thread(() => rt.HostPrograms.ensureLoaded("concurrent-first-use", () => false, () => reloaded.set(true)))
     waiter.start()
