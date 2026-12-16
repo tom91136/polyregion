@@ -30,15 +30,19 @@ void runModuleLoadDuringQueue(Context &ctx, Backend backend, Platform &platform,
   auto q = device.createQueue(std::chrono::seconds(30));
   auto out_d = device.template mallocDeviceTyped<float>(1, Access::RW);
 
-  std::atomic<bool> loading{true};
+  std::atomic<bool> loading{true}, launched{false};
   std::thread launcher([&] {
     float a = 2.f, b = 3.f, c = 4.f;
     ArgBuffer buffer;
     prependTidArg(platform, buffer);
     buffer.append({{Type::Float32, &a}, {Type::Float32, &b}, {Type::Float32, &c}, {Type::Ptr, &out_d}, {Type::Void, {}}});
-    while (loading.load(std::memory_order_acquire))
+    do {
       waitAll([&](auto &h) { q->enqueueInvokeAsync("module", "_fma", buffer, {}, h); });
+      launched.store(true, std::memory_order_release);
+    } while (loading.load(std::memory_order_acquire));
   });
+  while (!launched.load(std::memory_order_acquire))
+    std::this_thread::yield();
   for (int i = 0; i < 1000; ++i)
     device.loadModule(fmt::format("module-{}", i), imageGroup[0].second);
   loading.store(false, std::memory_order_release);
