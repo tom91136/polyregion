@@ -11,7 +11,7 @@ inputs:
     required: false
     default: bash
   save:
-    description: Save the sbt cache when the caller adds steps after this action.
+    description: Save the sbt launcher cache when the caller adds steps after this action.
     required: false
     default: 'true'
 
